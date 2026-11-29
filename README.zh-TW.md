@@ -93,8 +93,8 @@ Arke 登上了[阮一峰《科技愛好者週刊》第 420 期](https://www.ruan
 **預覽**
 - 可調寬度的預覽窗格與快速預覽（空白鍵）：圖片（含 SVG）、PDF、Word、Excel、PowerPoint、有語法上色的
   文字與程式碼、Markdown、壓縮檔、`.gz` 檔、資料夾。
-- 影片以其中一個畫面、PDF 以第一頁當縮圖。快速預覽可以放大縮小文字、文件和 PDF 頁面（Ctrl+滾輪）；裝了
-  QuickLook 的話，空白鍵也可以改成開 QuickLook。
+- 影片以其中一個畫面、PDF 以第一頁當縮圖。快速預覽可以放大縮小文字、文件和 PDF 頁面（Ctrl+滾輪）；空白鍵
+  也可以改成交給其他預覽程式（例如 QuickLook）。
 
 **搜尋**
 - 邊打邊搜尋，範圍可以是目前資料夾、含子資料夾或整台電腦，支援模糊比對和類型、大小、日期篩選
@@ -104,7 +104,7 @@ Arke 登上了[阮一峰《科技愛好者週刊》第 420 期](https://www.ruan
 
 **檔案操作**
 - 交給 Windows 的引擎，有進度、復原與重做。同一顆磁碟的工作會排隊、可以暫停，也能選擇複製後驗證，
-  或交給 TeraCopy（實驗性）。本機 SSD 之間的大量小檔案一次複製好幾個，比逐一複製快很多。
+  或交給其他複製程式（例如 TeraCopy，實驗性）。本機 SSD 之間的大量小檔案一次複製好幾個，比逐一複製快很多。
 - 一次重新命名多個檔案、「移到新資料夾」；用右鍵拖曳或按住 Alt 放下時，可以選擇移動、複製或建立捷徑。
 - 自己的內容視窗（Alt+Enter）：大小、資料夾的空間用在哪裡、屬性、開啟檔案的程式、SHA-256，以及解除
   下載檔案的封鎖；Windows 原本的內容視窗按一下就能開。整顆磁碟幾秒就算完：從搜尋索引，或在裝了搜尋服務時
@@ -380,6 +380,8 @@ Arke 建立在 Zed 編輯器的介面框架 [GPUI](https://github.com/zed-indust
 和 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 列出的開源套件上。搜尋語法參考
 [Everything](https://www.voidtools.com/)，外觀深受 [Files](https://files.community/) 影響，
 側邊欄分頁則向 Arc 瀏覽器致敬。
+
+感謝 [LINUX DO](https://linux.do) 社群。
 
 名字來自希臘神話：Arke 是 Iris 的雙胞胎姊妹，兩人都是有翅膀的信使。
 

@@ -61,6 +61,56 @@ pub(crate) struct CloudStates {
     /// The shell's announcement of the current folder; dropping it ends the announcement.
     visit: Option<VisitGuard>,
     recheck: Recheck,
+    /// Hints since the last recheck log line that found one running (merged into its follow-up)
+    /// or the list not ready (waiting for it).
+    hints_merged: u32,
+    hints_waiting: u32,
+}
+
+/// What a listing of a cloud folder holds, for the log: how many items are online-only, local
+/// placeholders, or plain (not taken over by the sync client).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CloudCounts {
+    items: usize,
+    online_only: usize,
+    placeholders: usize,
+    plain_files: usize,
+    plain_folders: usize,
+}
+
+impl CloudCounts {
+    /// Counts `entries` (links count as items only).
+    fn of<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
+        /// `FILE_ATTRIBUTE_REPARSE_POINT`
+        const REPARSE: u32 = 0x400;
+        let mut counts = Self::default();
+        for entry in entries {
+            counts.items += 1;
+            if matches!(entry.kind, EntryKind::Link { .. }) {
+                continue;
+            }
+            if entry.is_cloud_placeholder() {
+                counts.online_only += 1;
+            } else if entry.attributes & REPARSE != 0 {
+                counts.placeholders += 1;
+            } else if entry.kind == EntryKind::Dir {
+                counts.plain_folders += 1;
+            } else {
+                counts.plain_files += 1;
+            }
+        }
+        counts
+    }
+}
+
+impl std::fmt::Display for CloudCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} items (online-only {}, local placeholders {}, plain files {}, plain folders {})",
+            self.items, self.online_only, self.placeholders, self.plain_files, self.plain_folders
+        )
+    }
 }
 
 /// When the shell is told what a pane shows: from the first scan that finds the folder inside a
@@ -150,6 +200,15 @@ impl Recheck {
         false
     }
 
+    /// The running listing found items came or went, but the list can't take that from it (it
+    /// changed meanwhile, or a listing is running): one more after it, against the list as it is
+    /// then, so the change isn't lost.
+    const fn rerun(&mut self) {
+        if let Self::Running { .. } = *self {
+            *self = Self::Running { again: true };
+        }
+    }
+
     /// The listing finished. Returns whether to start another one now.
     const fn finished(&mut self, ready: bool) -> bool {
         match *self {
@@ -221,6 +280,8 @@ impl Explorer {
             }
             self.cloud.window = Self::owner_from(window);
             self.cloud.recheck = Recheck::default();
+            self.cloud.hints_merged = 0;
+            self.cloud.hints_waiting = 0;
             // Another folder: show its last known states while rereading.
             self.cloud.states = self
                 .cloud
@@ -265,6 +326,8 @@ impl Explorer {
         self.cloud.inflight = true;
         let shell = Arc::clone(&self.services.shell);
         let tx = self.events_tx.clone();
+        // The folder's first scan of this visit: what it holds goes in the log (#319).
+        let first = self.cloud.visit_rule.due;
         spawn_thread("cloud-scan", move || {
             let items: Vec<Arc<str>> = entries
                 .iter()
@@ -273,7 +336,20 @@ impl Explorer {
                 .collect();
             let mut scan = shell.cloud_scan(&path, &items);
             if scan.sync_root {
-                scan.not_synced = unsynced_by_attributes(&entries);
+                // What the attributes call not synced, checked with the items themselves: a
+                // placeholder can list as a plain item (#319).
+                let plain = unsynced_by_attributes(&entries);
+                let (not_synced, syncing) = if plain.is_empty() {
+                    (plain, Vec::new())
+                } else {
+                    shell.cloud_verify(&path, plain)
+                };
+                scan.not_synced = not_synced;
+                scan.syncing.extend(syncing);
+                if first {
+                    let counts = CloudCounts::of(entries.iter());
+                    log::info!("cloud folder {} listed: {counts}", path.display());
+                }
             }
             let _ = tx.send(AppEvent::CloudScan {
                 dir: path,
@@ -370,6 +446,10 @@ impl Explorer {
         let ready = self.list_ready(dir);
         if self.cloud.recheck.ask(ready) {
             self.start_recheck();
+        } else if self.cloud.recheck == Recheck::Waiting {
+            self.cloud.hints_waiting += 1;
+        } else {
+            self.cloud.hints_merged += 1;
         }
     }
 
@@ -383,26 +463,33 @@ impl Explorer {
         let fs = Arc::clone(&self.services.fs);
         let (dir, show_hidden, tx) = (model.path.clone(), self.show_hidden, self.events_tx.clone());
         spawn_thread("cloud-recheck", move || {
-            let changed = fs
-                .read_dir(&dir)
-                .is_ok_and(|listed| items_changed(&entries, listed, show_hidden));
+            let listed: Option<Vec<io::Result<Entry>>> =
+                fs.read_dir(&dir).ok().map(Iterator::collect);
+            let counts = listed.as_ref().map_or_default(|listed| {
+                CloudCounts::of(
+                    listed
+                        .iter()
+                        .flatten()
+                        .filter(|e| !e.concealed(show_hidden)),
+                )
+            });
+            let changed = listed.is_some_and(|listed| items_changed(&entries, listed, show_hidden));
             let _ = tx.send(AppEvent::CloudRechecked {
                 dir,
                 generation,
                 version,
                 changed,
+                counts,
             });
         });
     }
 
     /// A recheck finished: reload when items came or went, and run the next one if hints came
-    /// meanwhile.
+    /// meanwhile. One log line says what it found and did.
     pub(super) fn cloud_rechecked(
         &mut self,
         dir: &Path,
-        generation: Gen,
-        version: u64,
-        changed: bool,
+        recheck: Rechecked,
         cx: &mut Context<Self>,
     ) {
         // Another folder since: its own state started over.
@@ -412,14 +499,80 @@ impl Explorer {
         let current = self
             .model
             .as_ref()
-            .is_some_and(|m| m.generation == generation && m.version == version);
-        if changed && current && self.pending.is_none() {
-            self.reload(cx);
+            .is_some_and(|m| m.generation == recheck.generation && m.version == recheck.version);
+        let list = ListState::of(current, self.pending.is_none());
+        let action = recheck_action(recheck.changed, list);
+        log::info!(
+            "cloud recheck of {}: on disk {}; changed {}, list moved {}: {action:?}; hints merged {}, waiting {}",
+            dir.display(),
+            recheck.counts,
+            recheck.changed,
+            !current,
+            std::mem::take(&mut self.cloud.hints_merged),
+            std::mem::take(&mut self.cloud.hints_waiting),
+        );
+        match action {
+            RecheckAction::Reload => self.reload(cx),
+            // Compared with a list that has changed since (a watcher delta, a re-sort) or is
+            // being listed again: dropping the result would lose the hint that asked for it.
+            RecheckAction::RunAgain => self.cloud.recheck.rerun(),
+            RecheckAction::Nothing => {}
         }
         let ready = self.list_ready(dir);
         if self.cloud.recheck.finished(ready) {
             self.start_recheck();
         }
+    }
+}
+
+/// What a finished recheck found ([`AppEvent::CloudRechecked`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rechecked {
+    /// The list it compared with.
+    pub(crate) generation: Gen,
+    pub(crate) version: u64,
+    /// Items came or went.
+    pub(crate) changed: bool,
+    /// What the folder holds now.
+    pub(crate) counts: CloudCounts,
+}
+
+/// What a finished recheck leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecheckAction {
+    /// Nothing came or went.
+    Nothing,
+    /// Items came or went and the list is the one compared with: list the folder again.
+    Reload,
+    /// Items came or went, but the list changed meanwhile or is being listed: compare again.
+    RunAgain,
+}
+
+/// The list a finished recheck compared with, as it is when the result arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListState {
+    /// Still the one compared with, and no listing or navigation is running.
+    Same,
+    /// It changed since (a watcher delta, a re-sort), or the folder is being listed again.
+    Moved,
+}
+
+impl ListState {
+    const fn of(current: bool, idle: bool) -> Self {
+        if current && idle {
+            Self::Same
+        } else {
+            Self::Moved
+        }
+    }
+}
+
+/// See [`RecheckAction`].
+const fn recheck_action(changed: bool, list: ListState) -> RecheckAction {
+    match (changed, list) {
+        (false, _) => RecheckAction::Nothing,
+        (true, ListState::Same) => RecheckAction::Reload,
+        (true, ListState::Moved) => RecheckAction::RunAgain,
     }
 }
 
@@ -453,6 +606,43 @@ fn items_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change the list can take reloads; one it can't runs again.
+    #[test]
+    fn a_recheck_reloads_or_runs_again() {
+        use RecheckAction as A;
+        let (same, moved) = (ListState::Same, ListState::Moved);
+        assert_eq!(recheck_action(false, same), A::Nothing);
+        assert_eq!(recheck_action(false, moved), A::Nothing);
+        assert_eq!(recheck_action(true, same), A::Reload);
+        assert_eq!(recheck_action(true, moved), A::RunAgain);
+        // The list moved, or a listing is running: either way it can't take the change.
+        assert_eq!(ListState::of(true, true), same);
+        assert_eq!(ListState::of(false, true), moved, "list moved");
+        assert_eq!(ListState::of(true, false), moved, "listing");
+        assert_eq!(ListState::of(false, false), moved);
+    }
+
+    /// The log's counts: online-only, local placeholders, plain files and folders.
+    #[test]
+    fn cloud_counts_tell_placeholders_from_plain_items() {
+        const REPARSE: u32 = 0x400;
+        const RECALL: u32 = 0x40_0000;
+        let entries = [
+            Entry::new("online.docx", EntryKind::File, 1, None, REPARSE | RECALL),
+            Entry::new("local.docx", EntryKind::File, 1, None, REPARSE),
+            Entry::new("Synced", EntryKind::Dir, 0, None, REPARSE),
+            Entry::new("plain.txt", EntryKind::File, 1, None, 0),
+            Entry::new("Plain", EntryKind::Dir, 0, None, 0),
+            Entry::new("Other", EntryKind::Dir, 0, None, 0),
+        ];
+        let counts = CloudCounts::of(entries.iter());
+        assert_eq!(
+            counts.to_string(),
+            "6 items (online-only 1, local placeholders 2, plain files 1, plain folders 2)"
+        );
+        assert_eq!(CloudCounts::of([].iter()), CloudCounts::default());
+    }
 
     /// Announced from the first scan that finds a sync root until the pane shows another folder;
     /// later scans (the list changed, F5) don't announce again, coming back does.
@@ -495,6 +685,34 @@ mod tests {
         assert!(!r.finished(true));
         assert!(!r.ready(true));
         assert_eq!(r, Recheck::Idle);
+    }
+
+    /// A listing that found a change the list couldn't take (it moved meanwhile) runs once more,
+    /// also when no hint came meanwhile; with hints meanwhile, still only once more.
+    #[test]
+    fn a_change_found_against_a_moved_list_runs_again() {
+        let mut r = Recheck::default();
+        assert!(r.ask(true));
+        r.rerun();
+        assert!(r.finished(true), "once more");
+        assert!(!r.finished(true));
+        assert_eq!(r, Recheck::Idle);
+
+        assert!(r.ask(true));
+        assert!(!r.ask(true));
+        r.rerun();
+        assert!(r.finished(true), "once more for both");
+        assert!(!r.finished(true));
+
+        assert!(r.ask(true));
+        r.rerun();
+        assert!(!r.finished(false), "a reload is running");
+        assert_eq!(r, Recheck::Waiting);
+        assert!(r.ready(true));
+
+        let mut idle = Recheck::default();
+        idle.rerun();
+        assert_eq!(idle, Recheck::Idle, "nothing running, nothing to repeat");
     }
 
     const HIDDEN: u32 = 0x2;

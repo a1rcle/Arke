@@ -157,13 +157,13 @@ impl IconSize {
         }
     }
 
-    /// One wheel notch up: the next ladder stop above, if any.
-    fn larger(self) -> Option<Self> {
+    /// One wheel notch up (or Right on the view options slider): the next ladder stop above.
+    pub(super) fn larger(self) -> Option<Self> {
         Self::LADDER.into_iter().find(|s| *s > self)
     }
 
-    /// One wheel notch down: the next ladder stop below, if any.
-    fn smaller(self) -> Option<Self> {
+    /// One wheel notch down (or Left on the slider): the next ladder stop below.
+    pub(super) fn smaller(self) -> Option<Self> {
         Self::LADDER.into_iter().rev().find(|s| *s < self)
     }
 }
@@ -230,9 +230,19 @@ pub(crate) fn zoom(view: ViewMode, size: IconSize, steps: i32) -> Option<ZoomTar
 }
 
 impl Explorer {
-    /// The grid's tile metrics at the current icon size.
+    /// The grid's tile metrics at the current icon size. Compact density draws the rows of tiles
+    /// closer together, like File Explorer's compact view (#438): the tile loses the room left
+    /// under its two name lines (they still fit).
     pub(crate) fn tile(&self) -> theme::Tile {
-        self.icon_size.tile()
+        let tile = self.icon_size.tile();
+        if self.density == crate::settings::Density::Compact {
+            theme::Tile {
+                h: tile.h - theme::s_4(),
+                ..tile
+            }
+        } else {
+            tile
+        }
     }
 
     /// The user picked an icon size: show Icons at that size and remember it for this folder.

@@ -10,6 +10,11 @@
 # marker is there) is left alone. An issue labeled "needs testing" (a fix only the reporter's own
 # setup can confirm) is asked to try it instead, and stays open.
 #
+# The comment quotes what the release says about the issue: its lines in the changelog (a stable
+# release) or the changesets (an RC), in the issue's language. That is the Locale line of Arke's
+# report when the issue has one; otherwise Chinese when the reporter wrote in Chinese, Japanese or
+# Korean and English when in English; both English and Chinese when it can't be told.
+#
 #   TAG=v0.4.1 GH_REPO=owner/name bash .github/release-notice.sh [--dry-run]
 set -euo pipefail
 dry_run=false
@@ -40,6 +45,108 @@ if [ -z "$numbers" ]; then
   exit 0
 fi
 
+# --- What this version says, per language: one file each of "- text (#N)" lines.
+notes="$(mktemp -d)"
+trap 'rm -rf "$notes"' EXIT
+raw() { gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/$1?ref=$TAG"; }
+for lang in en zh-TW zh-CN; do
+  file=CHANGELOG.md
+  [ "$lang" = en ] || file="CHANGELOG.$lang.md"
+  { raw "$file" 2>/dev/null || true; } | tr -d '\r' |
+    awk -v v="$version" '/^## /{f = ($2 == v)} f && /^- /' >"$notes/$lang"
+done
+if [ ! -s "$notes/en" ]; then
+  # An RC: the changelog doesn't have this version yet; its notes are still the changesets, each an
+  # English paragraph followed by "<!-- zh-TW -->" and "<!-- zh-CN -->" ones.
+  changesets="$(gh api "repos/$GH_REPO/contents/.changeset?ref=$TAG" \
+    --jq '.[] | select(.name | endswith(".md")) | select(.name != "README.md") | .name' 2>/dev/null || true)"
+  for name in $changesets; do
+    { raw ".changeset/$name" 2>/dev/null || true; } | tr -d '\r' | perl -CSD -e '
+      my $dir = shift;
+      local $/;
+      my $s = <STDIN> // "";
+      $s =~ s/\A---\n.*?\n---\n//s;
+      my @parts = split /^<!--\s*(zh-TW|zh-CN)\s*-->\s*$/m, $s;
+      my %by = (en => shift @parts);
+      while (@parts) { my $lang = shift @parts; $by{$lang} = shift @parts; }
+      for my $lang (qw(en zh-TW zh-CN)) {
+        my $text = join " ", grep { /\S/ } split /\n/, ($by{$lang} // "");
+        next unless $text =~ /\S/;
+        open my $f, ">>", "$dir/$lang" or die;
+        print $f "- $text\n";
+      }' "$notes"
+  done
+fi
+
+# The lines of language $1 about issue $2, without the "- " and the "(#N)" at the end.
+lines_for() {
+  perl -CSD -ne '
+    my $n = $ENV{ISSUE};
+    next unless /^- (.*?)\s*\((#\d+(?:, #\d+)*)\)\s*$/;
+    my ($line, $refs) = ($1, $2);
+    print "$line\n" if grep { $_ == $n } $refs =~ /#(\d+)/g;' <"$notes/$1"
+}
+export ISSUE
+
+# Which language to quote for an issue body (stdin): "<en|zh-TW|zh-CN|both> <rule> <why>".
+# (a) Arke's report has a Locale line; (b) the text the reporter wrote, without the template's
+# headings, the version fields and the log, is Chinese/Japanese/Korean or English; (c) neither, or
+# both about as much.
+pick_language() {
+  perl -CSD -e '
+    local $/;
+    my $b = <STDIN> // "";
+    $b =~ s/\r//g;
+    if ($b =~ /^\s*-\s*Locale:\s*(\S+)/m) {
+      my $l = $1;
+      my $lang = $l =~ /^zh[-_](TW|HK|MO|Hant)/i ? "zh-TW" : $l =~ /^zh/i ? "zh-CN" : "en";
+      print "$lang a Locale $l\n";
+      exit;
+    }
+    my @keep;
+    my $skip = 0;
+    for (split /\n/, $b) {
+      if (/^###\s*(.*)$/) {
+        $skip = $1 =~ /^(Arke version|Windows version|Build|Log|Before you submit)\b/i;
+        next;
+      }
+      push @keep, $_ unless $skip;
+    }
+    my $t = join "\n", @keep;
+    $t =~ s/```.*?```//gs;
+    $t =~ s/<!--.*?-->//gs;
+    $t =~ s/<[^>]*>//g;
+    $t =~ s{https?://\S+}{}g;
+    $t =~ s/^_No response_$//mg;
+    my $cjk = () = $t =~ /[\x{3040}-\x{30FF}\x{3400}-\x{9FFF}\x{F900}-\x{FAFF}\x{AC00}-\x{D7AF}]/g;
+    my $words = () = $t =~ /\b[A-Za-z]{2,}\b/g;
+    # Two CJK characters make about one word.
+    my $zh = $cjk / 2;
+    my $why = "CJK characters $cjk, English words $words";
+    if ($cjk == 0 && $words == 0) { print "both c nothing written\n" }
+    elsif ($words == 0 || $zh >= 3 * $words) { print "zh-CN b $why\n" }
+    elsif ($cjk == 0 || $words >= 3 * $zh) { print "en b $why\n" }
+    else { print "both c mixed, $why\n" }'
+}
+
+# The quote for issue $1 in language $2 ("both": English, then Chinese).
+quote_for() {
+  ISSUE="$1"
+  local langs="$2" out="" part
+  [ "$langs" = both ] && langs="en zh-CN"
+  for lang in $langs; do
+    part="$(lines_for "$lang")"
+    # A language whose notes don't mention it (a changeset without a translation): English.
+    [ -n "$part" ] || [ "$lang" = en ] || part="$(lines_for en)"
+    [ -n "$part" ] || continue
+    [[ "$out" == *"$part"* ]] && continue
+    out+="${out:+$'\n'}$part"
+  done
+  # Each line its own quoted paragraph.
+  [ -n "$out" ] && sed 's/^/> /' <<<"$out" | sed '$!s/$/\n>/'
+  return 0
+}
+
 for n in $numbers; do
   read -r is_pr state testing < <(gh api "repos/$GH_REPO/issues/$n" \
     --jq '"\(has("pull_request")) \(.state) \(any(.labels[]; .name == "needs testing"))"')
@@ -61,14 +168,25 @@ for n in $numbers; do
     say="$ask"
     keep=true
   fi
+  read -r lang rule why < <(gh api "repos/$GH_REPO/issues/$n" --jq '.body // ""' | pick_language)
+  quote="$(quote_for "$n" "$lang")"
+  comment="$say"
+  [ -n "$quote" ] && comment+=$'\n\n'"$quote"
   if $dry_run; then
-    echo "#$n ($state): would comment: $say"
+    echo "#$n ($state): language $lang, rule $rule ($why)"
+    echo "#$n: would comment:"
+    sed 's/^/    /' <<<"$comment"
     if $stable && ! $keep && [ "$state" = open ]; then
       echo "#$n: would close"
     fi
     continue
   fi
-  gh issue comment "$n" --body "$say"$'\n\n'"$marker"
+  # An issue that was converted to a discussion (or locked) takes no comments: note it and go on, so
+  # one such issue doesn't keep the rest from being told.
+  if ! gh issue comment "$n" --body "$comment"$'\n\n'"$marker"; then
+    echo "::warning::#$n: can't be commented on (converted to a discussion or locked), skipped"
+    continue
+  fi
   if $keep; then
     echo "#$n: asked to try it, left open"
     continue

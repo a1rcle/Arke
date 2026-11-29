@@ -1,6 +1,6 @@
-//! GPUI tests for the keyboard in the sidebar and F6 between the parts of the window
-//! (`workspace_sidebar_keys.rs`, #322): a screen reader user couldn't reach the sidebar at all,
-//! not even to switch drives.
+//! GPUI tests for the keyboard in the sidebar, F6 between the parts of the window and Tab and
+//! Shift+Tab between its stops (`workspace_sidebar_keys.rs`, #322): a screen reader user couldn't
+//! reach the sidebar at all, not even to switch drives.
 
 use std::sync::Arc;
 
@@ -34,16 +34,35 @@ fn drive(letter: char) -> Place {
 
 /// A window on `C:\work`, with drives `C:` and `D:` under This PC.
 fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+    window_following(cx, true)
+}
+
+/// The same window with the tree following the current folder or not. Not following, the tree
+/// shows the drives closed (#416).
+fn window_following(
+    cx: &mut TestAppContext,
+    follow: bool,
+) -> (Entity<Workspace>, &mut VisualTestContext) {
     let shell = Arc::new(FakeShell::default());
     shell.extra_places.lock().extend([drive('C'), drive('D')]);
+    // The tree opens to the folder: off by default (#416), most of these tests are about it.
+    cx.update(|cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.sidebar_follow = follow, cx));
+    });
     let (ws, cx) = setup_workspace_with(cx, fs(), shell, r"C:\work");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", |v| {
         loaded(r"C:\work")(v) && v.places.len() > 2
     });
     cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
-    settle(cx, "the tree shows the folder", |cx| {
-        cx.debug_bounds("sidebar work").is_some()
+    let row = if follow {
+        "sidebar work"
+    } else {
+        "sidebar Local Disk (C:)"
+    };
+    settle(cx, "the tree shows its rows", |cx| {
+        cx.debug_bounds(row).is_some()
     });
     (ws, cx)
 }
@@ -108,6 +127,121 @@ fn f6_goes_round_the_window(cx: &mut TestAppContext) {
     assert_eq!(region(&ws, cx), "sidebar");
     key(cx, "escape");
     assert_eq!(region(&ws, cx), "list", "Escape goes back to the list");
+}
+
+/// #416: the tree doesn't follow the folder, so it may not show it. F6 lands on the folder's own
+/// row when the tree shows it, as in File Explorer, else on the nearest folder above it that it
+/// does, and nothing opens for it.
+#[gpui::test]
+fn f6_lands_on_the_current_folder_when_the_tree_does_not_follow(cx: &mut TestAppContext) {
+    // The tree opened to the folder while it followed, then following was turned off.
+    let (ws, cx) = window(cx);
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.sidebar_follow = false, cx));
+    });
+    assert_eq!(cursor(&ws, cx), None);
+    key(cx, "f6");
+    assert_eq!(region(&ws, cx), "sidebar");
+    assert_eq!(
+        cursor(&ws, cx).as_deref(),
+        Some(r"tree-1-C:\work"),
+        "the folder's own row"
+    );
+}
+
+/// The folder isn't in the tree (its drive is closed): F6 lands on the nearest row above it, and
+/// the tree stays as it is.
+#[gpui::test]
+fn f6_lands_on_the_nearest_folder_above_when_the_current_one_is_hidden(cx: &mut TestAppContext) {
+    let (ws, cx) = window_following(cx, false);
+    assert!(
+        cx.debug_bounds("sidebar work").is_none(),
+        "the drive is closed"
+    );
+    key(cx, "f6");
+    assert_eq!(region(&ws, cx), "sidebar");
+    assert_eq!(cursor(&ws, cx).as_deref(), Some(r"tree-0-C:\"));
+    assert!(
+        !ws.update(cx, |ws, _| ws.tree_expanded_for_test(Path::new(r"C:\"))),
+        "nothing opens for it"
+    );
+}
+
+/// Every row the cursor reaches walking down from the first one (F6, Home, then Down).
+fn walk_down(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+    key(cx, "f6");
+    key(cx, "home");
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        let Some(at) = cursor(ws, cx) else { break };
+        if seen.last() == Some(&at) {
+            break;
+        }
+        seen.push(at);
+        key(cx, "down");
+    }
+    key(cx, "escape");
+    seen
+}
+
+/// #463: the favorite tiles belong to Favorites. Hiding Home leaves them in the keyboard walk,
+/// hiding Favorites takes them out of it; Tab still goes round the same parts of the window.
+#[gpui::test]
+fn the_keyboard_walk_skips_the_hidden_favorites_not_the_hidden_home(cx: &mut TestAppContext) {
+    use crate::settings::SidebarSection;
+    let (ws, cx) = window(cx);
+    let hide = |cx: &mut VisualTestContext, sections: Vec<SidebarSection>| {
+        cx.update(|_, cx| {
+            crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+                s.update(move |st| st.hidden_sections = sections, cx);
+            });
+        });
+        refresh(cx);
+    };
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| st.favorites = Some(vec![PathBuf::from(r"C:\music")]),
+                cx,
+            );
+        });
+    });
+    refresh(cx);
+    let tile = r"tile-C:\music".to_owned();
+    assert!(
+        walk_down(&ws, cx).contains(&tile),
+        "shown: the tile is a stop"
+    );
+
+    hide(cx, vec![SidebarSection::Home]);
+    assert!(
+        walk_down(&ws, cx).contains(&tile),
+        "Home hidden: the tiles stay"
+    );
+
+    for hidden in [
+        vec![SidebarSection::Favorites],
+        vec![SidebarSection::Home, SidebarSection::Favorites],
+    ] {
+        hide(cx, hidden.clone());
+        let walked = walk_down(&ws, cx);
+        assert!(
+            walked.iter().all(|at| !at.starts_with("tile-")),
+            "{hidden:?}: no tile is a stop: {walked:?}"
+        );
+        assert!(
+            walked.iter().any(|at| at.starts_with("tree-")),
+            "{hidden:?}: the tree is still walked: {walked:?}"
+        );
+        assert_eq!(stop(&ws, cx), "list0");
+        let forward = round(&ws, cx, "tab");
+        assert_eq!(
+            parts(&forward),
+            ["sidebar", "path", "toolbar", "search"],
+            "{hidden:?}: {forward:?}"
+        );
+    }
 }
 
 /// The arrow keys walk the tree: Left goes up to the folder above, collapses it, Down reaches
@@ -234,4 +368,349 @@ fn the_path_bar_folders_have_the_sidebar_menu(cx: &mut TestAppContext) {
         !menu.contains(&t!("menu.disk_cleanup").into_owned()),
         "{menu:?}"
     );
+}
+
+// ─── Tab and Shift+Tab walk the stops (#322) ───
+
+/// Where Tab sees the keyboard (`workspace_sidebar_keys.rs`): "list0", "sidebar", "path",
+/// "toolbar:<button>", "search" or "none".
+fn stop(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx))
+}
+
+/// Presses `keys` until the keyboard is back where it started; the stops visited on the way,
+/// the last one (the start) left out.
+fn round(ws: &Entity<Workspace>, cx: &mut VisualTestContext, keys: &str) -> Vec<String> {
+    let start = stop(ws, cx);
+    round_to(ws, cx, keys, &start)
+}
+
+/// Presses `keys` until the keyboard is on `end`; the stops it was on before that.
+fn round_to(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    keys: &str,
+    end: &str,
+) -> Vec<String> {
+    let mut went = Vec::new();
+    for _ in 0..80 {
+        key(cx, keys);
+        let at = stop(ws, cx);
+        if at == end {
+            return went;
+        }
+        went.push(at);
+    }
+    panic!("{keys} never reached {end}: {went:?}");
+}
+
+/// The stops with the pane row's buttons (and the box with its panel) counted once.
+fn parts(went: &[String]) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for at in went {
+        let part = if at.starts_with("toolbar:") {
+            "toolbar"
+        } else {
+            at.as_str()
+        };
+        if out.last() != Some(&part) {
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// The row's buttons in the order they were visited.
+fn buttons(went: &[String]) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for at in went {
+        if let Some(button) = at.strip_prefix("toolbar:")
+            && out.last() != Some(&button)
+        {
+            out.push(button);
+        }
+    }
+    out
+}
+
+/// Tab goes list, sidebar, path bar, each button of the pane row, the search box and its panel,
+/// and round to the list; Shift+Tab goes the other way, through the same buttons.
+#[gpui::test]
+fn tab_walks_every_stop_and_shift_tab_walks_back(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    assert_eq!(stop(&ws, cx), "list0");
+    let forward = round(&ws, cx, "tab");
+    assert_eq!(
+        parts(&forward),
+        ["sidebar", "path", "toolbar", "search"],
+        "{forward:?}"
+    );
+    let row = buttons(&forward);
+    assert!(row.len() >= 2, "each button is a stop: {forward:?}");
+    assert!(
+        row.iter().all(|b| *b != "?"),
+        "the row is on a button: {forward:?}"
+    );
+    let distinct: std::collections::BTreeSet<_> = row.iter().collect();
+    assert_eq!(distinct.len(), row.len(), "no button twice: {forward:?}");
+    assert_eq!(stop(&ws, cx), "list0");
+
+    let back = round(&ws, cx, "shift-tab");
+    assert_eq!(
+        parts(&back),
+        ["search", "toolbar", "path", "sidebar"],
+        "{back:?}"
+    );
+    let mut reversed = buttons(&back);
+    reversed.reverse();
+    assert_eq!(reversed, row, "the same buttons, the other way round");
+}
+
+/// Tab and Shift+Tab from the search box, the path bar and the sidebar tree.
+#[gpui::test]
+fn tab_goes_on_from_the_search_box_the_path_bar_and_the_tree(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    key(cx, "ctrl-f");
+    assert_eq!(stop(&ws, cx), "search");
+    key(cx, "shift-tab");
+    let last = stop(&ws, cx);
+    assert!(last.starts_with("toolbar:"), "{last}");
+    key(cx, "tab");
+    assert_eq!(stop(&ws, cx), "search", "and forward again");
+    // Into the panel (scope, filters, contents), and past it to the list.
+    let after = round_to(&ws, cx, "tab", "list0");
+    assert!(after.iter().all(|at| at == "search"), "{after:?}");
+
+    key(cx, "ctrl-l");
+    assert_eq!(stop(&ws, cx), "path");
+    key(cx, "tab");
+    assert!(stop(&ws, cx).starts_with("toolbar:"));
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "path");
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "sidebar");
+
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "list0");
+    key(cx, "f6");
+    assert_eq!(stop(&ws, cx), "sidebar");
+    key(cx, "tab");
+    assert_eq!(stop(&ws, cx), "path");
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "sidebar");
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "list0");
+}
+
+/// Tab in the list leaves the list: it never moves between items.
+#[gpui::test]
+fn tab_in_the_list_does_not_move_between_items(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    key(cx, "home");
+    let before = view.update(cx, |v, _| v.cursor);
+    key(cx, "tab");
+    assert_eq!(stop(&ws, cx), "sidebar");
+    assert_eq!(view.update(cx, |v, _| v.cursor), before);
+}
+
+/// Dual pane: the other pane's list is the next stop after this one's, and Shift+Tab comes back.
+#[gpui::test]
+fn tab_reaches_the_other_pane_and_shift_tab_comes_back(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let left = ws.update(cx, |ws, _| ws.active_view().clone());
+    left.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
+    cx.run_until_parked();
+    let right = ws.update(cx, |ws, _| ws.pane_views()[1].clone());
+    wait_until(cx, &right, "the new side's first folder", |v| {
+        v.model.as_ref().is_some_and(|m| m.complete)
+    });
+    refresh(cx);
+    assert_eq!(stop(&ws, cx), "list1", "the new side has the keyboard");
+    assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 1);
+
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "list0");
+    assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 0);
+    key(cx, "tab");
+    assert_eq!(
+        stop(&ws, cx),
+        "list1",
+        "Tab from the left list reaches the right one"
+    );
+    assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 1);
+    key(cx, "tab");
+    assert_eq!(stop(&ws, cx), "sidebar", "and on from the right one");
+    key(cx, "shift-tab");
+    assert_eq!(stop(&ws, cx), "list1");
+
+    // The whole round: back to the right list through the left one.
+    let forward = round(&ws, cx, "tab");
+    assert_eq!(
+        parts(&forward),
+        ["sidebar", "path", "toolbar", "search", "list0"],
+        "{forward:?}"
+    );
+}
+
+/// Presses `keys` until the keyboard is on the sidebar (at most `max` times); the stops it was on
+/// before that, and whether it got there.
+fn until_sidebar(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    keys: &str,
+    max: usize,
+) -> (Vec<String>, bool) {
+    let mut went = Vec::new();
+    for _ in 0..max {
+        key(cx, keys);
+        let at = stop(ws, cx);
+        if at == "sidebar" {
+            return (went, true);
+        }
+        went.push(at);
+    }
+    (went, false)
+}
+
+/// The Home page is a stop of its own (its sections are more, see `tests_home_keys.rs`), and the
+/// rest of the round is the same.
+#[gpui::test]
+fn tab_walks_the_stops_from_the_home_page(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_home_for_test(false, window, cx);
+    });
+    refresh(cx);
+    for _ in 0..6 {
+        if stop(&ws, cx) == "list0" {
+            break;
+        }
+        key(cx, "f6");
+    }
+    assert_eq!(stop(&ws, cx), "list0", "the page has the keyboard");
+    // The pane row and the search box aren't drawn under a page: the page and the sidebar are
+    // the only stops, and Tab never lands on a control that isn't there.
+    for keys in ["tab", "shift-tab"] {
+        let (went, got) = until_sidebar(&ws, cx, keys, 12);
+        assert!(got, "{keys}: never reached the sidebar, went {went:?}");
+        assert!(went.iter().all(|s| s == "list0"), "{keys}: {went:?}");
+        // And on from the sidebar: back on the page.
+        key(cx, keys);
+        assert_eq!(stop(&ws, cx), "list0", "{keys} from the sidebar");
+    }
+}
+
+/// The Recycle Bin page is a stop like the Home page: Tab takes the keyboard off it to the
+/// sidebar and back (it went nowhere before), Shift+Tab the other way (#322).
+#[gpui::test]
+fn tab_walks_the_stops_from_the_recycle_bin(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    ws.update_in(cx, Workspace::open_recycle_for_test);
+    refresh(cx);
+    for _ in 0..6 {
+        if stop(&ws, cx) == "list0" {
+            break;
+        }
+        key(cx, "f6");
+    }
+    assert_eq!(stop(&ws, cx), "list0", "the page has the keyboard");
+    for keys in ["tab", "shift-tab"] {
+        key(cx, keys);
+        assert_eq!(stop(&ws, cx), "sidebar", "{keys}");
+        key(cx, keys);
+        assert_eq!(stop(&ws, cx), "list0", "{keys} back");
+    }
+}
+
+/// With a context menu open, or while renaming, Tab doesn't walk to another region.
+#[gpui::test]
+fn tab_stays_put_in_a_menu_and_in_a_rename_box(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    key(cx, "home");
+    key(cx, "shift-f10");
+    settle(cx, "the menu opens", |cx| {
+        view.update(cx, |v, _| v.context_menu.is_some())
+    });
+    for keys in ["tab", "shift-tab"] {
+        key(cx, keys);
+        assert_eq!(stop(&ws, cx), "none", "{keys} in the menu");
+        assert!(view.update(cx, |v, _| v.context_menu.is_some()), "{keys}");
+    }
+    key(cx, "escape");
+    settle(cx, "the menu closes", |cx| {
+        view.update(cx, |v, _| v.context_menu.is_none())
+    });
+
+    key(cx, "home");
+    key(cx, "f2");
+    assert!(view.update(cx, |v, _| v.renaming.is_some()));
+    // Tab in the rename box commits and goes on to the next item: still renaming, no stop.
+    key(cx, "tab");
+    assert!(view.update(cx, |v, _| v.renaming.is_some()));
+    assert_eq!(stop(&ws, cx), "none");
+    key(cx, "escape");
+}
+
+/// Tab in the path bar completes only what was typed, and moves on once there is nothing more
+/// to complete: it never traps the keyboard.
+#[gpui::test]
+fn tab_in_the_path_bar_completes_typed_text_then_moves_on(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    // Untouched text: Tab moves on at once.
+    key(cx, "ctrl-l");
+    assert_eq!(stop(&ws, cx), "path");
+    key(cx, "tab");
+    assert!(stop(&ws, cx).starts_with("toolbar:"), "{}", stop(&ws, cx));
+
+    key(cx, "ctrl-l");
+    cx.simulate_input(r"C:\work\re");
+    settle(cx, "suggestions", |cx| {
+        view.update(cx, |v, _| v.suggestion_names() == ["reports"])
+    });
+    key(cx, "tab");
+    assert_eq!(
+        view.update(cx, |v, cx| v.path_text(cx)),
+        r"C:\work\reports\"
+    );
+    assert_eq!(stop(&ws, cx), "path", "Tab completed it");
+    key(cx, "tab");
+    assert!(stop(&ws, cx).starts_with("toolbar:"), "{}", stop(&ws, cx));
+}
+
+/// The sidebar's rows follow the density like the file list (#438): compact rows in compact
+/// density, the standard height otherwise (comfortable keeps it, as before).
+#[gpui::test]
+fn sidebar_rows_follow_the_density(cx: &mut TestAppContext) {
+    use crate::settings::Density;
+    let (ws, cx) = window(cx);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    let mut tiles = Vec::new();
+    for (density, side, list) in [
+        (Density::Compact, 24., 21.),
+        (Density::Standard, 32., 32.),
+        (Density::Comfortable, 32., 40.),
+    ] {
+        cx.update(|_, cx| {
+            crate::settings::SettingsStore::global(cx)
+                .update(cx, |s, cx| s.update(|st| st.density = density, cx));
+        });
+        refresh(cx);
+        let tree = cx.debug_bounds("sidebar work").expect("work in the tree");
+        let tab = cx.debug_bounds("tab-0").expect("the tab in the sidebar");
+        assert_eq!(tree.size.height, gpui::px(side), "{density:?}: tree row");
+        assert_eq!(tab.size.height, gpui::px(side), "{density:?}: tab row");
+        assert_eq!(crate::theme::h_row_side(), gpui::px(side), "{density:?}");
+        assert_eq!(
+            view.update(cx, |v, _| v.row_height()),
+            gpui::px(list),
+            "{density:?}: list row"
+        );
+        tiles.push(view.update(cx, |v, _| v.tile().h));
+    }
+    // Icons: compact rows of tiles sit 4 px closer; the others keep the tile's height.
+    assert_eq!(tiles[0], tiles[1] - gpui::px(4.));
+    assert_eq!(tiles[1], tiles[2]);
 }

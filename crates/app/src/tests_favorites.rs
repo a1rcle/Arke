@@ -241,6 +241,46 @@ fn a_favorite_dragged_out_and_back_stays(cx: &mut TestAppContext) {
     assert!(shell.ops().is_empty());
 }
 
+/// With the tabs on top, a favorite let go over the tab strip is not dragged off the sidebar: the
+/// strip takes no favorite, so it goes back where it was and nothing says it was removed (#548).
+/// Let go over the file list, it is still removed.
+#[gpui::test]
+fn a_favorite_let_go_over_the_tab_strip_goes_back(cx: &mut TestAppContext) {
+    let (_ws, shell, cx) = window_and_shell(cx);
+    change(cx, |st| {
+        st.tab_layout = crate::settings::TabLayout::Horizontal;
+        st.favorites = Some(vec![p("a"), p("b"), p("c")]);
+    });
+    refresh(cx);
+    let strip = bounds(cx, "tab-strip");
+    let sidebar = bounds(cx, "tile-slot-0");
+    assert!(
+        strip.center().x > sidebar.right(),
+        "the strip is outside the sidebar's columns"
+    );
+    pick_up(cx, sidebar);
+    cx.simulate_mouse_move(strip.center(), Some(MouseButton::Left), Modifiers::none());
+    refresh(cx);
+    assert!(
+        !drawn(cx, "pin-remove-cue"),
+        "over the strip it doesn't show it would go"
+    );
+    cx.simulate_mouse_up(strip.center(), MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    refresh(cx);
+    cx.update(|_, cx| assert!(!cx.has_active_drag()));
+    assert_eq!(current(cx).favorites, Some(vec![p("a"), p("b"), p("c")]));
+    assert!(!drawn(cx, "toast-notice-action-0"), "nothing was removed");
+
+    // Over the file list it is removed as before.
+    let first = bounds(cx, "tile-slot-0");
+    pick_up(cx, first);
+    drop_outside(cx);
+    assert_eq!(current(cx).favorites, Some(vec![p("b"), p("c")]));
+    assert!(drawn(cx, "toast-notice-action-0"), "a toast says so");
+    assert!(shell.ops().is_empty());
+}
+
 /// A dragged tile is lifted under the pointer, a little bigger, held where it was taken; its slot
 /// is left empty and moves with it, the other tiles sliding around it (across rows too). Let go,
 /// it keeps that slot and glides in from where its lifted copy was.
@@ -1077,4 +1117,45 @@ fn the_tab_menu_shows_its_keys_on_the_right(cx: &mut TestAppContext) {
     let other = ws.update(cx, |ws, cx| ws.tab_menu_drawn_for_test(0, cx));
     assert!(other.contains(&close), "{other:?}");
     assert!(!other.iter().any(|row| row.contains("(Ctrl")), "{other:?}");
+}
+
+/// The dragged height is an upper limit (#453): when the places get shorter than it (Favorites
+/// collapsed), the line moves up under them; expanded again, it goes back down to the dragged
+/// height. The saved height stays what the drag set.
+#[gpui::test]
+fn the_dragged_places_height_is_only_an_upper_limit(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| {
+        st.favorites = Some(vec![p("a"), p("b"), p("c"), p("d")]);
+        st.pinned = vec![p("a"), p("b"), p("c"), p("d")];
+    });
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    refresh(cx);
+    let full = bounds(cx, "sidebar-places-frame").size.height;
+    let line = bounds(cx, "sidebar-split");
+    cx.simulate_mouse_down(line.center(), MouseButton::Left, Modifiers::none());
+    let up = line.center() + point(px(0.), px(-30.));
+    cx.simulate_mouse_move(up, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(up, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    refresh(cx);
+    let dragged = bounds(cx, "sidebar-places-frame").size.height;
+    assert!(near(dragged, full - px(30.)), "{full:?} -> {dragged:?}");
+    let saved = current(cx).sidebar_split;
+    assert!((saved - f32::from(dragged)).abs() < 1., "saved {saved}");
+
+    change(cx, |st| {
+        st.collapsed_sections
+            .push(crate::settings::SidebarSection::Favorites);
+    });
+    refresh(cx);
+    let short = bounds(cx, "sidebar-places-frame").size.height;
+    assert!(short < dragged - px(5.), "{dragged:?} -> {short:?}");
+    assert_eq!(current(cx).sidebar_split, saved, "the drag's height stays");
+
+    change(cx, |st| st.collapsed_sections.clear());
+    refresh(cx);
+    let back = bounds(cx, "sidebar-places-frame").size.height;
+    assert!(near(back, dragged), "{dragged:?} -> {back:?}");
+    assert_eq!(current(cx).sidebar_split, saved);
 }

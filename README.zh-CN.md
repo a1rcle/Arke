@@ -95,8 +95,8 @@ Arke 登上了[阮一峰《科技爱好者周刊》第 420 期](https://www.ruan
 **预览**
 - 可调宽度的预览窗格和快速预览（空格键）：图片（含 SVG）、PDF、Word、Excel、PowerPoint、带语法高亮的
   文本和代码、Markdown、压缩包、`.gz` 文件、文件夹。
-- 视频用其中一帧、PDF 用第一页作为缩略图。快速预览可以放大缩小文本、文档和 PDF 页面（Ctrl+滚轮）；装了
-  QuickLook 的话，空格键也可以改成打开 QuickLook。
+- 视频用其中一帧、PDF 用第一页作为缩略图。快速预览可以放大缩小文本、文档和 PDF 页面（Ctrl+滚轮）；空格键
+  也可以改成交给其他预览程序（例如 QuickLook）。
 
 **搜索**
 - 边打边搜索，范围可以是当前文件夹（纯内存模糊筛选）、包含子文件夹（本地磁盘无 `content:` 时走 Everything，
@@ -107,7 +107,7 @@ Arke 登上了[阮一峰《科技爱好者周刊》第 420 期](https://www.ruan
 
 **文件操作**
 - 交给 Windows 的引擎，有进度、撤销和重做。同一块磁盘上的任务会排队、可以暂停，也可以选择复制后校验，
-  或交给 TeraCopy（实验性）。本机 SSD 之间的大量小文件一次复制好几个，比逐个复制快很多。
+  或交给其他复制程序（例如 TeraCopy，实验性）。本机 SSD 之间的大量小文件一次复制好几个，比逐个复制快很多。
 - 一次重命名多个文件、“移到新文件夹”；用右键拖动或按住 Alt 放下时，可以选择移动、复制或创建快捷方式。
 - 自己的属性窗口（Alt+Enter）：大小、文件夹的空间用在哪里、属性、打开文件的程序、SHA-256，以及解除
   下载文件的锁定；Windows 原来的属性窗口点一下就能打开。整个磁盘几秒就算完：从搜索索引，或在装了搜索服务时
@@ -386,6 +386,8 @@ Arke 基于 Zed 编辑器的界面框架 [GPUI](https://github.com/zed-industrie
 和 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 列出的开源软件包。搜索语法参考了
 [Everything](https://www.voidtools.com/)，外观深受 [Files](https://files.community/) 影响，
 侧边栏标签页则致敬了 Arc 浏览器。
+
+感谢 [LINUX DO](https://linux.do) 社区。
 
 名字来自希腊神话：Arke 是 Iris 的双胞胎姐妹，两人都是长着翅膀的信使。
 

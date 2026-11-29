@@ -26,12 +26,25 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::{HSTRING, PCWSTR};
 
 use crate::shell::CloudScan;
+use crate::win_dll::system_dll;
+
+/// The Cloud Files API. A Windows without it (a stripped install) has no cloud status: every
+/// function here answers as if nothing were in the cloud, before anything calls into the DLL.
+const CLDAPI: &str = "cldapi.dll";
+
+/// Whether the Cloud Files API is there to call.
+pub(crate) fn available() -> bool {
+    system_dll(CLDAPI)
+}
 
 /// Most items read per folder; past that the rest show their attribute state only.
 const MAX_ITEMS: usize = 20_000;
 
 /// Whether `dir` is inside a Cloud Files sync root.
 pub(crate) fn in_sync_root(dir: &Path) -> bool {
+    if !available() {
+        return false;
+    }
     let wide = HSTRING::from(dir.as_os_str());
     let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
     let size = size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32;
@@ -52,6 +65,9 @@ pub(crate) fn in_sync_root(dir: &Path) -> bool {
 /// (`CF_POPULATION_POLICY_PRIMARY`: 2 the cloud filter asks the client when a folder is listed, 3
 /// it never does), for the log. Reads the registration only.
 pub(crate) fn sync_root_provider(dir: &Path) -> Option<(String, u16)> {
+    if !available() {
+        return None;
+    }
     let wide = HSTRING::from(dir.as_os_str());
     // Room for the fixed part and the largest sync root identity (64 KB).
     let mut buffer = vec![0_u64; (size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 65_536) / 8 + 1];
@@ -80,6 +96,9 @@ pub(crate) fn sync_root_provider(dir: &Path) -> Option<(String, u16)> {
 /// Whether the placeholder at `path` is marked not in sync. `None` if it can't be opened or isn't
 /// a placeholder.
 fn not_in_sync(path: &Path, buffer: &mut [u64]) -> Option<bool> {
+    if !available() {
+        return None;
+    }
     let wide = HSTRING::from(path.as_os_str());
     // SAFETY: plain CreateFileW with a NUL-terminated path; the handle is closed below.
     let handle = unsafe {
@@ -118,9 +137,10 @@ fn not_in_sync(path: &Path, buffer: &mut [u64]) -> Option<bool> {
 
 /// See [`crate::shell::Shell::cloud_scan`].
 pub(crate) fn scan(dir: &Path, items: &[Arc<str>]) -> CloudScan {
-    if !in_sync_root(dir) {
+    if !available() || !in_sync_root(dir) {
         return CloudScan::default();
     }
+    log_placeholder_mode();
     // Room for the fixed part and the largest file identity (4 KB).
     let mut buffer = vec![0_u64; 4096 / 8 + 8];
     let syncing = items
@@ -136,21 +156,107 @@ pub(crate) fn scan(dir: &Path, items: &[Arc<str>]) -> CloudScan {
     }
 }
 
+/// See [`crate::shell::Shell::cloud_verify`]: asks each item itself whether it is a placeholder
+/// (`CfGetPlaceholderInfo` on a handle opened for attributes only, nothing is downloaded), since
+/// the attributes a listing gave can say it isn't when it is (#319).
+pub(crate) fn verify(dir: &Path, plain: Vec<Arc<str>>) -> (Vec<Arc<str>>, Vec<Arc<str>>) {
+    if !available() {
+        return (plain, Vec::new());
+    }
+    let mut buffer = vec![0_u64; 4096 / 8 + 8];
+    let (mut not_synced, mut syncing) = (Vec::new(), Vec::new());
+    for (i, name) in plain.into_iter().enumerate() {
+        // Past the limit, as before: the attributes have it.
+        let state = if i < MAX_ITEMS {
+            not_in_sync(&dir.join(&*name), &mut buffer)
+        } else {
+            None
+        };
+        match state {
+            // Not a placeholder (or it can't be asked): not synced, as the attributes said.
+            None => not_synced.push(name),
+            Some(true) => syncing.push(name),
+            // A placeholder in sync: nothing to show but its cloud state.
+            Some(false) => {}
+        }
+    }
+    (not_synced, syncing)
+}
+
+/// Logs this process's placeholder compatibility mode once (0 the application default, 1
+/// placeholders disguised as plain files, 2 exposed), the first time a sync root is scanned: a
+/// disguised placeholder lists without its reparse point attribute (#319).
+fn log_placeholder_mode() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // SAFETY: ntdll is always loaded; the function takes nothing and returns a CHAR, and is
+        // only called if this Windows has it (1803 and later).
+        let mode = unsafe {
+            GetModuleHandleW(windows::core::w!("ntdll.dll"))
+                .ok()
+                .and_then(|ntdll| {
+                    GetProcAddress(
+                        ntdll,
+                        windows::core::s!("RtlQueryProcessPlaceholderCompatibilityMode"),
+                    )
+                })
+                .map(|query| {
+                    let query = std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn() -> i8,
+                    >(query);
+                    query()
+                })
+        };
+        log::info!("placeholder compatibility mode of this process: {mode:?}");
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A plain file in a plain folder is no placeholder: it stays not synced.
+    #[test]
+    fn plain_files_stay_not_synced_when_verified() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir = tmp_dir.path().to_path_buf();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let (not_synced, syncing) = verify(&dir, vec![Arc::from("a.txt"), Arc::from("gone.txt")]);
+        assert_eq!(
+            not_synced,
+            [Arc::<str>::from("a.txt"), Arc::from("gone.txt")]
+        );
+        assert!(syncing.is_empty());
+    }
+
     /// A plain temp folder is no sync root and nothing in it is read as syncing.
     #[test]
     fn temp_folders_are_not_cloud() {
-        let dir = std::env::temp_dir().join(format!("arke-cloud-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir = tmp_dir.path().to_path_buf();
         std::fs::write(dir.join("a.txt"), b"a").unwrap();
         assert!(!in_sync_root(&dir));
         assert_eq!(sync_root_provider(&dir), None);
         let mut buffer = vec![0_u64; 520];
         assert_eq!(not_in_sync(&dir.join("a.txt"), &mut buffer), None);
         assert_eq!(scan(&dir, &[Arc::from("a.txt")]), CloudScan::default());
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `cldapi.dll` nothing reaches the Cloud Files API: no sync root, no status, and the
+    /// scan is empty.
+    #[test]
+    fn a_missing_cloud_api_means_no_cloud_status() {
+        crate::win_dll::assert_not_loaded(&[CLDAPI], "before the test");
+        let _missing = crate::win_dll::pretend_missing(&[CLDAPI]);
+        let dir = std::env::temp_dir();
+        assert!(!available());
+        assert!(!in_sync_root(&dir));
+        assert_eq!(sync_root_provider(&dir), None);
+        let mut buffer = vec![0_u64; 520];
+        assert_eq!(not_in_sync(&dir.join("a.txt"), &mut buffer), None);
+        assert_eq!(scan(&dir, &[Arc::from("a.txt")]), CloudScan::default());
+        crate::win_dll::assert_not_loaded(&[CLDAPI], "after the gated calls");
     }
 }

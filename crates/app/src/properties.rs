@@ -30,9 +30,9 @@ use arke_core::takeover::Target;
 use arke_core::{Entry, EntryKind};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, IntoElement,
-    KeyBinding, MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString, Styled,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowHandle,
-    WindowOptions, actions, div, img, prelude::*, px, relative, size, svg,
+    KeyBinding, MouseButton, ObjectFit, ParentElement, Point, Render, RenderImage, SharedString,
+    Size, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowHandle, WindowOptions, actions, div, img, prelude::*, px, relative, size, svg,
 };
 use rust_i18n::t;
 use sha2::{Digest, Sha256};
@@ -73,7 +73,9 @@ const HERO: gpui::Pixels = px(96.);
 /// The picture is decoded this big (device pixels).
 const HERO_DECODE: u32 = 320;
 /// How much of a file a checksum reads at a time.
-const HASH_CHUNK: usize = 256 * 1024;
+const HASH_BUFFER: usize = 1024 * 1024;
+/// Buffers passed between the thread that reads a file and the one that hashes it.
+const HASH_BUFFERS: usize = 3;
 /// Estimated heights, to size the window to its content.
 const EST_TITLE: f32 = 44.;
 const EST_FOOTER: f32 = 56.;
@@ -238,7 +240,13 @@ pub(crate) fn open(
         return None;
     }
     let title = window_title(&targets);
-    let bounds = start_bounds(cx);
+    // The window this one was opened from: the Properties window goes on its monitor.
+    let source = cx.active_window().and_then(|handle| {
+        handle
+            .update(cx, |_, window, _| (window.bounds(), window.scale_factor()))
+            .ok()
+    });
+    let bounds = start_bounds(source, cx);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -268,8 +276,12 @@ pub(crate) fn open(
     }
 }
 
-/// Where a new window goes: where the last one was if that is still on a screen, else centered.
-pub(crate) fn start_bounds(cx: &mut App) -> Bounds<gpui::Pixels> {
+/// Where a new window goes: on the monitor of the window it was opened from (`source`: its bounds
+/// and scale), where the last one was if that is on the same monitor, else centered on the source.
+pub(crate) fn start_bounds(
+    source: Option<(Bounds<gpui::Pixels>, f32)>,
+    cx: &mut App,
+) -> Bounds<gpui::Pixels> {
     let saved = SettingsStore::global(cx)
         .read(cx)
         .settings
@@ -278,21 +290,74 @@ pub(crate) fn start_bounds(cx: &mut App) -> Bounds<gpui::Pixels> {
         .and_then(|p| p.height)
         .unwrap_or_else(|| sc(START_HEIGHT));
     // A width saved by the old, narrow window would only give a single column: start afresh.
+    let narrow = saved.is_some_and(|p| p.width < sc(MIN_WIDTH));
     let width = saved
-        .filter(|p| p.width >= sc(MIN_WIDTH))
+        .filter(|p| !narrow && p.width >= sc(MIN_WIDTH))
         .map_or_else(|| sc(WIDTH), |p| p.width.min(sc(1200.)));
-    let fresh = Bounds::centered(None, size(px(width), px(height)), cx);
-    let Some(place) = saved else {
-        return fresh;
-    };
-    let origin = gpui::point(px(place.x), px(place.y));
-    // A corner of the title bar must be on some screen (a monitor may have been unplugged).
-    let grab = origin + gpui::point(px(40.), px(20.));
-    if cx.displays().iter().any(|d| d.bounds().contains(&grab)) {
-        Bounds::new(origin, size(px(width), px(height)))
-    } else {
-        fresh
+    let fresh = size(px(width), px(height));
+    let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+    let saved = saved.map(|p| Saved {
+        origin: gpui::point(px(p.x), px(p.y)),
+        size: fresh,
+        // The fresh width is already at this window's scale.
+        scale: if narrow { None } else { p.scale },
+    });
+    place_window(source, &displays, fresh, saved)
+        .unwrap_or_else(|| Bounds::centered(None, fresh, cx))
+}
+
+/// A saved Properties window: where and how big it was, and the scale of its monitor then.
+pub(crate) struct Saved {
+    pub(crate) origin: Point<gpui::Pixels>,
+    pub(crate) size: Size<gpui::Pixels>,
+    pub(crate) scale: Option<f32>,
+}
+
+/// The pure placement: the result is on the monitor of `source` (else the one the saved place is
+/// on, else the first). The saved place is used only when it is on that monitor; otherwise the
+/// window is centered on `source`, the way a dialog appears over its owner. A saved size is
+/// adjusted to the monitor's scale, keeping its size in real pixels. `None` without monitors.
+pub(crate) fn place_window(
+    source: Option<(Bounds<gpui::Pixels>, f32)>,
+    displays: &[Bounds<gpui::Pixels>],
+    default: Size<gpui::Pixels>,
+    saved: Option<Saved>,
+) -> Option<Bounds<gpui::Pixels>> {
+    // A corner of the title bar must be on a screen (a monitor may have been unplugged).
+    let grab = |s: &Saved| s.origin + gpui::point(px(40.), px(20.));
+    let display = match (&source, &saved) {
+        (Some((b, _)), _) => displays.iter().find(|d| d.contains(&b.center())),
+        (None, Some(s)) => displays.iter().find(|d| d.contains(&grab(s))),
+        (None, None) => None,
     }
+    .or_else(|| displays.first())?;
+    let factor = match (saved.as_ref().and_then(|s| s.scale), &source) {
+        (Some(was), Some((_, now))) if was > 0. && *now > 0. => was / now,
+        _ => 1.,
+    };
+    let (w, h) = saved.as_ref().map_or_else(
+        || (f32::from(default.width), f32::from(default.height)),
+        |s| {
+            (
+                f32::from(s.size.width) * factor,
+                f32::from(s.size.height) * factor,
+            )
+        },
+    );
+    let (dx, dy) = (f32::from(display.origin.x), f32::from(display.origin.y));
+    let (dw, dh) = (
+        f32::from(display.size.width),
+        f32::from(display.size.height),
+    );
+    let (w, h) = (w.min(dw), h.min(dh));
+    let (x, y) = if let Some(s) = saved.as_ref().filter(|s| display.contains(&grab(s))) {
+        (f32::from(s.origin.x), f32::from(s.origin.y))
+    } else {
+        let c = source.map_or_else(|| display.center(), |(b, _)| b.center());
+        (f32::from(c.x) - w / 2., f32::from(c.y) - h / 2.)
+    };
+    let (x, y) = (x.min(dx + dw - w).max(dx), y.min(dy + dh - h).max(dy));
+    Some(Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))))
 }
 
 fn leaf(path: &Path) -> String {
@@ -414,9 +479,15 @@ impl Properties {
             _subscriptions: subscriptions,
         };
         cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv_async().await {
-                if this.update(cx, |this, cx| this.handle(msg, cx)).is_err() {
-                    break;
+            while let Ok(first) = rx.recv_async().await {
+                // Whatever piled up while the window was busy (or the machine was) is handled
+                // as one: a count's snapshot makes the ones before it worthless.
+                let mut batch = vec![first];
+                batch.extend(rx.try_iter());
+                for msg in coalesce(batch) {
+                    if this.update(cx, |this, cx| this.handle(msg, cx)).is_err() {
+                        return;
+                    }
                 }
             }
         })
@@ -443,6 +514,7 @@ impl Properties {
             y: f32::from(bounds.origin.y),
             width: f32::from(bounds.size.width),
             height: self.user_sized.then_some(height),
+            scale: Some(window.scale_factor()),
         };
         SettingsStore::global(cx).update(cx, |store, cx| {
             store.update(|s| s.properties_window = Some(place), cx);
@@ -501,12 +573,15 @@ impl Properties {
         let targets = self.targets.clone();
         let tx = self.tx.clone();
         let cancel = Arc::clone(&self.cancel);
-        spawn_thread("properties-load", move || {
-            let loaded = read_items(&services, &targets);
-            let cluster = loaded.cluster;
-            let rows: Vec<Row> = loaded.rows.clone();
-            let details = loaded.details;
-            let _ = tx.send(Msg::Loaded(Box::new(loaded)));
+        // The count needs the rows, the details and the cluster size, nothing else: it starts the
+        // moment `read_items` has them, on its own thread, not after the picture, the program and
+        // the places (shell calls that can take seconds on a slow drive or a busy virus scanner).
+        let (ready_tx, ready_rx) = flume::bounded::<(Vec<Row>, FileDetails, u64)>(1);
+        let (count_services, count_tx) = (services.clone(), tx.clone());
+        spawn_thread("properties-count", move || {
+            let Ok((rows, details, cluster)) = ready_rx.recv() else {
+                return;
+            };
             let table = table_reader();
             let profiles = service_profiles();
             // Shared by the folders of this window: what one teaches is used for the next.
@@ -518,7 +593,21 @@ impl Properties {
                 profiles: profiles.as_ref(),
                 seeks: crate::win_eject::seeks,
             };
-            count_space(&services, &fast, &rows, details, cluster, &cancel, &tx);
+            count_space(
+                &count_services,
+                &fast,
+                &rows,
+                details,
+                cluster,
+                &cancel,
+                &count_tx,
+            );
+        });
+        spawn_thread("properties-load", move || {
+            let loaded = read_items(&services, &targets, &mut |rows, details, cluster| {
+                let _ = ready_tx.send((rows.to_vec(), details, cluster));
+            });
+            let _ = tx.send(Msg::Loaded(Box::new(loaded)));
         });
     }
 
@@ -1363,39 +1452,99 @@ fn hash_file(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u8),
 ) -> std::io::Result<Option<String>> {
-    use std::io::Read as _;
-    let mut file = fs.open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; HASH_CHUNK];
-    let (mut read, mut shown) = (0u64, 0u8);
-    loop {
+    hash_reader(fs.open_sequential(path)?, total, cancel, progress)
+}
+
+/// Fills `buf` from `reader`; shorter only at the end of the data.
+fn read_full(reader: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+/// SHA-256 of everything `reader` yields. One thread reads into a few big buffers while this one
+/// hashes the previous, so disk and CPU work overlap. `total` only scales `progress`.
+fn hash_reader<R: std::io::Read + Send>(
+    mut reader: R,
+    total: u64,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u8),
+) -> std::io::Result<Option<String>> {
+    use std::sync::mpsc;
+    type Filled = std::io::Result<(Vec<u8>, usize)>;
+    std::thread::scope(|scope| {
+        let (full_tx, full_rx) = mpsc::sync_channel::<Filled>(HASH_BUFFERS);
+        let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
+        for _ in 0..HASH_BUFFERS {
+            let _ = free_tx.send(vec![0u8; HASH_BUFFER]);
+        }
+        scope.spawn(move || {
+            // Ends when the other side drops its channel ends (done, failed or cancelled).
+            while let Ok(mut buf) = free_rx.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                match read_full(&mut reader, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if full_tx.send(Ok((buf, n))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = full_tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        let mut hasher = Sha256::new();
+        let (mut read, mut shown) = (0u64, 0u8);
+        // The reader hanging up (end of the file) ends the loop.
+        while let Ok(filled) = full_rx.recv() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let (buf, n) = filled?;
+            hasher.update(&buf[..n]);
+            let _ = free_tx.send(buf);
+            read += n as u64;
+            let percent =
+                u8::try_from((read * 100).checked_div(total).unwrap_or(0).min(99)).unwrap_or(99);
+            if percent != shown {
+                shown = percent;
+                progress(percent);
+            }
+        }
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        read += n as u64;
-        let percent =
-            u8::try_from((read * 100).checked_div(total).unwrap_or(0).min(99)).unwrap_or(99);
-        if percent != shown {
-            shown = percent;
-            progress(percent);
-        }
-    }
-    Ok(Some(hasher.finalize().iter().fold(
-        String::new(),
-        |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        },
-    )))
+        Ok(Some(hasher.finalize().iter().fold(
+            String::new(),
+            |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            },
+        )))
+    })
 }
 
 /// Reads what the window shows about `targets`. Background thread.
-fn read_items(services: &Services, targets: &[(PathBuf, bool)]) -> Loaded {
+///
+/// `ready` is called with what counting needs (the rows, their details and the drive's cluster
+/// size) as soon as that is read, before the slower shell calls (picture, program, places).
+fn read_items(
+    services: &Services,
+    targets: &[(PathBuf, bool)],
+    ready: &mut dyn FnMut(&[Row], FileDetails, u64),
+) -> Loaded {
     let shell = &services.shell;
     let root = targets.first().and_then(|(p, _)| root_of(p));
     let volume = root.as_deref().and_then(|r| shell.volume_info(r));
@@ -1425,6 +1574,7 @@ fn read_items(services: &Services, targets: &[(PathBuf, bool)]) -> Loaded {
     let details = single
         .filter(|r| !is_drive_root(&r.path))
         .map_or_default(|r| shell.file_details(&r.path));
+    ready(&rows, details, cluster);
     let target = single
         .filter(|r| r.entry.extension().eq_ignore_ascii_case("lnk"))
         .and_then(|r| shell.shortcut_target(&r.path))
@@ -1504,7 +1654,7 @@ fn hero_of(services: &Services, row: &Row) -> (Option<Arc<RenderImage>>, bool, O
             .shell
             .file_icon(&row.path, crate::media::SYSTEM_ICON_SIZE)
     } else if wants_type_icon(entry) {
-        services.shell.type_icon(entry.extension())
+        services.shell.type_icon(entry.extension(), 0)
     } else {
         None
     };
@@ -1616,6 +1766,8 @@ fn drive_root(path: &Path) -> Option<PathBuf> {
 ///
 /// On a spinning disk the table counts alone, from the start: a walk there seeks for every folder,
 /// and the two at once would slow each other down. Only what the table can't count is walked.
+///
+/// Logs which way the count was made and how long it took (info), so a report says it.
 fn count_folder(
     fs: &dyn arke_core::fs::Fs,
     fast: &Fast,
@@ -1625,17 +1777,47 @@ fn count_folder(
     tx: &flume::Sender<Msg>,
     progress: &mut dyn FnMut(&Space),
 ) -> Option<Space> {
+    let began = Instant::now();
+    let (space, how) = count_folder_by(fs, fast, dir, cluster, cancel, tx, progress);
+    let ms = began.elapsed().as_millis();
+    match &space {
+        Some(space) => log::info!(
+            "properties: counted {} from the {how} in {ms} ms: {} files, {} folders, {} bytes{}",
+            dir.display(),
+            space.usage.files,
+            space.usage.folders,
+            space.usage.bytes,
+            if space.usage.partial { ", partial" } else { "" }
+        ),
+        None => log::info!(
+            "properties: counting {} stopped after {ms} ms (the {how} was at it)",
+            dir.display()
+        ),
+    }
+    space
+}
+
+/// [`count_folder`], and which way it was counted (`"index"`, `"file table"`, `"walk"`, ...).
+fn count_folder_by(
+    fs: &dyn arke_core::fs::Fs,
+    fast: &Fast,
+    dir: &Path,
+    cluster: u64,
+    cancel: &AtomicBool,
+    tx: &flume::Sender<Msg>,
+    progress: &mut dyn FnMut(&Space),
+) -> (Option<Space>, &'static str) {
     use crate::settings::TableTime;
     let (times, profiles) = (fast.table_times, fast.profiles);
     if let Some(space) = fast
         .index
-        .and_then(|ix| ix.usage_below(dir, cluster, profiles, cancel))
+        .and_then(|ix| ix.usage_below(dir, cluster, profiles, cancel, progress))
     {
-        return Some(space);
+        return (Some(space), "search index");
     }
     let table = fast.table.zip(drive_root(dir));
     let Some((table, root)) = table else {
-        return dirsize::usage(fs, dir, cluster, cancel, progress);
+        return (dirsize::usage(fs, dir, cluster, cancel, progress), "walk");
     };
     let key = root.to_string_lossy().into_owned();
     // `since`: when the count began. A read stopped early took less than the table takes, and the
@@ -1670,10 +1852,15 @@ fn count_folder(
     // sweep over the drive, a walk seeks for every folder, and the two at once slow each other
     // down. The table alone, a walk only when it can't count it.
     if dir == root || ((fast.seeks)(&root) && table_can_count(fs, &root, dir, profiles)) {
-        return table_else_walk(
+        let how = Cell::new("file table");
+        let space = table_else_walk(
             || read_table(cancel, Instant::now()),
-            || dirsize::usage(fs, dir, cluster, cancel, progress),
+            || {
+                how.set("walk, the file table could not count it");
+                dirsize::usage(fs, dir, cluster, cancel, progress)
+            },
         );
+        return (space, how.get());
     }
     let known = times.lock().get(&key).copied();
     let overtake = known.map(|t| std::time::Duration::from_millis(t.ms));
@@ -1719,10 +1906,54 @@ fn count_folder(
             log::warn!("properties: the file table read panicked");
         }
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            return (None, "walk");
         }
-        walked.or(from_table)
+        match walked {
+            Some(space) => (Some(space), "walk"),
+            None => (from_table, "file table, started after the walk had"),
+        }
     })
+}
+
+/// Lets a report through at most once per `every`: a count reports far more often than the window
+/// needs to draw, and every report is a copy of everything counted so far.
+struct Throttle {
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl Throttle {
+    const fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    /// Whether a report at `now` goes through (the first one always does).
+    fn ready(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.every);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// What a window handles of a batch of messages: of several counts (or checksum percents) only
+/// the last one, which holds all the earlier ones had. Everything else stays, in order.
+fn coalesce(batch: Vec<Msg>) -> Vec<Msg> {
+    let last_space = batch.iter().rposition(|m| matches!(m, Msg::Space(..)));
+    let last_hash = batch.iter().rposition(|m| matches!(m, Msg::Hash(_)));
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(i, msg)| match msg {
+            Msg::Space(..) => Some(*i) == last_space,
+            Msg::Hash(_) => Some(*i) == last_hash,
+            _ => true,
+        })
+        .map(|(_, msg)| msg)
+        .collect()
 }
 
 /// Counts the files and folders under the items and reports as it goes. Background thread.
@@ -1749,7 +1980,7 @@ fn count_space(
         usage: base,
         children: Vec::new(),
     };
-    let mut last_sent: Option<Instant> = None;
+    let mut throttle = Throttle::new(PROGRESS_EVERY);
     for row in rows.iter().filter(|r| r.entry.is_dir_like()) {
         let before = done.clone();
         let walked = count_folder(
@@ -1760,8 +1991,7 @@ fn count_space(
             cancel,
             tx,
             &mut |so_far| {
-                if last_sent.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
-                    last_sent = Some(Instant::now());
+                if throttle.ready(Instant::now()) {
                     let mut shown = before.clone();
                     shown.usage += so_far.usage;
                     if single {
@@ -3308,6 +3538,75 @@ mod count_folder_tests {
         }
     }
 
+    fn space_of(bytes: u64) -> Space {
+        Space {
+            usage: Usage {
+                bytes,
+                ..Usage::default()
+            },
+            children: Vec::new(),
+        }
+    }
+
+    /// A drive whose table fails is walked, from the first moment (not after a time-out).
+    #[test]
+    fn a_drive_whose_table_fails_is_walked() {
+        let (fs, _) = setup();
+        let started = Instant::now();
+        let (bytes, learned) = count(&fs, &Crashing, &BTreeMap::new(), ssd, r"C:\");
+        assert_eq!(bytes, 107, "C:\\w and C:\\x, as the disk has them");
+        assert!(learned.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Reports go through a few times a second, however often the count makes them.
+    #[test]
+    fn progress_is_let_through_a_few_times_a_second() {
+        let t0 = Instant::now();
+        let mut throttle = Throttle::new(Duration::from_millis(100));
+        assert!(throttle.ready(t0), "the first one");
+        assert!(!throttle.ready(t0 + Duration::from_millis(50)));
+        assert!(!throttle.ready(t0 + Duration::from_millis(99)));
+        assert!(throttle.ready(t0 + Duration::from_millis(100)));
+        assert!(
+            !throttle.ready(t0 + Duration::from_millis(150)),
+            "from the last one let through"
+        );
+        let sent = (0..1000)
+            .filter(|i| throttle.ready(t0 + Duration::from_millis(1000 + i)))
+            .count();
+        assert_eq!(sent, 10, "a thousand reports in a second");
+        assert!(
+            PROGRESS_EVERY >= Duration::from_millis(100),
+            "ten a second at most"
+        );
+    }
+
+    /// Of a pile of messages only the last count and the last checksum percent are handled; the
+    /// rest stay, in order.
+    #[test]
+    fn a_pile_of_progress_is_handled_as_one() {
+        let counted = |bytes, counting| Msg::Space(space_of(bytes), counting);
+        let kept = coalesce(vec![
+            counted(1, Counting::Running),
+            Msg::TableTime(r"C:\".to_owned(), TableTime { ms: 5, done: true }),
+            counted(2, Counting::Running),
+            Msg::Hash(HashState::Running(10)),
+            counted(3, Counting::Done),
+            Msg::Hash(HashState::Done("ab".to_owned())),
+            Msg::Action(Ok(())),
+        ]);
+        assert_eq!(kept.len(), 4);
+        assert!(matches!(kept[0], Msg::TableTime(..)));
+        assert!(
+            matches!(&kept[1], Msg::Space(s, Counting::Done) if s.usage.bytes == 3),
+            "the last count"
+        );
+        assert!(matches!(&kept[2], Msg::Hash(HashState::Done(_))));
+        assert!(matches!(kept[3], Msg::Action(_)));
+        assert!(coalesce(Vec::new()).is_empty());
+    }
+
     /// A read to the end replaces what was known; a stopped one only raises a lower bound.
     #[test]
     fn table_times_keep_what_is_known_best() {
@@ -3323,5 +3622,146 @@ mod count_folder_tests {
         assert_eq!(times[r"C:\"], took(7000));
         TableTime::learn(&mut times, c(), took(5000));
         assert_eq!(times[r"C:\"], took(5000));
+    }
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    fn expected(data: &[u8]) -> String {
+        Sha256::digest(data)
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
+    fn hash(data: &[u8]) -> String {
+        let cancel = AtomicBool::new(false);
+        hash_reader(
+            Cursor::new(data.to_vec()),
+            data.len() as u64,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("hashes")
+        .expect("not cancelled")
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn known_vectors() {
+        assert_eq!(
+            hash(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hash(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sizes_around_the_buffer_match_a_plain_hash() {
+        for len in [
+            0,
+            1,
+            HASH_BUFFER - 1,
+            HASH_BUFFER,
+            HASH_BUFFER + 1,
+            2 * HASH_BUFFER,
+            // More buffers than the pipeline holds, so they are recycled several times.
+            (HASH_BUFFERS * 3) * HASH_BUFFER + 17,
+        ] {
+            let data = pattern(len);
+            assert_eq!(hash(&data), expected(&data), "{len} bytes");
+        }
+    }
+
+    /// A reader that returns a few bytes per call.
+    struct Trickle(Cursor<Vec<u8>>);
+
+    impl Read for Trickle {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(4099);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn short_reads_still_fill_the_buffers() {
+        let data = pattern(HASH_BUFFER + 12345);
+        let cancel = AtomicBool::new(false);
+        let got = hash_reader(Trickle(Cursor::new(data.clone())), 0, &cancel, &mut |_| {})
+            .expect("hashes")
+            .expect("not cancelled");
+        assert_eq!(got, expected(&data));
+    }
+
+    #[test]
+    fn progress_climbs_and_stays_below_100() {
+        let data = pattern(5 * HASH_BUFFER);
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        hash_reader(
+            Cursor::new(data.clone()),
+            data.len() as u64,
+            &cancel,
+            &mut |p| seen.push(p),
+        )
+        .expect("hashes");
+        assert!(!seen.is_empty());
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+        assert!(seen.iter().all(|&p| p <= 99), "{seen:?}");
+    }
+
+    #[test]
+    fn cancelled_before_start_gives_none() {
+        let cancel = AtomicBool::new(true);
+        let data = pattern(3 * HASH_BUFFER);
+        let got = hash_reader(Cursor::new(data), 0, &cancel, &mut |_| {}).expect("no error");
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn cancelled_midway_gives_none() {
+        let data = pattern(20 * HASH_BUFFER);
+        let cancel = AtomicBool::new(false);
+        let got = hash_reader(
+            Cursor::new(data.clone()),
+            data.len() as u64,
+            &cancel,
+            &mut |_| cancel.store(true, Ordering::Relaxed),
+        )
+        .expect("no error");
+        assert_eq!(got, None);
+    }
+
+    /// Serves some bytes, then fails.
+    struct Breaks(usize);
+
+    impl Read for Breaks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("disk gone"));
+            }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(7);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_read_error_is_returned() {
+        let cancel = AtomicBool::new(false);
+        let err = hash_reader(Breaks(HASH_BUFFER + 5), 0, &cancel, &mut |_| {}).expect_err("fails");
+        assert_eq!(err.to_string(), "disk gone");
     }
 }
