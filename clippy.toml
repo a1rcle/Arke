@@ -1,5 +1,8 @@
-cognitive-complexity-threshold = 30
 too-many-arguments-threshold = 8
-type-complexity-threshold = 250
-enum-variant-size-threshold = 200
-trivial-copy-size-limit = 128
+
+# Locks without poisoning: parking_lot's, not std's (see `parking_lot` in Cargo.toml)
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "use parking_lot::Mutex (no poisoning)" },
+    { path = "std::sync::RwLock", reason = "use parking_lot::RwLock (no poisoning)" },
+    { path = "std::sync::Condvar", reason = "use parking_lot::Condvar (no poisoning)" },
+]

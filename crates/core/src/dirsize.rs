@@ -540,7 +540,7 @@ impl Drop for Leaving<'_> {
 
 /// One of [`usage`]'s threads: lists folders until there are none left (and none being listed
 /// that could add more), adding what it finds to the shared totals.
-#[allow(
+#[expect(
     clippy::significant_drop_tightening,
     reason = "the lock is taken back after each folder; waiting releases it"
 )]
@@ -705,7 +705,7 @@ pub fn listed_to_end(err: &std::io::Error) -> bool {
 /// below `dir` are walked too, so what the user can read counts (`C:\Users\Default`) and the rest
 /// makes the count `partial`, as a walk would. `PermissionDenied` at once when `dir` is in one
 /// of them: walk it instead.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "one pass over the streamed listing, its state shared by the steps"
 )]

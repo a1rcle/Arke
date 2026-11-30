@@ -8,12 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+arke-formats.workspace = true
 log.workspace = true
 jiff.workspace = true
 percent-encoding.workspace = true
 notify.workspace = true
 nucleo.workspace = true
-pulldown-cmark.workspace = true
 rust-i18n.workspace = true
 flume.workspace = true
 rayon-core.workspace = true
@@ -23,7 +23,6 @@ parking_lot.workspace = true
 image.workspace = true
 jpeg-decoder.workspace = true
 zip.workspace = true
-quick-xml.workspace = true
 lopdf.workspace = true
 tar.workspace = true
 flate2.workspace = true
@@ -59,6 +58,8 @@ features = ["Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Sh
 
 [dev-dependencies]
 tempfile.workspace = true
+# The EXIF and Office fixtures, for thumbnail and content search tests
+arke-formats = { workspace = true, features = ["test-support"] }
 # Tests build their own 7z fixtures (with CJK names) instead of shipping binaries
 sevenz-rust2 = { workspace = true, features = ["compress"] }
 
@@ -66,5 +67,5 @@ sevenz-rust2 = { workspace = true, features = ["compress"] }
 workspace = true
 
 [features]
-# Exposes FakeFs for the app's GPUI tests
-test-support = []
+# Exposes FakeFs (and the Office fixtures) for the app's GPUI tests
+test-support = ["arke-formats/test-support"]

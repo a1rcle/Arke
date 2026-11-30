@@ -12,7 +12,7 @@ Arke 已将生产环境的文件名检索后端从自建本地索引 / `arke-ind
 
 ## 2. 核心架构与模块
 
-### 2.1 运行时动态加载驱动（`crates/app/src/win_everything.rs`）
+### 2.1 运行时动态加载驱动（`crates/platform/src/windows/everything.rs`）
 
 * **零硬链接依赖**：使用 Win32 `LoadLibraryW` / `GetProcAddress` 在运行时按需加载 `Everything64.dll`（优先检查可执行文件同级目录、`tools/`、仓库 `third_party/everything/`，最后回退系统搜索路径）。缺失 DLL 时优雅返回 `EverythingState::DllMissing`，不会导致主程序启动崩溃或阻塞单元测试。
 * **线程安全串行化**：Everything SDK 内部共享全局查询缓冲区，所有 IPC 查询与状态调用统一由 `parking_lot::Mutex` 串行化保护。

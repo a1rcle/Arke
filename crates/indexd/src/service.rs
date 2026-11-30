@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use arke_core::wide;
 use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
@@ -31,10 +32,6 @@ unsafe impl Send for StatusHandle {}
 // SAFETY: as above.
 unsafe impl Sync for StatusHandle {}
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn report(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32) {
     let Some(handle) = STATUS.get() else {
         return;
@@ -57,8 +54,12 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32) {
             3000
         },
     };
+    // Logged only: there is no one else to tell, and the service goes on either way.
     // SAFETY: handle came from RegisterServiceCtrlHandlerExW; status is valid for the call.
-    let _ = unsafe { SetServiceStatus(handle.0, &raw const status) };
+    let reported = unsafe { SetServiceStatus(handle.0, &raw const status) };
+    if let Err(err) = reported {
+        log::warn!("cannot report service state {}: {err}", state.0);
+    }
 }
 
 unsafe extern "system" fn handler(

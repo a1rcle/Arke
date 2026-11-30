@@ -298,7 +298,10 @@ dependencies = [
  "accesskit",
  "arke-core",
  "arke-indexd",
+ "arke-notes",
+ "arke-platform",
  "arke-remote",
+ "arke-ui",
  "embed-resource",
  "env_logger",
  "flume",
@@ -309,15 +312,14 @@ dependencies = [
  "log",
  "minisign",
  "minisign-verify",
- "parking_lot 0.13.0",
+ "parking_lot",
  "percent-encoding",
  "proptest",
- "quick-xml 0.42.0",
  "raw-window-handle",
  "rust-i18n",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "unicode-segmentation",
@@ -331,6 +333,7 @@ name = "arke-core"
 version = "0.10.3"
 dependencies = [
  "aho-corasick",
+ "arke-formats",
  "crc32fast",
  "flate2",
  "flume",
@@ -344,10 +347,8 @@ dependencies = [
  "memmap2",
  "notify",
  "nucleo",
- "parking_lot 0.13.0",
+ "parking_lot",
  "percent-encoding",
- "pulldown-cmark",
- "quick-xml 0.42.0",
  "rayon-core",
  "rust-i18n",
  "ruzstd",
@@ -362,6 +363,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arke-formats"
+version = "0.10.3"
+dependencies = [
+ "jiff",
+ "log",
+ "pulldown-cmark",
+ "quick-xml 0.42.0",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "arke-indexd"
 version = "0.10.3"
 dependencies = [
@@ -369,10 +382,34 @@ dependencies = [
  "env_logger",
  "flume",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "tempfile",
  "thiserror 2.0.21",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "arke-notes"
+version = "0.10.3"
+
+[[package]]
+name = "arke-platform"
+version = "0.10.3"
+dependencies = [
+ "arke-core",
+ "arke-remote",
+ "flume",
+ "image",
+ "log",
+ "parking_lot",
+ "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "zip",
 ]
 
 [[package]]
@@ -384,16 +421,31 @@ dependencies = [
  "flume",
  "jiff",
  "log",
- "parking_lot 0.13.0",
+ "parking_lot",
  "percent-encoding",
  "roxmltree 0.21.2",
  "russh",
  "russh-sftp",
  "rust-i18n",
- "sha2 0.10.9",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "arke-ui"
+version = "0.10.3"
+dependencies = [
+ "arke-core",
+ "gpui-pre",
+ "gpui-pre-windows",
+ "log",
+ "parking_lot",
+ "raw-window-handle",
+ "serde",
+ "unicode-segmentation",
  "windows 0.62.2",
 ]
 
@@ -1623,9 +1675,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api 0.4.14",
+ "lock_api",
  "once_cell",
- "parking_lot_core 0.9.12",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -2676,7 +2728,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-video",
  "parking",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pin-project",
  "pollster 0.4.0",
  "postage",
@@ -2740,7 +2792,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-security",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pathfinder_geometry",
  "smallvec",
  "thiserror 2.0.21",
@@ -2793,7 +2845,7 @@ dependencies = [
  "http",
  "http-body",
  "log",
- "parking_lot 0.12.5",
+ "parking_lot",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -2817,7 +2869,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit",
- "parking_lot 0.12.5",
+ "parking_lot",
  "raw-window-handle",
  "uuid",
 ]
@@ -2841,7 +2893,7 @@ dependencies = [
  "log",
  "notify-rust",
  "oo7",
- "parking_lot 0.12.5",
+ "parking_lot",
  "raw-window-handle",
  "smallvec",
  "smol",
@@ -2883,7 +2935,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
- "parking_lot 0.12.5",
+ "parking_lot",
  "raw-window-handle",
  "semver",
  "smallvec",
@@ -2940,7 +2992,7 @@ dependencies = [
  "chrono",
  "flume",
  "futures",
- "parking_lot 0.12.5",
+ "parking_lot",
  "rand 0.9.5",
  "wasm_thread",
  "web-time",
@@ -2996,7 +3048,7 @@ dependencies = [
  "gpui-pre-wgpu",
  "js-sys",
  "log",
- "parking_lot 0.12.5",
+ "parking_lot",
  "raw-window-handle",
  "smallvec",
  "unicode-properties",
@@ -3025,7 +3077,7 @@ dependencies = [
  "gpui-pre-util",
  "itertools 0.14.0",
  "log",
- "parking_lot 0.12.5",
+ "parking_lot",
  "profiling",
  "raw-window-handle",
  "smallvec",
@@ -3053,7 +3105,7 @@ dependencies = [
  "image",
  "itertools 0.14.0",
  "log",
- "parking_lot 0.12.5",
+ "parking_lot",
  "rand 0.9.5",
  "raw-window-handle",
  "smallvec",
@@ -3897,15 +3949,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lock_api"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
-dependencies = [
- "scopeguard",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4366,7 +4409,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5262af4c94921c2646c5ac6ff7900c2af9cbb08dc26a797e18130a7019c039d4"
 dependencies = [
  "nucleo-matcher",
- "parking_lot 0.12.5",
+ "parking_lot",
  "rayon",
 ]
 
@@ -4997,18 +5040,8 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api 0.4.14",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "parking_lot"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
-dependencies = [
- "lock_api 0.5.0",
- "parking_lot_core 0.10.0",
+ "lock_api",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -5019,19 +5052,7 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall 0.5.18",
- "smallvec",
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "parking_lot_core"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
-dependencies = [
- "libc",
- "redox_syscall 0.9.5",
+ "redox_syscall",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -5369,7 +5390,7 @@ checksum = "af3fb618632874fb76937c2361a7f22afd393c982a2165595407edc75b06d3c1"
 dependencies = [
  "atomic",
  "crossbeam-queue",
- "parking_lot 0.12.5",
+ "parking_lot",
  "pin-project",
  "pollster 0.2.5",
  "static_assertions",
@@ -5838,15 +5859,6 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
-dependencies = [
- "bitflags 2.13.2",
-]
-
-[[package]]
-name = "redox_syscall"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
 ]
@@ -6771,7 +6783,7 @@ version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 dependencies = [
- "lock_api 0.4.14",
+ "lock_api",
 ]
 
 [[package]]
@@ -6780,7 +6792,7 @@ version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 dependencies = [
- "lock_api 0.4.14",
+ "lock_api",
 ]
 
 [[package]]
@@ -7832,7 +7844,7 @@ dependencies = [
  "js-sys",
  "log",
  "naga",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -7865,7 +7877,7 @@ dependencies = [
  "naga",
  "naga-types",
  "once_cell",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -7952,7 +7964,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "once_cell",
  "ordered-float",
- "parking_lot 0.12.5",
+ "parking_lot",
  "portable-atomic",
  "portable-atomic-util",
  "profiling",
@@ -8080,7 +8092,7 @@ version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a4df73e95feddb9ec1a7e9c2ca6323b8c97d5eeeff78d28f1eccdf19c882b24"
 dependencies = [
- "parking_lot 0.12.5",
+ "parking_lot",
  "rayon",
  "thiserror 2.0.21",
  "windows 0.61.3",
@@ -8582,10 +8594,11 @@ name = "xtask"
 version = "0.10.3"
 dependencies = [
  "anyhow",
+ "arke-notes",
  "base64",
  "minisign",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.1",
 ]
 
 [[package]]

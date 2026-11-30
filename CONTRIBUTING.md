@@ -31,8 +31,10 @@ tests and `cargo deny`. Run the same checks locally with `typos` and `cargo shea
 (`cargo install typos-cli cargo-shear --locked`).
 
 Lints are set once in the workspace `Cargo.toml` (`clippy::pedantic` on, with a short list of
-documented exceptions) and thresholds in `clippy.toml`. `todo!`, `dbg!`, `println!` and unsafe
-blocks without a `// SAFETY:` comment fail the build. Comments explain why, not what.
+documented exceptions) and the rest of clippy's configuration in `clippy.toml` (std's locks are
+disallowed in favor of `parking_lot`). `todo!`, `dbg!`, `println!`, `mod.rs` files and unsafe
+blocks without a `// SAFETY:` comment or with more than one unsafe operation fail the build. A lint exception in code is `#[expect(..., reason = "...")]`,
+not `#[allow]`, so one the code no longer needs is reported. Comments explain why, not what.
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org):
 `feat(search): add size filter`, `fix(dnd): keep selection after drop`. Keep the subject under
@@ -61,7 +63,16 @@ Ground rules for the code:
 - "Report a problem" passes the log through `arke_core::scrub`, which hides the profile folder,
   account, computer and server names. Still never log passwords or file contents.
 - Tests must not touch real user files; use `FakeFs` or a temp directory made with the `tempfile` crate (`tempfile::tempdir()`, deleted on drop, also when a test panics), not a name of your own under `%TEMP%`.
-- Files under `%APPDATA%\Arke` and `%LOCALAPPDATA%\Arke` are located only through `crates/app/src/paths.rs`.
+- Files under `%APPDATA%\Arke` and `%LOCALAPPDATA%\Arke` are located only through `crates/platform/src/paths.rs`.
+- Calls into the operating system go in `crates/platform` (arke-platform), one module per system
+  (`windows` so far). It never depends on arke-app or GPUI: what it needs of the app (settings,
+  translated words, the version) is passed in, and the text users see for its errors is the app's
+  (`crates/app/src/shell.rs`). Only the glue that needs the app stays in
+  `crates/app/src/platform/`.
+- `render` only draws: no system calls, no file writes, and no copy of the state built only to
+  compare it with the last frame's (compare a revision or the fields in place).
+- How the crates depend on each other, the shared helpers to use instead of a new copy, and what
+  the source checks enforce: [docs/architecture.md](docs/architecture.md).
 - Code, comments, log messages and tests are in English.
 
 ## Releases

@@ -56,14 +56,7 @@ pub fn decay(weight: f64, elapsed: u64) -> f64 {
 #[must_use]
 pub fn path_key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
-    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        text
-    };
-    let mut key = text.to_lowercase();
+    let mut key = crate::path::strip_verbatim_text(&text).to_lowercase();
     // Keep the separator of a drive root (`c:\`).
     while key.len() > 3 && key.ends_with('\\') {
         key.pop();

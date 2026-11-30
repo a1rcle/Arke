@@ -1412,8 +1412,9 @@ mod tests {
     /// Type texts go in File Explorer's order, as names do (#331): by Windows' sort keys, not by
     /// code point. "éclair" comes before "zeta" in every language (by code point it came after),
     /// and in Simplified Chinese File Explorer puts 配置设置 (pèi) before 应用程序 (yìng), with
-    /// Latin text first.
+    /// Latin text first. Windows' keys only: elsewhere names sort without them.
     #[test]
+    #[cfg(windows)]
     fn type_order_is_file_explorers() {
         if !crate::collate::available() {
             return;

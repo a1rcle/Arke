@@ -1,0 +1,210 @@
+//! GPUI tests: the preview pane and Quick Look.
+
+use super::*;
+
+/// The preview pane shows the selection, not the keyboard cursor: once nothing is selected
+/// (Esc here), it goes back to its empty state.
+#[gpui::test]
+fn preview_pane_empties_when_the_selection_is_cleared(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\p", vec![file("a.txt", 5), file("b.txt", 5)]);
+    fs.set_content(Path::new(r"C:\p\a.txt"), b"hello".to_vec());
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    view.update(cx, |v, cx| {
+        v.display.preview_pane = true;
+        cx.notify();
+    });
+    cx.simulate_keystrokes("down");
+    wait_until(cx, &view, "a.txt previewed", |v| {
+        v.preview
+            .as_ref()
+            .is_some_and(|p| p.entry.name.as_ref() == "a.txt")
+    });
+    cx.simulate_keystrokes("escape");
+    wait_until(cx, &view, "preview cleared", |v| {
+        v.selection.is_empty() && v.preview.is_none()
+    });
+    // The cursor is still on a.txt (arrow keys continue from there); selecting it again brings the
+    // preview back.
+    cx.simulate_keystrokes("ctrl-space");
+    wait_until(cx, &view, "a.txt previewed again", |v| {
+        v.preview
+            .as_ref()
+            .is_some_and(|p| p.entry.name.as_ref() == "a.txt")
+    });
+}
+
+/// Quick Look's buttons: next moves the cursor like ↓ and the card follows; an item without a
+/// preview offers Open; Open on a folder enters it and closes Quick Look.
+#[gpui::test]
+fn quick_look_buttons_move_and_open(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\q",
+        vec![dir("sub"), file("a.txt", 5), file("b.bin", 4)],
+    );
+    fs.insert_dir(r"C:\q\sub", vec![file("inner.txt", 1)]);
+    fs.set_content(Path::new(r"C:\q\a.txt"), b"hello".to_vec());
+    fs.set_content(Path::new(r"C:\q\b.bin"), vec![0, 1, 2, 3]);
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\q");
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    cx.simulate_keystrokes("down space");
+    let previewing = |name: &'static str| {
+        move |v: &Explorer| {
+            v.preview
+                .as_ref()
+                .is_some_and(|p| p.entry.name.as_ref() == name)
+        }
+    };
+    wait_until(cx, &view, "folder preview", previewing("sub"));
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} should be drawn"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, "ql-next-item");
+    wait_until(cx, &view, "next item", previewing("a.txt"));
+    assert!(
+        view.update(cx, |v, _| v.quick_look.open),
+        "Quick Look stays open"
+    );
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.txt"]);
+    // Nothing to show: a large icon and an Open button instead of a blank card.
+    click(cx, "ql-next-item");
+    wait_until(cx, &view, "binary file", |v| {
+        v.preview
+            .as_ref()
+            .is_some_and(|p| matches!(p.body, crate::explorer::PreviewBody::Nothing))
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ql-empty-open").is_some());
+    cx.simulate_keystrokes("up up");
+    wait_until(cx, &view, "back on the folder", previewing("sub"));
+    click(cx, "ql-open");
+    wait_until(cx, &view, "entered", loaded(r"C:\q\sub"));
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+}
+
+#[gpui::test]
+fn space_opens_quick_look_with_text_preview(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\q",
+        vec![file("a.txt", 11), file("b.bin", 4), file("c.md", 14)],
+    );
+    fs.set_content(Path::new(r"C:\q\a.txt"), b"hello\nworld".to_vec());
+    fs.set_content(Path::new(r"C:\q\b.bin"), vec![0, 1, 2, 3]);
+    fs.set_content(Path::new(r"C:\q\c.md"), b"# Title\n- item".to_vec());
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\q");
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    cx.simulate_keystrokes("down space");
+    assert!(view.update(cx, |v, _| v.quick_look.open));
+    wait_until(cx, &view, "text preview", |v| {
+        matches!(
+            v.preview.as_ref().map(|p| &p.body),
+            Some(body) if body.text().is_some_and(|t| t.contains("world"))
+        )
+    });
+    // Down to the next item: a binary file has nothing to preview.
+    cx.simulate_keystrokes("down");
+    wait_until(cx, &view, "binary file", |v| {
+        v.preview.as_ref().is_some_and(|p| {
+            p.entry.name.as_ref() == "b.bin"
+                && matches!(p.body, crate::explorer::PreviewBody::Nothing)
+        })
+    });
+    // Markdown gets its own layout.
+    cx.simulate_keystrokes("down");
+    wait_until(cx, &view, "Markdown preview", |v| {
+        matches!(
+            v.preview.as_ref().map(|p| &p.body),
+            Some(crate::explorer::PreviewBody::Markdown(doc)) if matches!(
+                doc.blocks.first(),
+                Some(arke_core::markdown::Block::Heading { level: 1, text }) if text.text == "Title"
+            )
+        )
+    });
+    cx.simulate_keystrokes("up");
+    // Esc closes Quick Look first; the selection stays.
+    cx.simulate_keystrokes("escape");
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["b.bin"]);
+    // During type-to-select, space is part of the name.
+    cx.simulate_keystrokes("a space");
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+}
+
+/// Quick Look owns the wheel while open (the list underneath doesn't scroll), and once it's
+/// closed, however that happens, a plain click only selects; it never pops up again.
+#[gpui::test]
+fn quick_look_owns_the_wheel_and_closes_for_good(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\q", 200);
+    fs.insert_many(r"C:\other", 3);
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\q");
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    let list = view.update(cx, |v, _| v.list_bounds_for_test());
+    let over_list = list.origin + point(px(80.), px(100.));
+    let wheel = |cx: &mut VisualTestContext| {
+        cx.simulate_event(ScrollEvent {
+            position: over_list,
+            delta: ScrollDelta::Lines(point(0., -5.)),
+            ..ScrollEvent::default()
+        });
+    };
+    let scrolled = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.list_scroll_for_test().y);
+
+    // The wheel scrolls the list normally...
+    cx.simulate_keystrokes("down");
+    wheel(cx);
+    assert!(
+        scrolled(cx) < px(0.),
+        "the wheel should scroll the plain list"
+    );
+    // ...but not while Quick Look is open.
+    cx.simulate_keystrokes("space");
+    assert!(view.update(cx, |v, _| v.quick_look.open));
+    cx.run_until_parked();
+    let before = scrolled(cx);
+    wheel(cx);
+    assert_eq!(scrolled(cx), before, "list scrolled behind Quick Look");
+
+    // Esc closes it; a plain click afterwards only selects.
+    cx.simulate_keystrokes("escape");
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+    let row_h = view.update(cx, |v, _| v.row_height());
+    let row = |n: f32| list.origin + point(px(80.), row_h * n);
+    cx.simulate_click(row(2.5), Modifiers::default());
+    assert!(
+        !view.update(cx, |v, _| v.quick_look.open),
+        "click reopened Quick Look"
+    );
+
+    // Leaving the folder closes it too, rather than hiding it until the next click.
+    cx.simulate_keystrokes("space");
+    assert!(view.update(cx, |v, _| v.quick_look.open));
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"C:\other"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "other folder", loaded(r"C:\other"));
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+    cx.simulate_click(row(0.5), Modifiers::default());
+    cx.run_until_parked();
+    assert!(
+        !view.update(cx, |v, _| v.quick_look.open),
+        "click reopened Quick Look"
+    );
+
+    // So does switching to another window.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    assert!(view.update(cx, |v, _| v.quick_look.open));
+    cx.deactivate_window();
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+}

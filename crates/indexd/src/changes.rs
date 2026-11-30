@@ -16,11 +16,17 @@ use crate::usn::{
 /// Folder FRN to its current path.
 pub(crate) trait Resolve {
     fn dir_path(&mut self, frn: u128) -> Option<PathBuf>;
-    /// A folder was renamed or deleted, so earlier lookups may be stale.
-    fn forget(&mut self);
+    /// Folder `frn` was deleted. NTFS only deletes empty folders, so nothing looked up below it
+    /// is affected, and its FRN won't come back (FRNs carry a sequence number).
+    fn forget_deleted(&mut self, frn: u128);
+    /// Folder `frn` was renamed or moved away from `old`, so lookups at or below `old` may be
+    /// stale. `None` when its old path isn't known: any lookup may be.
+    fn forget_moved(&mut self, frn: u128, old: Option<&Path>);
 }
 
-/// Cached lookup. Cleared whenever a folder is renamed or deleted, since paths below it changed.
+/// Cached lookup. A folder rename drops what was cached at or below its old path, a folder
+/// delete only that folder: a miss costs opening the folder by ID, and clearing everything on
+/// every such change made deleting a large tree look up each parent again.
 pub(crate) struct Cached<F> {
     lookup: F,
     cache: HashMap<u128, Option<PathBuf>>,
@@ -50,8 +56,20 @@ impl<F: FnMut(u128) -> Option<PathBuf>> Resolve for Cached<F> {
         path
     }
 
-    fn forget(&mut self) {
-        self.cache.clear();
+    fn forget_deleted(&mut self, frn: u128) {
+        self.cache.remove(&frn);
+    }
+
+    fn forget_moved(&mut self, frn: u128, old: Option<&Path>) {
+        let Some(old) = old else {
+            self.cache.clear();
+            return;
+        };
+        self.cache.remove(&frn);
+        // Failed lookups go too, as the full clear did: they are rare, and keeping one that a
+        // rename made wrong would drop that folder's changes.
+        self.cache
+            .retain(|_, path| path.as_ref().is_some_and(|p| !p.starts_with(old)));
     }
 }
 
@@ -105,14 +123,19 @@ pub(crate) fn to_changes(
         if rec.reason & INTERESTING == 0 {
             continue;
         }
-        let Some(parent) = resolve.dir_path(rec.parent) else {
+        let path = resolve
+            .dir_path(rec.parent)
+            .map(|parent| parent.join(&rec.name));
+        if rec.is_dir() && rec.reason & REASON_RENAME_OLD_NAME != 0 {
+            resolve.forget_moved(rec.frn, path.as_deref());
+        }
+        if rec.is_dir() && rec.reason & REASON_FILE_DELETE != 0 {
+            resolve.forget_deleted(rec.frn);
+        }
+        let Some(path) = path else {
             continue;
         };
-        let path = parent.join(&rec.name);
         let moved_in = rec.is_dir() && rec.reason & REASON_RENAME_NEW_NAME != 0;
-        if rec.is_dir() && rec.reason & (REASON_RENAME_OLD_NAME | REASON_FILE_DELETE) != 0 {
-            resolve.forget();
-        }
         if !privacy.allows(&path) {
             continue;
         }
@@ -196,26 +219,72 @@ mod tests {
 
     #[test]
     fn forgets_paths_after_a_folder_is_renamed() {
-        struct Counting(usize);
-        impl Resolve for Counting {
-            fn dir_path(&mut self, _: u128) -> Option<PathBuf> {
-                Some(PathBuf::from(r"C:\x"))
+        #[derive(Default)]
+        struct Recording {
+            deleted: Vec<u128>,
+            moved: Vec<(u128, Option<PathBuf>)>,
+        }
+        impl Resolve for Recording {
+            fn dir_path(&mut self, frn: u128) -> Option<PathBuf> {
+                (frn == 2).then(|| PathBuf::from(r"C:\x"))
             }
-            fn forget(&mut self) {
-                self.0 += 1;
+            fn forget_deleted(&mut self, frn: u128) {
+                self.deleted.push(frn);
+            }
+            fn forget_moved(&mut self, frn: u128, old: Option<&Path>) {
+                self.moved.push((frn, old.map(Path::to_path_buf)));
             }
         }
-        let mut resolve = Counting(0);
+        let mut resolve = Recording::default();
         let records = [
             rec(1, 2, REASON_RENAME_OLD_NAME, true, "old"),
             rec(3, 2, REASON_FILE_DELETE, false, "file"),
             rec(4, 2, REASON_FILE_DELETE, true, "dir"),
+            rec(5, 2, REASON_RENAME_OLD_NAME, false, "file-rename.txt"),
+            // Parent not found: the old path is unknown.
+            rec(6, 99, REASON_RENAME_OLD_NAME, true, "lost"),
         ];
         to_changes(&records, &mut resolve, &privacy());
         assert_eq!(
-            resolve.0, 2,
-            "only folder renames and deletes clear the cache"
+            resolve.deleted,
+            [4],
+            "only folder deletes forget the folder"
         );
+        assert_eq!(
+            resolve.moved,
+            [(1, Some(PathBuf::from(r"C:\x\old"))), (6, None)],
+            "only folder renames forget what was below them"
+        );
+    }
+
+    #[test]
+    fn a_rename_forgets_only_paths_below_the_old_place() {
+        let dirs: HashMap<u128, PathBuf> = [
+            (1, PathBuf::from(r"C:\a")),
+            (2, PathBuf::from(r"C:\a\b")),
+            (3, PathBuf::from(r"C:\ab")),
+            (4, PathBuf::from(r"C:\c")),
+        ]
+        .into();
+        let mut lookups: Vec<u128> = Vec::new();
+        let mut resolve = Cached::new(|frn| {
+            lookups.push(frn);
+            dirs.get(&frn).cloned()
+        });
+        for frn in [1, 2, 3, 4, 9] {
+            resolve.dir_path(frn);
+        }
+        resolve.forget_moved(1, Some(Path::new(r"C:\a")));
+        resolve.forget_deleted(4);
+        for frn in [1, 2, 3, 4, 9] {
+            resolve.dir_path(frn);
+        }
+        resolve.forget_moved(3, None);
+        resolve.dir_path(3);
+        drop(resolve);
+        // 3 (C:\ab) only shares a string prefix with C:\a and stays cached; 9 failed and is
+        // tried again after a rename; an unknown old path forgets everything.
+        assert_eq!(lookups, [1, 2, 3, 4, 9, 1, 2, 4, 9, 3]);
     }
 
     #[test]

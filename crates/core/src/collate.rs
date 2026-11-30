@@ -89,7 +89,7 @@ mod imp {
     /// The key in the given language; tests pin one.
     #[cfg(test)]
     pub(super) fn key_for(locale: &str, name: &str) -> Option<std::sync::Arc<[u8]>> {
-        let locale: Vec<u16> = locale.encode_utf16().chain([0]).collect();
+        let locale = crate::wide(locale);
         key_in(PCWSTR(locale.as_ptr()), name)
     }
 
@@ -153,6 +153,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn names_sort_as_file_explorer_sorts_them() {
+        use crate::wide;
         use windows::Win32::UI::Shell::StrCmpLogicalW;
         use windows::core::PCWSTR;
         let names = [
@@ -195,7 +196,6 @@ mod tests {
             "a_b",
             "a-b",
         ];
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         let mut expected: Vec<&str> = names.to_vec();
         expected.sort_by(|a, b| {
             let (wa, wb) = (wide(a), wide(b));

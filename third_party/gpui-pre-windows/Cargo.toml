@@ -81,20 +81,14 @@ package = "gpui-pre-util"
 
 [target.'cfg(target_os = "windows")'.dependencies.image]
 version = "0.25.1"
+# Arke: only the formats Arke decodes (see third_party/README.md); upstream also has dds, exr,
+# ff, hdr, ico, pnm, qoi and tga. `ico` comes from Arke's own `image` entry.
 features = [
     "bmp",
-    "dds",
-    "exr",
-    "ff",
     "gif",
-    "hdr",
-    "ico",
     "jpeg",
     "png",
-    "pnm",
-    "qoi",
     "rayon",
-    "tga",
     "tiff",
     "webp",
 ]

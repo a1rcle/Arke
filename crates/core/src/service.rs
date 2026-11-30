@@ -592,7 +592,7 @@ impl Job {
     }
 
     #[cfg(not(test))]
-    #[allow(clippy::unused_self, reason = "only tests count wakeups")]
+    #[expect(clippy::unused_self, reason = "only tests count wakeups")]
     const fn woke(&self) {}
 
     /// Watches `dir` through the hub (see `watch_hub`). Opening the OS watch can block on a

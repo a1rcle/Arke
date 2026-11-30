@@ -19,6 +19,7 @@
 //!   round trip to a file server per few hundred entries instead of a few dozen).
 //! - [`is_network`]: whether a path is on a file server, from the drive type Windows records.
 
+use crate::wide;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
@@ -30,8 +31,8 @@ use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_FILES, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
+    ERROR_NO_MORE_FILES, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY,
@@ -50,7 +51,7 @@ use windows::Win32::System::IO::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::INFINITE;
-use windows::core::{PCSTR, PCWSTR, w};
+use windows::core::{Owned, PCSTR, PCWSTR, w};
 
 use crate::entry::{Entry, EntryKind};
 use crate::fs::{Change, ChangeCallback, ChangeEvent, SizeItem, WatchCallback, WatchEvent};
@@ -76,13 +77,17 @@ const FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
 /// Completion key of a port's own wake-ups ([`Port::send`]); watches get keys from 1 up.
 const COMMAND_KEY: usize = 0;
 
-/// An owned kernel handle.
-struct Handle(HANDLE);
+/// An owned kernel handle, closed on drop.
+struct Handle(Owned<HANDLE>);
 
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned and closed exactly once.
-        let _ = unsafe { CloseHandle(self.0) };
+impl Handle {
+    /// Takes ownership of `handle`.
+    ///
+    /// # Safety
+    /// `handle` is an open kernel handle that nothing else closes.
+    unsafe fn new(handle: HANDLE) -> Self {
+        // SAFETY: the caller hands over sole ownership of an open handle.
+        Self(unsafe { Owned::new(handle) })
     }
 }
 
@@ -105,10 +110,6 @@ pub(crate) fn allocated_size(path: &Path) -> Option<u64> {
         return None;
     }
     Some((u64::from(high) << 32) | u64::from(low))
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
 
 /// Where a watch sends what it reads.
@@ -198,7 +199,8 @@ fn open_dir(path: &Path) -> io::Result<Handle> {
             None,
         )
     }?;
-    Ok(Handle(dir))
+    // SAFETY: CreateFileW returned a new handle that only this function holds.
+    Ok(unsafe { Handle::new(dir) })
 }
 
 /// `ReadDirectoryChangesExW`, looked up at run time: kernel32 has it from Windows 10 1709 on, and
@@ -247,7 +249,7 @@ impl DirWatcher {
         let port = Port::get(is_network(path))?;
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         // SAFETY: both handles are alive; reads on `dir` now complete to the port under `key`.
-        unsafe { CreateIoCompletionPort(dir.0, Some(port.handle.0), key, 0) }?;
+        unsafe { CreateIoCompletionPort(*dir.0, Some(*port.handle.0), key, 0) }?;
         let (done_tx, done) = flume::bounded(1);
         let (ready_tx, ready) = flume::bounded(1);
         let slot = Slot {
@@ -330,7 +332,8 @@ impl Port {
     fn open(thread: &str) -> io::Result<Self> {
         // SAFETY: a new port, not tied to any file yet; one thread waits on it.
         let handle = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, 1) }?;
-        let handle = Arc::new(Handle(handle));
+        // SAFETY: a new port that only this function holds.
+        let handle = Arc::new(unsafe { Handle::new(handle) });
         let (commands, received) = flume::unbounded();
         let waiting = Arc::clone(&handle);
         std::thread::Builder::new()
@@ -342,8 +345,13 @@ impl Port {
     /// Queues `command` and wakes the port's thread to take it.
     fn send(&self, command: Command) {
         if self.commands.send(command).is_ok() {
+            // Logged only: the command stays queued and is taken at the port's next wake-up.
             // SAFETY: the port handle is alive while `self` is.
-            let _ = unsafe { PostQueuedCompletionStatus(self.handle.0, 0, COMMAND_KEY, None) };
+            let posted =
+                unsafe { PostQueuedCompletionStatus(*self.handle.0, 0, COMMAND_KEY, None) };
+            if let Err(err) = posted {
+                log::debug!("could not wake the folder watch port: {err}");
+            }
         }
     }
 }
@@ -359,7 +367,7 @@ fn run_port(port: &Handle, commands: &flume::Receiver<Command>) {
         // (as an error with its OVERLAPPED); its status is read from the OVERLAPPED below.
         let waited = unsafe {
             GetQueuedCompletionStatus(
-                port.0,
+                *port.0,
                 &raw mut bytes,
                 &raw mut key,
                 &raw mut overlapped,
@@ -498,7 +506,7 @@ impl Slot {
             // SAFETY: `buf` and `overlapped` stay allocated until the read completes (`pending`).
             Records::Plain => unsafe {
                 ReadDirectoryChangesW(
-                    self.dir.0,
+                    *self.dir.0,
                     buf,
                     BUF_BYTES as u32,
                     self.recursive,
@@ -513,7 +521,7 @@ impl Slot {
                 // information class.
                 Some(read) => unsafe {
                     let ok = read(
-                        self.dir.0,
+                        *self.dir.0,
                         buf,
                         BUF_BYTES as u32,
                         i32::from(self.recursive),
@@ -542,8 +550,10 @@ impl Slot {
     /// Cancels the pending read; the slot closes when it comes back.
     fn cancel(&mut self) {
         self.stopping = true;
+        // Ignored: it fails when the read has already completed, and that completion closes the
+        // slot all the same (`stopping`).
         // SAFETY: `overlapped` is the pending request on `dir`.
-        let _ = unsafe { CancelIoEx(self.dir.0, Some(&raw const *self.overlapped)) };
+        let _ = unsafe { CancelIoEx(*self.dir.0, Some(&raw const *self.overlapped)) };
     }
 
     /// Closes the directory handle, then tells [`DirWatcher::close`].
@@ -562,7 +572,7 @@ impl Slot {
         // status from `overlapped`.
         let result = unsafe {
             GetOverlappedResult(
-                self.dir.0,
+                *self.dir.0,
                 &raw const *self.overlapped,
                 &raw mut bytes,
                 false,
@@ -632,7 +642,7 @@ impl Slot {
         let dir = open_dir(&self.root)?;
         // SAFETY: both handles are alive; reads on `dir` complete to the port under this watch's
         // key, as those on the old handle did.
-        unsafe { CreateIoCompletionPort(dir.0, Some(port.0), self.key, 0) }?;
+        unsafe { CreateIoCompletionPort(*dir.0, Some(*port.0), self.key, 0) }?;
         // No read is pending on the old handle (this one just came back): closing it is safe.
         self.dir = dir;
         Ok(())
@@ -830,11 +840,13 @@ fn filetime(low: u32, high: u32) -> Option<SystemTime> {
     crate::time::system_time_from_filetime((u64::from(high) << 32) | u64::from(low))
 }
 
-/// Owned `FindFirstFileExW` handle.
+/// Owned `FindFirstFileExW` handle. Not an `Owned<HANDLE>`: that would close it with
+/// `CloseHandle`, and a find handle needs `FindClose`.
 struct Find(HANDLE);
 
 impl Drop for Find {
     fn drop(&mut self) {
+        // Ignored: nothing to do if closing fails.
         // SAFETY: owned find handle, closed once.
         let _ = unsafe { FindClose(self.0) };
     }
@@ -856,7 +868,7 @@ pub(crate) fn read_dir(dir: &Path) -> Option<io::Result<crate::fs::DirIter>> {
             "path contains a NUL character",
         )));
     }
-    let pattern = wide(&dir.join("*"));
+    let pattern = wide(dir.join("*"));
     if pattern.len() > FIND_PATTERN_MAX + 1 {
         return None;
     }
@@ -1098,7 +1110,7 @@ pub(crate) fn listed_name(path: &Path) -> Option<OsString> {
 
 /// Lists `dir` for a folder size walk (see [`crate::fs::Fs::scan_sizes`]).
 pub(crate) fn scan_sizes(dir: &Path, each: &mut dyn FnMut(SizeItem)) -> io::Result<()> {
-    let pattern = wide(&dir.join("*"));
+    let pattern = wide(dir.join("*"));
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: `pattern` is NUL-terminated; `data` is a WIN32_FIND_DATAW as FindExInfoBasic wants.
     let find = unsafe {

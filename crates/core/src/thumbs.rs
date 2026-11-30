@@ -365,7 +365,7 @@ mod tests {
             .encode_image(&DynamicImage::ImageRgba8(img).to_rgb8())
             .unwrap();
         // Insert APP1 (Exif) after SOI: orientation 6 = rotate 90 clockwise, plus camera info.
-        let mut exif = crate::exif::tests::sample();
+        let mut exif = crate::exif::fixtures::sample();
         let tiff = exif.split_off(6);
         let mut tiff = with_orientation(&tiff, 6);
         let mut app1 = b"Exif\0\0".to_vec();
@@ -469,7 +469,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     #[ignore = "benchmark: decodes a folder of photos of your own"]
-    #[allow(
+    #[expect(
         clippy::print_stderr,
         reason = "a benchmark run by hand prints its numbers"
     )]
@@ -521,8 +521,10 @@ mod tests {
             cb,
             ..Default::default()
         };
-        // SAFETY: a pseudo handle that needs no closing; `counters` has the size given.
-        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, cb) }.unwrap();
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is this process's pseudo handle; `counters` has the size given.
+        unsafe { GetProcessMemoryInfo(process, &raw mut counters, cb) }.unwrap();
         (
             counters.PeakPagefileUsage as u64,
             counters.PagefileUsage as u64,

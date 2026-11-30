@@ -1,10 +1,7 @@
 //! A small WebDAV server for tests: plain HTTP on 127.0.0.1 over a folder.
 
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    missing_docs,
     reason = "test support: a failure should stop the test"
 )]
 

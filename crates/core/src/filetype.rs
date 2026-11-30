@@ -87,6 +87,23 @@ pub fn kind_for_extension(ext: &str) -> FileKind {
     }
 }
 
+/// Longest extension [`ext_lowercase`] keeps. The ones [`kind_for_extension`] and
+/// [`crate::dirsize::Category::of_extension`] know are at most 8 bytes.
+pub(crate) const EXT_MAX: usize = 16;
+
+/// `ext` in ASCII lowercase, written into `buf` instead of a new `String`: searches with a
+/// `type:` filter and indexed size counts do this once per item. An extension longer than
+/// [`EXT_MAX`] comes back empty, which is of no known kind either.
+pub(crate) fn ext_lowercase<'a>(ext: &str, buf: &'a mut [u8; EXT_MAX]) -> &'a str {
+    let Some(out) = buf.get_mut(..ext.len()) else {
+        return "";
+    };
+    out.copy_from_slice(ext.as_bytes());
+    out.make_ascii_lowercase();
+    // Lowercasing ASCII bytes keeps UTF-8 valid, so this never falls back.
+    std::str::from_utf8(out).unwrap_or("")
+}
+
 /// Only these ask the system for an icon (for apps, shortcuts and icon files the icon is the
 /// content).
 pub fn wants_system_icon(entry: &Entry) -> bool {
@@ -166,6 +183,24 @@ mod tests {
         assert!(!default_icon_is_the_file(r"C:\cad\acad.exe,3"));
         assert!(!default_icon_is_the_file(r#""C:\cad\%1.exe""#));
         assert!(!default_icon_is_the_file(""));
+    }
+
+    #[test]
+    fn lowercases_extensions_without_allocating() {
+        let mut buf = [0; EXT_MAX];
+        assert_eq!(ext_lowercase("JPG", &mut buf), "jpg");
+        assert_eq!(ext_lowercase("Markdown", &mut buf), "markdown");
+        assert_eq!(ext_lowercase("", &mut buf), "");
+        assert_eq!(
+            ext_lowercase("\u{c9}T\u{c9}", &mut buf),
+            "\u{c9}t\u{c9}",
+            "only ASCII changes"
+        );
+        assert_eq!(
+            ext_lowercase(&"X".repeat(EXT_MAX), &mut buf),
+            "x".repeat(EXT_MAX)
+        );
+        assert_eq!(ext_lowercase(&"x".repeat(EXT_MAX + 1), &mut buf), "");
     }
 
     fn file(name: &str, size: u64) -> Entry {

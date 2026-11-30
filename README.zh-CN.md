@@ -371,9 +371,13 @@ cargo lint                     # clippy，和 CI 一样严格
 
 | 路径 | |
 | --- | --- |
-| `crates/core` | 和平台无关的部分：列目录、排序、筛选、正文搜索、Everything 查询语法转译（`everything_query`） |
-| `crates/app` | GPUI 界面、Windows 集成与 Everything 运行时驱动（`win_everything`） |
+| `crates/core` | 和平台无关的部分：列目录、排序、筛选、搜索、索引、Everything 查询语法转译（`everything_query`） |
+| `crates/formats` | 预览和内容搜索用到的文件格式：Office、Markdown、EXIF、文本编码、语法高亮 |
+| `crates/app` | GPUI 界面，以及依赖它的 Windows 代码（含文件对话框自动跳转） |
+| `crates/platform` | 不依赖应用的操作系统层：文件操作、外壳菜单、驱动器、回收站、Everything 运行时驱动（`windows::everything`）（目前只有 Windows） |
+| `crates/ui` | 设计系统和 GPUI 控件：主题、图标、动画、文本框、弹出窗口 |
 | `crates/indexd` | 原可选后台服务（生产模式已停用，由 Everything 引擎替代） |
+| `crates/notes` | 版本说明：changeset 格式和 changelog（“新功能”页面和 xtask 共用） |
 | `third_party/everything` | 内置 `Everything64.dll`，构建时由 `build.rs` 自动复制到输出目录 |
 | `tools/xtask` | 发版工具：changeset、升版、打包、发布 |
 

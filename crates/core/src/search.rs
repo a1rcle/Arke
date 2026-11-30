@@ -1349,7 +1349,7 @@ mod tests {
     /// `cargo nextest run -p arke-core --run-ignored only --no-capture content_search_benchmark`.
     #[test]
     #[ignore = "benchmark"]
-    #[allow(
+    #[expect(
         clippy::print_stderr,
         clippy::too_many_lines,
         clippy::format_collect,

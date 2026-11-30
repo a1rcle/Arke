@@ -77,7 +77,6 @@ pub(super) struct Watched {
     dir: PathBuf,
     show_hidden: bool,
     /// The OS watch, once open.
-    #[allow(dead_code, reason = "held only so the OS watch stays open")]
     guard: Option<Box<dyn Send>>,
     /// Names changed since the last batch, with the latest change of each.
     pending: HashMap<OsString, Change>,

@@ -8,7 +8,7 @@
 //! where Directory Opus and XYplorer (or Total Commander and Double Commander) may differ, the
 //! setting is left alone.
 //!
-//! The guide itself (the corner card) is `workspace_welcome.rs`.
+//! The guide itself (the corner card) is `workspace/welcome.rs`.
 
 use std::borrow::Cow;
 

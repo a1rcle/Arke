@@ -14,7 +14,6 @@
 //! user asks for.
 
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -556,7 +555,9 @@ impl Properties {
                 // message Windows sends it, which would arrive in the middle of the frame.
                 let (monitor, screen) = (u64::from(screen.id()), screen.bounds());
                 cx.foreground_executor()
-                    .spawn(async move { crate::win::move_window(hwnd, monitor, screen, to) })
+                    .spawn(
+                        async move { crate::platform::sys::move_window(hwnd, monitor, screen, to) },
+                    )
                     .detach();
                 return;
             }
@@ -591,7 +592,7 @@ impl Properties {
                 table: table.as_deref(),
                 table_times: &table_times,
                 profiles: profiles.as_ref(),
-                seeks: crate::win_eject::seeks,
+                seeks: crate::platform::sys::drive_seeks,
             };
             count_space(
                 &count_services,
@@ -1526,13 +1527,7 @@ fn hash_reader<R: std::io::Read + Send>(
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        Ok(Some(hasher.finalize().iter().fold(
-            String::new(),
-            |mut hex, byte| {
-                let _ = write!(hex, "{byte:02x}");
-                hex
-            },
-        )))
+        Ok(Some(arke_core::format::hex(&hasher.finalize())))
     })
 }
 
@@ -1687,17 +1682,17 @@ struct Fast<'a> {
         &'a parking_lot::Mutex<std::collections::BTreeMap<String, crate::settings::TableTime>>,
     /// The profiles the service lists without contents (for the index and the file table).
     profiles: Option<&'a dirsize::Profiles>,
-    /// Whether a drive is a spinning disk (`win_eject::seeks`), where two reads at once slow each
+    /// Whether a drive is a spinning disk (`platform::sys::drive_seeks`), where two reads at once slow each
     /// other down.
     seeks: fn(&Path) -> bool,
 }
 
 /// The index service, when it is installed, for reading drives' file tables.
 fn table_reader() -> Option<Arc<dyn arke_core::journal::Journal>> {
-    if cfg!(test) || !arke_indexd::client::installed() {
+    if cfg!(test) || !crate::platform::sys::search_service_installed() {
         return None;
     }
-    Some(Arc::new(arke_indexd::client::ServiceJournal::new()))
+    Some(Arc::new(crate::platform::sys::SearchServiceJournal::new()))
 }
 
 /// Whose profile folders the index service lists without contents. None in tests, which don't
@@ -1706,7 +1701,7 @@ fn service_profiles() -> Option<dirsize::Profiles> {
     if cfg!(test) {
         return None;
     }
-    arke_indexd::client::profiles()
+    crate::platform::sys::search_service_profiles()
 }
 
 /// Whether the drive's file table can count `dir`: not inside a folder its listing doesn't go
@@ -2308,7 +2303,7 @@ fn category_name(category: Category) -> String {
 
 impl Properties {
     /// The picture or icon, the name, what is worth knowing about the item and the quick actions.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one layout: picture, name and summary"
     )]
@@ -2833,7 +2828,7 @@ impl Properties {
         card(Icon::Settings, t!("props.attributes").into_owned(), rows)
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one card: bar, legend and folder rows"
     )]
@@ -3097,7 +3092,7 @@ impl Properties {
 }
 
 impl Render for Properties {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one layout: hero, the two columns of cards, footer"
     )]
@@ -3631,12 +3626,7 @@ mod hash_tests {
     use std::io::{Cursor, Read};
 
     fn expected(data: &[u8]) -> String {
-        Sha256::digest(data)
-            .iter()
-            .fold(String::new(), |mut hex, byte| {
-                let _ = write!(hex, "{byte:02x}");
-                hex
-            })
+        arke_core::format::hex(&Sha256::digest(data))
     }
 
     fn hash(data: &[u8]) -> String {

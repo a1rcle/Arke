@@ -405,7 +405,7 @@ impl NetDialog {
 
     /// SFTP or WebDAV: trusts a confirmed host key, signs in and checks the folder opens, all in
     /// the background.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one flow: host key, plain-http consent, sign-in and the folder check in order"
     )]
@@ -1009,7 +1009,7 @@ impl NetDialog {
 }
 
 impl Render for NetDialog {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "the dialog's element tree reads top to bottom"
     )]

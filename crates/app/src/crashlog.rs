@@ -170,73 +170,27 @@ pub(crate) fn init() {
     install_crash_filter();
 }
 
-/// Last-chance exception filter: log one line and let Windows continue.
+/// Last-chance crash handler: log one line and let the system go on ending the process.
 fn install_crash_filter() {
-    use windows::Win32::System::Diagnostics::Debug::{
-        EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
-    };
-
-    unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the pointer from Windows is valid for the duration of the callback; read only.
-        let (code, address) = unsafe {
-            info.as_ref()
-                .and_then(|i| i.ExceptionRecord.as_ref())
-                .map_or((0u32, 0usize), |r| {
-                    (
-                        r.ExceptionCode.0.cast_unsigned(),
-                        r.ExceptionAddress as usize,
-                    )
-                })
-        };
-        let module = module_at(address);
-        // What led up to it, before the crash line.
-        flush(CRASH_FLUSH);
-        if let Some(path) = LOG_PATH.get()
-            && let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-        {
-            let _ = writeln!(
-                file,
-                "[crash] exception 0x{code:08X} at 0x{address:X} in module {module} (thread {})",
-                std::thread::current().name().unwrap_or("?")
-            );
-        }
-        // EXCEPTION_CONTINUE_SEARCH: Windows proceeds with error reporting and termination.
-        0
-    }
-
-    // SAFETY: registers a process-wide callback; the callback is a 'static fn.
-    unsafe {
-        SetUnhandledExceptionFilter(Some(on_crash));
-    }
+    crate::platform::sys::on_crash(log_crash);
 }
 
-/// Path of the module (DLL or exe) containing `address`.
-fn module_at(address: usize) -> String {
-    use windows::Win32::Foundation::HMODULE;
-    use windows::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleFileNameW, GetModuleHandleExW,
-    };
-    let mut module = HMODULE::default();
-    // SAFETY: with FROM_ADDRESS the second argument is any address inside the module, not a
-    // string; `module` is the out parameter.
-    let found = unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            windows::core::PCWSTR(address as *const u16),
-            &raw mut module,
-        )
-    };
-    if found.is_err() {
-        return "?".into();
+/// Writes what [`crate::platform::sys::on_crash`] reports, after what led up to it.
+fn log_crash(code: u32, address: usize, module: &str) {
+    // What led up to it, before the crash line.
+    flush(CRASH_FLUSH);
+    if let Some(path) = LOG_PATH.get()
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(
+            file,
+            "[crash] exception 0x{code:08X} at 0x{address:X} in module {module} (thread {})",
+            std::thread::current().name().unwrap_or("?")
+        );
     }
-    let mut buf = [0u16; 520];
-    // SAFETY: `buf` is a correctly sized output buffer.
-    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-    String::from_utf16_lossy(&buf[..len.min(buf.len())])
 }
 
 #[cfg(test)]

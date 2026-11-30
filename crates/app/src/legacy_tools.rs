@@ -18,6 +18,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use crate::settings::Settings;
+
 /// The arguments that make TeraCopy run a copy or move as Arke handed it before.
 pub(crate) const TERACOPY_ARGS: &str = "{op} *{list} {dest}";
 /// What QuickLook is sent for a preview: its pipe, then the line it reads (`external.rs`).
@@ -43,6 +45,58 @@ const UNINSTALL_KEYS: [&str; 2] = [
     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\QuickLook",
 ];
 
+/// Converts the old switches of a settings file being read (`bytes`) into `settings`' generic
+/// programs ([`migrate_with`]). Tests never look for programs on this machine.
+pub(crate) fn migrate(settings: &mut Settings, bytes: &[u8]) {
+    let find: fn(Tool) -> Option<PathBuf> = if cfg!(test) { |_| None } else { find };
+    migrate_with(settings, bytes, find);
+}
+
+/// Before 0.10 two switches handed work to one program each: `use_teracopy` (copies and moves
+/// to TeraCopy) and `space_quicklook` (Space to QuickLook). A file with a switch on and no
+/// generic setting yet gets the generic one set to that program with the same arguments, so
+/// it works as before; `find` looks for the program, and only runs then.
+/// The old keys are dropped on the next save, so this happens once. TeraCopy not found stays
+/// off: it wasn't used then either. QuickLook was reached over its pipe, wherever it ran
+/// from, so its setting is the pipe form, with the exe as the fallback when it was found.
+fn migrate_with(settings: &mut Settings, bytes: &[u8], find: impl Fn(Tool) -> Option<PathBuf>) {
+    const OLD: [(&str, &str, Tool); 2] = [
+        ("use_teracopy", "external_copy", Tool::TeraCopy),
+        ("space_quicklook", "external_preview", Tool::QuickLook),
+    ];
+    let has = |key: &str| bytes.windows(key.len()).any(|w| w == key.as_bytes());
+    if !OLD.iter().any(|(old, ..)| has(old)) {
+        return;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) else {
+        return;
+    };
+    for (old, new, tool) in OLD {
+        if map.get(old).and_then(serde_json::Value::as_bool) != Some(true) || map.contains_key(new)
+        {
+            continue;
+        }
+        let exe = find(tool);
+        let line = match tool {
+            Tool::TeraCopy => {
+                let Some(exe) = exe else {
+                    log::info!(
+                        "{old} was on, but {tool:?} isn't installed where it was looked for"
+                    );
+                    continue;
+                };
+                crate::external::command_line(&exe, TERACOPY_ARGS)
+            }
+            Tool::QuickLook => quicklook_setting(exe.as_deref()),
+        };
+        log::info!("{old} became {new}: {line}");
+        match tool {
+            Tool::TeraCopy => settings.external_copy = line,
+            Tool::QuickLook => settings.external_preview = line,
+        }
+    }
+}
+
 /// A program an old switch handed work to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tool {
@@ -52,7 +106,7 @@ pub(crate) enum Tool {
 
 /// Where `tool` is installed, if it is found. Settings-load thread (touches the disk, reads the
 /// registry, reads shortcuts with COM); only for a file that still has the old switch on.
-pub(crate) fn find(tool: Tool) -> Option<PathBuf> {
+fn find(tool: Tool) -> Option<PathBuf> {
     let env = |name: &str| std::env::var_os(name);
     match tool {
         Tool::TeraCopy => teracopy_candidates(env)
@@ -83,14 +137,16 @@ fn find_quicklook() -> Option<PathBuf> {
         UNINSTALL_KEYS.iter().find_map(|key| {
             [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
                 .into_iter()
-                .find_map(|root| crate::win::read_reg_string(root, key, "InstallLocation"))
+                .find_map(|root| {
+                    crate::platform::windows::read_reg_string(root, key, "InstallLocation")
+                })
                 .filter(|dir| !dir.trim().is_empty())
         })
     };
     find_quicklook_with(
         |name| std::env::var_os(name),
         installed,
-        |link| crate::win::read_shortcut(link).map(|(target, _)| target),
+        |link| crate::platform::windows::read_shortcut(link).map(|(target, _)| target),
     )
 }
 
@@ -177,6 +233,92 @@ fn quicklook_candidates(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> 
 mod tests {
     use super::*;
 
+    /// The TeraCopy and QuickLook switches of 0.9 become the generic programs with the same
+    /// arguments, once, and only when the program is found; a file that already has the generic
+    /// setting keeps it.
+    #[test]
+    fn old_teracopy_and_quicklook_switches_become_the_external_programs() {
+        use crate::external::{Command, Preview, Use};
+        let teracopy = PathBuf::from(r"C:\Program Files\TeraCopy\TeraCopy.exe");
+        let quicklook = PathBuf::from(r"C:\Users\u\AppData\Local\Programs\QuickLook\QuickLook.exe");
+        let looked = parking_lot::Mutex::new(Vec::new());
+        let found = |tool: Tool| {
+            looked.lock().push(tool);
+            Some(match tool {
+                Tool::TeraCopy => teracopy.clone(),
+                Tool::QuickLook => quicklook.clone(),
+            })
+        };
+        // Read like a settings file, then converted.
+        let parse = |json: &[u8], find: &dyn Fn(Tool) -> Option<PathBuf>| {
+            let mut settings: Settings = serde_json::from_slice(json).unwrap();
+            migrate_with(&mut settings, json, find);
+            settings
+        };
+        let old = br#"{"use_teracopy": true, "space_quicklook": true, "show_hidden": true}"#;
+        let s = parse(old, &found);
+        assert_eq!(
+            s.external_copy,
+            r#""C:\Program Files\TeraCopy\TeraCopy.exe" {op} *{list} {dest}"#
+        );
+        assert_eq!(
+            s.external_preview,
+            concat!(
+                r"pipe:\\.\pipe\QuickLook.App.Pipe.{sid} QuickLook.App.PipeMessages.Toggle|{file}",
+                r#" || "C:\Users\u\AppData\Local\Programs\QuickLook\QuickLook.exe" {file}"#
+            )
+        );
+        assert!(s.show_hidden);
+        // What the old hand-offs did: TeraCopy got moves too; QuickLook the item over its pipe,
+        // and its exe when the pipe wasn't there.
+        let copy = Command::parse(&s.external_copy, Use::Copy)
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.program, teracopy);
+        let move_op = crate::shell::FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\a")],
+            dest: PathBuf::from(r"D:\b"),
+        };
+        assert!(copy.takes(&move_op), "moves went to TeraCopy too");
+        assert!(
+            Preview::parse(&s.external_preview).is_some_and(|look| look.is_ok()),
+            "the converted setting reads back"
+        );
+
+        // Saved without the old keys: read again, nothing is looked for or changed.
+        looked.lock().clear();
+        let saved = serde_json::to_vec(&s).unwrap();
+        assert!(!saved.windows(12).any(|w| w == b"use_teracopy"));
+        let again = parse(&saved, &found);
+        assert_eq!(again, s);
+        assert!(looked.lock().is_empty(), "converted once");
+
+        // Switches off, or the program not found: off.
+        let off = br#"{"use_teracopy": false, "space_quicklook": false}"#;
+        let s = parse(off, &found);
+        assert!(s.external_copy.is_empty() && s.external_preview.is_empty());
+        assert!(looked.lock().is_empty(), "nothing to look for");
+        // Not found: TeraCopy stays off. QuickLook was reached over its pipe wherever it ran, so
+        // it keeps the pipe alone (Arke's Quick Look opens while it isn't running, as before).
+        let s = parse(old, &|_| None);
+        assert!(s.external_copy.is_empty());
+        assert_eq!(
+            s.external_preview,
+            r"pipe:\\.\pipe\QuickLook.App.Pipe.{sid} QuickLook.App.PipeMessages.Toggle|{file}"
+        );
+        assert!(
+            Preview::parse(&s.external_preview).is_some_and(|look| look.is_ok()),
+            "the pipe alone reads back"
+        );
+
+        // A file that already has the generic setting (written by 0.10) keeps it.
+        let both = br#"{"use_teracopy": true, "external_copy": "", "space_quicklook": true,
+            "external_preview": "v.exe {file}"}"#;
+        let s = parse(both, &found);
+        assert_eq!(s.external_copy, "");
+        assert_eq!(s.external_preview, "v.exe {file}");
+    }
+
     #[test]
     fn teracopy_is_looked_for_in_both_program_files_folders_once() {
         let env = |name: &str| match name {
@@ -239,7 +381,7 @@ mod tests {
     /// A sandbox folder under %TEMP%, removed on drop.
     struct Sandbox(
         PathBuf,
-        #[allow(dead_code, reason = "held for its Drop, which deletes the folder")]
+        #[expect(dead_code, reason = "held for its Drop, which deletes the folder")]
         tempfile::TempDir,
     );
 

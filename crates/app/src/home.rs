@@ -57,7 +57,7 @@ actions!(
     ]
 );
 
-/// The page's key context. Tab and Shift+Tab there are the window's (`workspace_sidebar_keys.rs`).
+/// The page's key context. Tab and Shift+Tab there are the window's (`workspace/sidebar_keys.rs`).
 const CONTEXT: &str = "HomePage";
 
 /// The keys of the cards.
@@ -444,7 +444,8 @@ pub(crate) struct HomePage {
     recent: Option<Vec<RecentFile>>,
     /// File Explorer's "Show recently used files" is on; off hides the recent section.
     show_recent: bool,
-    places: Vec<Place>,
+    /// The sidebar's places, shared with the pane they come from (see `Explorer::places`).
+    places: Arc<[Place]>,
     /// The sidebar's favorites, in its order with its names (edited there, not here).
     favorites: Vec<Favorite>,
     /// Recently opened shares (`\\server\share`)
@@ -578,7 +579,7 @@ pub(crate) fn short_folder(folder: &Path, places: &[Place]) -> String {
 impl HomePage {
     pub(crate) fn new(
         shell: Arc<dyn Shell>,
-        places: Vec<Place>,
+        places: Arc<[Place]>,
         favorites: Vec<Favorite>,
         shares: Vec<PathBuf>,
         cx: &mut Context<Self>,
@@ -638,9 +639,13 @@ impl HomePage {
     }
 
     /// Drives or network locations changed (plugged, connected): swap in the new list.
-    pub(crate) fn set_locations(&mut self, places: Vec<Place>, shares: Vec<PathBuf>) {
+    /// The workspace passes them on every frame Home is shown: the places are shared, and the
+    /// shares copied only when they changed.
+    pub(crate) fn set_locations(&mut self, places: Arc<[Place]>, shares: &[PathBuf]) {
         self.places = places;
-        self.shares = shares;
+        if self.shares != shares {
+            self.shares = shares.to_vec();
+        }
     }
 
     /// The sidebar's favorites changed (reordered, renamed, added, removed).
@@ -658,12 +663,15 @@ impl HomePage {
     }
 
     /// Custom place names changed, or a place is (no longer) being renamed.
+    /// Passed on every frame Home is shown: the names are copied only when they changed.
     pub(crate) fn set_names(
         &mut self,
-        names: crate::place_names::Names,
+        names: &crate::place_names::Names,
         rename: Option<(PathBuf, Entity<TextInput>)>,
     ) {
-        self.names = names;
+        if self.names != *names {
+            self.names.clone_from(names);
+        }
         self.rename = rename;
     }
 
@@ -736,7 +744,7 @@ impl HomePage {
     }
 
     /// Recent files: icon, name over a short folder, how long ago, and a reveal button on hover.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Row layout kept together for easy comparison"
     )]
@@ -1510,7 +1518,7 @@ impl HomePage {
 }
 
 impl Render for HomePage {
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "Sections in reading order: title, quick access, drives, network, recent"
     )]
@@ -1555,10 +1563,9 @@ impl Render for HomePage {
         if !self.card_shift.is_empty() {
             window.request_animation_frame();
         }
-        let mut drives: Vec<AnyElement> = self
-            .places
-            .clone()
-            .into_iter()
+        let places = Arc::clone(&self.places);
+        let mut drives: Vec<AnyElement> = places
+            .iter()
             .filter_map(|p| match p.kind {
                 PlaceKind::Drive {
                     remote: false,
@@ -1574,10 +1581,10 @@ impl Render for HomePage {
                     id,
                     self.card_picked(id),
                     Icon::Drive,
-                    CardName::Text(p.label),
+                    CardName::Text(p.label.clone()),
                     None,
                     space,
-                    HomeEvent::OpenFolder(p.path),
+                    HomeEvent::OpenFolder(p.path.clone()),
                     cx,
                 );
                 self.key_spot(

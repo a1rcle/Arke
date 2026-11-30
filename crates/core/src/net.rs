@@ -509,7 +509,7 @@ mod tests {
         fn nowhere(_: &str) -> io::Result<Vec<IpAddr>> {
             Err(io::Error::from(io::ErrorKind::NotFound))
         }
-        #[allow(
+        #[expect(
             clippy::unnecessary_wraps,
             reason = "a resolver: the same signature as one that can fail"
         )]

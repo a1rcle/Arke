@@ -173,7 +173,7 @@ mod tests {
 
     struct Temp(
         PathBuf,
-        #[allow(dead_code, reason = "held for its Drop, which deletes the folder")]
+        #[expect(dead_code, reason = "held for its Drop, which deletes the folder")]
         tempfile::TempDir,
     );
 

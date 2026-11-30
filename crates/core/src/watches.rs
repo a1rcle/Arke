@@ -2,7 +2,7 @@
 //!
 //! A watcher keeps a directory handle open on its drive, and an open handle makes Windows refuse
 //! to eject or lock the drive ("This device is currently in use"). The app listens for removal
-//! and lock requests (`win_devnotify.rs`) and calls [`release_volume`] before answering, which
+//! and lock requests (`platform/src/windows/devnotify.rs`) and calls [`release_volume`] before answering, which
 //! closes every watcher on that drive and waits until their handles are gone. If the request is
 //! cancelled, [`rearm_volume`] opens them again and asks each owner to rescan, since changes made
 //! in between were missed. The owners keep their [`WatchGuard`] the whole time and never notice.

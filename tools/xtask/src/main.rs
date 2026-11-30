@@ -3,7 +3,7 @@
 //! ```text
 //! cargo xtask change <patch|minor|major> <text> --zh-TW <text> --zh-CN <text>
 //!                                                 record a change (.changeset/*.md, knope format,
-//!                                                 with the translations; see notes.rs)
+//!                                                 with the translations; see crates/notes)
 //! cargo xtask status                              next version and pending changes
 //! cargo xtask version                             bump version from changesets, write the three
 //!                                                 changelogs (CHANGELOG.md, .zh-TW.md, .zh-CN.md)
@@ -35,7 +35,7 @@
 //! plus `-rc.N`; nightly is that version plus `-nightly.YYYYMMDD`. So 0.2.0-nightly < 0.2.0-rc.1
 //! < 0.2.0, which is how the update check compares them.
 
-#![allow(
+#![expect(
     clippy::print_stdout,
     clippy::print_stderr,
     reason = "command-line tool: prints its output"
@@ -51,11 +51,7 @@ use sha2::{Digest, Sha256};
 use notes::{Bump, ChangeText, LANGS};
 
 mod i18n;
-#[allow(
-    dead_code,
-    reason = "the reading half is for Arke's What's new page (whats_new.rs)"
-)]
-mod notes;
+use arke_notes as notes;
 
 fn root() -> PathBuf {
     // tools/xtask -> workspace root
@@ -932,7 +928,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "a failing test should stop right there")]
+#[expect(clippy::unwrap_used, reason = "a failing test should stop right there")]
 mod tests {
     use super::*;
 

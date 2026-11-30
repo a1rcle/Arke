@@ -51,7 +51,6 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
-use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -311,7 +310,7 @@ fn starts_with_pipe(line: &str) -> bool {
 /// The current user's SID as text; read once.
 fn current_sid() -> Option<&'static str> {
     static SID: OnceLock<Option<String>> = OnceLock::new();
-    SID.get_or_init(arke_indexd::sec::current_user_sid)
+    SID.get_or_init(crate::platform::sys::current_user_sid)
         .as_deref()
 }
 
@@ -569,19 +568,19 @@ fn quote(path: &Path) -> Result<OsString, TemplateError> {
     const QUOTE: u16 = 0x22;
     const BACKSLASH: u16 = 0x5C;
     const COLON: u16 = 0x3A;
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut wide: Vec<u16> = crate::platform::sys::os_str_to_wide(path.as_os_str());
     if wide.contains(&QUOTE) {
         return Err(TemplateError::Quote(path.display().to_string()));
     }
     // `D:\` (and `\\?\D:\`): no spaces in it, and a quote after its backslash would be escaped.
     if wide.ends_with(&[COLON, BACKSLASH]) {
-        return Ok(OsString::from_wide(&wide));
+        return Ok(crate::platform::sys::os_string_from_wide(&wide));
     }
     while wide.len() > 1 && wide.last() == Some(&BACKSLASH) {
         wide.pop();
     }
     let mut out = OsString::from("\"");
-    out.push(OsString::from_wide(&wide));
+    out.push(crate::platform::sys::os_string_from_wide(&wide));
     out.push("\"");
     Ok(out)
 }
@@ -739,7 +738,7 @@ mod tests {
 
     #[test]
     fn names_that_are_not_unicode_come_through_unchanged() {
-        let odd = PathBuf::from(OsString::from_wide(&[
+        let odd = PathBuf::from(crate::platform::sys::os_string_from_wide(&[
             u16::from(b'C'),
             u16::from(b':'),
             u16::from(b'\\'),
@@ -748,10 +747,10 @@ mod tests {
         let got = preview("v.exe {file}").preview_args(&odd).unwrap();
         let want: Vec<u16> = [u16::from(b'"')]
             .into_iter()
-            .chain(odd.as_os_str().encode_wide())
+            .chain(crate::platform::sys::os_str_to_wide(odd.as_os_str()))
             .chain([u16::from(b'"')])
             .collect();
-        assert_eq!(got.encode_wide().collect::<Vec<_>>(), want);
+        assert_eq!(crate::platform::sys::os_str_to_wide(&got), want);
     }
 
     #[test]
@@ -938,7 +937,10 @@ mod tests {
             pipe.render(Path::new(r"D:\"), None),
             Err(TemplateError::NoSid)
         );
-        let odd = PathBuf::from(OsString::from_wide(&[u16::from(b'C'), 0xD800]));
+        let odd = PathBuf::from(crate::platform::sys::os_string_from_wide(&[
+            u16::from(b'C'),
+            0xD800,
+        ]));
         let plain = look(r"pipe:\\.\pipe\x {file}").pipe.expect("a pipe");
         assert!(matches!(
             plain.render(&odd, None),

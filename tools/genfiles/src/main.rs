@@ -9,7 +9,7 @@
 //! Safety: only creates or deletes under `std::env::temp_dir()`, and deletes only directories
 //! that carry this tool's marker file.
 
-#![allow(
+#![expect(
     clippy::print_stdout,
     clippy::print_stderr,
     clippy::expect_used,

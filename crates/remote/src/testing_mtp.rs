@@ -2,13 +2,7 @@
 //! [`Portable`] trait the WPD backend implements, so everything above it is tested without a
 //! phone.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    missing_docs,
-    reason = "test support: a failure should stop the test"
-)]
+#![expect(missing_docs, reason = "test support: a failure should stop the test")]
 
 use std::collections::BTreeMap;
 use std::io::Write;

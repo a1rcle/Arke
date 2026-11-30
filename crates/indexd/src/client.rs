@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use arke_core::journal::{Cursor, Journal, JournalCallback, JournalEvent, ListSink};
+use arke_core::wide;
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SERVICE_ALREADY_RUNNING, GENERIC_READ,
 };
@@ -24,11 +25,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE,
-    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-    SERVICE_START, SERVICE_STATUS_PROCESS, StartServiceW,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_STATUS_PROCESS, StartServiceW,
 };
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 
 use crate::proto::{self, Reply, Request, VERSION};
 use crate::sec::OwnedHandle;
@@ -44,10 +45,6 @@ const LIST_NEXT_TIMEOUT: Duration = Duration::from_secs(30);
 /// wants the listing, so a caller that has stopped needn't wait for the service to read the MFT.
 const LIST_ASK_EVERY: Duration = Duration::from_millis(100);
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// In development, connect to a service run with `arke-indexd console` (`ARKE_INDEXD_PIPE`).
 /// Ignored in release so nobody can redirect Arke to another pipe; the server isn't verified then.
 fn dev_pipe() -> Option<String> {
@@ -58,22 +55,19 @@ fn dev_pipe() -> Option<String> {
     }
 }
 
-struct Service(SC_HANDLE);
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        // SAFETY: self.0 is a service handle owned by this struct and not yet closed.
-        let _ = unsafe { CloseServiceHandle(self.0) };
-    }
-}
+/// A service or service control manager handle, closed on drop.
+struct Service(Owned<SC_HANDLE>);
 
 fn open_service(access: u32) -> Option<Service> {
-    // SAFETY: asks for connect access only; the handle is owned by Service.
-    let manager = Service(unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?);
+    // SAFETY: asks for connect access only.
+    let manager = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?;
+    // SAFETY: OpenSCManagerW returned a new handle that only this function holds.
+    let manager = unsafe { Owned::new(manager) };
     let name = wide(proto::SERVICE_NAME);
     // SAFETY: name is NUL-terminated and valid for the call; manager is a valid handle.
-    let service = unsafe { OpenServiceW(manager.0, PCWSTR(name.as_ptr()), access) }.ok()?;
-    Some(Service(service))
+    let service = unsafe { OpenServiceW(*manager, PCWSTR(name.as_ptr()), access) }.ok()?;
+    // SAFETY: OpenServiceW returned a new handle that only the returned Service holds.
+    Some(Service(unsafe { Owned::new(service) }))
 }
 
 /// Whether the background service is installed (asks the system, doesn't connect).
@@ -94,76 +88,83 @@ pub fn product_version(path: &Path) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
-    let name: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: name is NUL-terminated; the buffer is as large as the system asked for, and the
-    // value VerQueryValueW points to lives inside it, read before it's dropped.
-    unsafe {
-        let size = GetFileVersionInfoSizeW(PCWSTR(name.as_ptr()), None);
-        if size == 0 {
-            return None;
-        }
-        let mut data = vec![0u8; size as usize];
-        GetFileVersionInfoW(PCWSTR(name.as_ptr()), None, size, data.as_mut_ptr().cast()).ok()?;
-        // A value as UTF-16 units (copied, the buffer has no alignment guarantee); `len` counts
-        // characters for strings and bytes for the translation table, so both read `len` units at
-        // most and stop at the buffer's end.
-        let query = |key: &str| -> Option<Vec<u16>> {
-            let key: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
-            let mut len = 0u32;
-            let found = VerQueryValueW(
+    let name: Vec<u16> = arke_core::wide(path);
+    // SAFETY: name is NUL-terminated and valid for the call.
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(name.as_ptr()), None) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    // SAFETY: name is NUL-terminated; the buffer is as large as the system asked for.
+    unsafe { GetFileVersionInfoW(PCWSTR(name.as_ptr()), None, size, data.as_mut_ptr().cast()) }
+        .ok()?;
+    // A value as UTF-16 units (copied, the buffer has no alignment guarantee); `len` counts
+    // characters for strings and bytes for the translation table, so both read `len` units at
+    // most and stop at the buffer's end.
+    let query = |key: &str| -> Option<Vec<u16>> {
+        let key = wide(key);
+        let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: data holds the version resource read above; key is NUL-terminated; the out
+        // pointers are valid for the call.
+        let found = unsafe {
+            VerQueryValueW(
                 data.as_ptr().cast(),
                 PCWSTR(key.as_ptr()),
                 &raw mut value,
                 &raw mut len,
             )
-            .as_bool();
-            if !found || value.is_null() || len == 0 {
-                return None;
-            }
-            let start = value.cast_const().cast::<u8>();
-            let base = data.as_ptr();
-            let available = data
-                .len()
-                .saturating_sub(start.offset_from(base).max(0).cast_unsigned());
-            let units = (len as usize).min(available / 2);
-            Some(
-                (0..units)
-                    .map(|i| start.add(i * 2).cast::<u16>().read_unaligned())
-                    .collect(),
-            )
-        };
-        // Pairs of (language, code page), each a u16.
-        let block = query(r"\VarFileInfo\Translation")
-            .filter(|pair| pair.len() >= 2)
-            .map_or_else(
-                || "040904B0".to_owned(),
-                |pair| format!("{:04X}{:04X}", pair[0], pair[1]),
-            );
-        let chars = query(&format!(r"\StringFileInfo\{block}\ProductVersion"))?;
-        let text = String::from_utf16_lossy(&chars);
-        Some(text.trim_end_matches('\0').to_owned()).filter(|t| !t.is_empty())
-    }
+        }
+        .as_bool();
+        if !found || value.is_null() || len == 0 {
+            return None;
+        }
+        let start = value.cast_const().cast::<u8>();
+        let base = data.as_ptr();
+        // SAFETY: the value VerQueryValueW points to lives inside `data`, so both pointers are in
+        // the same allocation.
+        let offset = unsafe { start.offset_from(base) };
+        let available = data.len().saturating_sub(offset.max(0).cast_unsigned());
+        let units = (len as usize).min(available / 2);
+        Some(
+            (0..units)
+                .map(|i| {
+                    // SAFETY: `units` stops at the end of `data`, so both bytes are inside it,
+                    // read before it's dropped.
+                    unsafe { start.wrapping_add(i * 2).cast::<u16>().read_unaligned() }
+                })
+                .collect(),
+        )
+    };
+    // Pairs of (language, code page), each a u16.
+    let block = query(r"\VarFileInfo\Translation")
+        .filter(|pair| pair.len() >= 2)
+        .map_or_else(
+            || "040904B0".to_owned(),
+            |pair| format!("{:04X}{:04X}", pair[0], pair[1]),
+        );
+    let chars = query(&format!(r"\StringFileInfo\{block}\ProductVersion"))?;
+    let text = String::from_utf16_lossy(&chars);
+    Some(text.trim_end_matches('\0').to_owned()).filter(|t| !t.is_empty())
 }
 
 /// The service's PID, if it's running.
 fn service_pid(service: &Service) -> Option<u32> {
     let mut status = SERVICE_STATUS_PROCESS::default();
     let mut needed = 0u32;
+    // SAFETY: the bytes of `status`, a plain struct that any bytes are valid for.
+    let buffer = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&raw mut status).cast::<u8>(),
+            size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
     // SAFETY: the out buffer is a SERVICE_STATUS_PROCESS of the right size, valid for the call.
     unsafe {
         QueryServiceStatusEx(
-            service.0,
+            *service.0,
             SC_STATUS_PROCESS_INFO,
-            Some(std::slice::from_raw_parts_mut(
-                (&raw mut status).cast::<u8>(),
-                size_of::<SERVICE_STATUS_PROCESS>(),
-            )),
+            Some(buffer),
             &raw mut needed,
         )
     }
@@ -211,6 +212,7 @@ fn connect(custom: Option<&str>) -> Result<OwnedHandle, ConnectError> {
         match try_open(&name) {
             Ok(pipe) => break pipe,
             Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                // Ignored: the loop tries to open the pipe again either way, until the timeout.
                 // SAFETY: name is NUL-terminated and valid for the call.
                 let _ = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1000) };
             }
@@ -221,7 +223,7 @@ fn connect(custom: Option<&str>) -> Result<OwnedHandle, ConnectError> {
                 {
                     asked_to_start = true;
                     // SAFETY: service is a valid handle with SERVICE_START access; no arguments.
-                    if let Err(err) = unsafe { StartServiceW(service.0, None) }
+                    if let Err(err) = unsafe { StartServiceW(*service.0, None) }
                         && err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult()
                     {
                         log::warn!("could not start the Arke index service: {err}");
@@ -545,6 +547,7 @@ struct ListGuard(Arc<OwnedHandle>);
 
 impl Drop for ListGuard {
     fn drop(&mut self) {
+        // Ignored: it fails when no read is pending (the reader has finished), which is fine.
         // SAFETY: the handle is kept alive by the Arc; cancels all pending I/O on it.
         let _ = unsafe { CancelIoEx(self.0.0, None) };
     }
@@ -556,6 +559,7 @@ struct FollowGuard(Arc<Follow>);
 impl Drop for FollowGuard {
     fn drop(&mut self) {
         self.0.stopped.store(true, Ordering::Relaxed);
+        // Ignored: it fails when no read is pending (the reader has ended), which is fine.
         // SAFETY: pipe is a valid handle kept alive by the Arc; cancels all pending I/O on it.
         let _ = unsafe { CancelIoEx(self.0.pipe.0, None) };
     }

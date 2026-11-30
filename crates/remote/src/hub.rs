@@ -232,7 +232,7 @@ impl Remotes {
         Arc::clone(self.conns.lock().entry(url.origin()).or_default())
     }
 
-    #[allow(
+    #[expect(
         clippy::significant_drop_tightening,
         reason = "The slot stays locked while connecting, so concurrent requests share one connection"
     )]
@@ -541,13 +541,7 @@ impl Remotes {
         }
         let parent = url.parent().unwrap_or_else(|| url.clone());
         let digest = sha2::Sha256::digest(parent.to_string().as_bytes());
-        let folder = digest[..8]
-            .iter()
-            .fold(String::with_capacity(16), |mut s, b| {
-                use std::fmt::Write as _;
-                let _ = write!(s, "{b:02x}");
-                s
-            });
+        let folder = arke_core::format::hex(&digest[..8]);
         let dir = self.cache_dir.join(folder);
         std::fs::create_dir_all(&dir)?;
         let local = dir.join(local_name(&entry.name));

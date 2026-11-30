@@ -4,8 +4,10 @@
 //! [`Session`], [`Exchange`], [`split_url`] and [`error_text`] are what both users build on:
 //! WebDAV's [`WinHttp`] transport here, and the update check and download in the app.
 
+use std::borrow::Cow;
 use std::io::Write;
 
+use arke_core::wide;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
     WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CONTENT_LENGTH,
@@ -19,7 +21,8 @@ use windows::core::{PCWSTR, w};
 use crate::dav::{Body, Progress, Request, Transport};
 use crate::error::{RemoteError, RemoteResult};
 
-/// WinHTTP handle, closed on drop.
+/// WinHTTP handle, closed on drop. Not an `Owned`: an `HINTERNET` is a bare pointer with no
+/// `Free` impl.
 struct Handle(*mut core::ffi::c_void);
 
 impl Handle {
@@ -31,13 +34,10 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        // Ignored: nothing to do if closing fails.
         // SAFETY: returned by WinHttpOpen/Connect/OpenRequest and not yet closed.
         let _ = unsafe { WinHttpCloseHandle(self.0) };
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// A URL taken apart for WinHTTP.
@@ -50,11 +50,14 @@ pub struct Url<'a> {
     pub host: &'a str,
     /// Port, the scheme's default when the URL has none.
     pub port: u16,
-    /// Path and query, `/` when empty.
-    pub path: &'a str,
+    /// Path and query, `/` when empty. Owned only when the URL has a query but no path
+    /// (`https://h?q` asks for `/?q`).
+    pub path: Cow<'a, str>,
 }
 
-/// `http(s)://host[:port]/path?query` taken apart; `None` for any other scheme or a bad port.
+/// `http(s)://[user@]host[:port][/path][?query][#fragment]` taken apart; `None` for any other
+/// scheme or a bad port. The user part and the fragment are left out: neither is sent (WinHTTP
+/// takes credentials apart, and a fragment stays with the client).
 #[must_use]
 pub fn split_url(url: &str) -> Option<Url<'_>> {
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -62,7 +65,19 @@ pub fn split_url(url: &str) -> Option<Url<'_>> {
     } else {
         (false, url.strip_prefix("http://")?)
     };
-    let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
+    // The authority ends where the path or, with no path, the query starts: a `/` or `?` there is
+    // never part of the host.
+    let (authority, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let path = match tail.as_bytes().first() {
+        None => Cow::Borrowed("/"),
+        Some(b'/') => Cow::Borrowed(tail),
+        Some(_) => Cow::Owned(format!("/{tail}")),
+    };
+    // The host comes after the last `@` (`user:pass@host`; an `@` in the user part is `%40`).
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     let default = if secure { 443 } else { 80 };
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (host, tail) = v6.split_once(']')?;
@@ -97,12 +112,14 @@ pub fn error_text(error: &windows::core::Error) -> String {
             FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
         };
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        // SAFETY: winhttp.dll is loaded (the failed call came from it); the buffer outlives the
-        // call and its length is passed.
-        unsafe {
-            if let Ok(module) = GetModuleHandleW(w!("winhttp.dll")) {
-                let mut buf = [0u16; 512];
-                let n = FormatMessageW(
+        // SAFETY: the name is a NUL-terminated literal; winhttp.dll is loaded (the failed call
+        // came from it).
+        if let Ok(module) = unsafe { GetModuleHandleW(w!("winhttp.dll")) } {
+            let mut buf = [0u16; 512];
+            // SAFETY: module is winhttp.dll, loaded; the buffer outlives the call and its length
+            // is passed.
+            let n = unsafe {
+                FormatMessageW(
                     FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
                     Some(module.0.cast_const()),
                     code & 0xFFFF,
@@ -110,11 +127,11 @@ pub fn error_text(error: &windows::core::Error) -> String {
                     windows::core::PWSTR(buf.as_mut_ptr()),
                     buf.len() as u32,
                     None,
-                ) as usize;
-                let text = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
-                if !text.trim().is_empty() {
-                    return format!("{} ({})", text.trim(), code & 0xFFFF);
-                }
+                )
+            } as usize;
+            let text = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+            if !text.trim().is_empty() {
+                return format!("{} ({})", text.trim(), code & 0xFFFF);
             }
         }
     }
@@ -156,47 +173,58 @@ impl Session {
     pub fn open(agent: &str, proxy: Option<&str>, connect_ms: i32) -> windows::core::Result<Self> {
         let agent = wide(agent);
         let proxy = proxy.map(wide);
-        // SAFETY: the strings are NUL-terminated and outlive the call.
-        let raw = unsafe {
-            match &proxy {
-                Some(proxy) => WinHttpOpen(
+        let raw = match &proxy {
+            // SAFETY: the strings are NUL-terminated and outlive the call.
+            Some(proxy) => unsafe {
+                WinHttpOpen(
                     PCWSTR(agent.as_ptr()),
                     WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                     PCWSTR(proxy.as_ptr()),
                     w!("<local>"),
                     0,
-                ),
-                None => WinHttpOpen(
+                )
+            },
+            // SAFETY: the agent string is NUL-terminated and outlives the call.
+            None => unsafe {
+                WinHttpOpen(
                     PCWSTR(agent.as_ptr()),
                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                     PCWSTR::null(),
                     PCWSTR::null(),
                     0,
-                ),
-            }
+                )
+            },
         };
         let session = Handle::new(raw).ok_or_else(windows::core::Error::from_thread)?;
+        // Logged, not returned: the session still works, with WinHTTP's default timeouts.
         // SAFETY: session is a valid handle.
-        let _ = unsafe { WinHttpSetTimeouts(session.0, 10_000, connect_ms, 30_000, 30_000) };
+        let timeouts = unsafe { WinHttpSetTimeouts(session.0, 10_000, connect_ms, 30_000, 30_000) };
+        if let Err(err) = timeouts {
+            log::debug!("WinHTTP timeouts not set: {err}");
+        }
         Ok(Self(session))
     }
 
     /// Connects to `url`'s host and opens `method` for its path (nothing is sent yet).
     pub fn exchange(&self, url: &Url<'_>, method: &str) -> windows::core::Result<Exchange> {
         let host = wide(url.host);
-        let path = wide(url.path);
+        let path = wide(&*url.path);
         let method = wide(method);
-        // SAFETY: the strings are NUL-terminated and outlive the calls; the handles are owned by
-        // Handle and closed in reverse creation order (Exchange drops the request first).
-        unsafe {
-            let connect = Handle::new(WinHttpConnect(self.0.0, PCWSTR(host.as_ptr()), url.port, 0))
-                .ok_or_else(windows::core::Error::from_thread)?;
-            let flags = if url.secure {
-                WINHTTP_FLAG_SECURE
-            } else {
-                WINHTTP_OPEN_REQUEST_FLAGS(0)
-            };
-            let request = Handle::new(WinHttpOpenRequest(
+        // The handles are owned by Handle and closed in reverse creation order (Exchange drops
+        // the request first).
+        // SAFETY: the session handle is valid; the host string is NUL-terminated and outlives
+        // the call.
+        let connect = unsafe { WinHttpConnect(self.0.0, PCWSTR(host.as_ptr()), url.port, 0) };
+        let connect = Handle::new(connect).ok_or_else(windows::core::Error::from_thread)?;
+        let flags = if url.secure {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        // SAFETY: connect is a valid connection handle; the strings are NUL-terminated and
+        // outlive the call.
+        let request = unsafe {
+            WinHttpOpenRequest(
                 connect.0,
                 PCWSTR(method.as_ptr()),
                 PCWSTR(path.as_ptr()),
@@ -204,13 +232,13 @@ impl Session {
                 PCWSTR::null(),
                 std::ptr::null(),
                 flags,
-            ))
-            .ok_or_else(windows::core::Error::from_thread)?;
-            Ok(Exchange {
-                request,
-                _connect: connect,
-            })
-        }
+            )
+        };
+        let request = Handle::new(request).ok_or_else(windows::core::Error::from_thread)?;
+        Ok(Exchange {
+            request,
+            _connect: connect,
+        })
     }
 }
 
@@ -407,16 +435,19 @@ impl Transport for WinHttp {
 mod tests {
     use super::*;
 
-    fn parts(url: &str) -> Option<(bool, &str, u16, &str)> {
+    fn parts(url: &str) -> Option<(bool, &str, u16, Cow<'_, str>)> {
         split_url(url).map(|u| (u.secure, u.host, u.port, u.path))
     }
 
     #[test]
     fn splits_urls() {
-        assert_eq!(parts("https://h/a%20b/"), Some((true, "h", 443, "/a%20b/")));
+        assert_eq!(
+            parts("https://h/a%20b/"),
+            Some((true, "h", 443, "/a%20b/".into()))
+        );
         assert_eq!(
             parts("http://127.0.0.1:8080"),
-            Some((false, "127.0.0.1", 8080, "/"))
+            Some((false, "127.0.0.1", 8080, "/".into()))
         );
         assert_eq!(
             parts("https://api.github.com/repos/a/b/releases?per_page=30"),
@@ -424,13 +455,18 @@ mod tests {
                 true,
                 "api.github.com",
                 443,
-                "/repos/a/b/releases?per_page=30"
+                "/repos/a/b/releases?per_page=30".into()
             ))
         );
         // A mirror on its own port (`update_route.rs`), with a URL in its path.
         assert_eq!(
             parts("https://mirror.example.com:8443/https://github.com/x"),
-            Some((true, "mirror.example.com", 8443, "/https://github.com/x"))
+            Some((
+                true,
+                "mirror.example.com",
+                8443,
+                "/https://github.com/x".into()
+            ))
         );
         assert_eq!(parts("ftp://h/"), None);
         assert_eq!(parts("http://h:notaport/"), None);
@@ -439,13 +475,54 @@ mod tests {
     /// An IPv6 address reaches WinHTTP without brackets, with or without a port.
     #[test]
     fn ipv6_hosts_lose_their_brackets() {
-        assert_eq!(parts("http://[::1]:81/x"), Some((false, "::1", 81, "/x")));
-        assert_eq!(parts("https://[::1]:8443/"), Some((true, "::1", 8443, "/")));
+        assert_eq!(
+            parts("http://[::1]:81/x"),
+            Some((false, "::1", 81, "/x".into()))
+        );
+        assert_eq!(
+            parts("https://[::1]:8443/"),
+            Some((true, "::1", 8443, "/".into()))
+        );
         assert_eq!(
             parts("https://[fe80::1]"),
-            Some((true, "fe80::1", 443, "/"))
+            Some((true, "fe80::1", 443, "/".into()))
         );
         assert_eq!(parts("https://[::1"), None);
+    }
+
+    /// The host ends at the path, the query or the fragment, whichever comes first, and a user
+    /// part before it is left out; before, both stayed in the host name.
+    #[test]
+    fn user_query_and_fragment_stay_out_of_the_host() {
+        assert_eq!(
+            parts("https://user@host/"),
+            Some((true, "host", 443, "/".into()))
+        );
+        assert_eq!(
+            parts("http://user:pa:ss@nas:8080/dav"),
+            Some((false, "nas", 8080, "/dav".into()))
+        );
+        assert_eq!(
+            parts("https://u@[::1]:8443/x"),
+            Some((true, "::1", 8443, "/x".into()))
+        );
+        assert_eq!(
+            parts("https://host?q=1"),
+            Some((true, "host", 443, "/?q=1".into()))
+        );
+        assert_eq!(
+            parts("https://host:8443?q=a/b"),
+            Some((true, "host", 8443, "/?q=a/b".into()))
+        );
+        assert_eq!(
+            parts("https://host#top"),
+            Some((true, "host", 443, "/".into()))
+        );
+        assert_eq!(
+            parts("https://host/a?q#top"),
+            Some((true, "host", 443, "/a?q".into()))
+        );
+        assert_eq!(parts("https://user@host:x/"), None);
     }
 
     /// #343: a WinHTTP failure (here "name not resolved") says what went wrong instead of
@@ -455,6 +532,8 @@ mod tests {
         let error =
             windows::core::Error::from(windows::core::HRESULT(0x8007_2EE7_u32.cast_signed()));
         // A real failure comes after a WinHTTP call, so winhttp.dll is loaded; same here.
+        // Ignored: only called to load winhttp.dll; whether the platform is supported doesn't
+        // matter here.
         // SAFETY: takes no arguments.
         let _ = unsafe { windows::Win32::Networking::WinHttp::WinHttpCheckPlatform() };
         let text = error_text(&error);

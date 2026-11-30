@@ -21,6 +21,7 @@ use arke_core::{Entry, EntryKind};
 use arke_remote::{RemoteError, Remotes, TransferSink};
 use parking_lot::Mutex;
 
+use crate::shell::WindowRef;
 use crate::shell::{
     ClipboardFiles, CloudPin, CloudScan, DragImage, DragImageRequest, DragOutEnd, FileOp,
     NetConnect, OpOutcome, OpProgress, PdfRender, PickRequest, Place, RecycledItem, Shell,
@@ -376,7 +377,7 @@ impl RemoteItems {
 
     /// The listing, made from the server on the first call (one caller lists, the others wait
     /// for it). Background thread.
-    #[allow(
+    #[expect(
         clippy::significant_drop_tightening,
         reason = "held while listing, so the other callers wait for this one instead of listing too"
     )]
@@ -568,12 +569,7 @@ fn prune_fetched(folder: &Path, now: SystemTime) {
 
 /// Whether a program has the file open: opening it without sharing then fails.
 fn in_use(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(path)
-        .is_err()
+    crate::platform::sys::file_in_use(path)
 }
 
 /// HTTP that always fails (WinHTTP unavailable, tests).
@@ -598,22 +594,17 @@ pub(crate) fn start(
     cx: &gpui::App,
 ) -> Arc<Remotes> {
     let known_hosts = crate::paths::known_hosts_file();
-    // Without winhttp.dll (a stripped Windows) the call below would be a failed delayed load.
     let transport: Arc<dyn arke_remote::dav::Transport> =
-        match crate::win_dll::system_dll("winhttp.dll").then(arke_remote::http::WinHttp::new) {
-            Some(Ok(http)) => Arc::new(http),
-            Some(Err(err)) => {
-                log::error!("WinHTTP unavailable, WebDAV disabled: {err}");
-                Arc::new(NoHttp)
-            }
+        match crate::platform::sys::webdav_transport() {
+            Some(http) => http,
             None => Arc::new(NoHttp),
         };
     let remotes = Remotes::new(arke_remote::RemotesConfig {
         known_hosts,
         cache_dir: crate::paths::remote_cache_dir(),
-        secrets: Arc::new(arke_remote::creds::CredentialManager),
+        secrets: Arc::new(crate::platform::sys::SystemSecrets),
         transport,
-        portable: Arc::new(arke_remote::wpd::Wpd::new()),
+        portable: Arc::new(crate::platform::sys::SystemPortable::new()),
     });
     for place in &store.read(cx).settings.remote_places {
         if let Some(url) = remote(&place.url) {
@@ -779,7 +770,7 @@ impl RemoteShell {
     fn remote_op(
         &self,
         op: &FileOp,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         sink: &Sink<'_>,
     ) -> Result<(), ShellError> {
         let remotes = &*self.remotes;
@@ -821,7 +812,7 @@ impl RemoteShell {
         sources: &[PathBuf],
         dest: &Path,
         is_move: bool,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         sink: &Sink<'_>,
     ) -> Result<(), ShellError> {
         let remotes = &*self.remotes;
@@ -906,7 +897,7 @@ impl RemoteShell {
         sources: &[PathBuf],
         dest: &Path,
         is_move: bool,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         sink: &Sink<'_>,
     ) -> Result<(), ShellError> {
         let remotes = &*self.remotes;
@@ -980,7 +971,7 @@ impl Shell for RemoteShell {
     fn recent_files_enabled(&self) -> bool {
         self.inner.recent_files_enabled()
     }
-    fn window_at_cursor(&self) -> Option<(isize, (i32, i32))> {
+    fn window_at_cursor(&self) -> Option<(WindowRef, (i32, i32))> {
         self.inner.window_at_cursor()
     }
     fn disk_spaces(&self, roots: &[PathBuf]) -> Vec<(PathBuf, (u64, u64))> {
@@ -1005,7 +996,7 @@ impl Shell for RemoteShell {
     fn format_time_short(&self, time: SystemTime) -> String {
         self.inner.format_time_short(time)
     }
-    fn file_op(&self, op: &FileOp, owner: Option<isize>) -> Result<OpOutcome, ShellError> {
+    fn file_op(&self, op: &FileOp, owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
         if Self::touches_remote(op) {
             let progress = OpProgress::default();
             return outcome(self.remote_op(op, owner, &Sink(&progress)));
@@ -1015,7 +1006,7 @@ impl Shell for RemoteShell {
     fn file_op_undoable(
         &self,
         op: &FileOp,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
         if Self::touches_remote(op) {
             return (self.file_op(op, owner), None);
@@ -1025,7 +1016,7 @@ impl Shell for RemoteShell {
     fn file_op_tracked(
         &self,
         op: &FileOp,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         progress: &Arc<OpProgress>,
     ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
         if Self::touches_remote(op) {
@@ -1054,7 +1045,7 @@ impl Shell for RemoteShell {
     ) -> Result<DragOutEnd, ShellError> {
         self.inner.drag_out_remote(items, image, after_lost_press)
     }
-    fn covered_at_cursor(&self, owner: Option<isize>) -> bool {
+    fn covered_at_cursor(&self, owner: Option<WindowRef>) -> bool {
         self.inner.covered_at_cursor(owner)
     }
     fn drag_image(
@@ -1071,13 +1062,13 @@ impl Shell for RemoteShell {
         }
         self.inner.drag_image(base, request)
     }
-    fn undo(&self, undo: &Undo, owner: Option<isize>) -> Result<OpOutcome, ShellError> {
+    fn undo(&self, undo: &Undo, owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
         self.inner.undo(undo, owner)
     }
     fn undo_tracked(
         &self,
         undo: &Undo,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         progress: &Arc<OpProgress>,
     ) -> Result<OpOutcome, ShellError> {
         self.inner.undo_tracked(undo, owner, progress)
@@ -1088,7 +1079,7 @@ impl Shell for RemoteShell {
     fn recycle_restore(
         &self,
         items: &[RecycledItem],
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> Result<OpOutcome, ShellError> {
         self.inner.recycle_restore(items, owner)
     }
@@ -1137,9 +1128,7 @@ impl Shell for RemoteShell {
     fn clipboard_is_remote(&self, seq: u32) -> bool {
         self.inner.clipboard_is_remote(seq)
     }
-    fn clipboard_virtual_files(
-        &self,
-    ) -> Result<Option<crate::win_virtual_drop::VirtualDrop>, ShellError> {
+    fn clipboard_virtual_files(&self) -> Result<Option<crate::platform::VirtualDrop>, ShellError> {
         self.inner.clipboard_virtual_files()
     }
     fn clear_clipboard_if(&self, seq: u32) {
@@ -1198,7 +1187,7 @@ impl Shell for RemoteShell {
         session: u64,
         id: u32,
         client_point: (i32, i32),
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> Result<(), ShellError> {
         self.inner
             .invoke_shell_menu(session, id, client_point, owner)
@@ -1229,7 +1218,7 @@ impl Shell for RemoteShell {
         &self,
         paths: &[PathBuf],
         background: bool,
-    ) -> Result<Vec<crate::win_menu_parts::MenuHandler>, ShellError> {
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
         if paths.iter().any(|p| remote(p).is_some()) {
             return Err(ShellError::NotOnRemote);
         }
@@ -1240,7 +1229,7 @@ impl Shell for RemoteShell {
         paths: &[PathBuf],
         background: bool,
         extended: bool,
-        handler: &crate::win_menu_parts::MenuHandler,
+        handler: &crate::shell::MenuHandler,
         group: u64,
     ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
         if paths.iter().any(|p| remote(p).is_some()) {
@@ -1291,7 +1280,11 @@ impl Shell for RemoteShell {
         }
         self.inner.volume_info(root)
     }
-    fn show_properties(&self, paths: &[PathBuf], owner: Option<isize>) -> Result<(), ShellError> {
+    fn show_properties(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<WindowRef>,
+    ) -> Result<(), ShellError> {
         if paths.iter().any(|p| remote(p).is_some()) {
             return Err(ShellError::NotOnRemote);
         }
@@ -1328,7 +1321,7 @@ impl Shell for RemoteShell {
     fn eject_drive(&self, root: &Path) -> Result<(), ShellError> {
         self.inner.eject_drive(root)
     }
-    fn format_drive(&self, root: &Path, owner: Option<isize>) -> Result<(), ShellError> {
+    fn format_drive(&self, root: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         if remote(root).is_some() {
             return Err(ShellError::NotOnRemote);
         }
@@ -1340,7 +1333,7 @@ impl Shell for RemoteShell {
         }
         self.inner.disk_cleanup(root)
     }
-    fn choose_app(&self, path: &Path, owner: Option<isize>) -> Result<(), ShellError> {
+    fn choose_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         if remote(path).is_some() {
             return Err(ShellError::NotOnRemote);
         }
@@ -1388,16 +1381,16 @@ impl Shell for RemoteShell {
     fn set_start_menu(&self, on: bool) -> Result<(), ShellError> {
         self.inner.set_start_menu(on)
     }
-    fn map_drive_dialog(&self, owner: Option<isize>) -> Result<bool, ShellError> {
+    fn map_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
         self.inner.map_drive_dialog(owner)
     }
-    fn disconnect_drive_dialog(&self, owner: Option<isize>) -> Result<bool, ShellError> {
+    fn disconnect_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
         self.inner.disconnect_drive_dialog(owner)
     }
     fn pick_file(
         &self,
         request: &PickRequest,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> Result<Option<PathBuf>, ShellError> {
         self.inner.pick_file(request, owner)
     }
@@ -1608,13 +1601,7 @@ mod tests {
 
     /// Sets all of a file's times to `when`.
     fn age(path: &Path, when: SystemTime) {
-        use std::os::windows::fs::FileTimesExt as _;
-        let file = std::fs::File::options().write(true).open(path).unwrap();
-        let times = std::fs::FileTimes::new()
-            .set_accessed(when)
-            .set_modified(when)
-            .set_created(when);
-        file.set_times(times).unwrap();
+        crate::platform::sys::set_file_times(path, when).unwrap();
     }
 
     /// At start, old staging folders and old downloads go; recent ones, a download open in a

@@ -29,6 +29,7 @@ use crate::assets::Icon;
 use crate::explorer::{Explorer, kind_icon, spawn_thread};
 use crate::op_center::OpCenter;
 use crate::scrollbar::ScrollbarDrag;
+use crate::shell::WindowRef;
 use crate::shell::{OpOutcome, OpProgress, RecycledItem, Shell, ShellError};
 use crate::theme;
 
@@ -134,7 +135,7 @@ impl Ask {
 pub(crate) struct RecycleBin {
     shell: Arc<dyn Shell>,
     focus: FocusHandle,
-    owner: Option<isize>,
+    owner: Option<WindowRef>,
     items: Vec<RecycledItem>,
     /// First load done (don't say "empty" before that)
     loaded: bool,

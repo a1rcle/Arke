@@ -710,9 +710,7 @@ impl Host for RealHost {
     }
 
     fn shutting_down(&self) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
-        // SAFETY: no arguments to get wrong; it only reads a system flag.
-        unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+        crate::platform::sys::shutting_down()
     }
 
     fn apply(&self, file: &Path, launch: Launch) -> Result<Applied, UpdateError> {
@@ -767,28 +765,13 @@ impl Host for RealHost {
 /// This thread at background priority: CPU, disk and memory, so a download never slows Arke or
 /// anything else down.
 fn background_priority() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-    };
-    // SAFETY: the pseudo handle of the current thread needs no closing.
-    if let Err(err) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }
-    {
+    if let Err(err) = crate::platform::sys::set_thread_background_priority() {
         log::debug!("update: background priority not set: {err}");
     }
 }
 
-/// Whether Windows says the connection costs by the byte, roams or is over its limit (Settings >
-/// Network > "Metered connection").
+/// Whether the system says the connection costs by the byte, roams or is over its limit
+/// (Windows: Settings > Network > "Metered connection").
 fn metered() -> bool {
-    use windows::Networking::Connectivity::{NetworkCostType, NetworkInformation};
-    let Ok(cost) = NetworkInformation::GetInternetConnectionProfile()
-        .and_then(|profile| profile.GetConnectionCost())
-    else {
-        return false;
-    };
-    matches!(
-        cost.NetworkCostType(),
-        Ok(NetworkCostType::Fixed | NetworkCostType::Variable)
-    ) || cost.Roaming().unwrap_or(false)
-        || cost.OverDataLimit().unwrap_or(false)
+    crate::platform::sys::connection_metered()
 }

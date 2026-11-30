@@ -441,9 +441,13 @@ cargo lint                     # clippy, as strict as CI
 
 | Path | |
 | --- | --- |
-| `crates/core` | Platform-independent model: listing, sorting, filtering, content search, Everything query translation (`everything_query`) |
-| `crates/app` | The GPUI app, Windows integration and runtime Everything SDK driver (`win_everything`) |
+| `crates/core` | Platform-independent model: listing, sorting, filtering, search, index, Everything query translation (`everything_query`) |
+| `crates/formats` | File formats for previews and content search: Office, Markdown, EXIF, text encodings, highlighting |
+| `crates/app` | The GPUI app, and the Windows code that needs it (including file dialog quick jump) |
+| `crates/platform` | The operating system layer, without the app: file operations, the shell's menus, drives, the Recycle Bin, Everything SDK driver (`windows::everything`) (Windows only so far) |
+| `crates/ui` | The design system and GPUI widgets: theme, icons, motion, text input, popups |
 | `crates/indexd` | Legacy background index service (disabled in production in favor of Everything) |
+| `crates/notes` | Release notes: the changeset format and the changelogs (the What's new page and xtask) |
 | `third_party/everything` | Bundled `Everything64.dll`, copied into output directories automatically by `build.rs` |
 | `tools/xtask` | Release tooling: changesets, versioning, packaging, publishing |
 

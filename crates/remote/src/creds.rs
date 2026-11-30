@@ -2,6 +2,8 @@
 //! when the user ticks "Remember". Never in settings or any file of Arke's.
 
 use arke_core::remote::RemoteUrl;
+#[cfg(windows)]
+use arke_core::wide;
 
 /// Where remembered secrets live.
 pub trait SecretStore: Send + Sync + 'static {
@@ -51,7 +53,7 @@ pub fn forget_all() -> windows::core::Result<usize> {
         CRED_ENUMERATE_FLAGS, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW, CredFree,
     };
     use windows::core::PCWSTR;
-    let filter = wide(&format!("{TARGET_PREFIX}*"));
+    let filter = wide(format!("{TARGET_PREFIX}*"));
     let mut count = 0u32;
     let mut list: *mut *mut CREDENTIALW = std::ptr::null_mut();
     // SAFETY: filter is NUL-terminated; on success `list` points to `count` entries freed below.
@@ -70,18 +72,23 @@ pub fn forget_all() -> windows::core::Result<usize> {
     }
     let mut targets = Vec::new();
     // SAFETY: CredEnumerateW succeeded: `list` holds `count` valid pointers until CredFree.
-    unsafe {
-        for i in 0..count as usize {
-            let cred = &**list.add(i);
-            if cred.Type == CRED_TYPE_GENERIC
-                && let Ok(name) = cred.TargetName.to_string()
-                && is_arke_target(&name)
-            {
-                targets.push(name);
-            }
+    let entries = unsafe { raw_slice(list.cast_const(), count as usize) };
+    for &entry in entries {
+        // SAFETY: each entry points to a CREDENTIALW that is valid until CredFree.
+        let cred = unsafe { &*entry };
+        if cred.Type != CRED_TYPE_GENERIC {
+            continue;
         }
-        CredFree(list.cast());
+        // SAFETY: TargetName is a NUL-terminated string inside the list, valid until CredFree.
+        let name = unsafe { cred.TargetName.to_string() };
+        if let Ok(name) = name
+            && is_arke_target(&name)
+        {
+            targets.push(name);
+        }
     }
+    // SAFETY: the list CredEnumerateW allocated; nothing points into it after this.
+    unsafe { CredFree(list.cast()) };
     let mut removed = 0;
     for name in targets {
         let target = wide(&name);
@@ -97,9 +104,22 @@ pub fn forget_all() -> windows::core::Result<usize> {
 #[cfg(windows)]
 pub struct CredentialManager;
 
+/// `len` items at `ptr`, or none when `ptr` is null or `len` is 0.
+///
+/// Credential Manager hands back a null `CredentialBlob` for an empty secret, and
+/// `from_raw_parts` needs a non-null, aligned pointer even for an empty slice.
+///
+/// # Safety
+/// When `ptr` is non-null and `len` is not 0, `ptr` must be aligned and point to `len`
+/// initialized items that stay valid and unchanged for `'a`.
 #[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+unsafe fn raw_slice<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: ptr is non-null; the caller guarantees it is aligned and points to `len` items
+    // valid for 'a.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
 #[cfg(windows)]
@@ -109,7 +129,7 @@ impl SecretStore for CredentialManager {
             CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
         };
         use windows::core::PCWSTR;
-        let target = wide(&target_name(url));
+        let target = wide(target_name(url));
         let mut found: *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: target is NUL-terminated; on success `found` points to a buffer we free below.
         unsafe {
@@ -122,22 +142,34 @@ impl SecretStore for CredentialManager {
         }
         .ok()?;
         // SAFETY: CredReadW succeeded, so `found` is a valid CREDENTIALW until CredFree.
-        unsafe {
-            let cred = &*found;
-            let user = cred.UserName.to_string().unwrap_or_default();
-            let blob =
-                std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-            let units: Vec<u16> = blob
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            let secret = String::from_utf16(&units).ok();
-            CredFree(found.cast());
-            // Another account on the same server: not ours to use.
-            secret.filter(|_| url.user.as_deref() == Some(user.as_str()))
-        }
+        let cred = unsafe { &*found };
+        // A credential written by another program may have no user name: to_string would read
+        // through the null pointer.
+        let user = if cred.UserName.is_null() {
+            String::new()
+        } else {
+            // SAFETY: UserName is a non-null, NUL-terminated string inside the credential.
+            unsafe { cred.UserName.to_string() }.unwrap_or_default()
+        };
+        // SAFETY: when not null, the blob is CredentialBlobSize bytes inside the credential,
+        // valid until CredFree.
+        let blob = unsafe {
+            raw_slice(
+                cred.CredentialBlob.cast_const(),
+                cred.CredentialBlobSize as usize,
+            )
+        };
+        let units: Vec<u16> = blob
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let secret = String::from_utf16(&units).ok();
+        // SAFETY: the buffer CredReadW allocated; `cred` and `blob` are not used after this.
+        unsafe { CredFree(found.cast()) };
+        // Another account on the same server: not ours to use.
+        secret.filter(|_| url.user.as_deref() == Some(user.as_str()))
     }
 
     fn save(&self, url: &RemoteUrl, secret: &str) {
@@ -146,7 +178,7 @@ impl SecretStore for CredentialManager {
         };
         use windows::core::PWSTR;
         let Some(user) = &url.user else { return };
-        let mut target = wide(&target_name(url));
+        let mut target = wide(target_name(url));
         let mut name = wide(user);
         let mut blob: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let credential = CREDENTIALW {
@@ -174,15 +206,38 @@ impl SecretStore for CredentialManager {
         if self.load(url).is_none() {
             return;
         }
-        let target = wide(&target_name(url));
+        let target = wide(target_name(url));
+        // Logged, not returned: forgetting is a best effort, as saving is.
         // SAFETY: target is NUL-terminated.
-        let _ = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) };
+        let deleted = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) };
+        if let Err(err) = deleted {
+            log::warn!(
+                "Credential Manager did not delete the credentials for {}: {err}",
+                url.host
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::is_arke_target;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_secret_has_no_blob_to_read() {
+        use super::raw_slice;
+        // SAFETY: a null pointer is never read.
+        let empty: &[u8] = unsafe { raw_slice(std::ptr::null(), 0) };
+        assert!(empty.is_empty());
+        // SAFETY: a null pointer is never read, whatever the size says.
+        let lying: &[u8] = unsafe { raw_slice(std::ptr::null(), 4) };
+        assert!(lying.is_empty());
+        let bytes = [1u8, 0, 2, 0];
+        // SAFETY: bytes holds 4 initialized bytes for the whole test.
+        let read = unsafe { raw_slice(bytes.as_ptr(), bytes.len()) };
+        assert_eq!(read, &bytes);
+    }
 
     #[test]
     fn only_arke_targets_are_forgotten() {

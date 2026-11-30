@@ -10514,7 +10514,7 @@ settings.everything_rebuild:
 
 # ─── Access keys of Arke's own context menus: the letter only, in every language. The key is the
 # first such letter in the matching menu.* label (the key names are in the access_tests of
-# explorer_menu.rs); Chinese and Japanese write it after the text, as "(C)". "-" is no key.
+# explorer/menu.rs); Chinese and Japanese write it after the text, as "(C)". "-" is no key.
 # Within one menu level every letter must differ (a unit test checks it for each language).
 access.open:
   en: "O"

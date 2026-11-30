@@ -21,7 +21,7 @@
 //! The search box's filter chips edit the text through [`set_facet`] and read it back with
 //! [`type_state`] and friends, so the typed syntax and the chips are always one model.
 
-use crate::filetype::{FileKind, kind_for_extension};
+use crate::filetype::{EXT_MAX, FileKind, ext_lowercase, kind_for_extension};
 use crate::time::{civil_from_days, days_from_civil};
 
 /// Clock for date parsing: current time and time zone (from the system in the app, fixed in tests).
@@ -129,10 +129,11 @@ impl TypeFilter {
             return self == Self::Folder && is_dir;
         }
         let ext = match name.rfind('.') {
-            Some(at) if at > 0 => name[at + 1..].to_ascii_lowercase(),
-            _ => String::new(),
+            Some(at) if at > 0 => &name[at + 1..],
+            _ => "",
         };
-        self.has(kind_for_extension(&ext))
+        let mut buf = [0; EXT_MAX];
+        self.has(kind_for_extension(ext_lowercase(ext, &mut buf)))
     }
 }
 

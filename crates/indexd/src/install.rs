@@ -15,41 +15,41 @@ use std::time::{Duration, Instant};
 
 use crate::proto::SERVICE_NAME;
 use crate::sec::{SecurityDescriptor, is_plain_sid};
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, HANDLE,
-};
+use arke_core::wide;
+use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, HANDLE};
 use windows::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Services::{
-    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, DeleteService, ENUM_SERVICE_TYPE, OpenSCManagerW, OpenServiceW,
-    QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatus, QueryServiceStatusEx,
-    SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO,
-    SERVICE_ALL_ACCESS, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
-    SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    ChangeServiceConfig2W, ChangeServiceConfigW, ControlService, CreateServiceW, DeleteService,
+    ENUM_SERVICE_TYPE, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW,
+    QueryServiceStatus, QueryServiceStatusEx, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS,
+    SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, SERVICE_CONTROL_STOP,
+    SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
     SERVICE_REQUIRED_PRIVILEGES_INFOW, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
     SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 const DISPLAY_NAME: &str = "Arke Index";
 const DESCRIPTION: &str = "Lets Arke see file changes on NTFS drives instantly, including \
     changes made while Arke was closed (reads the change journal; never reads file contents). \
     Installed only when you choose it in Arke; remove it there.";
 
-struct Handle(SC_HANDLE);
+/// A service or service control manager handle, closed when dropped.
+struct Handle(Owned<SC_HANDLE>);
 
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: self.0 is a service handle owned by this struct and not yet closed.
-        let _ = unsafe { CloseServiceHandle(self.0) };
+impl Handle {
+    /// Takes ownership of `handle`.
+    ///
+    /// # Safety
+    /// `handle` is an open service handle that nothing else closes.
+    unsafe fn new(handle: SC_HANDLE) -> Self {
+        // SAFETY: the caller hands over sole ownership of an open handle.
+        Self(unsafe { Owned::new(handle) })
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Why installing or removing the service failed. Display is the text printed by the CLI.
@@ -194,17 +194,21 @@ pub(crate) fn install_path() -> Option<PathBuf> {
 }
 
 fn manager(access: u32) -> Result<Handle, InstallError> {
-    // SAFETY: the local service control manager; the handle is owned by Handle.
-    unsafe { OpenSCManagerW(None, None, access) }
-        .map(Handle)
-        .map_err(|source| InstallError::Manager { source })
+    // SAFETY: the local service control manager; no pointers.
+    let manager = unsafe { OpenSCManagerW(None, None, access) }
+        .map_err(|source| InstallError::Manager { source })?;
+    // SAFETY: OpenSCManagerW returned a new handle that only the caller holds.
+    Ok(unsafe { Handle::new(manager) })
 }
 
 fn open(manager: &Handle) -> Result<Option<Handle>, InstallError> {
     let name = wide(SERVICE_NAME);
     // SAFETY: name is NUL-terminated and valid for the call.
-    match unsafe { OpenServiceW(manager.0, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) } {
-        Ok(h) => Ok(Some(Handle(h))),
+    match unsafe { OpenServiceW(*manager.0, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) } {
+        Ok(h) => {
+            // SAFETY: OpenServiceW returned a new handle that only the caller holds.
+            Ok(Some(unsafe { Handle::new(h) }))
+        }
         Err(err) if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(None),
         Err(source) => Err(InstallError::OpenService { source }),
     }
@@ -214,14 +218,7 @@ fn open(manager: &Handle) -> Result<Option<Handle>, InstallError> {
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A process handle, closed when dropped.
-struct Process(HANDLE);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // SAFETY: self.0 is a process handle owned by this struct and not yet closed.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
+struct Process(Owned<HANDLE>);
 
 /// The running service's process, to wait for it to exit.
 fn service_process(service: &Handle) -> Option<Process> {
@@ -230,7 +227,7 @@ fn service_process(service: &Handle) -> Option<Process> {
     // SAFETY: info is a writable buffer of the size passed; needed is a valid out pointer.
     unsafe {
         QueryServiceStatusEx(
-            service.0,
+            *service.0,
             SC_STATUS_PROCESS_INFO,
             Some(&mut info),
             &raw mut needed,
@@ -247,10 +244,10 @@ fn service_process(service: &Handle) -> Option<Process> {
     if pid == 0 {
         return None;
     }
-    // SAFETY: plain Win32 call; the handle is owned by the returned Process.
-    unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-        .ok()
-        .map(Process)
+    // SAFETY: plain Win32 call; no pointers.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok()?;
+    // SAFETY: OpenProcess returned a new handle that only the returned Process holds.
+    Some(Process(unsafe { Owned::new(process) }))
 }
 
 /// Stops the service and waits until its process has exited. The service reports stopped before
@@ -260,7 +257,7 @@ fn stop(service: &Handle) -> Result<(), InstallError> {
     let process = service_process(service);
     let mut status = SERVICE_STATUS::default();
     // SAFETY: service is a valid handle; status is a valid out pointer.
-    match unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &raw mut status) } {
+    match unsafe { ControlService(*service.0, SERVICE_CONTROL_STOP, &raw mut status) } {
         Ok(()) => {}
         Err(err) if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => return Ok(()),
         Err(source) => return Err(InstallError::Stop { source }),
@@ -268,14 +265,16 @@ fn stop(service: &Handle) -> Result<(), InstallError> {
     let started = Instant::now();
     while started.elapsed() < STOP_TIMEOUT {
         // SAFETY: as above.
-        unsafe { QueryServiceStatus(service.0, &raw mut status) }
+        unsafe { QueryServiceStatus(*service.0, &raw mut status) }
             .map_err(|source| InstallError::QueryStatus { source })?;
         if status.dwCurrentState == SERVICE_STOPPED {
             if let Some(process) = process {
                 let left = STOP_TIMEOUT.saturating_sub(started.elapsed());
                 let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+                // Ignored: when the wait fails or times out, replacing the file is retried while
+                // it is in use (`retry_in_use`).
                 // SAFETY: the handle has synchronize access and is open.
-                let _ = unsafe { WaitForSingleObject(process.0, ms) };
+                let _ = unsafe { WaitForSingleObject(*process.0, ms) };
             }
             return Ok(());
         }
@@ -304,20 +303,24 @@ fn retry_in_use(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<
 /// Users already allowed, read from the registered command line.
 fn allowed_users(service: &Handle) -> Vec<String> {
     let mut needed = 0u32;
+    // Ignored: without a buffer this call fails by design; it only reports the size needed, and
+    // `needed` is checked below.
     // SAFETY: the first call only asks for the required size.
-    let _ = unsafe { QueryServiceConfigW(service.0, None, 0, &raw mut needed) };
+    let _ = unsafe { QueryServiceConfigW(*service.0, None, 0, &raw mut needed) };
     if needed == 0 || needed > 64 * 1024 {
         return Vec::new();
     }
     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
     let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     // SAFETY: buf holds at least `needed` bytes, is suitably aligned and valid for the call.
-    if unsafe { QueryServiceConfigW(service.0, Some(config), needed, &raw mut needed) }.is_err() {
+    if unsafe { QueryServiceConfigW(*service.0, Some(config), needed, &raw mut needed) }.is_err() {
         return Vec::new();
     }
-    // SAFETY: the call succeeded, so config points to a QUERY_SERVICE_CONFIGW in buf and its
-    // string pointers also point into buf.
-    let command = unsafe { (*config).lpBinaryPathName.to_string() }.unwrap_or_default();
+    // SAFETY: the call succeeded, so config points to a QUERY_SERVICE_CONFIGW in buf.
+    let binary_path = unsafe { (*config).lpBinaryPathName };
+    // SAFETY: the config's string pointers point into buf, which is still alive, and the
+    // strings are NUL-terminated.
+    let command = unsafe { binary_path.to_string() }.unwrap_or_default();
     parse_allowed(&command)
 }
 
@@ -402,7 +405,7 @@ pub(crate) fn install(user: &str) -> Result<(), InstallError> {
         })?;
     }
 
-    let command = wide(&command_line(&target, &allowed));
+    let command = wide(command_line(&target, &allowed));
     let name = wide(SERVICE_NAME);
     let display = wide(DISPLAY_NAME);
     let service = if let Some(service) = existing {
@@ -410,7 +413,7 @@ pub(crate) fn install(user: &str) -> Result<(), InstallError> {
             // SAFETY: the strings are NUL-terminated and valid for the call; other fields kept.
             unsafe {
                 ChangeServiceConfigW(
-                    service.0,
+                    *service.0,
                     ENUM_SERVICE_TYPE(SERVICE_WIN32_OWN_PROCESS.0),
                     SERVICE_DEMAND_START,
                     SERVICE_ERROR_NORMAL,
@@ -431,7 +434,7 @@ pub(crate) fn install(user: &str) -> Result<(), InstallError> {
             // SAFETY: strings are NUL-terminated and valid for the call; no account = LocalSystem.
             let h = unsafe {
                 CreateServiceW(
-                    manager.0,
+                    *manager.0,
                     PCWSTR(name.as_ptr()),
                     PCWSTR(display.as_ptr()),
                     SERVICE_ALL_ACCESS,
@@ -447,7 +450,8 @@ pub(crate) fn install(user: &str) -> Result<(), InstallError> {
                 )
             }
             .map_err(|source| InstallError::Create { source })?;
-            Handle(h)
+            // SAFETY: CreateServiceW returned a new handle that only this function holds.
+            unsafe { Handle::new(h) }
         }
     };
 
@@ -463,7 +467,7 @@ fn harden(service: &Handle, allowed: &[String]) -> Result<(), InstallError> {
     // SAFETY: info and the string it points to are valid for the call.
     unsafe {
         ChangeServiceConfig2W(
-            service.0,
+            *service.0,
             SERVICE_CONFIG_DESCRIPTION,
             Some((&raw const info).cast()),
         )
@@ -481,7 +485,7 @@ fn harden(service: &Handle, allowed: &[String]) -> Result<(), InstallError> {
     // SAFETY: info and the string it points to are valid for the call.
     unsafe {
         ChangeServiceConfig2W(
-            service.0,
+            *service.0,
             SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
             Some((&raw const info).cast()),
         )
@@ -491,7 +495,7 @@ fn harden(service: &Handle, allowed: &[String]) -> Result<(), InstallError> {
     let sd = SecurityDescriptor::from_sddl(&service_sddl(allowed))
         .map_err(|source| InstallError::Sddl { source })?;
     // SAFETY: service has WRITE_DAC (SERVICE_ALL_ACCESS); sd is valid for the call.
-    unsafe { SetServiceObjectSecurity(service.0, DACL_SECURITY_INFORMATION, sd.0) }
+    unsafe { SetServiceObjectSecurity(*service.0, DACL_SECURITY_INFORMATION, sd.0) }
         .map_err(|source| InstallError::SetSecurity { source })?;
     Ok(())
 }
@@ -501,7 +505,7 @@ pub(crate) fn uninstall() -> Result<(), InstallError> {
     if let Some(service) = open(&manager)? {
         stop(&service)?;
         // SAFETY: service has DELETE access (SERVICE_ALL_ACCESS).
-        unsafe { DeleteService(service.0) }.map_err(|source| InstallError::Delete { source })?;
+        unsafe { DeleteService(*service.0) }.map_err(|source| InstallError::Delete { source })?;
     }
     if let Some(target) = install_path() {
         let me = std::env::current_exe()

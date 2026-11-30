@@ -13,6 +13,8 @@ When gpui-pre is upgraded:
 
 Zed's Windows platform crate (Apache-2.0), unchanged except for:
 
+- `Cargo.toml` `image` features: only `bmp`, `gif`, `jpeg`, `png`, `rayon`, `tiff` and `webp`,
+  as in gpui-pre below.
 - `src/platform.rs` `Platform::drag_threshold`: reports `SM_CXDRAG` and `SM_CYDRAG` (at 96 DPI, so
   logical pixels) for the drag threshold of gpui-pre (see there). Usually 4 px; GPUI's own was 2 px,
   twice as sensitive as File Explorer.
@@ -63,7 +65,7 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   (Outlook attachments, browser images, zip folders, phones). Upstream accepts only `CF_HDROP`, so
   these were refused (#206). Such a drop lists one marker path (`VIRTUAL_DROP_ROOT`), and while it
   is dispatched the app takes the data object with `take_dropped_data_object` to read the files
-  (Arke's `win_virtual_drop.rs`). `CF_HDROP` still wins when a source offers both. A drag offering
+  (Arke's `platform/windows/virtual_drop.rs`). `CF_HDROP` still wins when a source offers both. A drag offering
   neither logs its formats, so a report says what the source offered.
 - `src/events.rs` `WM_MOUSEACTIVATE` (`mouse_activate_answer`, `handle_mouse_activate_msg`,
   `handle_mouse_down_msg`, `handle_mouse_up_msg`) and `src/window.rs` `activate_on_release`: a left
@@ -83,7 +85,7 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   `anchor` point of `anchor_rect` plus `offset`, extending toward `gravity`, sized from
   `window_bounds` at that monitor's scale, so it gets that monitor's DPI from the start.
   `constraint_adjustment` and `grab` are not applied: Arke places its menus itself against the
-  monitor's work area and moves them with `SetWindowPos` (`crates/app/src/popup.rs`). A popup is
+  monitor's work area and moves them with `SetWindowPos` (`crates/ui/src/popup.rs`). A popup is
   never activated: `WM_MOUSEACTIVATE` answers `MA_NOACTIVATE`, and `activate` only shows it, so
   focus and the keyboard stay in the parent. It is all client area to hit testing, or
   `HTTRANSPARENT` after `set_popup_mouse_passthrough` (a closed menu fading out lets presses
@@ -117,7 +119,7 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   `handle_hit_test_msg`: while an input callback runs (the app is borrowed then) or while Arke runs
   Windows' modal drag loop, `WM_NCHITTEST` doesn't ask the app where the window controls are.
   Asking could only fail: during a drag out of Arke it logged a "RefCell already borrowed" error on
-  every mouse move. Arke's `crates/app/src/win_fileops.rs` `drag_out` holds the drag guard; the
+  every mouse move. Arke's `crates/app/src/platform/windows/fileops.rs` `drag_out` holds the drag guard; the
   input count is kept by the wrapper `on_input` puts around the callback. (#338, #343)
 - `src/window.rs` `a11y_init`: the accessibility adapter starts out knowing the window is focused
   when it is the active window (`GetActiveWindow`, what `WM_ACTIVATE` reports), not only when it
@@ -190,6 +192,14 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
 
 Zed's GPUI (Apache-2.0), unchanged except for:
 
+- `Cargo.toml` `image` features: only `bmp`, `gif`, `jpeg`, `png`, `rayon`, `tiff` and `webp`.
+  Upstream also enables `dds`, `exr`, `ff`, `hdr`, `ico`, `pnm`, `qoi` and `tga`, which compiled
+  decoders (`exr` and `qoi` with their own crates) that Arke never reaches: its thumbnails,
+  previews and backdrop are offered for the extensions of the formats in the workspace `image`
+  entry, and GPUI's Windows clipboard yields PNG, JPEG, GIF, SVG or BMP. `ico` is enabled by that workspace entry instead;
+  the variants GPUI names (`image::ImageFormat::Pnm`, `Ico`) exist without their feature, a
+  decode of a format left out just returns an error. The lock file still lists `exr` and `qoi`:
+  the macOS crates ask for them, and the lock covers every target.
 - `src/platform.rs` `Platform::drag_threshold` (default method, 2 px per axis), `src/app.rs`
   `App::drag_threshold`, `src/elements/div.rs` (the check that turns a press into a drag) and
   `src/platform/test/platform.rs`, `src/app/test_context.rs` (`TestAppContext::set_drag_threshold`):
@@ -200,7 +210,7 @@ Zed's GPUI (Apache-2.0), unchanged except for:
 - `src/elements/div.rs` `InteractiveElement::on_focused_bounds` (`Interactivity::focused_bounds_listener`,
   called in `Interactivity::prepaint`): a listener given the element's bounds each time it is
   prepainted while it has the focus. Arke's Settings scroll the control Tab moved to into view with
-  it (`crates/app/src/keynav.rs`); upstream has no way to learn where an implicitly focusable element
+  it (`crates/ui/src/keynav.rs`); upstream has no way to learn where an implicitly focusable element
   is. (#322)
 - `src/elements/div.rs` `a11y_click_listeners` and the accessibility block of `Interactivity::paint`:
   an assistive technology's Click on an element with click listeners runs them, as Enter on the
@@ -216,7 +226,7 @@ Zed's GPUI (Apache-2.0), unchanged except for:
   `aria-owns`. Arke's sidebar draws its folder tree as a flat list of rows, so every row was a
   sibling of the others under the tree, and NVDA, which counts a tree item's level from the tree
   items above it rather than reading its level, read every folder as "level 1". Each row now goes
-  under its parent folder's row (`crates/app/src/a11y.rs` `a11y_tree_row`), with no change to
+  under its parent folder's row (`crates/ui/src/a11y.rs` `a11y_tree_row`), with no change to
   layout. (#322)
 - `src/platform.rs` `PlatformTextSystem::set_locale` (default: unsupported, returns `false`) and
   `src/text_system.rs` `TextSystem::set_locale`: the app sets the locale text is laid out in, which
@@ -226,7 +236,7 @@ Zed's GPUI (Apache-2.0), unchanged except for:
   change, cached line layouts are dropped (the font generation `add_fonts` also bumps) and the
   line wrappers' char width caches are emptied (the pool's entries stay, since handles out of it
   put their cache back under the same key). Arke calls it with `win::text_locale` when the UI
-  language is applied (`crates/app/src/main.rs` `apply_language`).
+  language is applied (`crates/app/src/lib.rs` `apply_language`).
 
 The test platform, which only builds with the `test-support` feature:
 
@@ -238,7 +248,7 @@ The test platform, which only builds with the `test-support` feature:
   `simulate_a11y_action`, which run until parked.
 
 With them, tests read what a screen reader is given through `Window::debug_a11y_tree_json`
-(`crates/app/src/tests_a11y.rs`, #322).
+(`crates/app/src/tests/a11y_tree.rs`, #322).
 
 The `examples`, `tests` and `benches` folders and their
 `Cargo.toml` entries are left out. Offered upstream; drop this copy once a gpui-pre has it.
@@ -247,6 +257,6 @@ The `examples`, `tests` and `benches` folders and their
 
 - License: MIT (voidtools Everything SDK, Copyright (C) 2016 David Carpenter)
 - Usage: Loaded dynamically at runtime via `LoadLibraryW` / `GetProcAddress` in
-  `crates/app/src/win_everything.rs` for whole-PC and local subfolder file search.
+  `crates/platform/src/windows/everything.rs` for whole-PC and local subfolder file search.
 - Build integration: `crates/app/build.rs` (`copy_everything_dll`) copies `Everything64.dll` next
   to `arke.exe` in `target/<profile>/` and into test output directories automatically.

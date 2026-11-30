@@ -1,4 +1,4 @@
-//! Abstraction over the OS shell. The real implementation is in `win.rs`; tests use a fake.
+//! Abstraction over the OS shell. The real implementation is in `platform/windows.rs`; tests use a fake.
 //!
 //! Methods that block or run third-party code (`load_places`, `open`) must be called off the UI thread.
 //! Pure methods (`expand_env`, `format_time`) are fine on the UI thread.
@@ -10,28 +10,76 @@ use std::time::SystemTime;
 use arke_core::failure::FailReason;
 use rust_i18n::t;
 
-/// Errors from [`Shell`] and its Windows implementation (`win*.rs`). Display is the localized,
+pub(crate) use crate::platform::menu_handler;
+pub(crate) use menu_handler::{
+    COMMAND_OWNER, HandlerKind, MenuHandler, SEND_TO, VERB_OWNER, item_kind_known, kind_matches,
+};
+
+// What platform calls fail with (`platform/error.rs`); [`ShellError`] has the text for it.
+pub(crate) use crate::platform::error::{EjectError, NetError, PlatformError};
+
+// The data the platform layer works with (`platform/types.rs`).
+#[cfg(test)]
+pub(crate) use crate::platform::types::Holder;
+pub(crate) use crate::platform::types::{
+    Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, FileDetails, FileOp,
+    FolderVisit, ItemFailure, NetConnect, OpOutcome, OpProgress, OsError, PdfRender, PickRequest,
+    PutBack, RecycledItem, ShellMenu, ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
+};
+
+/// The system window GPUI draws `window` in, where the platform has one.
+pub(crate) fn window_ref(window: &gpui::Window) -> Option<WindowRef> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(WindowRef::from_raw(h.hwnd.get())),
+        _ => None,
+    }
+}
+
+/// The localized reason a share could not be connected, disconnected or mapped, for Arke's dialog
+/// and notices.
+pub(crate) fn net_error_text(error: &NetError) -> String {
+    match error {
+        NetError::BadLogin => t!("net.bad_login").into_owned(),
+        NetError::Conflict => t!("net.conflict").into_owned(),
+        NetError::NotFound => t!("net.not_found").into_owned(),
+        NetError::LetterUsed => t!("net.letter_used").into_owned(),
+        NetError::Os(e) => e.message().to_owned(),
+    }
+}
+
+/// The localized reason a drive could not be ejected, for the notice.
+pub(crate) fn eject_error_text(error: &EjectError) -> String {
+    match error {
+        EjectError::NotDrive => t!("eject.not_drive").into_owned(),
+        EjectError::NotFound => t!("eject.not_found").into_owned(),
+        EjectError::Busy => t!("eject.busy").into_owned(),
+        EjectError::BusyBy { name } => t!("eject.busy_by", name = name).into_owned(),
+    }
+}
+
+/// Errors from [`Shell`] and its platform implementations (`win*.rs`). Display is the localized,
 /// user-facing text; callers put it in notices and banners as is.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ShellError {
-    /// A Windows API call failed; shows the system message for its HRESULT.
-    #[error("{}", crate::win_fileops::message(.0))]
-    Windows(#[from] windows::core::Error),
+    /// A system call failed; shows the system's text for it.
+    #[error("{0}")]
+    Os(#[from] OsError),
     /// A file system or process call failed.
     #[error("{0}")]
     Io(#[from] std::io::Error),
     /// A path could not be turned into a shell item.
-    #[error("{}", t!("error.path", path = .path.display(), error = crate::win_fileops::message(.source)))]
+    #[error("{}", t!("error.path", path = .path.display(), error = .source))]
     Path {
         /// The path that failed.
         path: PathBuf,
         /// Why the shell rejected it.
         #[source]
-        source: windows::core::Error,
+        source: OsError,
     },
     /// Launching was denied, usually by antivirus or policy blocking other programs.
     #[error("{}", t!("error.open_blocked", error = .0.message()))]
-    OpenBlocked(#[source] windows::core::Error),
+    OpenBlocked(#[source] OsError),
     /// Not available on this shell (default trait implementations).
     #[error("{}", t!("undo.unsupported"))]
     Unsupported,
@@ -58,7 +106,7 @@ pub(crate) enum ShellError {
     #[error("{}", cloud_failures(.failed))]
     CloudPin {
         /// Item names and why they failed, in order.
-        failed: Vec<(String, windows::core::Error)>,
+        failed: Vec<(String, OsError)>,
     },
     /// A Recycle Bin item to put back or purge is no longer where it was recorded.
     #[error("{}", t!("undo.missing", name = .name))]
@@ -110,8 +158,8 @@ pub(crate) enum ShellError {
     #[error("{0}")]
     Encode(#[source] serde_json::Error),
     /// Connecting to or disconnecting a network share failed.
-    #[error(transparent)]
-    Net(#[from] crate::win_net::NetError),
+    #[error("{}", net_error_text(.0))]
+    Net(#[from] NetError),
     /// A remote location (SFTP, WebDAV) failed.
     #[error(transparent)]
     Remote(#[from] arke_remote::RemoteError),
@@ -119,8 +167,8 @@ pub(crate) enum ShellError {
     #[error("{}", t!("error.not_on_remote"))]
     NotOnRemote,
     /// Ejecting a drive failed.
-    #[error(transparent)]
-    Eject(#[from] crate::win_eject::EjectError),
+    #[error("{}", eject_error_text(.0))]
+    Eject(#[from] EjectError),
     /// "Verify after copy" found copies that differ from their source ("path: reason" each).
     #[error("{}", verify_failures(.failed))]
     Verify {
@@ -129,93 +177,46 @@ pub(crate) enum ShellError {
     },
 }
 
-/// A program that has an item open, from the Restart Manager (`win_inuse.rs`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Holder {
-    /// Friendly name ("Microsoft Word"), or the program's file name when Windows has none.
-    pub(crate) app: String,
-    pub(crate) pid: u32,
-}
-
-/// One item a file operation could not process, and why.
-#[derive(Debug)]
-pub(crate) struct ItemFailure {
-    /// The item's full path (just its name when the copy engine gave no path).
-    pub(crate) path: PathBuf,
-    pub(crate) reason: FailReason,
-    /// Windows' own text for the error, shown when the reason has no message of its own.
-    pub(crate) detail: String,
-    /// Programs that have it open; looked up after the operation for in-use failures.
-    pub(crate) holders: Vec<Holder>,
-}
-
-impl ItemFailure {
-    pub(crate) const fn new(path: PathBuf, reason: FailReason, detail: String) -> Self {
-        Self {
-            path,
-            reason,
-            detail,
-            holders: Vec::new(),
+/// What went wrong with one item: "“a.txt” is in use by Microsoft Word (PID 1234)".
+pub(crate) fn failure_text(failure: &ItemFailure) -> String {
+    const APPS_SHOWN: usize = 2;
+    let name = failure.name();
+    let name = name.as_str();
+    match failure.reason {
+        FailReason::InUse if !failure.holders.is_empty() => {
+            let mut apps = failure
+                .holders
+                .iter()
+                .take(APPS_SHOWN)
+                .map(|h| t!("fail.app_pid", app = h.app, pid = h.pid).into_owned())
+                .collect::<Vec<_>>()
+                .join(&t!("ops.list_separator"));
+            if failure.holders.len() > APPS_SHOWN {
+                apps.push_str(&t!(
+                    "fail.more_apps",
+                    count = failure.holders.len() - APPS_SHOWN
+                ));
+            }
+            t!("fail.in_use_by", name = name, apps = apps)
+        }
+        FailReason::InUse => t!("fail.in_use", name = name),
+        FailReason::AccessDenied => t!("fail.access_denied", name = name),
+        FailReason::ReadOnly => t!("fail.read_only", name = name),
+        FailReason::PathTooLong => t!("fail.too_long", name = name),
+        FailReason::NoRecycleBin => t!("fail.no_recycle_bin", name = name),
+        FailReason::TooBigForBin => t!("fail.too_big_for_bin", name = name),
+        FailReason::BadName => t!("fail.bad_name", name = name),
+        FailReason::BadNameInside => t!("fail.bad_name_inside", name = name),
+        FailReason::DiskFull => t!("fail.disk_full", name = name),
+        FailReason::Offline => t!("fail.offline", name = name),
+        FailReason::DriveGone => {
+            t!("error.path", path = name, error = t!("fail.drive_gone"))
+        }
+        FailReason::Gone | FailReason::Other => {
+            t!("error.path", path = name, error = failure.detail)
         }
     }
-
-    /// From an I/O error (permanent delete).
-    pub(crate) fn io(path: PathBuf, error: &std::io::Error) -> Self {
-        let text = error.to_string();
-        // Without the trailing "(os error N)".
-        let detail = text
-            .rfind(" (os error")
-            .map_or(text.as_str(), |at| text[..at].trim_end())
-            .to_owned();
-        Self::new(path, arke_core::failure::from_io(error), detail)
-    }
-
-    /// File name shown in messages (the whole path when it has none, e.g. a drive).
-    pub(crate) fn name(&self) -> String {
-        self.path.file_name().map_or_else(
-            || self.path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        )
-    }
-
-    /// "“a.txt” is in use by Microsoft Word (PID 1234)".
-    pub(crate) fn text(&self) -> String {
-        const APPS_SHOWN: usize = 2;
-        let name = self.name();
-        let name = name.as_str();
-        match self.reason {
-            FailReason::InUse if !self.holders.is_empty() => {
-                let mut apps = self
-                    .holders
-                    .iter()
-                    .take(APPS_SHOWN)
-                    .map(|h| t!("fail.app_pid", app = h.app, pid = h.pid).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(&t!("ops.list_separator"));
-                if self.holders.len() > APPS_SHOWN {
-                    apps.push_str(&t!(
-                        "fail.more_apps",
-                        count = self.holders.len() - APPS_SHOWN
-                    ));
-                }
-                t!("fail.in_use_by", name = name, apps = apps)
-            }
-            FailReason::InUse => t!("fail.in_use", name = name),
-            FailReason::AccessDenied => t!("fail.access_denied", name = name),
-            FailReason::ReadOnly => t!("fail.read_only", name = name),
-            FailReason::PathTooLong => t!("fail.too_long", name = name),
-            FailReason::NoRecycleBin => t!("fail.no_recycle_bin", name = name),
-            FailReason::TooBigForBin => t!("fail.too_big_for_bin", name = name),
-            FailReason::BadName => t!("fail.bad_name", name = name),
-            FailReason::BadNameInside => t!("fail.bad_name_inside", name = name),
-            FailReason::DiskFull => t!("fail.disk_full", name = name),
-            FailReason::Offline => t!("fail.offline", name = name),
-            FailReason::Gone | FailReason::Other => {
-                t!("error.path", path = name, error = self.detail)
-            }
-        }
-        .into_owned()
-    }
+    .into_owned()
 }
 
 /// The failure report: one item's reason, or "3 items failed: …" with the first few, then what
@@ -223,12 +224,12 @@ impl ItemFailure {
 pub(crate) fn items_failed(failed: &[ItemFailure]) -> String {
     const SHOWN: usize = 3;
     let mut text = match failed {
-        [one] => one.text(),
+        [one] => failure_text(one),
         many => {
             let mut list = many
                 .iter()
                 .take(SHOWN)
-                .map(ItemFailure::text)
+                .map(failure_text)
                 .collect::<Vec<_>>()
                 .join(&t!("fail.list_separator"));
             if many.len() > SHOWN {
@@ -284,8 +285,49 @@ fn verify_failures(failed: &[String]) -> String {
     tn!("verify.failed", failed.len(), names = names).into_owned()
 }
 
+#[cfg(windows)]
+impl From<windows::core::Error> for ShellError {
+    fn from(e: windows::core::Error) -> Self {
+        Self::Os(e.into())
+    }
+}
+
+/// A platform call's failure, with the text Arke shows for it.
+impl From<PlatformError> for ShellError {
+    fn from(e: PlatformError) -> Self {
+        match e {
+            PlatformError::Os(e) => Self::Os(e),
+            PlatformError::Io(e) => Self::Io(e),
+            PlatformError::Path { path, source } => Self::Path { path, source },
+            PlatformError::Unsupported => Self::Unsupported,
+            PlatformError::Items { failed } => Self::Items { failed },
+            PlatformError::Stopped { partial, failed } => Self::Stopped { partial, failed },
+            PlatformError::Missing { name } => Self::Missing { name },
+            PlatformError::ClipboardBusy => Self::ClipboardBusy,
+            PlatformError::ClipboardEmpty => Self::ClipboardEmpty,
+            PlatformError::ClipboardLock => Self::ClipboardLock,
+            PlatformError::GlobalMemory => Self::GlobalMemory,
+            PlatformError::MenuThreadStart => Self::MenuThreadStart,
+            PlatformError::MenuThreadGone => Self::MenuThreadGone,
+            PlatformError::MenuThreadNoReply => Self::MenuThreadNoReply,
+            PlatformError::MenuExpired => Self::MenuExpired,
+            PlatformError::HostGone => Self::HostGone,
+            PlatformError::Host(text) => Self::Host(text),
+            PlatformError::Encode(e) => Self::Encode(e),
+            PlatformError::VirtualNone => {
+                std::io::Error::other(t!("ops.virtual_none").into_owned()).into()
+            }
+            PlatformError::VirtualFailed { name, error } => {
+                let error = Self::from(*error);
+                let message = t!("ops.virtual_failed", name = name, error = error).into_owned();
+                std::io::Error::other(message).into()
+            }
+        }
+    }
+}
+
 /// "name: reason" per failed item, one per line.
-fn cloud_failures(failed: &[(String, windows::core::Error)]) -> String {
+fn cloud_failures(failed: &[(String, OsError)]) -> String {
     failed
         .iter()
         .map(|(name, e)| format!("{name}: {}", e.message()))
@@ -337,197 +379,6 @@ pub(crate) enum KnownFolder {
     Pictures,
     Music,
     Videos,
-}
-
-/// The "More options" menu read from the Windows context menu. Read in a separate process and sent back serialized.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ShellMenu {
-    pub(crate) session: u64,
-    pub(crate) entries: Vec<ShellMenuEntry>,
-    /// Not everything was read: a submenu still filling when the wait ran out, one left to fill
-    /// when it opens, or the item limit. A command missing from it may still be there, so it
-    /// doesn't count as gone (#278).
-    #[serde(default)]
-    pub(crate) partial: bool,
-    /// Submenus left still filling (their `lazy` number, label): not waited for while the menu
-    /// was read, filled right after it (#278).
-    #[serde(default)]
-    pub(crate) filling: Vec<(u32, String)>,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) enum ShellMenuEntry {
-    Item {
-        id: u32,
-        /// Canonical verb ("open", "copy", ...). Most extension entries have none.
-        #[serde(default)]
-        verb: Option<String>,
-        label: String,
-        /// Its access key (`&O` in Windows' text), kept apart from `label`.
-        #[serde(default)]
-        access: Option<crate::win_menu::Access>,
-        enabled: bool,
-        checked: bool,
-        /// Default command (Windows draws it bold).
-        default: bool,
-        #[serde(with = "icon_wire")]
-        icon: Option<arke_core::thumbs::Thumbnail>,
-    },
-    Submenu {
-        label: String,
-        #[serde(default)]
-        access: Option<crate::win_menu::Access>,
-        enabled: bool,
-        #[serde(with = "icon_wire")]
-        icon: Option<arke_core::thumbs::Thumbnail>,
-        children: Vec<Self>,
-        /// Set when it was still empty: its extension may fill it only when it is opened, and
-        /// [`Shell::fill_shell_submenu`] reads it by this number then.
-        #[serde(default)]
-        lazy: Option<u32>,
-    },
-    Separator,
-}
-
-/// Collapses consecutive separators and drops leading and trailing ones.
-pub(crate) fn tidy_separators(entries: Vec<ShellMenuEntry>) -> Vec<ShellMenuEntry> {
-    let mut out: Vec<ShellMenuEntry> = Vec::with_capacity(entries.len());
-    for e in entries {
-        let sep = matches!(e, ShellMenuEntry::Separator);
-        if sep
-            && out
-                .last()
-                .is_none_or(|l| matches!(l, ShellMenuEntry::Separator))
-        {
-            continue;
-        }
-        out.push(e);
-    }
-    if matches!(out.last(), Some(ShellMenuEntry::Separator)) {
-        out.pop();
-    }
-    out
-}
-
-/// Cross-process wire format for menu icons: (width, height, RGBA as hex).
-mod icon_wire {
-    use arke_core::thumbs::Thumbnail;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-    use std::fmt::Write;
-
-    #[allow(
-        clippy::ref_option,
-        reason = "serde's `with` requires the first parameter to be &FieldType"
-    )]
-    pub(super) fn serialize<S: Serializer>(
-        icon: &Option<Thumbnail>,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        icon.as_ref()
-            .map(|t| {
-                let mut hex = String::with_capacity(t.rgba.len() * 2);
-                for b in &t.rgba {
-                    let _ = write!(hex, "{b:02x}");
-                }
-                (t.width, t.height, hex)
-            })
-            .serialize(s)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Option<Thumbnail>, D::Error> {
-        let Some((width, height, hex)) = Option::<(u32, u32, String)>::deserialize(d)? else {
-            return Ok(None);
-        };
-        let rgba = hex
-            .as_bytes()
-            .chunks(2)
-            .map(|pair| {
-                std::str::from_utf8(pair)
-                    .ok()
-                    .and_then(|p| u8::from_str_radix(p, 16).ok())
-            })
-            .collect::<Option<Vec<u8>>>()
-            .filter(|v| v.len() as u64 == u64::from(width) * u64::from(height) * 4)
-            .ok_or_else(|| D::Error::custom("bad icon"))?;
-        Ok(Some(Thumbnail {
-            width,
-            height,
-            rgba,
-        }))
-    }
-}
-
-/// File operations. On Windows these all go through `IFileOperation`, the same copy engine,
-/// progress and conflict dialogs as Explorer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FileOp {
-    Copy {
-        sources: Vec<PathBuf>,
-        dest: PathBuf,
-    },
-    Move {
-        sources: Vec<PathBuf>,
-        dest: PathBuf,
-    },
-    /// `recycle` moves to the Recycle Bin; false deletes permanently. Permanent deletes do not prompt
-    /// again, so the caller must confirm first (Arke's own dialog).
-    Delete {
-        paths: Vec<PathBuf>,
-        recycle: bool,
-    },
-    Rename {
-        path: PathBuf,
-        new_name: String,
-    },
-    /// Renames several items at once (multi-select rename); done and undone as one operation.
-    RenameMany {
-        items: Vec<(PathBuf, String)>,
-    },
-    NewFolder {
-        parent: PathBuf,
-        name: String,
-    },
-    /// Empty file ("New text document").
-    NewFile {
-        parent: PathBuf,
-        name: String,
-    },
-}
-
-impl FileOp {
-    /// First item name and item count. Only for copy, move and delete.
-    pub(crate) fn subject(&self) -> Option<(String, usize)> {
-        let paths = match self {
-            Self::Copy { sources, .. } | Self::Move { sources, .. } => sources,
-            Self::Delete { paths, .. } => paths,
-            _ => return None,
-        };
-        let first = paths.first()?.file_name()?.to_string_lossy().into_owned();
-        Some((first, paths.len()))
-    }
-
-    /// Whether to list it in the progress center. Only potentially long operations; quick renames and creates would just add noise.
-    pub(crate) const fn listed(&self) -> bool {
-        matches!(
-            self,
-            Self::Copy { .. } | Self::Move { .. } | Self::Delete { .. }
-        )
-    }
-
-    /// Verb locale key for notifications (`op.*` in `locales/app.yml`).
-    pub(crate) const fn verb(&self) -> &'static str {
-        match self {
-            Self::Copy { .. } => "op.copy",
-            Self::Move { .. } => "op.move",
-            Self::Delete { recycle: true, .. } => "op.recycle",
-            Self::Delete { recycle: false, .. } => "op.delete_permanently",
-            Self::Rename { .. } | Self::RenameMany { .. } => "op.rename",
-            Self::NewFolder { .. } => "op.new_folder",
-            Self::NewFile { .. } => "op.new_file",
-        }
-    }
 }
 
 /// The operation that redoes `op` once its undo `undo` has run: it replays what actually completed
@@ -610,166 +461,6 @@ pub(crate) enum DragOutEnd {
     Returned,
 }
 
-/// How to undo a file operation (Ctrl+Z). Built from the per-item results reported by the copy engine,
-/// so auto-renamed copies and Recycle Bin locations are what actually happened, not guesses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Undo {
-    /// Put back: current location (file path, or the Recycle Bin item's parsing name), original folder and name.
-    /// Used for move, rename and recycle.
-    PutBack(Vec<PutBack>),
-    /// Items the operation created (copies, new folders and files): recycled, so still recoverable.
-    Remove(Vec<PathBuf>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PutBack {
-    pub(crate) now: String,
-    pub(crate) parent: PathBuf,
-    pub(crate) name: String,
-}
-
-impl Undo {
-    /// Number of items the undo touches.
-    pub(crate) const fn len(&self) -> usize {
-        match self {
-            Self::PutBack(items) => items.len(),
-            Self::Remove(paths) => paths.len(),
-        }
-    }
-
-    /// Folder to show after undo (for selection): where items were put back.
-    pub(crate) fn target_dir(&self) -> Option<&Path> {
-        match self {
-            Self::PutBack(items) => items.first().map(|i| i.parent.as_path()),
-            Self::Remove(paths) => paths.first().and_then(|p| p.parent()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OpOutcome {
-    Done,
-    /// User cancelled in the progress or confirmation dialog; part of the work may be done.
-    Cancelled,
-}
-
-/// File list on the clipboard, interoperable with Explorer (CF_HDROP + Preferred DropEffect).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClipboardFiles {
-    pub(crate) paths: Vec<PathBuf>,
-    /// Cut (move on paste); false means copy.
-    pub(crate) cut: bool,
-}
-
-/// An item in the Recycle Bin.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RecycledItem {
-    /// Physical location inside the Recycle Bin; restore and purge identify the item by it.
-    pub(crate) now: String,
-    /// Original name.
-    pub(crate) name: String,
-    /// Original folder.
-    pub(crate) from: PathBuf,
-    /// When it was deleted.
-    pub(crate) deleted: Option<SystemTime>,
-    /// Size; for folders the total of their contents.
-    pub(crate) size: u64,
-    pub(crate) is_dir: bool,
-}
-
-/// File operation progress. Arke draws its own progress instead of the Windows progress window.
-/// Written by the background thread, read by the UI thread.
-#[derive(Default)]
-pub(crate) struct OpProgress {
-    /// Cancel requested; stops before the next item starts.
-    pub(crate) cancel: std::sync::atomic::AtomicBool,
-    /// Items completed.
-    pub(crate) done: std::sync::atomic::AtomicU64,
-    /// Work reported by Windows (done/total); total is 0 while still counting.
-    pub(crate) work_done: std::sync::atomic::AtomicU64,
-    pub(crate) work_total: std::sync::atomic::AtomicU64,
-    /// `work_done` and `work_total` count bytes (or work weighted by bytes), not items: until
-    /// some is done, the total is no count of items to show.
-    pub(crate) work_in_bytes: std::sync::atomic::AtomicBool,
-    /// Bytes of files finished copying or moving across volumes, for speed. Same-volume moves are renames and do not count.
-    pub(crate) bytes: std::sync::atomic::AtomicU64,
-    /// Total size to copy, computed in the background at start (0 if unknown or too many to count).
-    /// Multiplied by progress it gives bytes done, so speed works mid-way through a single large file.
-    pub(crate) bytes_total: std::sync::atomic::AtomicU64,
-    /// Waiting in the operation queue for another job on the same drive (or a paused queue).
-    pub(crate) queued: std::sync::atomic::AtomicBool,
-    /// Copied; now reading the copies back to compare ("Verify after copy").
-    pub(crate) verifying: std::sync::atomic::AtomicBool,
-}
-
-/// Parameters for connecting to a share, collected by Arke's dialog.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct NetConnect {
-    /// `\\server\share`
-    pub(crate) share: PathBuf,
-    /// Drive letter to map; `None` only logs in without taking a letter.
-    pub(crate) drive: Option<char>,
-    /// User name and password; `None` uses the current Windows identity.
-    pub(crate) credentials: Option<(String, String)>,
-    /// Save the credentials in Windows Credential Manager.
-    pub(crate) remember: bool,
-}
-
-// Passwords must never appear in logs or test failure messages.
-impl std::fmt::Debug for NetConnect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NetConnect")
-            .field("share", &self.share)
-            .field("drive", &self.drive)
-            .field("user", &self.credentials.as_ref().map(|(user, _)| user))
-            .field("remember", &self.remember)
-            .finish()
-    }
-}
-
-/// Image under the cursor when dragging into other programs: BGRA, premultiplied alpha, top-down (Windows bitmap layout).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DragImage {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) bgra: Vec<u8>,
-}
-
-/// What to build the drag image from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DragImageRequest {
-    /// Item under the cursor.
-    pub(crate) path: PathBuf,
-    pub(crate) is_dir: bool,
-    /// `.exe`/`.lnk`/`.ico` use the file's own icon (reads the file, local disks only).
-    pub(crate) own_icon: bool,
-    /// Number of dragged items; above 1 a count badge is added.
-    pub(crate) count: usize,
-    /// Count badge color (RGB).
-    pub(crate) badge: [u8; 3],
-}
-
-/// What a Properties window shows that a folder listing does not have.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FileDetails {
-    /// Last access time.
-    pub(crate) accessed: Option<SystemTime>,
-    /// Space the file takes on disk (compressed or sparse files take less than their size, cloud
-    /// files that are not on this device none). `None` when unknown.
-    pub(crate) size_on_disk: Option<u64>,
-}
-
-/// A drive's label, file system and allocation unit.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct VolumeInfo {
-    /// Volume label; empty when it has none.
-    pub(crate) label: String,
-    /// "NTFS", "exFAT", ...
-    pub(crate) file_system: String,
-    /// Bytes per cluster; 0 when unknown.
-    pub(crate) cluster: u64,
-}
-
 /// `FILE_ATTRIBUTE_READONLY`.
 pub(crate) const ATTR_READONLY: u32 = 0x1;
 /// `FILE_ATTRIBUTE_HIDDEN`.
@@ -782,7 +473,7 @@ pub(crate) fn run_menu_verb(
     shell: &(impl Shell + ?Sized),
     paths: &[PathBuf],
     verb: &str,
-    owner: Option<isize>,
+    owner: Option<WindowRef>,
 ) -> Result<bool, ShellError> {
     fn find(entries: &[ShellMenuEntry], verb: &str) -> Option<u32> {
         entries.iter().find_map(|e| match e {
@@ -845,7 +536,11 @@ pub(crate) trait Shell: Send + Sync + 'static {
     }
     /// Windows' own Properties window for `paths`, with the pages only Windows has (security,
     /// sharing, previous versions, ...). Background thread.
-    fn show_properties(&self, paths: &[PathBuf], owner: Option<isize>) -> Result<(), ShellError> {
+    fn show_properties(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<WindowRef>,
+    ) -> Result<(), ShellError> {
         run_menu_verb(self, paths, "properties", owner).map(|_| ())
     }
     /// Known folders and drive letters. Background thread; must not probe network drives.
@@ -871,12 +566,12 @@ pub(crate) trait Shell: Send + Sync + 'static {
 
     /// Runs a file operation and returns when it finishes or is cancelled. Background thread: it shows system
     /// dialogs, loads shell extensions and may hit the network. `owner` is the dialog parent HWND.
-    fn file_op(&self, op: &FileOp, owner: Option<isize>) -> Result<OpOutcome, ShellError>;
+    fn file_op(&self, op: &FileOp, owner: Option<WindowRef>) -> Result<OpOutcome, ShellError>;
     /// Like `file_op`, also returning how to undo the completed part (including after a cancel). Background thread.
     fn file_op_undoable(
         &self,
         op: &FileOp,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
         (self.file_op(op, owner), None)
     }
@@ -885,7 +580,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn file_op_tracked(
         &self,
         op: &FileOp,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         progress: &std::sync::Arc<OpProgress>,
     ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
         let _ = progress;
@@ -910,14 +605,14 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// Whether another program's window is on top of `owner` at the cursor, such as a launcher
     /// toolbar or an always-on-top window: a drag over it belongs to Windows drag and drop even
     /// inside Arke's bounds (#128). UI thread, no file system access.
-    fn covered_at_cursor(&self, owner: Option<isize>) -> bool {
+    fn covered_at_cursor(&self, owner: Option<WindowRef>) -> bool {
         let _ = owner;
         false
     }
     /// The top-level window under the cursor and where the cursor is in its client area
     /// (physical pixels), for a tab dropped outside its window. `None` when unknown: the caller
     /// then works it out from window bounds. UI thread, no file system access.
-    fn window_at_cursor(&self) -> Option<(isize, (i32, i32))> {
+    fn window_at_cursor(&self) -> Option<(WindowRef, (i32, i32))> {
         None
     }
     /// Builds the drag image. `base` is an existing thumbnail; falls back to the system icon. Background thread.
@@ -930,7 +625,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
         None
     }
     /// Undoes a file operation. Background thread (shows system conflict and confirmation dialogs).
-    fn undo(&self, undo: &Undo, owner: Option<isize>) -> Result<OpOutcome, ShellError> {
+    fn undo(&self, undo: &Undo, owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
         let _ = (undo, owner);
         Err(ShellError::Unsupported)
     }
@@ -939,7 +634,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn undo_tracked(
         &self,
         undo: &Undo,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
         progress: &std::sync::Arc<OpProgress>,
     ) -> Result<OpOutcome, ShellError> {
         let _ = progress;
@@ -954,7 +649,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn recycle_restore(
         &self,
         items: &[RecycledItem],
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> Result<OpOutcome, ShellError> {
         let back = items
             .iter()
@@ -984,10 +679,9 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn clipboard_files(&self) -> Result<Option<(ClipboardFiles, u32)>, ShellError>;
     /// Reads virtual files from the clipboard (Remote Desktop, Outlook attachments, files in a zip
     /// folder), which have no `CF_HDROP` list on disk (#221); `None` if there are none. The
-    /// thread must have OLE (`ComThread::ole`) for as long as the result is used. Background thread.
-    fn clipboard_virtual_files(
-        &self,
-    ) -> Result<Option<crate::win_virtual_drop::VirtualDrop>, ShellError> {
+    /// thread must be set up for it (`platform::sys::clipboard_thread`) for as long as the result
+    /// is used. Background thread.
+    fn clipboard_virtual_files(&self) -> Result<Option<crate::platform::VirtualDrop>, ShellError> {
         Ok(None)
     }
     /// Puts remote items on the clipboard as virtual files (#529): other programs read their
@@ -1083,7 +777,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
         session: u64,
         id: u32,
         client_point: (i32, i32),
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> Result<(), ShellError>;
     /// Releases the menu object when the menu closes without a choice. Fire and forget; UI thread safe.
     fn release_shell_menu(&self, session: u64);
@@ -1103,7 +797,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
         None
     }
     /// Item types a packaged app's command (class id `{...}`) is registered for, from its
-    /// manifest (`win_packaged.rs`); empty when unknown. Background thread.
+    /// manifest (`platform/src/windows/packaged.rs`); empty when unknown. Background thread.
     fn packaged_item_types(&self, _clsid: &str) -> Vec<String> {
         Vec::new()
     }
@@ -1113,12 +807,12 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Vec::new()
     }
     /// Context menu extensions and registry commands that apply to `paths`, or the folder's
-    /// empty space (`win_menu_parts.rs`). Background thread.
+    /// empty space (`platform/src/windows/menu_parts.rs`). Background thread.
     fn shell_menu_handlers(
         &self,
         _paths: &[PathBuf],
         _background: bool,
-    ) -> Result<Vec<crate::win_menu_parts::MenuHandler>, ShellError> {
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
         Ok(Vec::new())
     }
     /// One extension's menu, read on its own beside the whole menu, and how long that took.
@@ -1129,7 +823,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
         _paths: &[PathBuf],
         _background: bool,
         _extended: bool,
-        _handler: &crate::win_menu_parts::MenuHandler,
+        _handler: &crate::shell::MenuHandler,
         _group: u64,
     ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
         Err(ShellError::Unsupported)
@@ -1185,7 +879,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
     }
     /// Windows' Format dialog for the drive at `root`, owned by `owner`. Background thread (the
     /// dialog is modal).
-    fn format_drive(&self, root: &Path, owner: Option<isize>) -> Result<(), ShellError> {
+    fn format_drive(&self, root: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         let _ = (root, owner);
         Err(ShellError::Unsupported)
     }
@@ -1201,7 +895,7 @@ pub(crate) trait Shell: Send + Sync + 'static {
     }
     /// Windows "Choose another app" dialog, as Explorer opens it, with "Always" (saved by
     /// Windows itself, never by Arke). Background thread.
-    fn choose_app(&self, path: &Path, owner: Option<isize>) -> Result<(), ShellError> {
+    fn choose_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         let _ = (path, owner);
         Err(ShellError::Unsupported)
     }
@@ -1271,22 +965,22 @@ pub(crate) trait Shell: Send + Sync + 'static {
         Ok(())
     }
     /// Windows "Map network drive" dialog. Returns `true` if a drive was mapped, `false` on cancel. Background thread.
-    fn map_drive_dialog(&self, owner: Option<isize>) -> Result<bool, ShellError> {
+    fn map_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
         let _ = owner;
         Ok(false)
     }
     /// Windows "Disconnect network drive" dialog. Returns `true` if a drive was disconnected. Background thread.
-    fn disconnect_drive_dialog(&self, owner: Option<isize>) -> Result<bool, ShellError> {
+    fn disconnect_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
         let _ = owner;
         Ok(false)
     }
     /// Windows "Open" dialog for one existing file, owned by `owner`; `None` on cancel. Shown in
-    /// a separate process so its shell extensions never load into Arke (`win_picker.rs`).
+    /// a separate process so its shell extensions never load into Arke (`platform/src/windows/picker.rs`).
     /// Blocks until the dialog closes; background thread.
     fn pick_file(
         &self,
         request: &PickRequest,
-        owner: Option<isize>,
+        owner: Option<WindowRef>,
     ) -> Result<Option<PathBuf>, ShellError> {
         let _ = (request, owner);
         Err(ShellError::Unsupported)
@@ -1330,59 +1024,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
     }
     /// Tells the shell that the pane `slot` shows `visit.dir`, a folder inside a cloud sync root,
     /// the way File Explorer announces every folder it opens: some sync clients only fill a folder
-    /// with its online-only items once a shell window shows it (#319, `win_folder_visit.rs`). The
+    /// with its online-only items once a shell window shows it (#319, `platform/src/windows/folder_visit.rs`). The
     /// announcement lasts until the next call for the same pane; `None`: the pane left the folder
     /// (or closed). Names the folder only, nothing is downloaded. Returns at once (the
     /// announcement runs on its own thread), so it may be called on the UI thread.
     fn folder_visit(&self, slot: u64, visit: Option<FolderVisit>) {
         let _ = (slot, visit);
     }
-}
-
-/// A folder a pane shows, for [`Shell::folder_visit`]. The callbacks run on another thread.
-pub(crate) struct FolderVisit {
-    /// The pane's window (`HWND`); `None` when it has none (tests).
-    pub(crate) window: Option<isize>,
-    pub(crate) dir: PathBuf,
-    /// Something hints that the folder's items changed (a sync client may have added
-    /// placeholders without a watcher event): list it again.
-    pub(crate) changed: Box<dyn Fn() + Send>,
-    /// A "Show in folder" caller that found the announcement selected these items of the folder
-    /// (all of them so far, in order).
-    pub(crate) select: Box<dyn Fn(Vec<Arc<str>>) + Send>,
-}
-
-/// A rendered PDF page.
-#[derive(Clone, Debug)]
-pub(crate) struct PdfRender {
-    /// Pages in the document.
-    pub(crate) pages: u32,
-    pub(crate) image: arke_core::thumbs::Thumbnail,
-}
-
-/// What [`Shell::cloud_scan`] found for a folder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CloudScan {
-    /// The folder is inside a Cloud Files sync root (any provider, listed in the sidebar or not).
-    pub(crate) sync_root: bool,
-    /// Items the sync client reports as not in sync.
-    pub(crate) syncing: Vec<Arc<str>>,
-    /// Plain files the sync client hasn't taken over (filled in by the explorer from the
-    /// attributes it already has).
-    pub(crate) not_synced: Vec<Arc<str>>,
-}
-
-/// What a file dialog asks for (Settings' Browse buttons).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PickRequest {
-    /// Dialog title.
-    pub(crate) title: String,
-    /// Name of the file type filter ("Images").
-    pub(crate) filter_name: String,
-    /// Its patterns, `;`-separated (`*.png;*.jpg`).
-    pub(crate) patterns: String,
-    /// Folder to open in (that of the current choice), or the dialog's own default.
-    pub(crate) folder: Option<PathBuf>,
 }
 
 /// Shortcut file name such as `notes.txt - Shortcut.lnk` (localized; drive roots use the letter).

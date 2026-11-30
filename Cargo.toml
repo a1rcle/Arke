@@ -2,9 +2,13 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/formats",
     "crates/app",
     "crates/indexd",
+    "crates/notes",
+    "crates/platform",
     "crates/remote",
+    "crates/ui",
     "tools/genfiles",
     "tools/genicon",
     "tools/xtask",
@@ -22,8 +26,12 @@ publish = false
 
 [workspace.dependencies]
 arke-core = { path = "crates/core" }
+arke-formats = { path = "crates/formats" }
 arke-indexd = { path = "crates/indexd" }
+arke-notes = { path = "crates/notes" }
+arke-platform = { path = "crates/platform" }
 arke-remote = { path = "crates/remote" }
+arke-ui = { path = "crates/ui" }
 
 # The official `gpui` on crates.io stopped at 0.2.2; `gpui-pre` is a weekly snapshot of Zed
 # (0.3.11 = zed@f816e1f). The API changes between snapshots, so the version is pinned.
@@ -68,8 +76,10 @@ flate2 = "1"
 # Windows 10, whose tar.exe has no LZMA. Also BZip2 and Deflate, and AES-256 passwords (#346).
 # Not zstd: 7-Zip itself doesn't write it (only forks do), and it would be the C library.
 sevenz-rust2 = { version = "0.25", default-features = false, features = ["ppmd", "bzip2", "deflate", "aes256"] }
-# Thumbnails; same version as gpui so decoded frames can be handed over directly
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+# Thumbnails and previews; same version as gpui so decoded frames can be handed over directly.
+# These are all the formats in the build (gpui's patched copies ask for no others). `ico`: icon
+# files are images to `filetype`, and the preview pane decodes them.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
 # Thumbnails: JPEGs decoded at 1/2 to 1/8 size in the DCT, so a big photo is never held at full size
 jpeg-decoder = { version = "0.3", default-features = false }
 log = "0.4"
@@ -80,8 +90,8 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 percent-encoding = "2"
 env_logger = "0.11"
 unicode-segmentation = "1"
-# Locks without poisoning (project rule: no std::sync::Mutex/RwLock/Condvar)
-parking_lot = "0.13"
+# Locks without poisoning (no std::sync::Mutex/RwLock/Condvar: `disallowed-types` in clippy.toml)
+parking_lot = "0.12"
 # Typed errors for library and platform code (domain layers); tools use anyhow
 thiserror = "2"
 anyhow = "1"
@@ -93,7 +103,7 @@ rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Release tooling and update verification
-sha2 = "0.10"
+sha2 = "0.11"
 # Update signatures (#249): Arke verifies, the release tooling signs.
 minisign-verify = "0.2.5"
 minisign = { version = "0.7.9", default-features = false }
@@ -108,6 +118,8 @@ missing_docs = "warn"
 unreachable_pub = "warn"
 trivial_numeric_casts = "warn"
 unused_lifetimes = "warn"
+redundant_lifetimes = "warn"
+unit_bindings = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -119,8 +131,9 @@ significant_drop_tightening = "warn"   # lock guard outlives the critical sectio
 redundant_clone = "warn"
 # `Arc::clone(&x)` / `Rc::clone(&x)`: a reference count, not a copy of the data
 clone_on_ref_ptr = "warn"
-missing_const_for_fn = "warn"
 use_self = "warn"
+# Not missing_const_for_fn: `const` only matters in const contexts, and the lint made every edit
+# that calls a non-const function drop `const` first, for no gain at run time.
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
@@ -146,14 +159,21 @@ print_stdout = "deny"
 print_stderr = "deny"
 missing_safety_doc = "deny"
 undocumented_unsafe_blocks = "deny"
+# One unsafe operation per block, so each `// SAFETY:` comment covers exactly one
+multiple_unsafe_ops_per_block = "deny"
+# Modules are `foo.rs` beside `foo/`, never `foo/mod.rs` (the source checks also rule out `#[path]`)
+mod_module_files = "deny"
 arc_with_non_send_sync = "deny"
 
 unwrap_used = "warn"
 expect_used = "warn"
 unwrap_in_result = "warn"             # a function that returns Result passes errors on
 map_err_ignore = "warn"               # `map_err(|_| ..)` loses why it failed
-allow_attributes_without_reason = "warn" # every #[allow] says why
+allow_attributes_without_reason = "warn" # every #[expect] says why
+# `#[expect]`, not `#[allow]`: an exception the code no longer needs is reported, not kept
+allow_attributes = "warn"
 panic = "warn"
+unused_result_ok = "warn"             # `x.ok();` hides an error: say it is ignored, and why
 mutex_atomic = "warn"
 mutex_integer = "warn"
 large_futures = "warn"

@@ -2,12 +2,9 @@
 //! remote locations can be checked end to end without installing anything.
 
 // The server traits' methods are async; most handlers here do plain file I/O.
-#![allow(
+#![expect(
     clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
     clippy::unused_async_trait_impl,
-    missing_docs,
     reason = "test support: a failure should stop the test; server trait methods are async but do plain file I/O"
 )]
 

@@ -63,13 +63,6 @@ impl ThumbKey {
     }
 }
 
-/// 64-bit FNV-1a: stable across runs and Rust versions (the std hasher isn't promised to be).
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 /// Compresses a thumbnail: JPEG when every pixel is opaque, lossless WebP otherwise.
 pub fn encode(thumb: &Thumbnail) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -182,7 +175,8 @@ struct Disk {
 
 impl Disk {
     fn file(&self, key_bytes: &[u8]) -> PathBuf {
-        let name = format!("{:016x}", fnv1a(key_bytes));
+        // A stable hash: the files from earlier runs keep their names.
+        let name = format!("{:016x}", crate::hash::fnv1a(key_bytes));
         self.dir.join(&name[..2]).join(name)
     }
 
@@ -492,7 +486,7 @@ mod tests {
 
     struct TempDir(
         PathBuf,
-        #[allow(dead_code, reason = "held for its Drop, which deletes the folder")]
+        #[expect(dead_code, reason = "held for its Drop, which deletes the folder")]
         tempfile::TempDir,
     );
 

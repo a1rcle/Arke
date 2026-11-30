@@ -476,10 +476,10 @@ impl Language {
     /// Locale for this option. `ARKE_LANG` always wins (tests, debugging).
     pub(crate) fn locale(self) -> String {
         if std::env::var_os("ARKE_LANG").is_some() {
-            return crate::win::ui_locale();
+            return crate::platform::sys::ui_locale();
         }
         match self {
-            Self::System => crate::win::ui_locale(),
+            Self::System => crate::platform::sys::ui_locale(),
             Self::ZhTw => "zh-TW".into(),
             Self::ZhCn => "zh-CN".into(),
             Self::En => "en".into(),
@@ -491,14 +491,8 @@ impl Language {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Density {
-    Compact,
-    #[default]
-    Standard,
-    Comfortable,
-}
+// The density setting is the theme's: it sets row heights and the room around the paper.
+pub(crate) use arke_ui::theme::Density;
 
 /// How long reading a drive's whole file table through the index service took (Properties).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,7 +522,7 @@ impl TableTime {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "one bool per on/off setting in settings.json"
 )]
@@ -558,7 +552,7 @@ pub(crate) struct Settings {
     pub(crate) preview_pane: bool,
     /// External preview program: Space hands the item to this command line instead of opening
     /// Arke's Quick Look (`external.rs`). Empty: off. Before 0.10 `space_quicklook` (see
-    /// [`Settings::migrate_external_tools`]).
+    /// `legacy_tools::migrate`).
     pub(crate) external_preview: String,
     /// Ctrl+T searches the whole PC. Needs an index, off by default.
     pub(crate) global_search: bool,
@@ -645,7 +639,7 @@ pub(crate) struct Settings {
     pub(crate) remember_folder_views: bool,
     /// Keep running in the background after the last window closes, for faster reopening.
     pub(crate) keep_running: bool,
-    /// Show folders opened from anywhere in Arke instead of File Explorer (`win_takeover.rs`).
+    /// Show folders opened from anywhere in Arke instead of File Explorer (`platform/src/windows/takeover.rs`).
     /// Only while Arke runs in the background; needs `keep_running`.
     pub(crate) open_folders_in_arke: bool,
     /// With `open_folders_in_arke`, Win+E and File Explorer started from the taskbar or Start
@@ -663,10 +657,10 @@ pub(crate) struct Settings {
     /// A two-finger swipe left or right on a precision touchpad goes back or forward (#70).
     pub(crate) swipe_nav: bool,
     /// Same-drive Recycle Bin moves done directly instead of through the Windows
-    /// engine (`win_fast_recycle.rs`).
+    /// engine (`platform/src/windows/fast_recycle.rs`).
     pub(crate) fast_recycle: bool,
     /// Copies of new items on local SSDs done by Arke, several files at once, instead of the
-    /// Windows engine (`win_fast_copy.rs`).
+    /// Windows engine (`platform/src/windows/fast_copy.rs`).
     pub(crate) fast_copy: bool,
     pub(crate) language: Language,
     /// Ask before moving to the Recycle Bin. Permanent deletes are always confirmed by Windows.
@@ -679,7 +673,7 @@ pub(crate) struct Settings {
     pub(crate) verify_copies: bool,
     /// External copy program: copies and moves go to this command line instead of Arke's engine
     /// (`external.rs`). Empty: off. Before 0.10 `use_teracopy` (see
-    /// [`Settings::migrate_external_tools`]).
+    /// `legacy_tools::migrate`).
     pub(crate) external_copy: String,
     /// Double click on empty list space goes up one level.
     pub(crate) double_click_up: bool,
@@ -730,7 +724,7 @@ pub(crate) struct Settings {
     pub(crate) decimal_sizes: bool,
     /// Notification area icon while running in the background.
     pub(crate) tray_icon: bool,
-    /// Arke context menu entries turned off (keys from `workspace_menuprefs.rs`).
+    /// Arke context menu entries turned off (keys from `workspace/menuprefs.rs`).
     pub(crate) menu_hidden: Vec<String>,
     /// Arke context menu entries in the order dragged to in Settings › Context menu (keys from
     /// `menu_order::DEFAULT`), empty for the built-in order. Unknown keys are ignored and missing
@@ -739,17 +733,19 @@ pub(crate) struct Settings {
     /// Windows commands pinned to the main menu from "More options" (`explorer_menu::pin_key` keys, in pin order).
     pub(crate) menu_pinned: Vec<String>,
     /// Where each pinned command comes from, learned from the menus seen
-    /// (`win_menu_parts::MenuHandler::owner`): an extension's class id, `verb:<verb>` for a
+    /// (`shell::MenuHandler::owner`): an extension's class id, `verb:<verb>` for a
     /// registry command, `command:{CLSID}` for a packaged app's, `-` for none of those (left to
     /// the whole Windows menu). Empty: learned by an older version, learned again. Lets a pinned
     /// command show before the whole Windows menu is read (#129, #278).
     pub(crate) menu_pin_owners: std::collections::BTreeMap<String, String>,
     /// Packaged apps' pinned commands (`command:{CLSID}` owners): the item kinds they are for,
-    /// from the app's manifest and the menus they were seen in (`win_menu_parts::item_kind`).
+    /// from the app's manifest and the menus they were seen in (`item_kind` in
+    /// `platform/src/windows/menu_parts.rs`).
     pub(crate) menu_pin_types: std::collections::BTreeMap<String, Vec<String>>,
-    /// Extensions' pinned commands, by pin key: the item kinds (`win_menu_parts::item_kind`) the
-    /// extension showed them for when last read. An extension decides for itself whether it adds
-    /// an item, so its row is drawn ahead only where it showed last time (#278).
+    /// Extensions' pinned commands, by pin key: the item kinds (`item_kind` in
+    /// `platform/src/windows/menu_parts.rs`) the extension showed them for when last read. An
+    /// extension decides for itself whether it adds an item, so its row is drawn ahead only where
+    /// it showed last time (#278).
     pub(crate) menu_pin_seen: std::collections::BTreeMap<String, Vec<String>>,
     /// "More options" has shown, once, the line saying its pins keep a command in the main menu.
     pub(crate) pin_hint_seen: bool,
@@ -775,7 +771,8 @@ pub(crate) struct Settings {
     pub(crate) update_route: String,
     /// Windows' RedirectionGuard is on for every program on this PC (a policy): the copy Arke
     /// started again through the desktop shell still had it, so later starts don't try that
-    /// (`redirection_guard.rs`). Cleared by a start without it. Per machine: not exported.
+    /// (`platform/src/windows/redirection_guard.rs`). Cleared by a start without it. Per machine:
+    /// not exported.
     pub(crate) redirection_guard_by_policy: bool,
     /// What's new (`whats_new.rs`): open it after an update, and the version it last saw (`None`
     /// before Arke 0.4 recorded it).
@@ -790,7 +787,7 @@ pub(crate) struct Settings {
     pub(crate) start_menu: bool,
     /// The first-run card offering the Start menu shortcut was answered or dismissed.
     pub(crate) start_menu_offered: bool,
-    /// The setup guide (`workspace_welcome.rs`) was finished or skipped, so a first run doesn't
+    /// The setup guide (`workspace/welcome.rs`) was finished or skipped, so a first run doesn't
     /// show it again; it still opens from Settings › About and the command palette.
     pub(crate) onboarding_done: bool,
     /// What's new has shown, once, the entry offering the setup guide to someone who updated.
@@ -808,7 +805,7 @@ pub(crate) struct Settings {
 }
 
 impl Default for Settings {
-    #[allow(clippy::too_many_lines, reason = "one line per setting")]
+    #[expect(clippy::too_many_lines, reason = "one line per setting")]
     fn default() -> Self {
         Self {
             pinned: Vec::new(),
@@ -1284,7 +1281,7 @@ impl SettingsStore {
         let file = loaded.clone();
         // What this start found out about RedirectionGuard, written like any change.
         loaded.redirection_guard_by_policy =
-            crate::redirection_guard::remembered_policy(loaded.redirection_guard_by_policy);
+            crate::platform::sys::remembered_redirection_policy(loaded.redirection_guard_by_policy);
         for path in self.settings.recent.iter().rev() {
             loaded.remember(path);
         }
@@ -1433,22 +1430,6 @@ fn load(path: &Path) -> Option<Settings> {
 /// Parses the settings file. Strips a leading BOM first: Notepad and PowerShell add one for UTF-8 and
 /// serde_json rejects it, which would fall back to defaults and overwrite the user's settings on next save.
 fn parse_settings(bytes: &[u8], path: &Path) -> Option<Settings> {
-    // Tests never look for programs on this machine.
-    let find: fn(crate::legacy_tools::Tool) -> Option<PathBuf> = if cfg!(test) {
-        |_| None
-    } else {
-        crate::legacy_tools::find
-    };
-    parse_settings_with(bytes, path, find)
-}
-
-/// [`parse_settings`] with the search for the programs of the old TeraCopy and QuickLook switches
-/// given.
-fn parse_settings_with(
-    bytes: &[u8],
-    path: &Path,
-    find: impl Fn(crate::legacy_tools::Tool) -> Option<PathBuf>,
-) -> Option<Settings> {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     match serde_json::from_slice::<Settings>(bytes) {
         Ok(mut settings) => {
@@ -1460,7 +1441,9 @@ fn parse_settings_with(
             settings.migrate_single_window(bytes);
             settings.migrate_this_pc_collapsed(bytes);
             settings.migrate_pin_owners(bytes);
-            settings.migrate_external_tools(bytes, find);
+            // The TeraCopy and QuickLook switches of 0.9, which ran only on Windows.
+            #[cfg(windows)]
+            crate::legacy_tools::migrate(&mut settings, bytes);
             Some(settings)
         }
         Err(err) => {
@@ -1545,57 +1528,6 @@ impl Settings {
         for owner in self.menu_pin_owners.values_mut() {
             if owner == "-" {
                 owner.clear();
-            }
-        }
-    }
-
-    /// Before 0.10 two switches handed work to one program each: `use_teracopy` (copies and moves
-    /// to TeraCopy) and `space_quicklook` (Space to QuickLook). A file with a switch on and no
-    /// generic setting yet gets the generic one set to that program with the same arguments, so
-    /// it works as before; `find` looks for the program (`legacy_tools.rs`), and only runs then.
-    /// The old keys are dropped on the next save, so this happens once. TeraCopy not found stays
-    /// off: it wasn't used then either. QuickLook was reached over its pipe, wherever it ran
-    /// from, so its setting is the pipe form, with the exe as the fallback when it was found.
-    fn migrate_external_tools(
-        &mut self,
-        bytes: &[u8],
-        find: impl Fn(crate::legacy_tools::Tool) -> Option<PathBuf>,
-    ) {
-        use crate::legacy_tools::{TERACOPY_ARGS, Tool, quicklook_setting};
-        const OLD: [(&str, &str, Tool); 2] = [
-            ("use_teracopy", "external_copy", Tool::TeraCopy),
-            ("space_quicklook", "external_preview", Tool::QuickLook),
-        ];
-        let has = |key: &str| bytes.windows(key.len()).any(|w| w == key.as_bytes());
-        if !OLD.iter().any(|(old, ..)| has(old)) {
-            return;
-        }
-        let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(bytes) else {
-            return;
-        };
-        for (old, new, tool) in OLD {
-            if map.get(old).and_then(serde_json::Value::as_bool) != Some(true)
-                || map.contains_key(new)
-            {
-                continue;
-            }
-            let exe = find(tool);
-            let line = match tool {
-                Tool::TeraCopy => {
-                    let Some(exe) = exe else {
-                        log::info!(
-                            "{old} was on, but {tool:?} isn't installed where it was looked for"
-                        );
-                        continue;
-                    };
-                    crate::external::command_line(&exe, TERACOPY_ARGS)
-                }
-                Tool::QuickLook => quicklook_setting(exe.as_deref()),
-            };
-            log::info!("{old} became {new}: {line}");
-            match tool {
-                Tool::TeraCopy => self.external_copy = line,
-                Tool::QuickLook => self.external_preview = line,
             }
         }
     }
@@ -1848,88 +1780,6 @@ mod tests {
             FolderOrder::First,
             "File Explorer's by default"
         );
-    }
-
-    /// The TeraCopy and QuickLook switches of 0.9 become the generic programs with the same
-    /// arguments, once, and only when the program is found; a file that already has the generic
-    /// setting keeps it.
-    #[test]
-    fn old_teracopy_and_quicklook_switches_become_the_external_programs() {
-        use crate::external::{Command, Preview, Use};
-        use crate::legacy_tools::Tool;
-        let path = Path::new("settings.json");
-        let teracopy = PathBuf::from(r"C:\Program Files\TeraCopy\TeraCopy.exe");
-        let quicklook = PathBuf::from(r"C:\Users\u\AppData\Local\Programs\QuickLook\QuickLook.exe");
-        let looked = parking_lot::Mutex::new(Vec::new());
-        let found = |tool: Tool| {
-            looked.lock().push(tool);
-            Some(match tool {
-                Tool::TeraCopy => teracopy.clone(),
-                Tool::QuickLook => quicklook.clone(),
-            })
-        };
-        let old = br#"{"use_teracopy": true, "space_quicklook": true, "show_hidden": true}"#;
-        let s = parse_settings_with(old, path, found).unwrap();
-        assert_eq!(
-            s.external_copy,
-            r#""C:\Program Files\TeraCopy\TeraCopy.exe" {op} *{list} {dest}"#
-        );
-        assert_eq!(
-            s.external_preview,
-            concat!(
-                r"pipe:\\.\pipe\QuickLook.App.Pipe.{sid} QuickLook.App.PipeMessages.Toggle|{file}",
-                r#" || "C:\Users\u\AppData\Local\Programs\QuickLook\QuickLook.exe" {file}"#
-            )
-        );
-        assert!(s.show_hidden);
-        // What the old hand-offs did: TeraCopy got moves too; QuickLook the item over its pipe,
-        // and its exe when the pipe wasn't there.
-        let copy = Command::parse(&s.external_copy, Use::Copy)
-            .unwrap()
-            .unwrap();
-        assert_eq!(copy.program, teracopy);
-        let move_op = crate::shell::FileOp::Move {
-            sources: vec![PathBuf::from(r"C:\a")],
-            dest: PathBuf::from(r"D:\b"),
-        };
-        assert!(copy.takes(&move_op), "moves went to TeraCopy too");
-        assert!(
-            Preview::parse(&s.external_preview).is_some_and(|look| look.is_ok()),
-            "the converted setting reads back"
-        );
-
-        // Saved without the old keys: read again, nothing is looked for or changed.
-        looked.lock().clear();
-        let saved = serde_json::to_vec(&s).unwrap();
-        assert!(!saved.windows(12).any(|w| w == b"use_teracopy"));
-        let again = parse_settings_with(&saved, path, found).unwrap();
-        assert_eq!(again, s);
-        assert!(looked.lock().is_empty(), "converted once");
-
-        // Switches off, or the program not found: off.
-        let off = br#"{"use_teracopy": false, "space_quicklook": false}"#;
-        let s = parse_settings_with(off, path, found).unwrap();
-        assert!(s.external_copy.is_empty() && s.external_preview.is_empty());
-        assert!(looked.lock().is_empty(), "nothing to look for");
-        // Not found: TeraCopy stays off. QuickLook was reached over its pipe wherever it ran, so
-        // it keeps the pipe alone (Arke's Quick Look opens while it isn't running, as before).
-        let s = parse_settings_with(old, path, |_| None).unwrap();
-        assert!(s.external_copy.is_empty());
-        assert_eq!(
-            s.external_preview,
-            r"pipe:\\.\pipe\QuickLook.App.Pipe.{sid} QuickLook.App.PipeMessages.Toggle|{file}"
-        );
-        assert!(
-            Preview::parse(&s.external_preview).is_some_and(|look| look.is_ok()),
-            "the pipe alone reads back"
-        );
-
-        // A file that already has the generic setting (written by 0.10) keeps it.
-        let both = br#"{"use_teracopy": true, "external_copy": "", "space_quicklook": true,
-            "external_preview": "v.exe {file}"}"#;
-        let s = parse_settings_with(both, path, found).unwrap();
-        assert_eq!(s.external_copy, "");
-        assert_eq!(s.external_preview, "v.exe {file}");
     }
 
     /// Changed shortcuts are written to the file and read back; files from before have none.

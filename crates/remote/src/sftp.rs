@@ -67,7 +67,7 @@ struct Client {
 impl client::Handler for Client {
     type Error = russh::Error;
 
-    #[allow(
+    #[expect(
         clippy::unused_async_trait_impl,
         reason = "The trait method is async; this check needs no awaiting"
     )]

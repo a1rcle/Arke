@@ -425,7 +425,7 @@ fn arm_watcher(
         )?));
     }
     let (closed_tx, closed) = std::sync::mpsc::channel();
-    #[allow(
+    #[expect(
         clippy::disallowed_types,
         reason = "notify's own API takes a std mutex here"
     )]
@@ -443,7 +443,7 @@ fn arm_watcher(
 }
 
 #[cfg(not(windows))]
-struct DirWatch(#[allow(dead_code)] notify::RecommendedWatcher);
+struct DirWatch(#[expect(dead_code)] notify::RecommendedWatcher);
 
 #[cfg(not(windows))]
 impl crate::watches::Armed for DirWatch {

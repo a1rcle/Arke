@@ -1,4 +1,4 @@
-//! Display formatting: file sizes, counts and type labels.
+//! Display formatting: file sizes, counts, type labels and hex.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -55,6 +55,38 @@ pub fn format_count(n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+/// `bytes` as lowercase hex, two digits per byte (`[0x0f, 0xa0]` is `"0fa0"`).
+///
+/// Hashes and raw data are written this way in files Arke keeps (cache folder names, device keys,
+/// backups) and compared with `.sha256` files, so the form must not change.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
+}
+
+/// The bytes [`hex`] wrote (either case is read), or `None` for an odd length or anything that
+/// is not a hex digit.
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    fn digit(c: u8) -> Option<u8> {
+        char::from(c)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    }
+    // A digit left over: an odd length.
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((digit(high)? << 4) | digit(low)?))
+        .collect()
 }
 
 /// Text for the Type column: the name Windows has for the type (as File Explorer shows it, so
@@ -455,5 +487,19 @@ mod tests {
         assert_eq!(format_count(5), "5");
         assert_eq!(format_count(50000), "50,000");
         assert_eq!(format_count(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes = [0u8, 1, 15, 16, 127, 128, 254, 255];
+        assert_eq!(hex(&bytes), "00010f107f80feff");
+        assert_eq!(hex(&[]), "");
+        assert_eq!(from_hex(&hex(&bytes)).as_deref(), Some(&bytes[..]));
+        assert_eq!(from_hex("ABcd").as_deref(), Some(&[0xab, 0xcd][..]));
+        assert_eq!(from_hex("").as_deref(), Some(&[][..]));
+        assert_eq!(from_hex("abc"), None);
+        assert_eq!(from_hex("zz"), None);
+        // `u8::from_str_radix` would take a sign.
+        assert_eq!(from_hex("+f"), None);
     }
 }

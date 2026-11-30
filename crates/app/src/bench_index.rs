@@ -102,13 +102,13 @@ fn measure() -> Result<Report, BenchError> {
     // Default settings, not the user's: the point is a number others can reproduce.
     let defaults = Settings::default();
     let roots = crate::global_search::without_skipped(
-        crate::global_search::local_drives(&crate::win::WinShell),
+        crate::global_search::local_drives(&crate::platform::SystemShell),
         &defaults.search_skipped_drives,
     );
     if roots.is_empty() {
         return Err(BenchError::NoDrives);
     }
-    let installed = arke_indexd::client::installed();
+    let installed = crate::platform::sys::search_service_installed();
     let journal = installed.then(|| Arc::new(RecordingJournal::default()));
     let options = crate::global_search::local_index_options(
         roots.clone(),
@@ -183,26 +183,9 @@ fn remove_leftovers(base: &Path) {
         let Some(pid) = name.to_str().and_then(leftover_pid) else {
             continue;
         };
-        if pid != own && !process_running(pid) {
+        if pid != own && !crate::platform::sys::process_running(pid) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
-    }
-}
-
-fn process_running(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-    };
-    // SAFETY: only requests wait access; the handle is closed before returning. A zero timeout
-    // only polls.
-    unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
-            return false;
-        };
-        let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
-        let _ = CloseHandle(handle);
-        running
     }
 }
 
@@ -263,21 +246,13 @@ struct Memory {
 }
 
 fn process_memory() -> Option<Memory> {
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    let cb = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?;
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb,
-        ..Default::default()
-    };
-    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing; counters is a
-    // PROCESS_MEMORY_COUNTERS of size `cb`, valid for the call.
-    unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, cb) }.ok()?;
+    let (peak_working_set, working_set, peak_private, private) =
+        crate::platform::sys::memory_use()?;
     Some(Memory {
-        peak_working_set: counters.PeakWorkingSetSize as u64,
-        working_set: counters.WorkingSetSize as u64,
-        peak_private: counters.PeakPagefileUsage as u64,
-        private: counters.PagefileUsage as u64,
+        peak_working_set,
+        working_set,
+        peak_private,
+        private,
     })
 }
 
@@ -309,7 +284,7 @@ enum WalkReason {
 /// items came from.
 #[derive(Default)]
 struct RecordingJournal {
-    inner: arke_indexd::client::ServiceJournal,
+    inner: crate::platform::sys::SearchServiceJournal,
     /// Whether each root got a journal position (last answer per root).
     cursors: Mutex<Vec<(PathBuf, bool)>>,
     /// Result of each root's MFT listing.
@@ -473,45 +448,7 @@ pub(crate) mod console {
     /// Makes stdout/stderr reach the launching terminal. Returns whether it attached to the
     /// parent's console (false when the handles already work: debug build, redirected output).
     pub(crate) fn attach() -> bool {
-        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        if has_stdout() {
-            return false;
-        }
-        // SAFETY: no pointers; fails harmlessly when the parent has no console (Explorer).
-        if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_err() {
-            return false;
-        }
-        if !has_stdout() {
-            // Std handles weren't set up by attaching: point them at the console directly.
-            open_conout();
-        }
-        true
-    }
-
-    fn has_stdout() -> bool {
-        use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
-        // SAFETY: reads this process's standard handle; nothing is passed.
-        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.0.is_null())
-    }
-
-    fn open_conout() {
-        use std::os::windows::io::IntoRawHandle as _;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("CONOUT$")
-        else {
-            return;
-        };
-        // Kept open for the rest of the process as its stdout and stderr.
-        let handle = HANDLE(file.into_raw_handle());
-        // SAFETY: handle is an open console handle that is never closed.
-        unsafe {
-            let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
-            let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
-        }
+        crate::platform::sys::attach_parent_console()
     }
 
     // Through io::Write rather than print!: the workspace denies print macros, and a missing

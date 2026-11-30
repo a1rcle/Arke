@@ -390,7 +390,7 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "a failing test should stop right there")]
+#[expect(clippy::unwrap_used, reason = "a failing test should stop right there")]
 mod tests {
     use super::*;
 

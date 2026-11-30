@@ -288,7 +288,7 @@ fn drive_root(path: &Path) -> Option<PathBuf> {
 pub(crate) fn icon_source_px(logical: f32, scale: f32) -> u32 {
     let physical = (logical * scale.max(1.)).round().clamp(16., 64.);
     // In 16..=64 after the clamp.
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "clamped"
@@ -348,10 +348,9 @@ pub(crate) fn fit_icon(icon: Thumbnail, px: u32) -> Option<Thumbnail> {
 
 /// Area average of premultiplied RGBA `src` (`from` pixels) down to `to` pixels: each output pixel
 /// is the mean of the source area it covers, partial source pixels weighted by their overlap.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::many_single_char_names,
     reason = "pixel arithmetic on bounded sizes"
 )]
 fn box_shrink(src: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
@@ -485,7 +484,7 @@ impl MediaStore {
         store
     }
 
-    #[allow(clippy::too_many_lines, reason = "one short loader per kind of media")]
+    #[expect(clippy::too_many_lines, reason = "one short loader per kind of media")]
     fn new(services: Services, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = flume::unbounded::<MediaEvent>();
         let thumbs = {

@@ -112,25 +112,14 @@ impl RegValue {
 /// Raw data as a hex string in the JSON backup.
 mod hex {
     use serde::{Deserialize, Deserializer, Serializer};
-    use std::fmt::Write as _;
 
     pub(super) fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        let mut text = String::with_capacity(data.len() * 2);
-        for b in data {
-            let _ = write!(text, "{b:02x}");
-        }
-        s.serialize_str(&text)
+        s.serialize_str(&crate::format::hex(data))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(d)?;
-        if !text.len().is_multiple_of(2) || !text.is_ascii() {
-            return Err(serde::de::Error::custom("bad hex"));
-        }
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(serde::de::Error::custom))
-            .collect()
+        crate::format::from_hex(&text).ok_or_else(|| serde::de::Error::custom("bad hex"))
     }
 }
 

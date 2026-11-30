@@ -22,7 +22,7 @@ Arke 内置了系统通用文件对话框（`#32770` 打开／保存窗口）目
 * `active_folder_of_frontmost()`：按 Windows Z-order 查找最靠前且正在显示文件夹的 `ArkeWindow`，供 `Ctrl + G` 手动模式在原 MRU 窗口已关闭时兜底。
 * **路径类型过滤**：仅当窗格位置为 `Location::Folder(path)`（本地目录、盘符根目录、UNC 共享 `\\server\share`）时触发；位于主页、回收站、搜索结果、SFTP/WebDAV 或设置页时返回 `None` 并静默跳过。
 
-### 2.2 双线程钩子与注入引擎（[`crates/app/src/win_dialog_jump.rs`](../crates/app/src/win_dialog_jump.rs)）
+### 2.2 双线程钩子与注入引擎（[`crates/app/src/platform/windows/dialog_jump.rs`](../crates/app/src/platform/windows/dialog_jump.rs)）
 
 `Watcher` 负责完整生命周期（开启时启动、关闭设置或应用退出 `on_app_quit` 时发送 `WM_QUIT` 并关闭通道，安全卸载双钩子）：
 
@@ -54,8 +54,8 @@ Arke 内置了系统通用文件对话框（`#32770` 打开／保存窗口）目
 ### 2.4 设置与多语言接入
 
 * [`crates/app/src/settings.rs`](../crates/app/src/settings.rs)：新增 `Settings::dialog_jump`（默认 `false`）。
-* [`crates/app/src/main.rs`](../crates/app/src/main.rs)：新增 `follow_dialog_jump_setting`，响应设置动态启停并在 `on_app_quit` 卸载钩子（不强依赖后台常驻 `keep_running`）。
-* [`crates/app/src/workspace_settings.rs`](../crates/app/src/workspace_settings.rs)：在 **设置 › 启动** 分组添加 `dialog-jump` 开关卡片。
+* [`crates/app/src/lib.rs`](../crates/app/src/lib.rs)：新增 `follow_dialog_jump_setting`，响应设置动态启停并在 `on_app_quit` 卸载钩子（不强依赖后台常驻 `keep_running`）。
+* [`crates/app/src/workspace/settings_panel.rs`](../crates/app/src/workspace/settings_panel.rs)：在 **设置 › 启动** 分组添加 `dialog-jump` 开关卡片。
 * [`crates/app/locales/app.yml`](../crates/app/locales/app.yml)：提供 `settings.dialog_jump` 与 `settings.dialog_jump_desc` 的全部 7 种语言翻译（`en` / `zh-CN` / `zh-TW` / `de` / `es` / `pt-BR` / `ja`）。
 
 ## 3. 测试与验证
@@ -65,7 +65,7 @@ Arke 内置了系统通用文件对话框（`#32770` 打开／保存窗口）目
 cargo clippy --workspace --all-targets -- -D warnings
 
 # 单元测试（状态机、热键判定、多语言地址栏解析、路径归一化、API 路径筛选）
-cargo test -p arke-app win_dialog_jump
+cargo test -p arke-app dialog_jump
 cargo test -p arke-app api::
 cargo test -p arke-app settings::
 

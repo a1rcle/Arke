@@ -27,11 +27,13 @@ pub(crate) fn run_as_background() {
         ControlMask: THROTTLE,
         StateMask: THROTTLE,
     };
-    // SAFETY: GetCurrentProcess is a pseudo handle that needs no closing; the struct is valid and
-    // its exact size is passed.
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `process` is this process's pseudo handle; the struct is valid and its exact size is
+    // passed.
     let set = unsafe {
         SetProcessInformation(
-            GetCurrentProcess(),
+            process,
             ProcessPowerThrottling,
             (&raw const throttling).cast(),
             size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
@@ -46,7 +48,7 @@ pub(crate) fn run_as_background() {
     // SAFETY: as above.
     let set = unsafe {
         SetProcessInformation(
-            GetCurrentProcess(),
+            process,
             ProcessMemoryPriority,
             (&raw const memory).cast(),
             size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
@@ -67,10 +69,12 @@ mod tests {
     fn the_process_runs_as_background_work() {
         run_as_background();
         let mut memory = MEMORY_PRIORITY_INFORMATION::default();
+        // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+        let process = unsafe { GetCurrentProcess() };
         // SAFETY: pseudo handle; the out struct is valid and its exact size is passed.
         unsafe {
             GetProcessInformation(
-                GetCurrentProcess(),
+                process,
                 ProcessMemoryPriority,
                 (&raw mut memory).cast(),
                 size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
@@ -85,7 +89,7 @@ mod tests {
         // SAFETY: as above.
         unsafe {
             GetProcessInformation(
-                GetCurrentProcess(),
+                process,
                 ProcessPowerThrottling,
                 (&raw mut throttling).cast(),
                 size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,

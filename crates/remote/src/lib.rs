@@ -9,10 +9,8 @@
 // Tests may unwrap / panic.
 #![cfg_attr(
     test,
-    allow(
+    expect(
         clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::unwrap_in_result,
         clippy::panic,
         reason = "a failing test should stop right there"
     )

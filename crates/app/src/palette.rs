@@ -8,7 +8,7 @@
 //! Enter opens a new tab (or switches to an already open one); Shift+Enter opens in a split beside
 //! the current tab; Esc closes.
 //!
-//! Finding files (including this PC) is the search box's job (`explorer_scope.rs`); this is
+//! Finding files (including this PC) is the search box's job (`explorer/scope.rs`); this is
 //! locations only.
 //!
 //! Ctrl+Shift+P opens the same box with ">" typed, which makes it search commands (`commands.rs`)

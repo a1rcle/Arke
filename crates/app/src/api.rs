@@ -3,8 +3,9 @@
 //! documented in `docs/integration.md`; Arke has no code for any single tool.
 //!
 //! Two channels carry the same JSON:
-//! - `WM_COPYDATA` sent to an `ArkeWindow` (`gpui_windows::set_copydata_handler`). It is answered
-//!   inside the window procedure, where GPUI may be in the middle of anything.
+//! - A message sent to one of Arke's windows (Windows: `WM_COPYDATA` to an `ArkeWindow`, see
+//!   `platform::sys::serve_window_requests`). It is answered inside the window procedure, where
+//!   GPUI may be in the middle of anything.
 //! - `arke.exe --api <json>`, through the single instance pipe (`instance.rs`), answered on the
 //!   pipe thread.
 //!
@@ -87,9 +88,6 @@ pub(crate) const VERSION: u64 = 1;
 /// How long checking that an `open` path exists may take (a share that stopped answering).
 /// Past that the path is taken as it is, and opening it shows what went wrong.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// The class of Arke's normal windows (`third_party/gpui-pre-windows`).
-const WINDOW_CLASS: &str = "ArkeWindow";
 
 // ─── Requests
 
@@ -522,7 +520,9 @@ struct Live;
 
 impl Env for Live {
     fn snapshot(&self) -> Snapshot {
-        snapshot(Some(z_order().as_slice()))
+        snapshot(Some(
+            crate::platform::sys::windows_front_to_back().as_slice(),
+        ))
     }
 
     fn probe(&self, path: &Path) -> Probe {
@@ -598,7 +598,7 @@ pub(crate) enum Location {
     Other,
 }
 
-/// A page over a pane (`workspace_pages.rs`).
+/// A page over a pane (`workspace/pages.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Page {
     Home,
@@ -643,32 +643,129 @@ pub(crate) struct TabInput<'a> {
     pub(crate) active_pane: usize,
 }
 
-/// What a pane's state is made from, cheap to take every frame: when it is the same as last
-/// time, the selection isn't listed again.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a pane's state is made from. Every frame compares it with the pane in place
+/// ([`Self::matches`]), which reads a few numbers and one path and builds nothing; only when
+/// something moved is the state built again and the key taken anew.
+#[derive(Debug)]
 struct PaneKey {
-    location: Location,
-    selected: usize,
-    cursor: Option<Arc<str>>,
+    spot: Spot,
+    /// The selection's revision, which every change to it moves (names, cursor, anchor): which
+    /// names are selected, without walking them however many there are.
+    selection: u64,
     /// The listing (its order is the selection's order): its generation and version, which every
     /// change bumps (the list itself can change in place, at the same address).
     entries: (u64, u64),
-    /// Which names are selected, for selections up to [`HASHED_MAX`] items
-    names: usize,
-    /// Search results shown: the hits, the cursor, and what is selected in them (picked, how
-    /// many, which, as for `names`).
-    search: Option<(usize, Option<usize>, bool, usize, usize)>,
+    /// Search results shown: see [`SearchKey`].
+    search: Option<SearchKey>,
 }
 
-/// Up to this many selected items, which ones they are is part of [`PaneKey`]; past it only
-/// how many (and the cursor), so a frame never walks a huge selection.
-const HASHED_MAX: usize = 4096;
+/// Search results shown: the hits (by address), the cursor, whether the user picked a
+/// selection, and that selection's revision.
+type SearchKey = (usize, Option<usize>, bool, u64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a pane is, as [`location_of`] reads it: what the location is made from (the path, not
+/// the URL a server's location is written as), so a frame compares it without building it.
+#[derive(Debug)]
+enum Spot {
+    Page(Page),
+    Search {
+        path: Option<PathBuf>,
+        query: String,
+    },
+    Path(Option<PathBuf>),
+}
+
+impl Spot {
+    fn of(pane: &PaneInput<'_>) -> Self {
+        if let Some(page) = pane.page {
+            return Self::Page(page);
+        }
+        let explorer = pane.explorer;
+        if searching(explorer) {
+            return Self::Search {
+                path: search_root(explorer).map(Path::to_path_buf),
+                query: explorer.query.clone(),
+            };
+        }
+        Self::Path(explorer.display_path().map(Path::to_path_buf))
+    }
+
+    /// Whether `pane` is still where this says, compared in place.
+    fn is(&self, pane: &PaneInput<'_>) -> bool {
+        let explorer = pane.explorer;
+        match (self, pane.page) {
+            (Self::Page(was), Some(now)) => *was == now,
+            (Self::Page(_), None) | (Self::Search { .. } | Self::Path(_), Some(_)) => false,
+            (Self::Search { path, query }, None) => {
+                searching(explorer)
+                    && *query == explorer.query
+                    && path.as_deref() == search_root(explorer)
+            }
+            (Self::Path(path), None) => {
+                !searching(explorer) && path.as_deref() == explorer.display_path()
+            }
+        }
+    }
+}
+
+impl PaneKey {
+    fn of(pane: &PaneInput<'_>) -> Self {
+        let explorer = pane.explorer;
+        Self {
+            spot: Spot::of(pane),
+            selection: explorer.selection.revision(),
+            entries: entries_key(explorer),
+            search: search_key(explorer),
+        }
+    }
+
+    /// Whether the key taken now would be this one.
+    fn matches(&self, pane: &PaneInput<'_>) -> bool {
+        let explorer = pane.explorer;
+        self.selection == explorer.selection.revision()
+            && self.entries == entries_key(explorer)
+            && self.search == search_key(explorer)
+            && self.spot.is(pane)
+    }
+}
+
+#[derive(Debug)]
 struct WindowKey {
     hwnd: isize,
     active_tab: usize,
     tabs: Vec<(usize, Vec<PaneKey>)>,
+}
+
+impl WindowKey {
+    fn of(hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) -> Self {
+        Self {
+            hwnd,
+            active_tab,
+            tabs: tabs
+                .iter()
+                .map(|tab| (tab.active_pane, tab.panes.iter().map(PaneKey::of).collect()))
+                .collect(),
+        }
+    }
+
+    /// Whether the key taken now would be this one, compared in place.
+    fn matches(&self, hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) -> bool {
+        self.hwnd == hwnd
+            && self.active_tab == active_tab
+            && self.tabs.len() == tabs.len()
+            && self
+                .tabs
+                .iter()
+                .zip(tabs)
+                .all(|((active_pane, panes), tab)| {
+                    *active_pane == tab.active_pane
+                        && panes.len() == tab.panes.len()
+                        && panes
+                            .iter()
+                            .zip(&tab.panes)
+                            .all(|(key, pane)| key.matches(pane))
+                })
+    }
 }
 
 struct Published {
@@ -681,7 +778,7 @@ static WINDOWS: Mutex<BTreeMap<u64, Published>> = Mutex::new(BTreeMap::new());
 
 /// The pane is showing search results.
 fn searching(explorer: &Explorer) -> bool {
-    explorer.search_mode && !explorer.query.trim().is_empty()
+    explorer.search.mode && !explorer.query.trim().is_empty()
 }
 
 fn location_of(pane: &PaneInput<'_>) -> Location {
@@ -693,16 +790,8 @@ fn location_of(pane: &PaneInput<'_>) -> Location {
     }
     let explorer = pane.explorer;
     if searching(explorer) {
-        let path = match explorer.scope() {
-            Scope::Computer => None,
-            Scope::Here | Scope::Subfolders => explorer
-                .search_results
-                .as_ref()
-                .map(|r| r.root.clone())
-                .or_else(|| explorer.display_path().map(Path::to_path_buf)),
-        };
         return Location::Search {
-            path,
+            path: search_root(explorer).map(Path::to_path_buf),
             query: explorer.query.clone(),
         };
     }
@@ -710,6 +799,19 @@ fn location_of(pane: &PaneInput<'_>) -> Location {
         Some(path) if arke_core::remote::is_remote(path) => Location::Remote(remote_text(path)),
         Some(path) => Location::Folder(path.to_path_buf()),
         None => Location::Other,
+    }
+}
+
+/// What a search searches: `None` for the whole PC.
+fn search_root(explorer: &Explorer) -> Option<&Path> {
+    match explorer.scope() {
+        Scope::Computer => None,
+        Scope::Here | Scope::Subfolders => explorer
+            .search
+            .results
+            .as_ref()
+            .map(|r| r.root.as_path())
+            .or_else(|| explorer.display_path()),
     }
 }
 
@@ -729,45 +831,30 @@ fn path_text(path: &Path) -> String {
     }
 }
 
-/// Which names `selection` has, for selections up to [`HASHED_MAX`] items (0 past it).
-fn names_hash(selection: &arke_core::Selection) -> usize {
-    if selection.len() <= HASHED_MAX {
-        selection.names().fold(0usize, |hash, name| {
-            hash ^ (Arc::as_ptr(name).cast::<u8>() as usize)
-        })
-    } else {
-        0
-    }
+/// The listing's generation and version (see [`PaneKey::entries`]).
+fn entries_key(explorer: &Explorer) -> (u64, u64) {
+    explorer
+        .model
+        .as_ref()
+        .map_or((0, 0), |m| (m.generation, m.version))
 }
 
-fn pane_key(pane: &PaneInput<'_>) -> PaneKey {
-    let explorer = pane.explorer;
-    let selection = &explorer.selection;
-    let names = names_hash(selection);
+/// See [`SearchKey`]; `None` while no search results are shown.
+fn search_key(explorer: &Explorer) -> Option<SearchKey> {
     let pick = &explorer.search_pick;
-    PaneKey {
-        location: location_of(pane),
-        selected: selection.len(),
-        cursor: selection.cursor().cloned(),
-        entries: explorer
-            .model
-            .as_ref()
-            .map_or((0, 0), |m| (m.generation, m.version)),
-        names,
-        search: explorer
-            .search_results
-            .as_ref()
-            .filter(|_| searching(explorer))
-            .map(|r| {
-                (
-                    Arc::as_ptr(&r.hits) as usize,
-                    explorer.search_cursor,
-                    pick.picked,
-                    pick.selection.len(),
-                    names_hash(&pick.selection),
-                )
-            }),
-    }
+    explorer
+        .search
+        .results
+        .as_ref()
+        .filter(|_| searching(explorer))
+        .map(|r| {
+            (
+                Arc::as_ptr(&r.hits) as usize,
+                explorer.search.cursor,
+                pick.picked,
+                pick.selection.revision(),
+            )
+        })
 }
 
 /// The selection as full paths: the items selected in list order, or in a search the results
@@ -808,22 +895,21 @@ fn selection_of(pane: &PaneInput<'_>) -> Vec<String> {
         .collect()
 }
 
-/// Keeps the state of one window fresh; called as it renders. Cheap when nothing changed.
-pub(crate) fn publish(window: u64, hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) {
-    let key = WindowKey {
-        hwnd,
-        active_tab,
-        tabs: tabs
-            .iter()
-            .map(|tab| (tab.active_pane, tab.panes.iter().map(pane_key).collect()))
-            .collect(),
-    };
-    let same = WINDOWS.lock().get(&window).is_some_and(|p| p.key == key);
+/// Keeps the state of one window fresh; called as it renders. When nothing it is made from
+/// changed (nearly every frame) nothing is built: the last key is compared with the panes in
+/// place. Returns whether the state was built and published again.
+pub(crate) fn publish(window: u64, hwnd: isize, active_tab: usize, tabs: &[TabInput<'_>]) -> bool {
+    let same = WINDOWS
+        .lock()
+        .get(&window)
+        .is_some_and(|p| p.key.matches(hwnd, active_tab, tabs));
     if same {
-        return;
+        return false;
     }
+    let key = WindowKey::of(hwnd, active_tab, tabs);
     let state = Arc::new(window_state(hwnd, active_tab, tabs));
     WINDOWS.lock().insert(window, Published { key, state });
+    true
 }
 
 /// A window's state, selections listed.
@@ -878,7 +964,7 @@ pub(crate) fn active_folder_for_hwnd(hwnd: isize) -> Option<PathBuf> {
 /// filesystem folder ([`Location::Folder`]). Used by manual `Ctrl+G` dialog jump when no MRU
 /// source window is alive.
 pub(crate) fn active_folder_of_frontmost() -> Option<(isize, PathBuf)> {
-    let order = z_order();
+    let order = crate::platform::sys::windows_front_to_back();
     let snap = snapshot(Some(&order));
     snap.windows
         .into_iter()
@@ -911,44 +997,6 @@ pub(crate) fn snapshot(order: Option<&[isize]>) -> Snapshot {
         windows.sort_by_key(|w| order.iter().position(|h| *h == w.hwnd));
     }
     Snapshot { windows }
-}
-
-/// This process's `ArkeWindow`s, front to back.
-fn z_order() -> Vec<isize> {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowThreadProcessId,
-    };
-    use windows::core::BOOL;
-
-    unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let mut pid = 0u32;
-        // SAFETY: hwnd comes from EnumWindows; pid is a valid out pointer.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
-        if pid != std::process::id() {
-            return BOOL(1);
-        }
-        let mut class = [0u16; 64];
-        // SAFETY: hwnd comes from EnumWindows; class is writable for its length.
-        let len = unsafe { GetClassNameW(hwnd, &mut class) };
-        let ours = usize::try_from(len)
-            .ok()
-            .and_then(|len| class.get(..len))
-            .is_some_and(|name| String::from_utf16_lossy(name) == WINDOW_CLASS);
-        if ours {
-            // SAFETY: lparam is the &mut Vec passed below, valid until EnumWindows returns.
-            let found = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
-            found.push(hwnd.0 as isize);
-        }
-        BOOL(1)
-    }
-
-    let mut found: Vec<isize> = Vec::new();
-    // SAFETY: the callback only uses the address of `found` while EnumWindows runs.
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM((&raw mut found) as isize));
-    }
-    found
 }
 
 // ─── Command line

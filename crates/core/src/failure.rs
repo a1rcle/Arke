@@ -36,6 +36,9 @@ pub enum FailReason {
     Offline,
     /// The item no longer exists. Deleting it counts as done.
     Gone,
+    /// The drive the item was on is no longer connected (a USB drive pulled out), so nothing of
+    /// it could be found to delete.
+    DriveGone,
     /// Anything else; the system message explains it.
     Other,
 }

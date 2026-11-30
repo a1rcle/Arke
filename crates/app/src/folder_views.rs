@@ -53,14 +53,8 @@ pub(crate) struct FolderView {
 /// of those have to land on one entry. String work only; the file system is never asked.
 pub(crate) fn folder_key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
-    let text = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        text
-    };
-    let normal = arke_core::path::normalize(Path::new(&text));
+    let text = arke_core::path::strip_verbatim_text(&text);
+    let normal = arke_core::path::normalize(Path::new(&*text));
     normal
         .to_string_lossy()
         .trim_end_matches('\\')

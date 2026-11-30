@@ -8,8 +8,14 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::entry::Entry;
+
+/// Source of [`Selection::revision`] values, shared by every selection: a selection replaced by
+/// a new one (`Selection::default()`) never comes back with a number an earlier state had, so a
+/// cache keyed on the revision can't mistake one for the other.
+static REVISIONS: AtomicU64 = AtomicU64::new(1);
 
 /// Selected names plus keyboard cursor and range anchor (see the module docs).
 #[derive(Debug, Default, Clone)]
@@ -17,6 +23,8 @@ pub struct Selection {
     names: HashSet<Arc<str>>,
     cursor: Option<Arc<str>>,
     anchor: Option<Arc<str>>,
+    /// See [`Self::revision`]; 0 for a new, empty selection.
+    revision: u64,
 }
 
 fn position(entries: &[Entry], name: &str, hint: Option<usize>) -> Option<usize> {
@@ -35,6 +43,19 @@ fn same_ignoring_case(a: &str, b: &str) -> bool {
 }
 
 impl Selection {
+    /// Changes whenever the selection does (names, cursor or anchor), so what is derived from it
+    /// (e.g. the selection's total size) can be kept until then. Two selections with the same
+    /// revision are the same: values are unique across all selections, and a clone keeps its
+    /// original's until either changes.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Called by every method that changes the selection (see [`Self::revision`]).
+    fn bump_revision(&mut self) {
+        self.revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Number of selected items.
     pub fn len(&self) -> usize {
         self.names.len()
@@ -62,8 +83,12 @@ impl Selection {
 
     /// Deselects everything and drops the range anchor; the cursor stays.
     pub fn clear(&mut self) {
+        if self.names.is_empty() && self.anchor.is_none() {
+            return;
+        }
         self.names.clear();
         self.anchor = None;
+        self.bump_revision();
     }
 
     /// Selects only this name (e.g. the folder we just came up from; it may not be loaded yet).
@@ -72,6 +97,7 @@ impl Selection {
         self.names.insert(Arc::clone(&name));
         self.cursor = Some(Arc::clone(&name));
         self.anchor = Some(name);
+        self.bump_revision();
     }
 
     /// Selects several names (e.g. pasted items), cursor on the first.
@@ -81,6 +107,7 @@ impl Selection {
         let first = self.names.iter().next().cloned();
         self.anchor.clone_from(&first);
         self.cursor = first;
+        self.bump_revision();
     }
 
     /// Gives names that aren't in `entries` as spelled, but are there in another case, the entry's
@@ -115,6 +142,9 @@ impl Selection {
                 changed = true;
             }
         }
+        if changed {
+            self.bump_revision();
+        }
         changed
     }
 
@@ -123,6 +153,7 @@ impl Selection {
     pub fn set_cursor_name(&mut self, name: Option<Arc<str>>) {
         self.anchor.clone_from(&name);
         self.cursor = name;
+        self.bump_revision();
     }
 
     /// Cursor position in the list. `hint` is the last known position, checked before a linear
@@ -138,6 +169,7 @@ impl Selection {
         self.names.insert(Arc::clone(&entry.name));
         self.cursor = Some(Arc::clone(&entry.name));
         self.anchor = Some(Arc::clone(&entry.name));
+        self.bump_revision();
     }
 
     /// Ctrl+click / Ctrl+Space: toggle this item and make it the new anchor.
@@ -148,6 +180,7 @@ impl Selection {
         }
         self.cursor = Some(Arc::clone(&entry.name));
         self.anchor = Some(Arc::clone(&entry.name));
+        self.bump_revision();
     }
 
     /// Shift+click / Shift+arrow: select from the anchor to `ix`. With `additive` (Ctrl+Shift)
@@ -169,6 +202,7 @@ impl Selection {
             self.anchor = Some(Arc::clone(&entry.name));
         }
         self.cursor = Some(Arc::clone(&entry.name));
+        self.bump_revision();
     }
 
     /// Ctrl+A. A few ms for 100k items (only Arc clones and hashing).
@@ -176,6 +210,7 @@ impl Selection {
         self.names.clear();
         self.names
             .extend(entries.iter().map(|e| Arc::clone(&e.name)));
+        self.bump_revision();
     }
 
     /// After a full content replacement, drops names that no longer exist.
@@ -184,7 +219,12 @@ impl Selection {
             return;
         }
         let present: HashSet<&str> = entries.iter().map(|e| &*e.name).collect();
+        let before = self.names.len();
         self.names.retain(|n| present.contains(&**n));
+        // Only removes: the count tells whether anything changed.
+        if self.names.len() != before {
+            self.bump_revision();
+        }
     }
 
     /// Keeps only items in `entries` (the list on screen, e.g. after a filter), dropping the cursor
@@ -195,19 +235,30 @@ impl Selection {
             return;
         }
         let present: HashSet<&str> = entries.iter().map(|e| &*e.name).collect();
+        let before = self.names.len();
         self.names.retain(|n| present.contains(&**n));
+        let mut changed = self.names.len() != before;
         if self.cursor.as_deref().is_some_and(|c| !present.contains(c)) {
             self.cursor = None;
+            changed = true;
         }
         if self.anchor.as_deref().is_some_and(|a| !present.contains(a)) {
             self.anchor = None;
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
         }
     }
 
     /// Drops names reported deleted by the watcher, without scanning the list.
     pub fn remove_names(&mut self, removed: &[Arc<str>]) {
+        let mut changed = false;
         for name in removed {
-            self.names.remove(name);
+            changed |= self.names.remove(name);
+        }
+        if changed {
+            self.bump_revision();
         }
     }
 }
@@ -298,6 +349,50 @@ mod tests {
         // The anchor (a) was hidden too: Shift now starts at the clicked item.
         sel.extend_to(&shown, 1, false);
         assert_eq!(selected(&sel, &shown), ["x"]);
+    }
+
+    #[test]
+    fn every_change_moves_the_revision() {
+        let list = entries(&["a", "b", "c"]);
+        let mut sel = Selection::default();
+        let mut seen = vec![sel.revision()];
+        let mut step = |sel: &Selection, what: &str| {
+            assert!(!seen.contains(&sel.revision()), "{what}");
+            seen.push(sel.revision());
+        };
+        sel.select_only(&list, 0);
+        step(&sel, "select_only");
+        sel.toggle(&list, 1);
+        step(&sel, "toggle");
+        sel.extend_to(&list, 2, true);
+        step(&sel, "extend_to");
+        sel.remove_names(&[Arc::from("c")]);
+        step(&sel, "remove_names");
+        sel.retain_existing(&entries(&["a"]));
+        step(&sel, "retain_existing");
+        sel.select_all(&list);
+        step(&sel, "select_all");
+        sel.retain_visible(&entries(&["a", "b"]));
+        step(&sel, "retain_visible");
+        sel.clear();
+        step(&sel, "clear");
+        sel.select_name("x".into());
+        step(&sel, "select_name");
+        sel.select_names(["B".into()]);
+        step(&sel, "select_names");
+        assert!(sel.adopt_case(&list));
+        step(&sel, "adopt_case");
+        sel.set_cursor_name(Some("a".into()));
+        step(&sel, "set_cursor_name");
+        // A fresh selection doesn't reuse a number an earlier state had.
+        let mut other = Selection::default();
+        other.select_only(&list, 0);
+        step(&other, "another selection");
+        // Nothing to do: the revision stays.
+        let before = sel.revision();
+        sel.remove_names(&[Arc::from("gone")]);
+        sel.retain_existing(&list);
+        assert_eq!(sel.revision(), before);
     }
 
     #[test]

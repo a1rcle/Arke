@@ -4,8 +4,8 @@
 //! Steps, each reported; a failed step doesn't stop the rest:
 //! 1. Quit the resident process (it holds the log and index files open).
 //! 2. Remove the search service, if installed (administrator approval, `--indexd uninstall`).
-//! 3. Hand folders back to File Explorer (`folder_handler.rs`); a kept settings file gets "Open
-//!    folders in Arke" turned off.
+//! 3. Hand folders back to File Explorer (`platform/windows/folder_handler.rs`); a kept settings
+//!    file gets "Open folders in Arke" turned off.
 //! 4. Delete the Start menu and "Start with Windows" shortcuts.
 //! 5. Delete saved SFTP/WebDAV passwords (Credential Manager, `Arke:<host>`).
 //! 6. Clear the taskbar jump list.
@@ -122,19 +122,19 @@ impl Machine {
         // A shortcut that is missing or starts this exe is this copy's to remove.
         let ours = |link: PathBuf| {
             !link.exists()
-                || crate::win::read_shortcut(&link)
+                || crate::platform::windows::read_shortcut(&link)
                     .is_some_and(|(target, _)| crate::instance::same_file(&target, &exe))
         };
         let start_menu_ours = appdata
             .as_ref()
-            .is_none_or(|a| ours(crate::win::start_menu_shortcut(a)));
+            .is_none_or(|a| ours(crate::platform::windows::start_menu_shortcut(a)));
         let startup_ours = appdata
             .as_ref()
-            .is_none_or(|a| ours(crate::win::autostart_shortcut(a)));
+            .is_none_or(|a| ours(crate::platform::windows::autostart_shortcut(a)));
         Some(Self {
             others: other_copies(&exe),
             ours: Ours {
-                folder_handler: crate::folder_handler::handled_by_this_exe(),
+                folder_handler: crate::platform::windows::folder_handler::handled_by_this_exe(),
                 start_menu: start_menu_ours,
                 startup: startup_ours,
             },
@@ -162,7 +162,7 @@ pub(crate) fn other_copies(exe: &Path) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
         .into_iter()
         .filter_map(|root| {
-            crate::win::read_reg_string(root, SETUP_UNINSTALL_KEY, "InstallLocation")
+            crate::platform::windows::read_reg_string(root, SETUP_UNINSTALL_KEY, "InstallLocation")
         })
         .map(|dir| PathBuf::from(dir).join("arke.exe"))
         .collect();
@@ -303,12 +303,12 @@ pub(crate) fn plan(m: &Machine, keep_settings: bool) -> Vec<Step> {
         if !m.setup {
             steps.push(Step::DeleteShortcut(
                 Shortcut::StartMenu,
-                crate::win::start_menu_shortcut(appdata),
+                crate::platform::windows::start_menu_shortcut(appdata),
             ));
         }
         steps.push(Step::DeleteShortcut(
             Shortcut::Startup,
-            crate::win::autostart_shortcut(appdata),
+            crate::platform::windows::autostart_shortcut(appdata),
         ));
     }
     if !m.sandbox {
@@ -351,13 +351,13 @@ fn plan_with_other_copy(m: &Machine, other: &Path) -> Vec<Step> {
         if !m.setup && m.ours.start_menu {
             steps.push(Step::DeleteShortcut(
                 Shortcut::StartMenu,
-                crate::win::start_menu_shortcut(appdata),
+                crate::platform::windows::start_menu_shortcut(appdata),
             ));
         }
         if m.ours.startup {
             steps.push(Step::DeleteShortcut(
                 Shortcut::Startup,
-                crate::win::autostart_shortcut(appdata),
+                crate::platform::windows::autostart_shortcut(appdata),
             ));
         }
     }
@@ -454,12 +454,12 @@ pub(crate) enum Outcome {
 /// Ends every other process running `exe` (this one excepted) and returns how many: what is
 /// left once the resident Arke has quit is context menu helpers finishing a command.
 fn stop_other_copies(exe: &Path) -> usize {
-    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::ProcessStatus::EnumProcesses;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
+    use windows::core::Owned;
     let mut pids = vec![0u32; 4096];
     let mut used = 0u32;
     let bytes = u32::try_from(pids.len() * 4).unwrap_or(u32::MAX);
@@ -471,7 +471,7 @@ fn stop_other_copies(exe: &Path) -> usize {
     let me = std::process::id();
     let mut stopped = 0;
     for pid in pids.into_iter().filter(|&p| p != 0 && p != me) {
-        // SAFETY: plain Win32 calls; the handle is closed below.
+        // SAFETY: plain Win32 call; no pointers.
         let Ok(process) = (unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
@@ -481,12 +481,14 @@ fn stop_other_copies(exe: &Path) -> usize {
         }) else {
             continue;
         };
+        // SAFETY: OpenProcess returned a new handle that only this loop pass holds.
+        let process = unsafe { Owned::new(process) };
         let mut buf = [0u16; 1024];
         let mut len = u32::try_from(buf.len()).unwrap_or(0);
         // SAFETY: `buf` is writable for `len` characters; the handle has query access.
         let named = unsafe {
             QueryFullProcessImageNameW(
-                process,
+                *process,
                 PROCESS_NAME_WIN32,
                 windows::core::PWSTR(buf.as_mut_ptr()),
                 &raw mut len,
@@ -495,16 +497,15 @@ fn stop_other_copies(exe: &Path) -> usize {
         .is_ok();
         let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
         if named && crate::instance::same_file(&path, exe) {
-            // SAFETY: the handle has terminate and synchronize access.
-            unsafe {
-                if TerminateProcess(process, 1).is_ok() {
-                    let _ = WaitForSingleObject(process, 3000);
-                    stopped += 1;
-                }
+            // SAFETY: the handle has terminate access.
+            let terminated = unsafe { TerminateProcess(*process, 1) };
+            if terminated.is_ok() {
+                // Ignored: the process is ending either way; this only gives it a moment to.
+                // SAFETY: the handle has synchronize access.
+                let _ = unsafe { WaitForSingleObject(*process, 3000) };
+                stopped += 1;
             }
         }
-        // SAFETY: closes the handle opened above.
-        let _ = unsafe { CloseHandle(process) };
     }
     stopped
 }
@@ -574,13 +575,15 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
                 ),
             }
         }
-        Step::RemoveService => match crate::win::run_elevated(exe, "--indexd uninstall") {
-            Ok(0) => Outcome::Done(None),
-            Ok(code) => Outcome::Failed(t!("uninstall.exit_code", code = code).into_owned()),
-            Err(err) => Outcome::Failed(err.to_string()),
-        },
+        Step::RemoveService => {
+            match crate::platform::windows::run_elevated(exe, "--indexd uninstall") {
+                Ok(0) => Outcome::Done(None),
+                Ok(code) => Outcome::Failed(t!("uninstall.exit_code", code = code).into_owned()),
+                Err(err) => Outcome::Failed(err.to_string()),
+            }
+        }
         Step::RestoreFolderHandler { settings } => {
-            if let Err(err) = crate::folder_handler::restore_folder_handler() {
+            if let Err(err) = crate::platform::windows::folder_handler::restore_folder_handler() {
                 return Outcome::Failed(err.to_string());
             }
             if settings
@@ -595,7 +598,7 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
             if !path.exists() {
                 return Outcome::Skipped(t!("uninstall.none").into_owned());
             }
-            crate::win::remove_shortcut(path)
+            crate::platform::windows::remove_shortcut(path)
                 .map_or_else(|e| io_error(&e), |()| Outcome::Done(None))
         }
         Step::ForgetPasswords => match arke_remote::creds::forget_all() {
@@ -603,7 +606,7 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
             Ok(n) => Outcome::Done(Some(tn!("uninstall.passwords_removed", n).into_owned())),
             Err(err) => Outcome::Failed(err.to_string()),
         },
-        Step::ClearJumpList => crate::win_jumplist::clear()
+        Step::ClearJumpList => crate::platform::windows::jumplist::clear()
             .map_or_else(|e| Outcome::Failed(e.to_string()), |()| Outcome::Done(None)),
         Step::DeleteData(folder) | Step::DeleteSettings(folder) => delete_folder(folder),
         Step::KeepSettings(_) | Step::KeepExe(_) | Step::LeaveToSetup | Step::KeepShared(_) => {
@@ -670,12 +673,15 @@ fn wait_for_exit(pid: u32) {
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
-    // SAFETY: only requests wait access; the handle is closed after use.
-    unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let _ = WaitForSingleObject(handle, 30_000);
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
-        }
+    use windows::core::Owned;
+    // SAFETY: only requests wait access; no pointers.
+    if let Ok(handle) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+        // SAFETY: OpenProcess returned a new handle that only this function holds.
+        let handle = unsafe { Owned::new(handle) };
+        // Ignored: the uninstall goes on the same way whether the app exited or the wait timed
+        // out.
+        // SAFETY: the handle has synchronize access.
+        let _ = unsafe { WaitForSingleObject(*handle, 30_000) };
     }
 }
 
@@ -686,8 +692,8 @@ fn message_box(text: &str, ask: bool, warning: bool) -> bool {
         MB_YESNO, MessageBoxW,
     };
     use windows::core::PCWSTR;
-    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = "Arke".encode_utf16().chain(std::iter::once(0)).collect();
+    let text = arke_core::wide(text);
+    let title = arke_core::wide("Arke");
     let mut style = MB_SETFOREGROUND;
     style |= if ask { MB_YESNO | MB_DEFBUTTON2 } else { MB_OK };
     style |= if ask || warning {

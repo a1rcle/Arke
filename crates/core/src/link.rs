@@ -139,7 +139,7 @@ mod tests {
     /// Temp folder for link tests, removed afterwards.
     struct Sandbox(
         PathBuf,
-        #[allow(dead_code, reason = "held for its Drop, which deletes the folder")]
+        #[expect(dead_code, reason = "held for its Drop, which deletes the folder")]
         tempfile::TempDir,
     );
 

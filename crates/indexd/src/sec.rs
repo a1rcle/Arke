@@ -8,7 +8,7 @@ use windows::Win32::Security::{
     GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 /// Owns a HANDLE and closes it on drop.
 pub struct OwnedHandle(pub HANDLE);
@@ -21,6 +21,7 @@ unsafe impl Sync for OwnedHandle {}
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // Ignored: nothing to do if closing fails.
             // SAFETY: self.0 is a valid handle owned by this struct and not yet closed.
             let _ = unsafe { CloseHandle(self.0) };
         }
@@ -43,6 +44,8 @@ pub fn is_plain_sid(s: &str) -> bool {
 /// The token's user SID as a string.
 pub fn token_user_sid(token: HANDLE) -> Option<String> {
     let mut len = 0u32;
+    // Ignored: without a buffer this call fails by design; it only reports the size needed, and
+    // `len` is checked below.
     // SAFETY: the first call only asks for the required size.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &raw mut len) };
     if len == 0 || len > 64 * 1024 {
@@ -64,22 +67,24 @@ pub fn token_user_sid(token: HANDLE) -> Option<String> {
     // SAFETY: on success buf starts with a TOKEN_USER whose pointers point into buf.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
     let mut text = PWSTR::null();
-    // SAFETY: user.User.Sid is a valid SID; text is allocated by the system and freed below.
+    // SAFETY: user.User.Sid is a valid SID; text is a valid out pointer.
     unsafe { ConvertSidToStringSidW(user.User.Sid, &raw mut text) }.ok()?;
+    // SAFETY: ConvertSidToStringSidW allocated the string for this function; LocalFree'd on drop,
+    // after it is copied below.
+    let text_memory = unsafe { Owned::new(HLOCAL(text.0.cast())) };
     // SAFETY: text is a system-allocated NUL-terminated string.
     let sid = unsafe { text.to_string() }.ok();
-    // SAFETY: text was allocated by ConvertSidToStringSidW.
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-    }
+    drop(text_memory);
     sid.filter(|s| is_plain_sid(s))
 }
 
 /// The current process's user SID.
 pub fn current_user_sid() -> Option<String> {
     let mut token = HANDLE::default();
-    // SAFETY: GetCurrentProcess returns a pseudo handle; token is a valid out pointer.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) }.ok()?;
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: token is a valid out pointer.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }.ok()?;
     let token = OwnedHandle(token);
     token_user_sid(token.0)
 }
@@ -90,7 +95,7 @@ pub struct SecurityDescriptor(pub PSECURITY_DESCRIPTOR);
 impl SecurityDescriptor {
     /// Converts an SDDL string (e.g. `D:P(A;;GA;;;SY)`) to a self-relative descriptor.
     pub fn from_sddl(sddl: &str) -> windows::core::Result<Self> {
-        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide = arke_core::wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: wide is NUL-terminated and valid for the call; sd is system-allocated and
         // LocalFree'd on drop.
@@ -108,10 +113,9 @@ impl SecurityDescriptor {
 
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
+        // Ignored: nothing to do if freeing fails.
         // SAFETY: self.0 was allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(self.0.0)));
-        }
+        let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
     }
 }
 

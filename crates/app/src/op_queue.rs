@@ -183,7 +183,7 @@ fn archive_queue() -> &'static Queue {
 }
 
 /// [`Queue::enter`] on the archive queue, behind the earlier jobs of the same tab (`tab`: its
-/// `archive_line`). Background thread.
+/// `archives.line`). Background thread.
 pub(crate) fn enter_archive(tab: u64, progress: &OpProgress) -> Option<Turn<'static>> {
     archive_queue().enter(vec![format!("archive:{tab}")], true, progress)
 }

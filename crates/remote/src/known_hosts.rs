@@ -105,7 +105,7 @@ impl KnownHosts {
     }
 
     /// Trusts the key from now on, replacing an older key of the same type.
-    #[allow(
+    #[expect(
         clippy::significant_drop_tightening,
         reason = "The lock is held on purpose until the file is written"
     )]

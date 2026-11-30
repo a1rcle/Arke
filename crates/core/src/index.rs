@@ -150,9 +150,7 @@ const _: () = assert!(size_of::<Node>() == 8 && align_of::<Node>() == 4);
 
 /// Name hash (FNV-1a; only finds candidate duplicates, contents are compared afterwards).
 fn name_hash(name: &str) -> u64 {
-    name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+    crate::hash::fnv1a(name.as_bytes())
 }
 
 /// File format magic (a version mismatch fails to load and we just rebuild). 7 (0.10): 8-byte
@@ -513,10 +511,9 @@ impl BuildRules {
         let mut keys: Vec<String> = self.excluded.iter().map(|p| path_key(p)).collect();
         keys.sort();
         keys.dedup();
-        let hash = keys.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, k| {
-            k.bytes()
-                .chain(std::iter::once(0))
-                .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+        // Each key with a NUL after it, so `ab`,`c` and `a`,`bc` differ.
+        let hash = keys.iter().fold(crate::hash::FNV1A_START, |h, k| {
+            crate::hash::fnv1a_more(crate::hash::fnv1a_more(h, k.as_bytes()), &[0])
         });
         // 31 bits (the lowest bit of the saved options field is "skip build folders"); never 0.
         ((hash ^ (hash >> 31) ^ (hash >> 62)) as u32 & 0x7FFF_FFFF).max(1)
@@ -1070,10 +1067,6 @@ impl Index {
     /// Like [`Index::build`], but each root is first offered to `list` (the background service
     /// reads the MFT and lists a whole drive in seconds). Roots it can't list (no service, not
     /// NTFS, failure midway) are walked.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one entry point for every build input"
-    )]
     pub fn build_listed(
         fs: &dyn Fs,
         roots: &[PathBuf],
@@ -1112,10 +1105,6 @@ impl Index {
     /// changed in place, and changed attributes. Folders reused are counted in
     /// [`BuildProgress::reused`]. Folders in `relist` (changes were seen there) are listed again
     /// whatever their time; a folder that can't be listed keeps what `old` had below it.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the build's inputs plus the old index"
-    )]
     pub fn refresh(
         fs: &dyn Fs,
         old: &Self,
@@ -1139,7 +1128,7 @@ impl Index {
         )
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "one entry point for every build input; the walk reads best in one place"
@@ -1360,7 +1349,7 @@ impl Index {
     /// a walk leaves them. Folders below that the index doesn't enter are listed in
     /// [`IndexedTree::unindexed`]. `None` when the index doesn't have `dir`'s contents (not under
     /// a root, a folder it doesn't enter, gone since the build) or when cancelled.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one pass over the index, then the changes it lacks"
     )]
@@ -1958,7 +1947,7 @@ impl Index {
     /// The result keeps the walk time plus one second: it stays as stale as the walk for volumes
     /// that miss changes while Arke is closed, yet sorts after the index it came from, so the
     /// newer file is loaded and old checkpoints don't apply to it.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one pass over the index, then one over the adds"
     )]
@@ -2789,9 +2778,11 @@ fn read_ahead(bytes: &[u8]) -> bool {
         VirtualAddress: bytes.as_ptr().cast_mut().cast(),
         NumberOfBytes: bytes.len(),
     };
+    // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
+    let process = unsafe { GetCurrentProcess() };
     // SAFETY: The range is exactly the live, read-only mapping `bytes` borrows; prefetching only
     // reads its pages in and never writes them.
-    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), &[range], 0) }.is_ok()
+    unsafe { PrefetchVirtualMemory(process, &[range], 0) }.is_ok()
 }
 
 #[cfg(not(windows))]
@@ -3132,12 +3123,14 @@ impl<T: Copy> std::ops::Deref for Column<T> {
     fn deref(&self) -> &[T] {
         match self {
             Self::Owned(v) => v,
-            // SAFETY: Layout::parse checked that offset + len * size_of::<T>() is within the file
-            // and offset is 8-aligned. T is only u32, u64 or Node (repr(C) integers), valid for any
-            // bytes. The mapping lives as long as the Arc.
-            Self::Mapped { map, offset, len } => unsafe {
-                std::slice::from_raw_parts(map.as_ptr().add(*offset).cast::<T>(), *len)
-            },
+            Self::Mapped { map, offset, len } => {
+                // SAFETY: Layout::parse checked that offset is within the file.
+                let start = unsafe { map.as_ptr().add(*offset) };
+                // SAFETY: Layout::parse checked that offset + len * size_of::<T>() is within the
+                // file and offset is 8-aligned. T is only u32, u64 or Node (repr(C) integers),
+                // valid for any bytes. The mapping lives as long as the Arc.
+                unsafe { std::slice::from_raw_parts(start.cast::<T>(), *len) }
+            }
         }
     }
 }
@@ -3648,14 +3641,23 @@ impl Overlay {
         out.into_iter().map(Path::to_path_buf).collect()
     }
 
-    /// Paths recorded as added directly inside `dir`.
+    /// Names recorded as added directly inside each of `dirs`. One pass over the records
+    /// whatever the number of folders: after a large install both run in the tens of thousands.
     #[must_use]
-    pub fn added_in(&self, dir: &Path) -> Vec<PathBuf> {
-        self.added
-            .keys()
-            .filter(|p| p.parent() == Some(dir))
-            .cloned()
-            .collect()
+    pub fn added_names_in<'a>(&self, dirs: &'a [PathBuf]) -> HashMap<&'a Path, Vec<String>> {
+        let wanted: HashSet<&'a Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let mut out: HashMap<&'a Path, Vec<String>> = HashMap::new();
+        for path in self.added.keys() {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            if let Some(&dir) = wanted.get(parent) {
+                out.entry(dir)
+                    .or_default()
+                    .push(name.to_string_lossy().into_owned());
+            }
+        }
+        out
     }
 
     /// Drops records before `seq` (the new index includes them).
@@ -3904,29 +3906,35 @@ impl Overlay {
         let pattern = (!name_part.is_empty()).then(|| name_pattern(name_part, query.names));
         let dir_pattern = dir_part.map(|d| dir_pattern(d, query.names));
         let exact = ExactMatch::of(dir_part, name_part, query.names);
+        let needle = (!name_part.is_empty()).then(|| Needle::new(name_part));
         let mut matcher = Matcher::new(nucleo::Config::DEFAULT.match_paths());
         let mut buf = Vec::new();
         let mut indices = Vec::new();
         let mut fresh = Vec::new();
+        // This runs under the overlay lock on every keystroke, over up to 100,000 records: the
+        // cheap checks reject first, and match positions are found only for names that pass.
         for (path, (info, _)) in &self.added {
             if (!show_hidden && info.hidden) || seen.contains(path) {
                 continue;
             }
-            let name = path
-                .file_name()
-                .map_or_default(|n| n.to_string_lossy().into_owned());
+            // Borrowed unless the name isn't valid Unicode.
+            let name = path.file_name().map_or_default(|n| n.to_string_lossy());
+            // Char mask, as in the index's scan: a name missing a letter the query needs can't
+            // match.
+            if needle.is_some_and(|needle| !needle.may_match(char_mask(&name))) {
+                continue;
+            }
             let modified = i64::try_from(info.modified).unwrap_or(i64::MAX);
             if !query.accepts(&name, info.is_dir, info.size, modified) {
                 continue;
             }
-            indices.clear();
+            // `score` gives the same score as `indices`; the positions are only needed for the
+            // names that pass every check below.
             let score = match &pattern {
-                Some(p) => {
-                    match p.indices(Utf32Str::new(&name, &mut buf), &mut matcher, &mut indices) {
-                        Some(score) => score,
-                        None => continue,
-                    }
-                }
+                Some(p) => match p.score(Utf32Str::new(&name, &mut buf), &mut matcher) {
+                    Some(score) => score,
+                    None => continue,
+                },
                 None => u32::try_from(info.modified).unwrap_or(u32::MAX),
             };
             if let Some(dp) = &dir_pattern {
@@ -3957,6 +3965,10 @@ impl Overlay {
             // it held).
             if self.is_removed(path) {
                 continue;
+            }
+            indices.clear();
+            if let Some(p) = &pattern {
+                p.indices(Utf32Str::new(&name, &mut buf), &mut matcher, &mut indices);
             }
             fresh.push((
                 name.len(),
@@ -3990,13 +4002,13 @@ impl Overlay {
 /// Counts a file the index knows of (`name`, `size` bytes) into `usage`, as
 /// [`crate::dirsize::count_file`] counts a listed one.
 fn count_indexed(usage: &mut crate::dirsize::Usage, name: &str, size: u64, cluster: u64) {
-    let ext = name
-        .rsplit_once('.')
-        .map_or_default(|(_, e)| e.to_ascii_lowercase());
+    let ext = name.rsplit_once('.').map_or_default(|(_, e)| e);
+    let mut buf = [0; crate::filetype::EXT_MAX];
+    let ext = crate::filetype::ext_lowercase(ext, &mut buf);
     usage.bytes += size;
     usage.on_disk += crate::dirsize::round_to_clusters(size, cluster);
     usage.files += 1;
-    usage.categories[crate::dirsize::Category::of_extension(&ext).index()] += size;
+    usage.categories[crate::dirsize::Category::of_extension(ext).index()] += size;
 }
 
 /// One subfolder's size from [`Index::child_dir_sizes`].
@@ -6518,7 +6530,7 @@ mod tests {
     /// --nocapture folder_size_speed`). Builds a tree under `%TEMP%` and removes it afterwards.
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]
@@ -6681,7 +6693,7 @@ mod tests {
     /// of 20 runs with a checksum of the hits (equal checksums: equal results).
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its numbers"
     )]
@@ -6766,7 +6778,7 @@ mod tests {
     /// index_speed`).
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]
@@ -6904,7 +6916,7 @@ mod tests {
     /// (`cargo test --release -p arke-core -- --ignored --nocapture children_of_speed`).
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]
@@ -6950,7 +6962,7 @@ mod tests {
     /// fills up (`cargo test --release -p arke-core -- --ignored --nocapture merge_speed`).
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]
@@ -7019,7 +7031,7 @@ mod tests {
     /// arke-core -- --ignored --nocapture typing_burst_speed`).
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]
@@ -7080,7 +7092,7 @@ mod tests {
     /// visit history (`cargo test --release -p arke-core -- --ignored --nocapture rank_speed`).
     #[test]
     #[ignore = "benchmark; run manually"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]
@@ -7184,7 +7196,7 @@ mod tests {
     /// --ignored --nocapture real_drive_index`
     #[test]
     #[ignore = "benchmark; run manually (walks the whole local drive)"]
-    #[allow(
+    #[expect(
         clippy::print_stdout,
         reason = "a benchmark run by hand prints its timings"
     )]

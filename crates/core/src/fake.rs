@@ -97,7 +97,7 @@ impl FakeFs {
     }
 
     /// Adds or replaces an entry. Emits no watch event; call `emit_changed` if needed.
-    #[allow(
+    #[expect(
         clippy::significant_drop_tightening,
         reason = "False positive: `list` borrows from the guard until the last line"
     )]

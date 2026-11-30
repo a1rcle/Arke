@@ -96,6 +96,29 @@ jobs:
       - name: test
         run: cargo nextest run --locked --workspace --profile ci
 
+  # These crates keep their Windows code behind `#[cfg(windows)]`, so they must still build on
+  # Linux: Windows-only code slipping into shared code turns this red long before a Linux or
+  # macOS port would trip over it (docs/architecture.md). Not checked yet: the app (its build
+  # script stops on other systems), arke-ui (GPUI needs the desktop libraries there) and
+  # arke-indexd (NTFS only).
+  portable:
+    name: portable crates (linux)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: portable
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: check
+        run: >
+          cargo check --locked -p arke-core -p arke-formats -p arke-notes -p arke-remote
+          -p arke-platform
+
   # The `#[ignore]` tests don't run in `test`. These do: the fast Recycle Bin writes the
   # undocumented `$I` records itself, so a Windows update that changes them must turn this red.
   # Each test only recycles temp files it creates and purges them at the end; the benchmarks
@@ -118,8 +141,9 @@ jobs:
           tool: cargo-nextest
       - name: live recycle tests
         run: >
-          cargo nextest run --locked -p arke-app --profile ci --run-ignored only --test-threads 1
-          -E "(test(/win_fast_recycle::tests::/) | test(/live_recycle::/)) & not test(/_timing$/)"
+          cargo nextest run --locked -p arke-app -p arke-platform --profile ci --run-ignored only
+          --test-threads 1
+          -E "(test(/fast_recycle::tests::/) | test(/live_recycle::/)) & not test(/_timing$/)"
 
   coverage:
     name: coverage

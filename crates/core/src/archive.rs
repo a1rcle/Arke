@@ -1229,7 +1229,7 @@ fn extract_zip(
                 return ZipEntryInfo::default();
             };
             progress.total = progress.total.saturating_add(entry.size());
-            #[allow(
+            #[expect(
                 deprecated,
                 reason = "the number names the methods the crate has no constant for"
             )]
@@ -1483,7 +1483,7 @@ mod tests {
     /// panics). The second field is what deletes it.
     struct Sandbox(
         PathBuf,
-        #[allow(dead_code, reason = "held for its Drop, which deletes the folder")]
+        #[expect(dead_code, reason = "held for its Drop, which deletes the folder")]
         tempfile::TempDir,
     );
 
@@ -1542,7 +1542,7 @@ mod tests {
         PathBuf::from(String::from_utf8_lossy(name).into_owned())
     }
 
-    #[allow(
+    #[expect(
         clippy::unnecessary_wraps,
         reason = "matches the zip writer's time callback"
     )]

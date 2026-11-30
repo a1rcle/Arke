@@ -1,6 +1,7 @@
 //! Path string helpers: path bar input, breadcrumbs, file name validation and unique names.
 
 use rust_i18n::t;
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Turns path bar input into an absolute path. String handling only; never touches the
@@ -238,16 +239,33 @@ pub fn unverbatim(path: &Path) -> PathBuf {
     }
 }
 
+/// `path` as Windows compares it, as a string: `/` taken as `\`, no trailing separator (a drive
+/// root `C:\` is `c:`), lowercase. No `\\?\` handling, no `.` or `..`. String work only.
+///
+/// Custom place names are saved under it (`place_names.rs`), so its output must not change.
+pub fn compare_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// `text` without a leading `\\?\` (`\\?\UNC\server` becomes `\\server`); other text as it is.
+/// Expects `\` separators. String work only.
+///
+/// Frecency and the remembered folder views key folders with it, so its output must not change.
+pub fn strip_verbatim_text(text: &str) -> Cow<'_, str> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else {
+        Cow::Borrowed(text.strip_prefix(r"\\?\").unwrap_or(text))
+    }
+}
+
 /// Whether `path` is `top` or inside it, compared the way Windows does (ignoring case, either
 /// slash, a trailing slash). String handling only.
 pub fn is_same_or_inside(path: &Path, top: &Path) -> bool {
-    let plain = |p: &Path| {
-        p.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    let (path, top) = (plain(path), plain(top));
+    let (path, top) = (compare_key(path), compare_key(top));
     path == top
         || path
             .strip_prefix(&top)
@@ -694,6 +712,19 @@ mod tests {
         assert!(inside(r"C:\t\a", r"C:\t\a"));
         assert!(!inside(r"C:\t\Folder2\x", r"C:\t\Folder"));
         assert!(!inside(r"C:\t", r"C:\t\Folder"));
+    }
+
+    /// Saved place names and frecency entries are keyed by these: the outputs are pinned.
+    #[test]
+    fn keys_keep_their_form() {
+        let key = |p: &str| compare_key(Path::new(p));
+        assert_eq!(key(r"Z:\"), "z:");
+        assert_eq!(key("C:/Users/Me//"), r"c:\users\me");
+        assert_eq!(key(r"\\NAS\Docs\"), r"\\nas\docs");
+        assert_eq!(key(r"\\?\C:\X"), r"\\?\c:\x");
+        assert_eq!(strip_verbatim_text(r"\\?\C:\X"), r"C:\X");
+        assert_eq!(strip_verbatim_text(r"\\?\UNC\nas\d"), r"\\nas\d");
+        assert_eq!(strip_verbatim_text(r"\\nas\d"), r"\\nas\d");
     }
 
     #[test]

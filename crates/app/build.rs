@@ -10,12 +10,12 @@
 //! - Icon and file version info (`arke.rc` template). The icon is generated from SVG by
 //!   `cargo run -p genicon`.
 
-#![allow(
+#![expect(
     clippy::panic,
     reason = "A failing build script should panic; cargo shows the message and stops"
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn env_or(name: &str, default: impl FnOnce() -> String) -> String {
     println!("cargo:rerun-if-env-changed={name}");
@@ -112,7 +112,7 @@ fn delay_load() {
 
 /// Copies the bundled `Everything64.dll` next to the built `arke.exe` (and into `deps/` for test
 /// binaries) so runtime dynamic loading finds it without manual setup.
-fn copy_everything_dll(manifest: &std::path::Path) {
+fn copy_everything_dll(manifest: &Path) {
     let src = manifest.join("../../third_party/everything/Everything64.dll");
     println!("cargo:rerun-if-changed={}", src.display());
     if !src.exists() {
@@ -137,6 +137,39 @@ fn copy_everything_dll(manifest: &std::path::Path) {
     }
 }
 
+/// The checkout's git directory: `.git` itself, or in a linked worktree the folder its `.git` file
+/// names (`gitdir: ...`), which holds that worktree's own HEAD. `None` outside a checkout (a source
+/// archive).
+fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot = root.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = std::fs::read_to_string(&dot).ok()?;
+    let dir = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
+    Some(if dir.is_absolute() {
+        dir
+    } else {
+        root.join(dir)
+    })
+}
+
+/// Where the branches are: the git directory itself, or for a linked worktree the main checkout's,
+/// named by its `commondir` file.
+fn common_dir(git: &Path) -> PathBuf {
+    std::fs::read_to_string(git.join("commondir")).map_or_else(
+        |_| git.to_path_buf(),
+        |common| {
+            let common = PathBuf::from(common.trim());
+            if common.is_absolute() {
+                common
+            } else {
+                git.join(common)
+            }
+        },
+    )
+}
+
 fn main() {
     // Arke uses Windows APIs throughout: say so up front instead of failing deep in the build.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -157,13 +190,26 @@ fn main() {
     println!("cargo:rustc-env=ARKE_CHANNEL={channel}");
     println!("cargo:rustc-env=ARKE_COMMIT={commit}");
     println!("cargo:rustc-env=ARKE_RELEASES_REPO={repo}");
-    // Rerun on a new commit so dev builds don't show a stale hash.
-    let git = manifest.join("../../.git");
-    println!("cargo:rerun-if-changed={}", git.join("HEAD").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        git.join("refs/heads").display()
-    );
+    // Rerun on a new commit so dev builds don't show a stale hash. A path that doesn't exist would
+    // rerun the script on every build, so outside a checkout nothing is watched.
+    if let Some(git) = git_dir(&manifest.join("../..")) {
+        println!("cargo:rerun-if-changed={}", git.join("HEAD").display());
+        // On a branch a commit moves only that branch's ref. Watching every branch would rerun the
+        // script whenever another worktree of the same repository commits.
+        if let Some(branch) = std::fs::read_to_string(git.join("HEAD"))
+            .ok()
+            .and_then(|head| head.strip_prefix("ref:").map(|r| r.trim().to_owned()))
+        {
+            let common = common_dir(&git);
+            let loose = common.join(&branch);
+            let packed = common.join("packed-refs");
+            if loose.exists() {
+                println!("cargo:rerun-if-changed={}", loose.display());
+            } else if packed.exists() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
+    }
 
     pending_changesets(&manifest, &channel);
     delay_load();

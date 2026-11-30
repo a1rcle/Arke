@@ -29,10 +29,7 @@ pub(crate) fn key(path: &Path) -> String {
             .to_string_lossy()
             .into_owned();
     }
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    arke_core::path::compare_key(path)
 }
 
 /// The letter of a drive root (`Z:\`), `None` for anything else.

@@ -435,8 +435,12 @@ cargo lint                     # clippy, as strict as CI
 | Ruta | |
 | --- | --- |
 | `crates/core` | Modelo independiente de la plataforma: listado, ordenación, filtrado, búsqueda, índice |
-| `crates/app` | La aplicación GPUI y la integración con Windows |
+| `crates/formats` | Formatos de archivo para la vista previa y la búsqueda en el contenido: Office, Markdown, EXIF, codificaciones de texto, resaltado |
+| `crates/app` | La aplicación GPUI y el código de Windows que la necesita |
+| `crates/platform` | La capa del sistema operativo, sin la aplicación: operaciones con archivos, los menús del shell, unidades, la Papelera de reciclaje (por ahora solo Windows) |
+| `crates/ui` | El sistema de diseño y los controles GPUI: tema, iconos, animaciones, campo de texto, ventanas emergentes |
 | `crates/indexd` | El servicio opcional en segundo plano (MFT y diario USN) |
+| `crates/notes` | Notas de la versión: el formato de los changesets y los changelogs (la página Novedades y xtask) |
 | `tools/xtask` | Herramientas de publicación: changesets, versionado, empaquetado, publicación |
 
 Por ahora Arke no acepta pull requests, pero los informes de errores y las ideas son muy bienvenidos como

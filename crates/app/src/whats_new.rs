@@ -8,14 +8,9 @@
 //! The first time a stable or RC build runs after an update, the page opens once
 //! (`Settings::whats_new_seen` remembers the version). Not on a first install, not for nightly
 //! builds (they come daily) or dev builds, and not when Settings › About turns it off. The page
-//! is in `workspace_whats_new.rs`.
+//! is in `workspace/whats_new_page.rs`.
 
-#[allow(
-    dead_code,
-    reason = "the half that writes changesets and changelogs is for xtask"
-)]
-#[path = "../../../tools/xtask/src/notes.rs"]
-mod notes;
+use arke_notes as notes;
 
 pub(crate) use notes::{Block, Release};
 
