@@ -6,11 +6,13 @@ body:
     attributes:
       value: |
         **One request per issue.** Got several ideas? Open an issue for each, so each one can be discussed, planned and closed on its own.
+
+        **Interface or design idea?** Please read [About UI and design suggestions](https://github.com/Koimsurai/Arke/discussions/620) first.
   - type: textarea
     id: problem
     attributes:
       label: What are you trying to do?
-      description: The task or the annoyance, not only the feature you have in mind.
+      description: The problem you run into, not only the fix you have in mind. For example, "I can't paste a path into a new tab" helps more than "put the address bar on the Home page".
     validations:
       required: true
   - type: textarea
@@ -29,3 +31,4 @@ body:
       options:
         - label: I searched the existing issues and this one isn't there yet.
           required: true
+        - label: If it was already suggested, I added my situation there instead of opening a new issue.

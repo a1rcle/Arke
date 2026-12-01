@@ -107,9 +107,20 @@ pub(crate) fn scope_label() -> Option<SharedString> {
 }
 
 /// Names `node` after the current scope, with its description when it has one.
-fn name_from_scope(node: &mut Node) {
+pub(crate) fn name_from_scope(node: &mut Node) {
     if let Some(label) = scope_label() {
         node.set_label(label.to_string());
+    }
+    if let Some(desc) = SCOPE_DESC.with_borrow(Clone::clone) {
+        node.set_description(desc.to_string());
+    }
+}
+
+/// Names a button in a settings row "row title, button text", with the row's description (see
+/// [`A11yExt::a11y_row_button`]).
+pub(crate) fn name_row_button(node: &mut Node, text: &str) {
+    if let Some(label) = scope_label() {
+        node.set_label(format!("{label}, {text}"));
     }
     if let Some(desc) = SCOPE_DESC.with_borrow(Clone::clone) {
         node.set_description(desc.to_string());
@@ -150,14 +161,8 @@ pub trait A11yExt: StatefulInteractiveElement + Sized {
     /// text alone ("View", "Install") doesn't say what it acts on (#322).
     #[must_use]
     fn a11y_row_button(self, text: SharedString) -> Self {
-        self.a11y_button(text.clone()).a11y_node(move |node| {
-            if let Some(label) = scope_label() {
-                node.set_label(format!("{label}, {text}"));
-            }
-            if let Some(desc) = SCOPE_DESC.with_borrow(Clone::clone) {
-                node.set_description(desc.to_string());
-            }
-        })
+        self.a11y_button(text.clone())
+            .a11y_node(move |node| name_row_button(node, &text))
     }
 
     /// Text in a labelled row ("Size", "3 B"), read as "Size, 3 B" (#322).

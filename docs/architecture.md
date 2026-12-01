@@ -22,6 +22,10 @@ tests and benchmarks use the same code.
 Dependencies only point down the table. Nothing depends on `arke-app`, and only `arke-app` and
 `arke-ui` depend on GPUI. Cargo enforces both: a crate can't name what it doesn't depend on.
 
+GPUI and its Windows platform are patched copies of the crates.io packages in `third_party/`;
+the changes are kept as patch files there, and `cargo xtask gpui-patches check` compares the
+copies with them ([third_party/README.md](../third_party/README.md)).
+
 ## The platform layer
 
 Everything that calls the operating system lives in `arke-platform`, one module per system
@@ -53,6 +57,18 @@ Use these instead of writing another copy:
 - `arke_core::wide(s)`: a NUL-terminated UTF-16 string for the Windows API.
 - `arke_platform::spawn_thread(name, f)`: a named background thread whose spawn failure is logged.
 - `arke_platform::paths`: Arke's folders under `%APPDATA%` and `%LOCALAPPDATA%`.
+
+## Components
+
+`arke_ui::components` holds the controls every page draws the same way: `Button` (outlined,
+accent, subtle, danger; row and dialog sizes), `IconButton`, `Toggle` (a toolbar button that stays
+pressed), `Switch`, `Checkbox`, `Card` (a settings or Properties card), `MenuRow` and
+`DialogButtons`. Each is a GPUI `RenderOnce` built from explicit inputs (its text, icon, state and
+handlers): it reads no app state or settings, takes its sizes and colors from the theme, and
+reports its role, name and state to screen readers. New UI uses them instead of writing a local
+copy; when a control needs a look none of them has, add it as a variant there. `into_div()` hands
+back the drawn `div` for what only the app adds (a tooltip below a toolbar button, the toolbar's
+keys).
 
 ## Rendering
 

@@ -71,8 +71,14 @@ Ground rules for the code:
   `crates/app/src/platform/`.
 - `render` only draws: no system calls, no file writes, and no copy of the state built only to
   compare it with the last frame's (compare a revision or the fields in place).
+- Buttons, switches, checkboxes, cards, menu rows and dialog buttons come from
+  `arke_ui::components`, not a local copy in the module that needs one; a look they don't have
+  yet is added there as a variant ([docs/architecture.md](docs/architecture.md#components)).
 - How the crates depend on each other, the shared helpers to use instead of a new copy, and what
   the source checks enforce: [docs/architecture.md](docs/architecture.md).
+- GPUI's code in `third_party/` changes only with a patch in `third_party/patches/`
+  (`cargo xtask gpui-patches export`, then `check`; see
+  [third_party/README.md](third_party/README.md)).
 - Code, comments, log messages and tests are in English.
 
 ## Releases

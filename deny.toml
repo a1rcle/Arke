@@ -28,6 +28,13 @@ private = { ignore = true }
 [advisories]
 version = 2
 unmaintained = "workspace"
+ignore = [
+    # curve25519-dalek 5.0.0 (via russh): only its AVX-512 backend is affected, which needs
+    # `--cfg curve25519_dalek_backend="avx512"` or AVX-512 target features; Arke builds with
+    # neither. 5.1.0 has the fix but is younger than the 7-day publish age (.cargo/config.toml):
+    # update to it and drop this entry once it is old enough (from 2026-12-06).
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not used; update to 5.1.0 after 2026-12-06" },
+]
 
 [bans]
 multiple-versions = "allow"
