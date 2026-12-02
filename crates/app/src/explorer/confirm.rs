@@ -1,6 +1,12 @@
-//! Confirmation dialogs: before recycling (when enabled) and on extension changes.
+//! Confirmation dialogs: before recycling (when enabled), before deleting permanently, on
+//! extension changes, and about items a copy or move kept back because the destination can't
+//! keep some of their properties. The name conflict dialog of copies and moves
+//! (`conflict_dialog.rs`) keeps its state here too, so either one open owns the keyboard.
 //!
-//! Covers the whole window like Quick Look. Enter or Space confirms, Esc or clicking outside cancels.
+//! Covers the whole window like Quick Look. Enter and Y confirm on the press, N cancels (the
+//! access keys of Explorer's dialogs) and Space confirms on the release
+//! (like a button in Windows), Esc or clicking outside cancels. The dialog owns the keyboard while
+//! it is open: nothing reaches the list behind it.
 //! Permanent delete always asks here, so the Windows copy engine never shows its own prompt.
 
 use std::path::PathBuf;
@@ -12,7 +18,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::Explorer;
-use super::ops::OpFollowUp;
+use super::ops::{OpFollowUp, PropertiesAsk};
 use crate::a11y::A11yExt as _;
 use crate::shell::FileOp;
 use crate::theme::{self, UiFont as _};
@@ -24,8 +30,10 @@ const CONTEXT: &str = "ConfirmDialog";
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", ConfirmOk, Some(CONTEXT)),
-        KeyBinding::new("space", ConfirmOk, Some(CONTEXT)),
         KeyBinding::new("escape", ConfirmCancel, Some(CONTEXT)),
+        // The access keys of Explorer's Yes / No dialogs.
+        KeyBinding::new("y", ConfirmOk, Some(CONTEXT)),
+        KeyBinding::new("n", ConfirmCancel, Some(CONTEXT)),
     ]);
 }
 
@@ -40,6 +48,21 @@ pub(crate) enum ConfirmAction {
         purge: Vec<PathBuf>,
         follow: OpFollowUp,
     },
+    /// Copy or move again, without the properties the destination can't keep, the items kept
+    /// back for them; cancelling skips them (#613).
+    DropProperties(Box<PropertiesAsk>),
+}
+
+impl ConfirmAction {
+    /// What the button that doesn't confirm says: Skip for items left out, Cancel otherwise.
+    fn cancel_label(&self) -> SharedString {
+        match self {
+            Self::DropProperties(_) => t!("conflict.skip"),
+            Self::Op(..) | Self::NoBin { .. } => t!("confirm.cancel"),
+        }
+        .into_owned()
+        .into()
+    }
 }
 
 /// Why items to recycle would be deleted permanently instead.
@@ -59,6 +82,8 @@ pub(crate) struct Confirm {
     danger: bool,
     action: ConfirmAction,
     focus: FocusHandle,
+    /// Space went down in the dialog: its release confirms.
+    space_down: bool,
 }
 
 /// The confirmation dialog's own state: the one open and a cancelled one fading out. Only this
@@ -68,6 +93,8 @@ pub(crate) struct ConfirmDialog {
     open: Option<Confirm>,
     /// A cancelled confirmation fading out.
     pub(crate) closing: Option<crate::motion::Leaving<Confirm>>,
+    /// The name conflict dialog of copies and moves, open or waiting to ask.
+    pub(super) conflicts: super::conflict_dialog::Asks,
 }
 
 impl ConfirmDialog {
@@ -75,7 +102,13 @@ impl ConfirmDialog {
         Self {
             open: None,
             closing: None,
+            conflicts: super::conflict_dialog::Asks::new(),
         }
+    }
+
+    /// A dialog is open (not one fading out): a confirmation or the name conflict dialog.
+    pub(super) const fn is_open(&self) -> bool {
+        self.open.is_some() || self.conflicts.is_open()
     }
 }
 
@@ -99,6 +132,7 @@ impl Explorer {
             danger,
             action,
             focus,
+            space_down: false,
         });
         cx.notify();
     }
@@ -190,13 +224,66 @@ impl Explorer {
     /// Delete removes exactly those, permanently; Cancel leaves them. Called during render, since
     /// the dialog takes focus, and only once no other dialog is open.
     pub(super) fn poll_too_big_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_dialog.open.is_some() {
+        if self.confirm_dialog.is_open() {
             return;
         }
         let Some((purge, follow)) = self.too_big_ask.take() else {
             return;
         };
         self.ask_no_recycle_bin(Vec::new(), purge, NoBinWhy::TooBig, follow, window, cx);
+    }
+
+    /// Asks about the items copies and moves kept back because the destination can't keep some of
+    /// their properties (`properties_ask`), one operation at a time. Called during render, since
+    /// the dialog takes focus, and only once no other dialog is open.
+    pub(super) fn poll_properties_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_dialog.is_open() || self.properties_ask.is_empty() {
+            return;
+        }
+        let ask = self.properties_ask.remove(0);
+        self.ask_drop_properties(ask, window, cx);
+    }
+
+    /// Like File Explorer's question about properties that can't be copied: the destination (an
+    /// exFAT drive, say) can't keep some of these items' properties, so they were left out.
+    /// Asked once for the operation, naming the items like a failure report does; the confirm
+    /// button copies or moves them without those properties, Skip leaves them out.
+    fn ask_drop_properties(
+        &mut self,
+        ask: PropertiesAsk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let names: Vec<String> = ask
+            .rerun
+            .items
+            .iter()
+            .map(|item| item_name(&item.source))
+            .collect();
+        let body = match names.as_slice() {
+            [one] => t!("confirm.lossy_one", name = one.as_str()),
+            many => t!(
+                "confirm.lossy_many",
+                count = arke_core::format::format_count(many.len()),
+                names = some_names(many)
+            ),
+        }
+        .into_owned();
+        let ok = if ask.rerun.is_move() {
+            t!("confirm.lossy_move")
+        } else {
+            t!("confirm.lossy_copy")
+        }
+        .into_owned();
+        self.ask(
+            t!("confirm.lossy_title").into_owned(),
+            body,
+            ok,
+            false,
+            ConfirmAction::DropProperties(Box::new(ask)),
+            window,
+            cx,
+        );
     }
 
     /// Ask once before recycling (when "Confirm before deleting" is on).
@@ -254,6 +341,7 @@ impl Explorer {
         );
     }
 
+    /// Runs the open dialog's action.
     fn confirm_ok(&mut self, _: &ConfirmOk, window: &mut Window, cx: &mut Context<Self>) {
         let Some(confirm) = self.confirm_dialog.open.take() else {
             return;
@@ -287,14 +375,67 @@ impl Explorer {
                     cx,
                 );
             }
+            ConfirmAction::DropProperties(ask) => self.run_without_properties(*ask, cx),
         }
         cx.notify();
     }
 
+    /// Space presses the dialog's confirm button, which acts on the release. The press is kept
+    /// from the list behind (Quick Look) and only counts if it began here.
+    fn confirm_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "space"
+            && !event.keystroke.modifiers.modified()
+            && let Some(confirm) = self.confirm_dialog.open.as_mut()
+        {
+            // The button shows pressed while the key is down (a held key repeats: once).
+            if !std::mem::replace(&mut confirm.space_down, true) {
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    /// Whether the dialog's confirm button is drawn pressed: Space is held down on it.
+    #[cfg(test)]
+    pub(crate) fn confirm_pressed_for_test(&self) -> bool {
+        self.confirm_dialog
+            .open
+            .as_ref()
+            .is_some_and(|c| c.space_down)
+    }
+
+    /// The release of a Space that went down in the dialog confirms.
+    fn confirm_key_up(
+        &mut self,
+        event: &gpui::KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "space" {
+            return;
+        }
+        if let Some(confirm) = self.confirm_dialog.open.as_mut()
+            && std::mem::take(&mut confirm.space_down)
+        {
+            cx.stop_propagation();
+            self.confirm_ok(&ConfirmOk, window, cx);
+        }
+    }
+
     /// Cancel (Esc, the button, clicking outside): the dialog fades out. Confirming closes it at
-    /// once, since the operation starts right away.
+    /// once, since the operation starts right away. Items kept back for properties the
+    /// destination can't keep are skipped, and reported as such.
     fn confirm_cancel(&mut self, _: &ConfirmCancel, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(confirm) = self.confirm_dialog.open.take() {
+        if let Some(mut confirm) = self.confirm_dialog.open.take() {
+            let skipped = match &mut confirm.action {
+                ConfirmAction::DropProperties(ask) => Some(std::mem::take(&mut ask.failed)),
+                ConfirmAction::Op(..) | ConfirmAction::NoBin { .. } => None,
+            };
             crate::motion::Leaving::start(
                 self,
                 confirm,
@@ -302,6 +443,9 @@ impl Explorer {
                 cx,
             );
             window.focus(&self.list_focus, cx);
+            if let Some(failed) = skipped {
+                self.skip_without_properties(&failed, cx);
+            }
             cx.notify();
         }
     }
@@ -322,6 +466,12 @@ impl Explorer {
             .open
             .as_ref()
             .map(|c| c.body.to_string())
+    }
+
+    /// The open confirmation's confirm button (tests).
+    #[cfg(test)]
+    pub(crate) fn confirm_ok_label(&self) -> Option<String> {
+        self.confirm_dialog.open.as_ref().map(|c| c.ok.to_string())
     }
 
     pub(super) fn render_confirm(
@@ -384,6 +534,8 @@ impl Explorer {
                             .track_focus(&confirm.focus)
                             .on_action(cx.listener(Self::confirm_ok))
                             .on_action(cx.listener(Self::confirm_cancel))
+                            .on_key_down(cx.listener(Self::confirm_key_down))
+                            .on_key_up(cx.listener(Self::confirm_key_up))
                             .w(crate::theme::scaled_px(420.))
                             .p(theme::s_20())
                             .flex()
@@ -395,7 +547,13 @@ impl Explorer {
                             .ui_font()
                             .text_size(theme::fs_14())
                             .text_color(theme::text())
-                            .on_click(|_, _, cx| cx.stop_propagation())
+                            // A click inside isn't one outside. A keyboard click (Space released
+                            // on the focused dialog) is left to `confirm_key_up`.
+                            .on_click(|event, _, cx| {
+                                if !event.is_keyboard() {
+                                    cx.stop_propagation();
+                                }
+                            })
                             .child(
                                 div()
                                     .text_size(theme::fs_15())
@@ -411,12 +569,13 @@ impl Explorer {
                                 div()
                                     .pt(theme::s_8())
                                     .flex()
+                                    .flex_wrap()
                                     .justify_end()
                                     .gap(theme::s_8())
                                     .child(
                                         dialog_button(
                                             "confirm-cancel",
-                                            t!("confirm.cancel").into_owned().into(),
+                                            confirm.action.cancel_label(),
                                             false,
                                             false,
                                         )
@@ -433,6 +592,8 @@ impl Explorer {
                                             true,
                                             confirm.danger,
                                         )
+                                        // Space is held on it: pressed, as under the mouse.
+                                        .when(confirm.space_down, |d| d.opacity(0.8))
                                         .on_click(
                                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                                 this.confirm_ok(&ConfirmOk, window, cx);
@@ -463,34 +624,23 @@ impl Explorer {
     }
 }
 
-/// Dialog button: primary uses the accent color (danger for delete), the other is outlined.
-fn dialog_button(
-    id: &'static str,
+/// Dialog button: primary uses the accent color (danger for delete), the others are outlined.
+pub(super) fn dialog_button(
+    id: impl Into<gpui::ElementId>,
     label: SharedString,
     primary: bool,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .a11y_button(label.clone())
-        .h(theme::h_ctl())
-        .px(theme::s_16())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .when(primary && danger, |d| {
-            d.bg(theme::danger()).text_color(theme::on_signal())
-        })
-        .when(primary && !danger, |d| {
-            d.bg(theme::signal()).text_color(theme::on_signal())
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .child(label)
+    use crate::components::{Button, ButtonSize, ButtonVariant};
+    let variant = match (primary, danger) {
+        (true, true) => ButtonVariant::Danger,
+        (true, false) => ButtonVariant::Primary,
+        (false, _) => ButtonVariant::Standard,
+    };
+    Button::new(id, label)
+        .variant(variant)
+        .size(ButtonSize::Regular)
+        .into_div()
 }
 
 /// Whether a rename changes the extension (folders and case-only changes don't count).
@@ -501,6 +651,29 @@ pub(crate) fn extension_changed(old: &str, new: &str) -> bool {
             .map(|dot| name[dot + 1..].to_lowercase())
     };
     ext(old) != ext(new)
+}
+
+/// An item's name for a message: its file name, else the whole path.
+pub(super) fn item_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// The first few of `names` for a message, then "and N more".
+pub(super) fn some_names(names: &[String]) -> String {
+    const NAMES: usize = 3;
+    let mut shown = names
+        .iter()
+        .take(NAMES)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(&t!("ops.list_separator"));
+    if names.len() > NAMES {
+        shown.push_str(&t!("fail.more_items", count = names.len() - NAMES));
+    }
+    shown
 }
 
 #[cfg(test)]

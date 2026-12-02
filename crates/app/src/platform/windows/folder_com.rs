@@ -2,10 +2,11 @@
 //! work (`arke_core::folder_handler::ARKE_CLSID`).
 //!
 //! With an empty `DelegateExecute` the shell starts `"arke.exe" "%1"` from the calling program's
-//! process. Programs that block their own child processes (WPS Office's "Open file location")
-//! then fail. With Arke's class id the shell asks COM for the class instead: the resident Arke has
-//! registered it ([`serve`]), so the call reaches it over RPC and no process is started; with no
-//! Arke running, COM starts `arke.exe -Embedding`, which becomes the resident Arke.
+//! process. Programs that block their own child processes (an "Open file location" command in
+//! some office suites) then fail. With Arke's class id the shell asks COM for the class instead:
+//! the resident Arke has registered it ([`serve`]), so the call reaches it over RPC and no process
+//! is started; with no Arke running, COM starts `arke.exe -Embedding`, which becomes the resident
+//! Arke.
 //!
 //! `Execute` runs on an MTA thread of COM's and only queues the folders; a worker thread routes
 //! them the way `lib.rs` routes a folder argument and hands them to the resident Arke through

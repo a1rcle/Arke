@@ -2,8 +2,8 @@
 //! pages.
 
 use gpui::{
-    AnyElement, App, ElementId, Role, SharedString, StyleRefinement, Toggled, Window, div,
-    prelude::*, px, svg,
+    AnyElement, App, Div, ElementId, Role, SharedString, Stateful, StyleRefinement, Toggled,
+    Window, div, prelude::*, px, svg,
 };
 
 use super::ToggleHandler;
@@ -35,7 +35,8 @@ impl From<bool> for CheckState {
 }
 
 /// A check box and its label: the box filled with the accent and a check while checked. A click
-/// anywhere on it toggles it.
+/// anywhere on it toggles it; under the pointer and while pressed the box lightens or deepens
+/// (a wash, or the accent's hover and pressed fills), and one that can't be used turns gray.
 ///
 /// Screen readers read it as a check box named `label`, with its state. Children given with
 /// `.child(...)` are drawn after the box in place of the label's text (a folder's icon, name and
@@ -73,7 +74,7 @@ impl Checkbox {
         }
     }
 
-    /// Dimmed and inert: no click, not a Tab stop, and read as unavailable.
+    /// Grey and inert: no click, not a Tab stop, and read as unavailable.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -93,9 +94,20 @@ impl Checkbox {
     }
 }
 
-/// The box itself.
-fn check_box(state: CheckState) -> gpui::Div {
+/// The box itself, following the pointer on the check box (its `group`) while it can be used.
+/// One that can't is gray rather than faded: under Mica a faded accent lets the desktop show
+/// through.
+fn check_box(state: CheckState, group: Option<SharedString>) -> Stateful<Div> {
+    let enabled = group.is_some();
+    let filled = state != CheckState::Unchecked;
+    let (fill, mark) = if enabled {
+        (theme::signal(), theme::on_signal())
+    } else {
+        (theme::fill_disabled(), theme::text_on_disabled())
+    };
     div()
+        // An id, so the box can tell the check box is pressed (`group_active`).
+        .id("box")
         .size(theme::icon())
         .flex()
         .flex_none()
@@ -104,21 +116,47 @@ fn check_box(state: CheckState) -> gpui::Div {
         .rounded(theme::r_4())
         .border_1()
         .map(|d| match state {
-            CheckState::Unchecked => d.border_color(theme::line_strong()),
-            CheckState::Checked => d.bg(theme::signal()).border_color(theme::signal()).child(
+            CheckState::Unchecked => d.border_color(if enabled {
+                theme::line_strong()
+            } else {
+                theme::line()
+            }),
+            // The gray fill is translucent: no border over it, which would darken its edge.
+            CheckState::Checked | CheckState::Mixed => {
+                d.bg(fill).border_color(if enabled { fill } else { theme::clear() })
+            }
+        })
+        .map(|d| match state {
+            CheckState::Unchecked => d,
+            CheckState::Checked => d.child(
                 svg()
                     .path(Icon::Check.path())
                     .size(theme::icon_sm())
-                    .text_color(theme::on_signal()),
+                    .text_color(mark),
             ),
             // A short bar, as the file list's select-all box draws it.
-            CheckState::Mixed => d.bg(theme::signal()).border_color(theme::signal()).child(
+            CheckState::Mixed => d.child(
                 div()
                     .w(theme::scaled_px(8.))
                     .h(px(2.))
                     .rounded(px(1.))
-                    .bg(theme::on_signal()),
+                    .bg(mark),
             ),
+        })
+        .when_some(group, |d, group| {
+            let (hover, pressed) = if filled {
+                (theme::accent_hover(), theme::accent_pressed())
+            } else {
+                (theme::wash(), theme::wash_strong())
+            };
+            d.group_hover(group.clone(), move |s| {
+                let s = s.bg(hover);
+                if filled { s.border_color(hover) } else { s }
+            })
+            .group_active(group, move |s| {
+                let s = s.bg(pressed);
+                if filled { s.border_color(pressed) } else { s }
+            })
         })
 }
 
@@ -148,6 +186,7 @@ impl RenderOnce for Checkbox {
         } = self;
         let enabled = !disabled;
         let selector = id.to_string();
+        let group = enabled.then(|| SharedString::from(format!("checkbox-{selector}")));
         let mut el = div()
             .id(id)
             .debug_selector(move || selector)
@@ -159,11 +198,12 @@ impl RenderOnce for Checkbox {
             })
             .a11y_disabled(disabled)
             .when(key_stop && enabled, KeyStop::key_stop)
+            .when_some(group.clone(), InteractiveElement::group)
             .flex()
             .items_center()
             .gap(theme::s_8())
-            .when(disabled, |d| d.opacity(0.4))
-            .child(check_box(state))
+            .when(disabled, |d| d.text_color(theme::text_disabled()))
+            .child(check_box(state, group))
             .map(|d| {
                 if children.is_empty() {
                     d.child(label)

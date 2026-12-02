@@ -1,6 +1,7 @@
 # Build outputs
 /target
 /dist
+/dist-fast
 *.pdb
 
 # Logs & temporary files
@@ -19,4 +20,3 @@ desktop.ini
 .vscode/
 .idea/
 *.iml
-

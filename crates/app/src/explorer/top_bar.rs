@@ -8,30 +8,35 @@
 //! - The search box rests at about [`SEARCH_SHARE`] of the row, centered on it. Long text grows it
 //!   sideways into the row's empty space, never over the buttons.
 //! - While it has focus, the pane it searches is outlined.
+//! - It holds the conditions as tokens before the text, and the scope on its right.
 //! - Every empty part of the row (between controls, above and below them) drags the window; a
 //!   double click there maximizes it.
 //!
-//! Pane row (the first row of each pane's paper): Up, the path bar, a chip while the pane is
-//! filtered, the item count or the selection's actions, and the view buttons.
+//! Pane row (the first row of each pane's paper): Up, the path bar, the folder's or the
+//! selection's buttons, and the view buttons. What the pane is filtered or searched for shows in
+//! the search box (its tokens and scope, `explorer/search_tokens.rs`), not here. The item count and
+//! the selection's summary are in the status row along the paper's bottom
+//! (`explorer/status_chip.rs`, #528). The path bar keeps a share of the row set by the pane's
+//! width, and takes what the rest leaves over; what folds beside it depends on the width alone,
+//! never on the folder shown (see `explorer/fold.rs`).
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Focusable as _, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, SharedString, Window, canvas, div, prelude::*, px, svg,
+    AnyElement, Bounds, ClickEvent, Context, FocusHandle, Focusable as _, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, canvas, div, prelude::*,
+    px,
 };
 use rust_i18n::t;
 
 use super::layout::{self, SearchBox};
 use super::scope::Scope;
-use super::toolbar::ToolbarStop as _;
 use super::{Explorer, ExplorerEvent, GoUp};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::theme;
-use crate::workspace::TooltipBelowExt as _;
 
 /// Share of the title row the search box takes at rest.
 const SEARCH_SHARE: f32 = 0.45;
@@ -44,22 +49,19 @@ fn search_rest_max() -> gpui::Pixels {
 }
 /// A path bar narrower than this shows only "… › current folder" (no trailing ›, little blank
 /// end), so the current folder's name keeps some room. The selection's buttons fold into "⋯"
-/// before they would push the path bar below it (#388).
+/// before they would push the path bar below its share of the row (`fold::path_bar_width`,
+/// wider than this), so only a pane too narrow for that share gets here (#388, #528).
 pub(super) fn path_compact_below() -> gpui::Pixels {
     crate::theme::scaled_px(200.)
 }
-/// The path bar keeps at least this much of the pane row; the item count and the selection's
-/// actions give way first.
+/// The path bar keeps at least this much of the pane row even when the row has no room for its
+/// share; the selection's buttons give way first.
 fn path_min() -> gpui::Pixels {
     crate::theme::scaled_px(160.)
 }
 /// The same in a split pane, half as wide with more view buttons: still "… › current folder".
 fn path_min_split() -> gpui::Pixels {
     crate::theme::scaled_px(64.)
-}
-/// Widest the filter chip gets (the query is cut off with "…"; its tooltip has all of it).
-fn filter_chip_max() -> gpui::Pixels {
-    crate::theme::scaled_px(180.)
 }
 
 /// Where the title row and the part of it between its buttons were at the last layout. The
@@ -82,6 +84,9 @@ pub(crate) struct TopRow {
     /// The search box was focused on this press already (its magnifier, or its query): the
     /// click that ends the press leaves its text alone.
     pub(super) search_focused_on_press: bool,
+    /// Where a press on the search box began while it wasn't being typed in: dragging away from
+    /// it moves the window, like the rest of the title bar.
+    search_press: Option<Point<Pixels>>,
     /// What the search box's placeholder was made for: the scope, the folder it names, and
     /// whether it is the short one.
     placeholder_for: Option<(Scope, Option<String>, bool)>,
@@ -121,27 +126,36 @@ impl Explorer {
         }
     }
 
-    /// Width the search box needs to show all its text with its magnifier, clear button and
-    /// scope chip (zero while empty).
+    /// Width the search box needs to show all its text and tokens with its magnifier, clear
+    /// button and scope chip (zero while empty).
     fn search_content_width(&self, window: &Window, cx: &gpui::App) -> Pixels {
         let input = self.filter_input.read(cx);
         let text = input.text();
-        if text.is_empty() {
+        if text.is_empty() && self.filter_terms.is_empty() {
             return px(0.);
         }
-        let normal = gpui::FontWeight::NORMAL;
+        self.search_chrome_width(window)
+            + self.tokens_width(false, window)
+            + text_width(text, theme::fs_14(), gpui::FontWeight::NORMAL, window)
+    }
+
+    /// The search box's room outside its text and tokens: padding and border, the magnifier, the
+    /// gaps between the parts, the clear button, the scope chip and room for the caret.
+    pub(super) fn search_chrome_width(&self, window: &Window) -> Pixels {
         let chip = theme::s_6() * 2.
             + theme::icon_sm()
             + theme::s_4()
-            + text_width(&self.scope_chip_label(), theme::fs_12(), normal, window);
-        // Padding and border, the magnifier, the gaps between the parts, the clear button and room
-        // for the caret.
+            + text_width(
+                &self.scope_chip_label(),
+                theme::fs_12(),
+                gpui::FontWeight::NORMAL,
+                window,
+            );
         theme::s_12()
             + theme::s_4()
             + px(2.)
             + theme::icon()
             + theme::s_6() * 3.
-            + text_width(text, theme::fs_14(), normal, window)
             + theme::s_20()
             + chip
             + theme::s_8()
@@ -370,32 +384,35 @@ impl Explorer {
 
     // ───────────────────────── Pane row ─────────────────────────
 
-    /// The pane's first row: Up, the path bar, the filter chip, the item count or the selection's
-    /// actions, and the view buttons.
+    /// The pane's first row: Up, the path bar, the folder's or the selection's buttons, and the
+    /// view buttons. What the pane is searched for is the search box's (`search_tokens.rs`).
     pub(super) fn render_pane_row(
         &mut self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The bar is the pane's own again, not Home's.
+        self.path_bar.home = None;
         let can_up = self
             .display_path()
             .and_then(arke_core::path::parent)
             .is_some();
-        // How the row fits (#388, #474, #528), decided once: the path bar collapses levels only
-        // when the row says so.
+        // How the row fits (#388, #474, #528), from the pane's width alone: the path bar keeps
+        // its share whatever folder it shows, and collapses levels to fit its box.
         let selecting = !self.search.mode && !self.selection.is_empty();
-        let fold = self.row_layout(selecting, window, cx);
+        let fold = self.row_layout(selecting, window);
         self.row_fold.row = Some(fold);
-        // A narrow path bar (as laid out on the last frame) keeps only the current folder.
+        // A path bar squeezed narrow (as laid out on the last frame) keeps only the current
+        // folder.
         let slot = self.path_bar.slot.get();
-        let compact = fold.collapse && slot > px(0.) && slot < path_compact_below();
+        let compact = fold.squeezed && slot > px(0.) && slot < path_compact_below();
         // The path bar is a stop of its own: built before the row's buttons are recorded.
         let path = self.render_path_slot(compact, window, cx);
         // The row's buttons are recorded as they are built (see `explorer/toolbar.rs`).
         let held = self.toolbar.focus.is_focused(window);
         self.toolbar
             .begin(held, held && window.last_input_was_keyboard());
-        // Up, the filter chip, the folder's or the selection's actions, the view buttons.
+        // Up, the folder's or the selection's actions, the view buttons.
         let up = super::ghost_button(
             "up",
             Icon::ArrowUp,
@@ -404,10 +421,9 @@ impl Explorer {
             cx.listener(|this, _: &ClickEvent, w, cx| this.go_up(&GoUp, w, cx)),
         )
         .into_any_element();
-        let chip = self.render_filter_chip(cx);
         let info = match fold.selection {
             Some(layout) if selecting => self.render_selection_actions(layout, cx),
-            _ => self.render_folder_actions(self.compact_bar(), !fold.count_hidden(), cx),
+            _ => self.render_folder_actions(self.compact_bar(), cx),
         };
         let view = self
             .render_view_controls(&fold, window, cx)
@@ -449,89 +465,43 @@ impl Explorer {
                     .h_full()
                     .child(path),
             )
-            .children(chip)
             .child(info)
             .child(super::view::vertical_divider())
             .child(view)
             .into_any_element()
     }
 
-    /// While the pane is filtered: its query, which puts it back in the search box (making the
-    /// pane active) when clicked, and × to clear it.
-    fn render_filter_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.query.is_empty() {
-            return None;
-        }
-        let query = SharedString::from(self.query.clone());
-        Some(
-            div()
-                .id("filter-chip")
-                .debug_selector(|| "filter-chip".to_owned())
-                // Before its × (the row's buttons go in the order they are built).
-                .toolbar_button(
-                    "filter-chip",
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        if this.pane.split && !this.pane.active {
-                            cx.emit(ExplorerEvent::Activated);
-                        }
-                        this.focus_filter_input(window, cx);
-                    }),
-                )
-                .a11y_button(t!("filter.chip_tip"))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(theme::s_4())
-                .h(theme::s_24())
-                .max_w(filter_chip_max())
-                .pl(theme::s_6())
-                .pr(theme::s_2())
-                .rounded(theme::R_FULL)
-                // Solid, so a filtered pane stands out at a glance, beside the other side of a
-                // split too (#216).
-                .bg(theme::signal())
-                .text_color(theme::on_signal())
-                .font_weight(theme::FW_STRONG)
-                .text_size(theme::fs_12())
-                .cursor_pointer()
-                .tooltip_below(query.clone())
-                .child(
-                    svg()
-                        .path(Icon::Search.path())
-                        .size(theme::icon_sm())
-                        .flex_none()
-                        .text_color(theme::on_signal()),
-                )
-                .child(div().min_w_0().truncate().child(query))
-                .child(
-                    div()
-                        .id("filter-chip-clear")
-                        .debug_selector(|| "filter-chip-clear".to_owned())
-                        .a11y_button(t!("a11y.clear_filter"))
-                        .size(theme::s_20())
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme::R_FULL)
-                        .hover(|s| s.bg(gpui::black().opacity(0.18)))
-                        .child(
-                            svg()
-                                .path(Icon::Close.path())
-                                .size(theme::icon_sm())
-                                .text_color(theme::on_signal()),
-                        )
-                        .toolbar_button(
-                            "filter-chip-clear",
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.reset_filter(cx);
-                                cx.notify();
-                            }),
-                        ),
-                )
-                .into_any_element(),
-        )
+    /// The Home page's first row (#479), drawn by the workspace over this pane: the pane row's Up
+    /// (off, as Home has no parent) and its path bar, reading "Home", at the same place and
+    /// height. Typing a path there and pressing Enter opens it in this tab, as a folder picked
+    /// on Home does; leaving the bar gives the keyboard back to the page (its focus is `home`).
+    /// With the bar's menus and suggestions, which the pane draws with its list otherwise.
+    pub(crate) fn render_home_path_row(
+        &mut self,
+        home: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.path_bar.home = Some(home);
+        let path = self.render_path_slot(false, window, cx);
+        let overlays = self.render_path_overlays(window, cx);
+        let up = super::ghost_button("up", Icon::ArrowUp, false, t!("nav.up"), |_, _, _| {})
+            .into_any_element();
+        div()
+            .id("home-path-row")
+            .debug_selector(|| "home-path-row".to_owned())
+            .a11y(gpui::Role::Toolbar, t!("a11y.toolbar"))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::s_4())
+            .h(theme::h_ctx())
+            .pl(theme::s_8())
+            .pr(theme::s_12())
+            .child(up)
+            .child(div().flex().flex_1().min_w(path_min()).h_full().child(path))
+            .children(overlays)
+            .into_any_element()
     }
 
     // ───────────────────────── The search box holding a query ─────────────────────────
@@ -546,16 +516,24 @@ impl Explorer {
         summary: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        el.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                // A press in the box already being typed in only moves the caret; the click
-                // must not select everything over it.
+        // Whether the box was being typed in is read before the press reaches the text box,
+        // which takes the focus on it.
+        el.capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+            if e.button == MouseButton::Left {
                 let typing = this
                     .filter_input
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
+                this.top_row.search_press = (!typing).then_some(e.position);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                // A press in the box already being typed in only moves the caret; the click
+                // must not select everything over it.
+                let typing = this.top_row.search_press.is_none();
                 this.top_row.search_focused_on_press = collapsed || summary || typing;
                 if collapsed {
                     this.focus_filter_input(window, cx);
@@ -563,6 +541,17 @@ impl Explorer {
                     this.search_summary_pressed(e.position, false, window, cx);
                 }
             }),
+        )
+        .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+            this.search_press_moved(e, window, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, _| this.top_row.search_press = None),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, _| this.top_row.search_press = None),
         )
         .when(summary, |d| {
             d.on_mouse_down(
@@ -578,6 +567,36 @@ impl Explorer {
                 this.focus_filter_input(window, cx);
             }
         }))
+    }
+
+    /// The pointer moved over the search box: with a press that began while the box wasn't being
+    /// typed in, going past the system's drag threshold moves the window, as a drag on the empty
+    /// title bar does (the click that would have entered the search doesn't). Typing, a drag
+    /// selects text instead (#410).
+    fn search_press_moved(
+        &mut self,
+        e: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(start) = self.top_row.search_press else {
+            return;
+        };
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.top_row.search_press = None;
+            return;
+        }
+        let moved = e.position - start;
+        let threshold = cx.drag_threshold();
+        if moved.x.abs() <= threshold.width && moved.y.abs() <= threshold.height {
+            return;
+        }
+        self.top_row.search_press = None;
+        self.top_row.search_focused_on_press = true;
+        // The text box took the focus on the press; a drag isn't a click into it, so the
+        // keyboard goes back to the list it was on.
+        window.focus(&self.list_focus, cx);
+        window.start_window_move();
     }
 
     /// Records where the search box's text is drawn while it shows its query without being used

@@ -85,7 +85,8 @@ Arke was featured in [Ruan Yifeng's tech weekly #420](https://www.ruanyifeng.com
 - Each folder remembers its view and sort.
 - Tabs you can pin or save as workspaces. Split a tab into two panes with one shared preview,
   synchronized browsing and folder compare. Middle-click or Ctrl+click a folder in the sidebar, on
-  Home or in the address bar to open it in a new tab (Ctrl+double-click in the file list).
+  Home or in the address bar to open it in a new tab (Ctrl+double-click in the file list);
+  Ctrl+middle-click opens it and switches to it.
 - The search box sits in the middle of the title bar and searches the active pane. Each pane has
   its own row with Up, its path and its view buttons, so in split view each side keeps its own
   filter.

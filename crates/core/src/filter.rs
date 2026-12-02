@@ -1,13 +1,14 @@
 //! Live filter for the current folder: nucleo fuzzy match on names, keeping the sort order.
 //!
 //! Same syntax as fzf / Helix: space-separated terms (all must match), `'exact`, `^prefix`,
-//! `suffix$`, `!exclude`. Smart case: a term with uppercase is case-sensitive.
+//! `suffix$`, `!exclude`. Smart case: a term with uppercase is case-sensitive. Chinese names
+//! also match by their pinyin, full or initials (`bg` finds 报告.docx, see `crate::pinyin`).
 //!
 //! 100k entries take ~10-20ms, so callers should run it in the background.
 
 use nucleo::Matcher;
 use nucleo::Utf32Str;
-use nucleo::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 
 use crate::entry::Entry;
 use crate::index_query::Query;
@@ -23,14 +24,16 @@ pub fn filter_entries(entries: &[Entry], query: &str) -> Option<Vec<Entry>> {
     Some(
         entries
             .iter()
-            .filter(|e| {
-                pattern
-                    .score(Utf32Str::new(e.shown_name(), &mut buf), &mut matcher)
-                    .is_some()
-            })
+            .filter(|e| name_matches(&pattern, e.shown_name(), &mut matcher, &mut buf))
             .cloned()
             .collect(),
     )
+}
+
+/// Whether `pattern` matches a listed name, as typed or by its pinyin (#217; only names with Han
+/// characters that don't match as typed are spelled).
+fn name_matches(pattern: &Pattern, name: &str, matcher: &mut Matcher, buf: &mut Vec<char>) -> bool {
+    crate::pinyin::name_score(pattern, name, matcher, buf).is_some()
 }
 
 /// Like [`filter_entries`], but with the search box syntax ([`Query`]): filters (`ext:`, `size:`,
@@ -50,10 +53,9 @@ pub fn filter_by_query(entries: &[Entry], query: &Query) -> Option<Vec<Entry>> {
             .iter()
             .filter(|e| entry_accepted(query, e))
             .filter(|e| {
-                pattern.as_ref().is_none_or(|p| {
-                    p.score(Utf32Str::new(e.shown_name(), &mut buf), &mut matcher)
-                        .is_some()
-                })
+                pattern
+                    .as_ref()
+                    .is_none_or(|p| name_matches(p, e.shown_name(), &mut matcher, &mut buf))
             })
             .cloned()
             .collect(),
@@ -72,6 +74,56 @@ pub fn entry_accepted(query: &Query, entry: &Entry) -> bool {
         return false;
     }
     query.accepts(&entry.name, is_dir, entry.size, modified)
+}
+
+/// How one field of a row given to [`filter_fields`] matches the query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldMatch {
+    /// Fuzzily, with the same syntax as [`filter_entries`]: for names.
+    Fuzzy,
+    /// Every word of the query somewhere in the field as typed (smart case): for paths, where a
+    /// fuzzy match would find nearly anything.
+    Words,
+}
+
+/// Indexes of the rows the query matches, in input order: a row matches when any of its fields
+/// does, each field as `how` says at its place (fields past its end match fuzzily). For pages whose
+/// items aren't folder entries (the Recycle Bin: name and original location). `None` for a blank
+/// query, meaning "no filter". Like [`filter_entries`], large lists belong in the background.
+pub fn filter_fields<R, F>(rows: &[R], how: &[FieldMatch], query: &str) -> Option<Vec<usize>>
+where
+    R: AsRef<[F]>,
+    F: AsRef<str>,
+{
+    if query.trim().is_empty() {
+        return None;
+    }
+    let fuzzy = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let words = Pattern::new(
+        query,
+        CaseMatching::Smart,
+        Normalization::Smart,
+        AtomKind::Substring,
+    );
+    let mut matcher = Matcher::default();
+    let mut buf = Vec::new();
+    Some(
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.as_ref().iter().enumerate().any(|(at, field)| {
+                    let pattern = match how.get(at) {
+                        Some(FieldMatch::Words) => &words,
+                        Some(FieldMatch::Fuzzy) | None => &fuzzy,
+                    };
+                    pattern
+                        .score(Utf32Str::new(field.as_ref(), &mut buf), &mut matcher)
+                        .is_some()
+                })
+            })
+            .map(|(ix, _)| ix)
+            .collect(),
+    )
 }
 
 /// One path match: index in the input list and the matched **byte** ranges for highlighting.
@@ -180,6 +232,34 @@ mod tests {
         assert!(rank_paths(&list, "zzz").is_empty());
     }
 
+    /// Names match fuzzily, locations by the words typed: "res" finds the item from Pictures, not
+    /// the one from C:\Users\me\Documents that a fuzzy match would also take (r…e…s).
+    #[test]
+    fn fields_match_by_name_or_by_location() {
+        let rows = [
+            ["report.docx", r"C:\Users\me\Documents"],
+            ["photo.jpg", r"C:\Users\me\Pictures"],
+            ["notes.txt", r"D:\work\docs"],
+        ];
+        let how = [FieldMatch::Fuzzy, FieldMatch::Words];
+        assert_eq!(filter_fields(&rows, &how, " "), None, "blank: no filter");
+        assert_eq!(
+            filter_fields(&rows, &how, "rpt"),
+            Some(vec![0]),
+            "fuzzy name"
+        );
+        assert_eq!(filter_fields(&rows, &how, "pictures"), Some(vec![1]));
+        assert_eq!(filter_fields(&rows, &how, "res"), Some(vec![1]));
+        assert_eq!(
+            filter_fields(&rows, &how, "D:"),
+            Some(vec![2]),
+            "smart case"
+        );
+        assert_eq!(filter_fields(&rows, &how, "zzz"), Some(Vec::new()));
+        // Fields past `how` match fuzzily.
+        assert_eq!(filter_fields(&rows, &[], "res"), Some(vec![0, 1]));
+    }
+
     fn names(list: &[Entry]) -> Vec<&str> {
         list.iter().map(|e| &*e.name).collect()
     }
@@ -240,6 +320,53 @@ mod tests {
             ["Cargo.toml"]
         );
     }
+    /// #217: Chinese names match by full pinyin and by initials, Simplified and Traditional, with
+    /// the search box syntax too; other names are left as they were.
+    #[test]
+    fn chinese_names_match_by_pinyin() {
+        use crate::index_query::Clock;
+        let list: Vec<Entry> = [
+            "报告.docx",
+            "報告 2026.pdf",
+            "银行流水.xlsx",
+            "bg.png",
+            "report.txt",
+            "照片",
+        ]
+        .iter()
+        .map(|n| Entry::new(*n, EntryKind::File, 0, None, 0))
+        .collect();
+        assert_eq!(
+            names(&filter_entries(&list, "bg").unwrap()),
+            ["报告.docx", "報告 2026.pdf", "bg.png"]
+        );
+        assert_eq!(
+            names(&filter_entries(&list, "baogao").unwrap()),
+            ["报告.docx", "報告 2026.pdf"]
+        );
+        assert_eq!(
+            names(&filter_entries(&list, "yinhang").unwrap()),
+            ["银行流水.xlsx"],
+            "the other reading of 行"
+        );
+        assert_eq!(
+            names(&filter_entries(&list, "bg 2026").unwrap()),
+            ["報告 2026.pdf"],
+            "mixed with Latin"
+        );
+        assert_eq!(
+            names(&filter_entries(&list, "报告").unwrap()),
+            ["报告.docx"]
+        );
+        assert_eq!(names(&filter_entries(&list, "zp").unwrap()), ["照片"]);
+        let q = |s: &str| Query::parse(s, Clock::default());
+        assert_eq!(
+            names(&filter_by_query(&list, &q("bg ext:pdf")).unwrap()),
+            ["報告 2026.pdf"]
+        );
+        assert!(filter_entries(&list, "xyz").unwrap().is_empty());
+    }
+
     #[test]
     fn query_filters_then_matches_names() {
         use crate::index_query::Clock;

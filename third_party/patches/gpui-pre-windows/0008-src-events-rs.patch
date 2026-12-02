@@ -1,0 +1,597 @@
+Arke's changes to src/events.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/events.rs b/src/events.rs
+index d308bfa4e585840532566274602eda07f8c43009..5854350f3d3a82da348cd827d41895f65c571fce 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -5,12 +5,18 @@ use gpui_util::ResultExt;
+ use windows::{
+     Win32::{
+         Foundation::*,
+-        Graphics::Gdi::*,
++        // zed#63821: `DwmExtendFrameIntoClientArea` for the Windows 10 top border.
++        Graphics::{Dwm::DwmExtendFrameIntoClientArea, Gdi::*},
+         System::SystemServices::*,
+         UI::{
+             Controls::*,
+             HiDpi::*,
+-            Input::{Ime::*, KeyboardAndMouse::*},
++            Input::{
++                Ime::*,
++                KeyboardAndMouse::*,
++                // Arke: touch screen contacts (see `handle_pointer_msg`).
++                Pointer::{GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_FLAGS, POINTER_INFO},
++            },
+             WindowsAndMessaging::*,
+         },
+     },
+@@ -31,6 +37,10 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
++/// zed#63821: height of the border DWM draws along the top edge of a window. It
++/// is one physical pixel at every DPI, which is why this is not scaled.
++const TOP_BORDER_HEIGHT: u32 = 1;
++
+ /// Coordinates window draws on the UI thread. Owned by the platform and
+ /// shared with every window (like `WindowsPlatformState::cursor_visible`),
+ /// because the coordination is inherently cross-window: while window A is
+@@ -92,11 +102,15 @@ impl WindowsWindowInner {
+             // whichever window was active before the click. If that handler consumes the
+             // press, `DefWindowProc` never sees it, so the window is never activated at all.
+             // So, let's eagerly activate the window.
+-            WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
+-            WM_ACTIVATE => self.handle_activate_msg(wparam),
++            // A left press in the client area is the exception, see `mouse_activate_answer`.
++            WM_MOUSEACTIVATE => Some(self.handle_mouse_activate_msg(lparam)),
++            WM_ACTIVATE => {
++                self.state.activate_on_release.set(false);
++                self.handle_activate_msg(wparam)
++            }
+             WM_CREATE => self.handle_create_msg(handle),
+             WM_MOVE => self.handle_move_msg(handle, lparam),
+-            WM_SIZE => self.handle_size_msg(wparam, lparam),
++            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
+             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
+             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
+             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
+@@ -144,8 +158,16 @@ impl WindowsWindowInner {
+             WM_XBUTTONUP => {
+                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
+             }
++            WM_CAPTURECHANGED => self.handle_capture_changed_msg(lparam),
+             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
+             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
++            // Arke: a finger on a touch screen is a touch, not a mouse (see `touch.rs`).
++            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
++                self.handle_pointer_msg(handle, wparam)
++            }
++            WM_POINTERCAPTURECHANGED => self.handle_pointer_capture_changed_msg(wparam),
++            // Arke: touching a menu leaves focus in the window it belongs to, as clicking does.
++            WM_POINTERACTIVATE if self.popup => Some(PA_NOACTIVATE as isize),
+             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
+             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+             WM_CHAR => self.handle_char_msg(wparam),
+@@ -218,7 +240,12 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
+-    fn handle_size_msg(self: &Rc<Self>, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
++    fn handle_size_msg(
++        self: &Rc<Self>,
++        handle: HWND,
++        wparam: WPARAM,
++        lparam: LPARAM,
++    ) -> Option<isize> {
+         // Minimizing and restoring both arrive as `WM_SIZE`; the deferred report
+         // reads `IsIconic` at delivery, so one call covers both directions.
+         self.report_visibility();
+@@ -232,6 +259,10 @@ impl WindowsWindowInner {
+             return Some(0);
+         }
+ 
++        // zed#63821: maximizing or restoring changes whether there is a border at all.
++        self.update_frame_margins(handle);
++        self.update_top_border();
++
+         let width = lparam.loword().max(1) as i32;
+         let height = lparam.hiword().max(1) as i32;
+         let new_size = size(DevicePixels(width), DevicePixels(height));
+@@ -267,6 +298,8 @@ impl WindowsWindowInner {
+             self.state
+                 .invalidate_devices
+                 .store(true, std::sync::atomic::Ordering::Release);
++            // Arke: the vsync thread handles it, so it must not be asleep.
++            self.state.frames.wake();
+         }
+         if let Some(mut callback) = self.state.callbacks.resize.take() {
+             callback(new_logical_size, scale_factor);
+@@ -368,6 +401,20 @@ impl WindowsWindowInner {
+             }
+             _ => None,
+         };
++        // A button this move shows up was released somewhere else.
++        let down = MODIFIERKEYS_FLAGS(wparam.loword() as u32);
++        let still = [
++            (MK_LBUTTON, MouseButton::Left),
++            (MK_RBUTTON, MouseButton::Right),
++            (MK_MBUTTON, MouseButton::Middle),
++            (MK_XBUTTON1, MouseButton::Navigate(NavigationDirection::Back)),
++            (MK_XBUTTON2, MouseButton::Navigate(NavigationDirection::Forward)),
++        ]
++        .into_iter()
++        .filter(|(flag, _)| down.contains(*flag))
++        .fold(0, |bits, (_, button)| bits | button_bit(button));
++        let pressed = &self.state.pressed_buttons;
++        pressed.set(pressed.get() & still);
+ 
+         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
+         // repaints under the cursor (e.g. command palette opening). These are not
+@@ -476,6 +523,16 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
++    fn handle_mouse_activate_msg(&self, lparam: LPARAM) -> isize {
++        if self.popup {
++            // Arke: clicking a menu leaves focus in the window it belongs to.
++            return MA_NOACTIVATE as isize;
++        }
++        let answer = mouse_activate_answer(u32::from(lparam.loword()), u32::from(lparam.hiword()));
++        self.state.activate_on_release.set(answer == MA_NOACTIVATE);
++        answer as isize
++    }
++
+     fn handle_mouse_down_msg(
+         &self,
+         handle: HWND,
+@@ -483,6 +540,8 @@ impl WindowsWindowInner {
+         lparam: LPARAM,
+     ) -> Option<isize> {
+         unsafe { SetCapture(handle) };
++        let pressed = &self.state.pressed_buttons;
++        pressed.set(pressed.get() | button_bit(button));
+ 
+         let Some(mut func) = self.state.callbacks.input.take() else {
+             return Some(1);
+@@ -498,7 +557,8 @@ impl WindowsWindowInner {
+             position: logical_point(x as f32, y as f32, scale_factor),
+             modifiers: current_modifiers(),
+             click_count,
+-            first_mouse: false,
++            // The press on an inactive window that will activate it on release.
++            first_mouse: button == MouseButton::Left && self.state.activate_on_release.get(),
+         });
+         let handled = !func(input).propagate;
+         self.state.callbacks.input.set(Some(func));
+@@ -508,11 +568,25 @@ impl WindowsWindowInner {
+ 
+     fn handle_mouse_up_msg(
+         &self,
+-        _handle: HWND,
++        handle: HWND,
+         button: MouseButton,
+         lparam: LPARAM,
+     ) -> Option<isize> {
++        // Before releasing the capture: that sends `WM_CAPTURECHANGED`, which isn't a lost press.
++        let pressed = &self.state.pressed_buttons;
++        pressed.set(pressed.get() & !button_bit(button));
+         unsafe { ReleaseCapture().log_err() };
++        if button == MouseButton::Left && self.state.activate_on_release.take() {
++            // The press that skipped activation ended on this window (a click, or a drag that
++            // stayed in it): activate now, before the release reaches GPUI, so click handlers
++            // run in an active window as they did when the press activated it. This process got
++            // the input, so it may take the foreground.
++            unsafe {
++                if GetForegroundWindow() != handle {
++                    let _ = SetForegroundWindow(handle);
++                }
++            }
++        }
+ 
+         let Some(mut func) = self.state.callbacks.input.take() else {
+             return Some(1);
+@@ -534,6 +608,115 @@ impl WindowsWindowInner {
+         if handled { Some(0) } else { Some(1) }
+     }
+ 
++    /// Arke: a touch screen contact went down, moved or lifted. It is reported to GPUI as a touch
++    /// event and not passed on, so Windows makes no mouse messages for it; GPUI's recognizer
++    /// turns taps into clicks and drags into scrolling (#378). Other pointers (pen, touchpad)
++    /// go to `DefWindowProc`, which makes mouse messages of them as before.
++    fn handle_pointer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
++        let pointer = u32::from(wparam.loword());
++        let mut info = POINTER_INFO::default();
++        // SAFETY: a valid out pointer.
++        unsafe { GetPointerInfo(pointer, &raw mut info) }.ok()?;
++        if info.pointerType != PT_TOUCH {
++            return None;
++        }
++        let touches = &self.state.touches;
++        let Some(mut func) = self.state.callbacks.input.take() else {
++            return touches.missed(pointer, info.pointerFlags).then_some(0);
++        };
++        let Some((id, phase)) = touches.event(pointer, info.pointerFlags) else {
++            self.state.callbacks.input.set(Some(func));
++            return None;
++        };
++        let mut at = info.ptPixelLocation;
++        // SAFETY: `handle` is this window; a valid in/out pointer.
++        unsafe { ScreenToClient(handle, &raw mut at).ok().log_err() };
++        let position = logical_point(at.x as f32, at.y as f32, self.state.scale_factor.get());
++        if !touches.moved_to(id, position) && phase == TouchPhase::Moved {
++            self.state.callbacks.input.set(Some(func));
++            return Some(0);
++        }
++        for unheard in touches.take_unheard() {
++            func(touch_event(unheard, TouchPhase::Cancelled, position));
++        }
++        func(touch_event(id, phase, position));
++        self.state.callbacks.input.set(Some(func));
++        Some(0)
++    }
++
++    /// Arke: the window lost a pointer it was following; a touch on it is cancelled.
++    fn handle_pointer_capture_changed_msg(&self, wparam: WPARAM) -> Option<isize> {
++        let pointer = u32::from(wparam.loword());
++        let touches = &self.state.touches;
++        let Some(mut func) = self.state.callbacks.input.take() else {
++            return touches
++                .missed(pointer, POINTER_FLAGS(POINTER_FLAG_CANCELED.0))
++                .then_some(0);
++        };
++        let Some(id) = touches.lost(pointer) else {
++            self.state.callbacks.input.set(Some(func));
++            return None;
++        };
++        let position = self.state.mouse_position.get();
++        for unheard in touches.take_unheard() {
++            func(touch_event(unheard, TouchPhase::Cancelled, position));
++        }
++        func(touch_event(id, TouchPhase::Cancelled, position));
++        self.state.callbacks.input.set(Some(func));
++        Some(0)
++    }
++
++    /// The mouse capture left this window. GPUI keeps a press armed (a click or a drag waiting
++    /// for its release) until it hears a mouse up, but when another program takes the capture in
++    /// the middle of a press (a program opened by a double-click coming up under the cursor) the
++    /// release goes there, and the press stayed armed: the next move with no button down started
++    /// a drag, and the next click dropped it. So each button still down is released here, outside
++    /// the window so nothing takes it as a click or a drop, and with `click_count` 0 so the app can
++    /// tell it from a real release.
++    ///
++    /// A window of this thread taking the capture (a menu loop, OLE drag and drop, the window's
++    /// own move loop) is part of the press and is left alone; so is a change while an event is
++    /// being dispatched, where GPUI can't take another. The app then finds out from the next move.
++    fn handle_capture_changed_msg(&self, lparam: LPARAM) -> Option<isize> {
++        let pressed = self.state.pressed_buttons.get();
++        if pressed == 0 {
++            return None;
++        }
++        let to = HWND(lparam.0 as _);
++        if !to.is_invalid()
++            && unsafe { GetWindowThreadProcessId(to, None) }
++                == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
++        {
++            return None;
++        }
++        // Arke: a press cut short by another program (Alt+Tab, a window popping up) is worth a line
++        // in a problem report.
++        log::info!(
++            "mouse capture taken by another window ({:?}) with buttons {pressed:#x} down",
++            to.0
++        );
++        let mut func = self.state.callbacks.input.take()?;
++        self.state.pressed_buttons.set(0);
++        for button in [
++            MouseButton::Left,
++            MouseButton::Right,
++            MouseButton::Middle,
++            MouseButton::Navigate(NavigationDirection::Back),
++            MouseButton::Navigate(NavigationDirection::Forward),
++        ] {
++            if pressed & button_bit(button) != 0 {
++                func(PlatformInput::MouseUp(MouseUpEvent {
++                    button,
++                    position: point(px(-100_000.), px(-100_000.)),
++                    modifiers: current_modifiers(),
++                    click_count: 0,
++                }));
++            }
++        }
++        self.state.callbacks.input.set(Some(func));
++        None
++    }
++
+     fn handle_xbutton_msg(
+         &self,
+         handle: HWND,
+@@ -795,9 +978,107 @@ impl WindowsWindowInner {
+         }
+     }
+ 
++    // zed#63821: Windows 10 top border, from `top_border_height` to `update_frame_margins`.
++    /// Height, in physical pixels, of the system border along the top edge of
++    /// the client area. Zero when the window does not need one.
++    ///
++    /// [`Self::handle_calc_client_size`] gives the whole top edge of the window
++    /// rect to the client area so that the system title bar disappears. The
++    /// left, right and bottom borders survive that, because `DefWindowProc`
++    /// still insets the client rect by the resize frame on those sides, leaving
++    /// room for DWM to draw them in. The top edge has no such room left.
++    ///
++    /// On Windows 11 that costs nothing: DWM paints the border in its own frame
++    /// layer, composited over the top edge of the window (the same layer that
++    /// gives every window rounded corners without the application taking part),
++    /// so it does not care what the client rect says. On Windows 10 DWM only
++    /// paints a top border where the window has frame area of its own, so the
++    /// border disappears entirely.
++    ///
++    /// Windows 10 needs the border put back by hand. [`Self::update_frame_margins`]
++    /// extends the DWM frame exactly this far into the client area and the
++    /// renderer leaves that row alone ([`Self::top_border_color`]), so DWM
++    /// draws the real border into it.
++    ///
++    /// The one alternative, leaving a pixel of *non-client* area for it
++    /// (`rgrc[0].top + 1`), was measured and rejected: DWM does draw a correct
++    /// border, and a full native caption above the window along with it, which
++    /// is the thing the pixel is there to get rid of. DWM draws either the
++    /// whole top frame or none of it.
++    pub(crate) fn top_border_height(&self) -> u32 {
++        if !self.needs_win10_top_border() {
++            return 0;
++        }
++        // A maximized or fullscreen window has no visible border: its resize
++        // frame hangs off the edges of the monitor and is clipped away.
++        if self.state.is_maximized() || self.state.is_fullscreen() {
++            return 0;
++        }
++        TOP_BORDER_HEIGHT
++    }
++
++    /// Whether this window has to put its top border back by hand, which only
++    /// windows that hide the system title bar need, and only on Windows 10.
++    ///
++    /// Arke: never an anchored popup (a menu level). It is a `WS_POPUP` with no
++    /// frame, so there is no border to restore, and it is never activated, so it
++    /// would carry the inactive border at all times.
++    pub(crate) fn needs_win10_top_border(&self) -> bool {
++        self.hide_title_bar && !self.popup && is_windows_10()
++    }
++
++    /// Show the inactive top border, or hide it and let DWM draw the active one.
++    ///
++    /// Deliberately not part of the rendered frame: the border changes on every
++    /// focus change, GPUI does not redraw a window whose scene has not changed,
++    /// and forcing a redraw costs a whole frame - measured at 45-60ms - during
++    /// which the row still shows the previous state while DWM has already
++    /// switched, which reads as a flash. Swapping a composition visual instead
++    /// takes a commit and lands with DWM's own change.
++    pub(crate) fn update_top_border(&self) {
++        if !self.needs_win10_top_border() {
++            return;
++        }
++        let visible = !self.state.active.get() && self.top_border_height() > 0;
++        // A draw may be in flight when activation changes; the next one applies
++        // the same state anyway, so there is nothing to retry.
++        if let Ok(renderer) = self.state.renderer.try_borrow() {
++            renderer.set_top_border_visible(visible).log_err();
++        }
++    }
++
++    /// Extend the DWM frame exactly [`TOP_BORDER_HEIGHT`] pixels into the client
++    /// area, so that DWM draws its own border there and the renderer can leave
++    /// that row transparent for it to show through.
++    ///
++    /// The margin has to be exactly the border height. Extending by the whole
++    /// top frame instead (as an app that keeps `WS_CAPTION` would) makes DWM
++    /// fill it with caption rather than border. Extending at all also makes DWM
++    /// render the border of a light-themed window pure white, which is why
++    /// these windows ask for a dark frame regardless of theme; see
++    /// [`configure_dwm_dark_mode`].
++    pub(crate) fn update_frame_margins(&self, handle: HWND) {
++        if !self.needs_win10_top_border() {
++            return;
++        }
++        // Retracts to nothing while maximized or fullscreen, where
++        // `top_border_height` is zero because there is no visible border.
++        let margins = MARGINS {
++            cxLeftWidth: 0,
++            cxRightWidth: 0,
++            cyTopHeight: self.top_border_height() as i32,
++            cyBottomHeight: 0,
++        };
++        unsafe { DwmExtendFrameIntoClientArea(handle, &margins).log_err() };
++    }
++
+     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+         let activated = wparam.loword() > 0;
+ 
++        // zed#63821: the inactive top border follows activation.
++        self.state.active.set(activated);
++        self.update_top_border();
++
+         let events = self
+             .state
+             .a11y
+@@ -863,6 +1144,8 @@ impl WindowsWindowInner {
+ 
+     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
+         if self.hide_title_bar {
++            // zed#63821
++            self.update_frame_margins(handle);
+             notify_frame_changed(handle);
+             Some(0)
+         } else {
+@@ -972,11 +1255,24 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
++        if self.popup {
++            // Arke: a popup is all client area, or lets the mouse through (a menu fading out).
++            return Some(if self.mouse_passthrough.get() {
++                HTTRANSPARENT as isize
++            } else {
++                HTCLIENT as isize
++            });
++        }
+         if self.state.is_fullscreen() {
+             return None;
+         }
+ 
+-        let callback = self.state.callbacks.hit_test_window_control.take();
++        // Arke: not asked during a modal drag, when the app can't answer (see `begin_modal_drag`).
++        let callback = if in_modal_drag() {
++            None
++        } else {
++            self.state.callbacks.hit_test_window_control.take()
++        };
+         let drag_area = if let Some(mut callback) = callback {
+             let area = callback();
+             self.state
+@@ -1256,7 +1552,8 @@ impl WindowsWindowInner {
+ 
+                     callback();
+                     self.state.callbacks.appearance_changed.set(Some(callback));
+-                    configure_dwm_dark_mode(handle, new_appearance);
++                    // zed#63821: keeps the dark frame the Windows 10 top border needs.
++                    configure_dwm_dark_mode(handle, new_appearance, self.needs_win10_top_border());
+                 }
+             }
+         }
+@@ -1293,6 +1590,9 @@ impl WindowsWindowInner {
+     // update completes, as activation does. The state is read at delivery so
+     // a burst of messages collapses to the final value.
+     fn report_visibility(self: &Rc<Self>) {
++        // Arke: hidden and minimized windows aren't ticked; tick again once shown, so whatever
++        // changed meanwhile gets drawn.
++        self.state.frames.wake();
+         if self.state.last_visibility.get().is_none() {
+             return;
+         }
+@@ -1354,6 +1654,11 @@ impl WindowsWindowInner {
+ 
+     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
+         self.state.direct_manipulation.on_pointer_hit_test(wparam);
++        // Arke: Direct Manipulation's touchpad gestures are only read when the window draws
++        // (`draw_window`), and an idle window doesn't draw until something wakes it. Without
++        // this, a two-finger scroll over a window that had been left alone (behind another
++        // program, say) did nothing until a click woke it (#258).
++        self.state.frames.wake();
+         None
+     }
+ 
+@@ -1369,7 +1674,9 @@ impl WindowsWindowInner {
+             // loop until the in-progress draw unwinds. The vsync thread
+             // re-invalidates every window on each vsync (see
+             // `begin_vsync_thread`), so the deferred frame still gets drawn,
+-            // at most one vsync late.
++            // at most one vsync late. Arke: only busy windows are ticked, so
++            // mark this one busy.
++            self.state.frames.wake();
+             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+             return Some(0);
+         };
+@@ -1397,12 +1704,20 @@ impl WindowsWindowInner {
+             (None, FrameRequestSource::NativeCallback),
+             |(at, source)| (Some(at), source),
+         );
++        // Arke: the window goes idle unless GPUI presents or asks for another frame meanwhile.
++        self.state.frames.begin_frame();
+         request_frame(RequestFrameOptions {
+             require_presentation: false,
+             force_render,
+             signal_at,
+             signal_source,
+         });
++        // Arke: a touchpad gesture's updates are read in this function, so the window keeps
++        // drawing while one runs or glides on (#258).
++        if self.state.direct_manipulation.interacting() {
++            self.state.frames.wake();
++        }
++        self.state.frames.end_frame();
+ 
+         self.state.callbacks.request_frame.set(Some(request_frame));
+         self.update_ime_enabled(handle);
+@@ -1820,6 +2135,44 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
+     resize_frame_thickness + padding_thickness
+ }
+ 
++/// What `WM_MOUSEACTIVATE` answers for a press on an inactive window, from the hit-test code and
++/// the mouse message (the low and high words of its `lParam`).
++///
++/// A left press in the client area doesn't activate the window yet, as in File Explorer: a file
++/// can be dragged from a window behind another program onto that program, and the window stays
++/// behind instead of coming to the front and covering it. The window is activated when the
++/// button is released over it. Every other press (title bar, caption buttons, borders, right
++/// and middle button) activates at once.
++pub(crate) fn mouse_activate_answer(hit_test: u32, mouse_message: u32) -> u32 {
++    if hit_test == HTCLIENT && mouse_message == WM_LBUTTONDOWN {
++        MA_NOACTIVATE
++    } else {
++        MA_ACTIVATE
++    }
++}
++
++/// Arke: a touch event for GPUI's recognizer (see `handle_pointer_msg`).
++fn touch_event(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> PlatformInput {
++    PlatformInput::Touch(TouchEvent {
++        id,
++        phase,
++        position,
++        predicted_position: None,
++        force: None,
++    })
++}
++
++/// One bit per mouse button, for the window state's `pressed_buttons`.
++const fn button_bit(button: MouseButton) -> u8 {
++    match button {
++        MouseButton::Left => 1,
++        MouseButton::Right => 2,
++        MouseButton::Middle => 4,
++        MouseButton::Navigate(NavigationDirection::Back) => 8,
++        MouseButton::Navigate(NavigationDirection::Forward) => 16,
++    }
++}
++
+ fn notify_frame_changed(handle: HWND) {
+     unsafe {
+         SetWindowPos(
+@@ -1842,3 +2195,36 @@ fn notify_frame_changed(handle: HWND) {
+         .log_err();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::mouse_activate_answer;
++    use windows::Win32::UI::WindowsAndMessaging::*;
++
++    #[test]
++    fn left_presses_in_the_client_area_wait_for_the_release() {
++        assert_eq!(
++            mouse_activate_answer(HTCLIENT, WM_LBUTTONDOWN),
++            MA_NOACTIVATE
++        );
++    }
++
++    #[test]
++    fn other_presses_activate_at_once() {
++        for (hit, message) in [
++            (HTCAPTION, WM_LBUTTONDOWN),
++            (HTCLOSE, WM_LBUTTONDOWN),
++            (HTMAXBUTTON, WM_LBUTTONDOWN),
++            (HTBOTTOMRIGHT, WM_LBUTTONDOWN),
++            (HTCLIENT, WM_RBUTTONDOWN),
++            (HTCLIENT, WM_MBUTTONDOWN),
++            (HTCLIENT, WM_XBUTTONDOWN),
++        ] {
++            assert_eq!(
++                mouse_activate_answer(hit, message),
++                MA_ACTIVATE,
++                "{hit} {message}"
++            );
++        }
++    }
++}

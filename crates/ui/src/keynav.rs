@@ -13,11 +13,9 @@
 use std::cell::{Cell, RefCell};
 
 use gpui::{
-    App, Bounds, BoxShadow, FocusHandle, Pixels, ScrollHandle, StatefulInteractiveElement,
-    Styled as _, Window, point, px,
+    App, Bounds, FocusHandle, Pixels, ScrollHandle, StatefulInteractiveElement, Styled as _,
+    Window, point, px,
 };
-
-use crate::theme;
 
 thread_local! {
     /// The focus moved by key: the control that has it scrolls into view when next drawn.
@@ -35,7 +33,7 @@ pub trait KeyStop: StatefulInteractiveElement + Sized {
     #[must_use]
     fn key_stop(self) -> Self {
         self.tab_index(0)
-            .focus_visible(|s| s.shadow(ring()))
+            .focus_visible(|s| s.shadow(crate::theme::focus_ring()))
             .on_focused_bounds(reveal)
     }
 
@@ -48,19 +46,9 @@ pub trait KeyStop: StatefulInteractiveElement + Sized {
 
 impl<E: StatefulInteractiveElement> KeyStop for E {}
 
-/// The keyboard focus ring: a line in the text color just inside the control's edge, as Windows
-/// draws it. The text color, not the accent, so it shows on what the accent fills (a switch that
-/// is on, the picked tile). Inside, drawn over the control, so it moves nothing; a shadow outside
-/// would show through the translucent fill of dropdowns and selected rows and tint them whole.
-pub fn ring() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: theme::text().into(),
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(2.),
-        inset: true,
-    }]
-}
+/// The keyboard focus ring under its old name: it is a theme token now, beside the other control
+/// states ([`crate::theme::focus_ring`]), and the old name keeps code written against it building.
+pub use crate::theme::focus_ring as ring;
 
 /// The page whose controls are being drawn scrolls with `scroll`; `None` once it is gone.
 pub fn set_view(scroll: Option<ScrollHandle>) {

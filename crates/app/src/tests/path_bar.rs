@@ -167,6 +167,99 @@ fn typing_a_command_in_the_path_bar_runs_it_here(cx: &mut TestAppContext) {
     assert_eq!(ran(&shell).len(), 2);
 }
 
+/// #479: Home has the path bar too, reading "Home". Ctrl+L there edits it with an empty box and
+/// Home stays; Esc gives the keyboard back to Home with nothing changed; a click on the bar's
+/// blank end edits it as on a folder; a path typed there and Enter opens it in this tab, Home
+/// giving way, and Back comes back to Home.
+#[gpui::test]
+fn home_has_the_path_bar(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\t", 1);
+    fs.insert_many(r"C:\Work\Reports", 2);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    let refresh = |cx: &mut VisualTestContext| {
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    };
+    let page = |cx: &mut VisualTestContext| ws.update(cx, |ws, _| ws.shown_page_for_test());
+    let stop =
+        |cx: &mut VisualTestContext| cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx));
+    let editing = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.editing_path_for_test());
+    let home = Some(t!("home.title").into_owned());
+
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_home_for_test(false, window, cx);
+    });
+    refresh(cx);
+    assert_eq!(page(cx), home);
+    assert!(
+        cx.debug_bounds("home-path-row").is_some(),
+        "Home has the row"
+    );
+    assert!(
+        cx.debug_bounds("crumb-home").is_some(),
+        "the bar reads Home"
+    );
+    assert_eq!(stop(cx), "list0", "the page has the keyboard");
+
+    // Ctrl+L: an empty box with the keyboard in it, Home still shown.
+    cx.simulate_keystrokes("ctrl-l");
+    refresh(cx);
+    assert!(editing(cx));
+    assert_eq!(view.update(cx, |v, cx| v.path_text(cx)), "");
+    assert_eq!(stop(cx), "path");
+    assert_eq!(page(cx), home, "Home stays");
+
+    // Esc: back to Home with the keyboard, nothing opened.
+    cx.simulate_input(r"C:\Wo");
+    cx.simulate_keystrokes("escape");
+    refresh(cx);
+    assert!(!editing(cx));
+    assert_eq!(page(cx), home);
+    assert_eq!(stop(cx), "list0", "the keyboard is back on Home");
+    assert_eq!(
+        view.update(cx, |v, _| v.current_path().map(Path::to_path_buf)),
+        Some(PathBuf::from(r"C:\t")),
+        "the folder under Home is as it was"
+    );
+
+    // A click on the blank end edits it, as on a folder page.
+    let blank = cx
+        .debug_bounds("path-blank")
+        .expect("the blank end is drawn");
+    cx.simulate_click(blank.center(), gpui::Modifiers::none());
+    refresh(cx);
+    assert!(editing(cx), "a click edits the path");
+    cx.simulate_keystrokes("escape");
+    refresh(cx);
+    assert!(!editing(cx));
+    assert_eq!(page(cx), home);
+
+    // A path typed and Enter: the folder opens in this tab and Home gives way.
+    cx.simulate_keystrokes("ctrl-l");
+    cx.simulate_input(r"C:\Work\Reports");
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "the typed folder", loaded(r"C:\Work\Reports"));
+    refresh(cx);
+    assert_eq!(page(cx), None, "Home gave way");
+    assert_eq!(
+        ws.update(cx, |ws, _| ws.tab_views().count()),
+        1,
+        "the same tab"
+    );
+    assert!(!editing(cx));
+    assert!(cx.debug_bounds("home-path-row").is_none());
+
+    // Back: Home again, as from a folder picked on it.
+    cx.simulate_keystrokes("alt-left");
+    refresh(cx);
+    assert_eq!(page(cx), home, "back from the typed folder shows Home");
+}
+
 /// A full path to a file typed or pasted in the path bar (with the quotes "Copy as path" adds)
 /// opens the file with its default app and shows its folder with it selected, like Explorer.
 #[gpui::test]

@@ -37,6 +37,11 @@ pub struct OsError {
 }
 
 impl OsError {
+    /// The system's code for it (on Windows, the HRESULT).
+    pub const fn code(&self) -> i32 {
+        self.code
+    }
+
     /// The system's text for it, as given (it may be empty).
     pub fn message(&self) -> &str {
         &self.message
@@ -401,6 +406,231 @@ pub enum OpOutcome {
     Cancelled,
 }
 
+/// Where one item of a copy or move lands ([`SettledOp`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// Under its own name, which nothing in its folder had.
+    Free,
+    /// Under this other name, which nothing in its folder had ("Keep both").
+    Renamed(String),
+    /// On the file of the same name, which it replaces: the user chose "Replace" for that file,
+    /// as the list showed it ([`SettledOp::replaced`]).
+    Replaces,
+    /// A copy into the item's own folder, kept beside it under the name the system gives a copy
+    /// there ("a - Copy.txt", in the system's language), as File Explorer does.
+    Duplicate,
+}
+
+/// One item handed to the copy engine: a source, the folder it goes into and the name it lands
+/// under. A folder that meets a folder of the same name is never handed over itself: its items
+/// are, each into the folder it merges with, so every name inside it is settled too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// The item copied or moved.
+    pub source: PathBuf,
+    /// The destination, or a folder in it that a folder of the operation merges with.
+    pub folder: PathBuf,
+    /// The name it lands under there.
+    pub landing: Landing,
+}
+
+impl Placed {
+    /// The name it gets when it isn't its own.
+    pub fn new_name(&self) -> Option<&str> {
+        match &self.landing {
+            Landing::Renamed(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Where it lands; `None` for a duplicate, whose name the system picks.
+    pub fn target(&self) -> Option<PathBuf> {
+        match &self.landing {
+            Landing::Renamed(name) => Some(self.folder.join(name)),
+            Landing::Free | Landing::Replaces => Some(self.folder.join(self.source.file_name()?)),
+            Landing::Duplicate => None,
+        }
+    }
+}
+
+/// A file the user chose to replace, as the list showed it: replacing it is allowed only while it
+/// is still that file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Its size then.
+    pub size: u64,
+    /// When it was last written then; without it, it can't be told apart and isn't replaced.
+    pub modified: Option<SystemTime>,
+}
+
+/// What is at a target when the engine is about to write it ([`SettledOp::may_write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// It is a folder.
+    pub is_dir: bool,
+    /// Its size.
+    pub size: u64,
+    /// When it was last written, when known.
+    pub modified: Option<SystemTime>,
+}
+
+impl Found {
+    /// Something that couldn't be read: it is there, but nothing about it is known.
+    pub const UNKNOWN: Self = Self {
+        is_dir: false,
+        size: u64::MAX,
+        modified: None,
+    };
+}
+
+/// How far apart two readings of a file's modified time may be and still be the same file: a
+/// folder listing and the file itself are read differently, and some file systems keep times in
+/// 2-second steps.
+const SEEN_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Seen {
+    /// Whether `found` is still the file the user saw.
+    pub fn is(&self, found: &Found) -> bool {
+        let (Some(seen), Some(now)) = (self.modified, found.modified) else {
+            return false;
+        };
+        let gap = seen
+            .duration_since(now)
+            .unwrap_or_else(|later| later.duration());
+        !found.is_dir && found.size == self.size && gap <= SEEN_SLACK
+    }
+}
+
+/// A file operation whose name conflicts Arke has settled with the user before it runs, so the
+/// copy engine never asks about one. For a copy or move, `items` says where every item lands;
+/// skipped items are left out. Before each item the engine is about to write, the progress sink
+/// refuses a target that is taken by anything but what the user chose to replace (`replaced`), so
+/// a name taken after Arke looked is reported, never written over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledOp {
+    /// The operation as asked, without the top-level items the user skipped.
+    pub op: FileOp,
+    /// For a copy or move, what the engine is handed, in order; empty for the other operations.
+    pub items: Vec<Placed>,
+    /// The files the user chose to replace.
+    pub replaced: Vec<Seen>,
+    /// For a move: folders whose items were moved one by one into a folder of the same name.
+    /// Each is removed afterwards if nothing is left in it (an item skipped stays, and so does
+    /// its folder), deepest first.
+    pub emptied: Vec<PathBuf>,
+    /// Copy or move the items without the properties the destination can't keep (alternate data
+    /// streams, extended attributes), as File Explorer does once the user agrees. Set only to run
+    /// again the items that failed for that reason ([`FailReason::PropertiesLost`]), after the
+    /// user said so.
+    pub drop_properties: bool,
+}
+
+impl SettledOp {
+    /// An operation that has no name conflicts to settle (delete, rename, new folder or file).
+    pub const fn plain(op: FileOp) -> Self {
+        Self {
+            op,
+            items: Vec::new(),
+            replaced: Vec::new(),
+            emptied: Vec::new(),
+            drop_properties: false,
+        }
+    }
+
+    /// A copy or move nobody settled: every item goes under its own name into the destination,
+    /// and one whose name is taken there is refused, never replaced or asked about. A copy into
+    /// the item's own folder is a duplicate; a move into it has nothing to do. Any other operation
+    /// is [`SettledOp::plain`].
+    pub fn unchecked(op: FileOp) -> Self {
+        let (FileOp::Copy { sources, dest } | FileOp::Move { sources, dest }) = &op else {
+            return Self::plain(op);
+        };
+        let is_copy = matches!(op, FileOp::Copy { .. });
+        let home = arke_core::path::compare_key(dest);
+        let items = sources
+            .iter()
+            .filter_map(|source| {
+                let own = source
+                    .parent()
+                    .is_some_and(|p| arke_core::path::compare_key(p) == home);
+                let landing = match (own, is_copy) {
+                    (false, _) => Landing::Free,
+                    (true, true) => Landing::Duplicate,
+                    (true, false) => return None,
+                };
+                Some(Placed {
+                    source: source.clone(),
+                    folder: dest.clone(),
+                    landing,
+                })
+            })
+            .collect();
+        Self {
+            items,
+            ..Self::plain(op)
+        }
+    }
+
+    /// The same operation with only `items` to hand the engine (a part run on its own).
+    #[must_use]
+    pub fn with_items(&self, items: Vec<Placed>) -> Self {
+        Self {
+            op: self.op.clone(),
+            items,
+            replaced: self.replaced.clone(),
+            emptied: self.emptied.clone(),
+            drop_properties: self.drop_properties,
+        }
+    }
+
+    /// Whether it is a move.
+    pub const fn is_move(&self) -> bool {
+        matches!(self.op, FileOp::Move { .. })
+    }
+
+    /// Whether the engine may settle a name that turns out to be taken by renaming
+    /// (`FOF_RENAMEONCOLLISION`): nothing is to replace anything. A rename keeps the name the
+    /// user typed, so it is checked item by item instead (see [`SettledOp::may_write`]).
+    pub fn renames_on_collision(&self) -> bool {
+        match &self.op {
+            FileOp::Copy { .. } | FileOp::Move { .. } => {
+                !self.items.iter().any(|i| i.landing == Landing::Replaces)
+            }
+            FileOp::NewFolder { .. } | FileOp::NewFile { .. } => true,
+            FileOp::Delete { .. } | FileOp::Rename { .. } | FileOp::RenameMany { .. } => false,
+        }
+    }
+
+    /// Whether some item is a copy into its own folder, which the engine names.
+    pub fn has_duplicates(&self) -> bool {
+        self.items.iter().any(|i| i.landing == Landing::Duplicate)
+    }
+
+    /// Whether the engine may write `target` for `source`, knowing that it replaces whatever is
+    /// there without asking: when nothing is there (`found` is `None`), when it is the item
+    /// itself (a rename that only changes the case, a copy beside itself), or when it is a file
+    /// the user chose to replace and still the one they saw. Anything else would be written over
+    /// without a decision, so the item is refused instead.
+    pub fn may_write(
+        replaced: &[Seen],
+        source: Option<&Path>,
+        target: &Path,
+        found: Option<&Found>,
+    ) -> bool {
+        use arke_core::path::compare_key;
+        let Some(found) = found else {
+            return true;
+        };
+        let key = compare_key(target);
+        source.is_some_and(|source| compare_key(source) == key)
+            || replaced
+                .iter()
+                .any(|seen| compare_key(&seen.path) == key && seen.is(found))
+    }
+}
+
 /// File list on the clipboard, interoperable with Explorer (CF_HDROP + Preferred DropEffect).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardFiles {
@@ -451,6 +681,10 @@ pub struct OpProgress {
     pub queued: std::sync::atomic::AtomicBool,
     /// Copied; now reading the copies back to compare ("Verify after copy").
     pub verifying: std::sync::atomic::AtomicBool,
+    /// Reading what is in the destination before a copy or move, to find the names taken there.
+    pub checking: std::sync::atomic::AtomicBool,
+    /// Waiting for the user to say what to do about the names taken in the destination.
+    pub asking: std::sync::atomic::AtomicBool,
 }
 
 /// Parameters for connecting to a share, collected by Arke's dialog.
@@ -571,4 +805,180 @@ pub struct PickRequest {
     pub patterns: String,
     /// Folder to open in (that of the current choice), or the dialog's own default.
     pub folder: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn placed(source: &str, folder: &str, landing: Landing) -> Placed {
+        Placed {
+            source: PathBuf::from(source),
+            folder: PathBuf::from(folder),
+            landing,
+        }
+    }
+
+    fn copy(sources: &[&str], dest: &str) -> FileOp {
+        FileOp::Copy {
+            sources: sources.iter().map(PathBuf::from).collect(),
+            dest: PathBuf::from(dest),
+        }
+    }
+
+    /// Only a copy or move where nothing replaces anything lets the engine rename what turns out
+    /// to be taken; a rename keeps the name the user typed. (Forward slashes: the paths read the
+    /// same on every system.)
+    #[test]
+    fn the_engine_renames_on_collision_only_when_nothing_is_replaced() {
+        let free = SettledOp {
+            items: vec![placed("C:/s/a.txt", "C:/pf", Landing::Free)],
+            ..SettledOp::plain(copy(&["C:/s/a.txt"], "C:/pf"))
+        };
+        assert!(free.renames_on_collision());
+        let replacing = free.with_items(vec![
+            placed("C:/s/a.txt", "C:/pf", Landing::Free),
+            placed("C:/s/b.txt", "C:/pf", Landing::Replaces),
+        ]);
+        assert!(!replacing.renames_on_collision());
+        let rename = SettledOp::plain(FileOp::Rename {
+            path: PathBuf::from("C:/pf/a.txt"),
+            new_name: "b.txt".into(),
+        });
+        assert!(!rename.renames_on_collision());
+        let renamed = placed(
+            "C:/s/a.txt",
+            "C:/pf/sub",
+            Landing::Renamed("a (2).txt".into()),
+        );
+        assert_eq!(renamed.new_name(), Some("a (2).txt"));
+        assert_eq!(renamed.target(), Some(PathBuf::from("C:/pf/sub/a (2).txt")));
+        assert_eq!(
+            placed("C:/s/a.txt", "C:/pf", Landing::Free).new_name(),
+            None
+        );
+        assert_eq!(
+            placed("C:/s/a.txt", "C:/s", Landing::Duplicate).target(),
+            None,
+            "the system names a duplicate"
+        );
+    }
+
+    /// A copy or move nobody settled goes under its own names, a copy into its own folder is a
+    /// duplicate, and a move into its own folder has nothing to do.
+    #[test]
+    fn an_unchecked_operation_lands_every_item_under_its_own_name() {
+        let op = copy(&["C:/s/a.txt", "C:/pf/b.txt"], "C:/PF");
+        assert_eq!(
+            SettledOp::unchecked(op).items,
+            [
+                placed("C:/s/a.txt", "C:/PF", Landing::Free),
+                placed("C:/pf/b.txt", "C:/PF", Landing::Duplicate),
+            ]
+        );
+        let moved = FileOp::Move {
+            sources: vec![PathBuf::from("C:/s/a.txt"), PathBuf::from("C:/pf/b.txt")],
+            dest: PathBuf::from("C:/pf"),
+        };
+        let settled = SettledOp::unchecked(moved.clone());
+        assert_eq!(settled.op, moved);
+        assert_eq!(
+            settled.items,
+            [placed("C:/s/a.txt", "C:/pf", Landing::Free)]
+        );
+        assert!(settled.is_move());
+        let delete = FileOp::Delete {
+            paths: vec![PathBuf::from("C:/pf/a.txt")],
+            recycle: true,
+        };
+        assert_eq!(
+            SettledOp::unchecked(delete.clone()),
+            SettledOp::plain(delete)
+        );
+    }
+
+    /// The engine never writes over an item nobody decided about: only a free target, the item
+    /// itself, or a file the user chose to replace that is still the one they saw.
+    #[test]
+    fn nothing_is_written_over_without_a_decision() {
+        let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let seen = Seen {
+            path: PathBuf::from("C:/pf/data/a.txt"),
+            size: 10,
+            modified: Some(then),
+        };
+        let replaced = [seen];
+        let file = |size: u64, modified: SystemTime| Found {
+            is_dir: false,
+            size,
+            modified: Some(modified),
+        };
+        let source = Path::new("C:/s/a.txt");
+        let target = Path::new("C:/pf/a.txt");
+        assert!(SettledOp::may_write(&replaced, Some(source), target, None));
+        assert!(
+            !SettledOp::may_write(&replaced, Some(source), target, Some(&file(10, then))),
+            "taken after Arke looked"
+        );
+        assert!(!SettledOp::may_write(
+            &[],
+            None,
+            target,
+            Some(&Found::UNKNOWN)
+        ));
+        let chosen = Path::new("C:/PF/Data/A.txt");
+        assert!(
+            SettledOp::may_write(&replaced, None, chosen, Some(&file(10, then))),
+            "the file the user chose to replace"
+        );
+        assert!(
+            SettledOp::may_write(
+                &replaced,
+                None,
+                chosen,
+                Some(&file(10, then + Duration::from_secs(1)))
+            ),
+            "read a little differently"
+        );
+        assert!(
+            !SettledOp::may_write(&replaced, None, chosen, Some(&file(11, then))),
+            "changed since: another size"
+        );
+        assert!(
+            !SettledOp::may_write(
+                &replaced,
+                None,
+                chosen,
+                Some(&file(10, then + Duration::from_secs(60)))
+            ),
+            "changed since: written again"
+        );
+        let folder = Found {
+            is_dir: true,
+            ..file(10, then)
+        };
+        assert!(
+            !SettledOp::may_write(&replaced, None, chosen, Some(&folder)),
+            "a folder took its place"
+        );
+        assert!(
+            !SettledOp::may_write(
+                &replaced,
+                None,
+                Path::new("C:/pf/data/inner/a.txt"),
+                Some(&file(10, then))
+            ),
+            "only that file, nothing inside a folder of that name"
+        );
+        assert!(
+            SettledOp::may_write(
+                &[],
+                Some(Path::new("C:/pf/a.txt")),
+                Path::new("C:/pf/A.txt"),
+                Some(&file(1, then))
+            ),
+            "a rename that only changes case"
+        );
+    }
 }

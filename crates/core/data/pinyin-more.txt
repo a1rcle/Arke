@@ -1,0 +1,116 @@
+# Characters read more than one way, written by hand: the character, then its readings without
+# tones, the one most names use first (it replaces the reading in pinyin.txt). Only readings that
+# differ without tones, and only characters common in names of files, places and people.
+# Simplified and Traditional forms each get a line where they differ.
+行 xing hang
+长 chang zhang
+長 chang zhang
+重 zhong chong
+了 le liao
+都 dou du
+还 hai huan
+還 hai huan
+和 he huo hu
+乐 le yue
+樂 le yue
+大 da dai
+解 jie xie
+调 diao tiao
+調 diao tiao
+传 chuan zhuan
+傳 chuan zhuan
+曾 ceng zeng
+便 bian pian
+朝 chao zhao
+校 xiao jiao
+数 shu shuo
+數 shu shuo
+差 cha chai ci
+单 dan shan chan
+單 dan shan chan
+参 can shen cen
+參 can shen cen
+会 hui kuai
+會 hui kuai
+藏 cang zang
+降 jiang xiang
+沈 shen chen
+省 sheng xing
+区 qu ou
+區 qu ou
+系 xi ji
+繫 xi ji
+着 zhe zhao zhuo
+著 zhu zhe zhuo
+得 de dei
+地 di de
+的 de di
+给 gei ji
+給 gei ji
+壳 ke qiao
+殼 ke qiao
+角 jiao jue
+率 lv shuai
+卡 ka qia
+弹 dan tan
+彈 dan tan
+宿 su xiu
+似 si shi
+色 se shai
+期 qi ji
+茄 qie jia
+柏 bai bo
+秘 mi bi
+仇 chou qiu
+查 cha zha
+朴 pu piao po
+盖 gai ge
+蓋 gai ge
+尉 wei yu
+厦 xia sha
+廈 xia sha
+蚌 bang beng
+六 liu lu
+露 lu lou
+薄 bo bao
+落 luo la lao
+血 xue xie
+塞 sai se
+番 fan pan
+乾 qian gan
+扎 zha za
+紮 za zha
+这 zhe zhei
+這 zhe zhei
+那 na nei
+哪 na nei
+车 che ju
+車 che ju
+称 cheng chen
+稱 cheng chen
+没 mei mo
+沒 mei mo
+模 mo mu
+强 qiang jiang
+強 qiang jiang
+觉 jue jiao
+覺 jue jiao
+奇 qi ji
+石 shi dan
+否 fou pi
+恶 e wu
+惡 e wu
+弄 nong long
+剥 bo bao
+削 xiao xue
+贾 jia gu
+賈 jia gu
+句 ju gou
+阿 a e
+么 me mo yao
+麼 me mo yao
+呢 ne ni
+翟 zhai di
+覃 qin tan
+缪 miao mou miu
+繆 miao mou miu

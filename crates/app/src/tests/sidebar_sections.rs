@@ -1,6 +1,7 @@
 //! GPUI tests for the sidebar's sections (`workspace/sidebar.rs`): Favorites, This PC and Network
 //! each collapse to their heading and expand again with a click (remembered in the
-//! settings), a drop on a collapsed heading still lands, and a shadow under the Home row shows
+//! settings), Favorites' heading comes before its tiles (#648), a drop on a collapsed heading still
+//! lands, and a shadow under the Home row shows
 //! while the places are scrolled. Home, Favorites and This PC hide and come back from the
 //! sidebar's menus, and the vertical tabs get a scrollbar once they don't fit (#323).
 
@@ -79,17 +80,19 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
     (ws, cx)
 }
 
-/// Favorites collapses to its heading: the list goes (the Shelf under it too), the tiles stay, and
-/// it is remembered. A tile dropped on the collapsed heading still goes first in the list.
+/// Favorites collapses to its heading, which owns the tiles as well as the list (#648): both go
+/// (the Shelf under them too), and it is remembered. A folder dropped on the collapsed heading
+/// still goes first in the list.
 #[gpui::test]
 fn favorites_collapse_and_still_take_a_drop(cx: &mut TestAppContext) {
-    let (_ws, cx) = window(cx);
+    let (ws, cx) = window(cx);
     change(cx, |st| {
         st.favorites = Some(vec![p("a"), p("b")]);
         st.pinned = vec![p("c")];
     });
     refresh(cx);
     assert!(drawn(cx, "pin-row-0"), "c is listed");
+    assert!(drawn(cx, "tile-slot-0"), "a is a tile");
 
     let heading = bounds(cx, "pin-list-label");
     click(cx, heading.center());
@@ -99,15 +102,18 @@ fn favorites_collapse_and_still_take_a_drop(cx: &mut TestAppContext) {
     );
     assert!(!drawn(cx, "pin-row-0"), "the list is hidden");
     assert!(
-        drawn(cx, "tile-slot-0"),
-        "the tiles belong to Favorites, and stay while the list is collapsed"
+        !drawn(cx, "tile-slot-0") && !drawn(cx, "pin-tiles"),
+        "the tiles are under the heading, and fold with the list"
     );
+    assert!(drawn(cx, "pin-list-label"), "the heading stays");
 
-    // Drag the first tile onto the collapsed heading: it goes first in the list.
-    let tile = bounds(cx, "tile-slot-0");
-    cx.simulate_mouse_down(tile.center(), MouseButton::Left, Modifiers::none());
+    // Drag the folder p00 from the list onto the collapsed heading: it goes first in the list.
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    let (list, height) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let row = point(list.left() + px(60.), list.top() + height * 3.5);
+    cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(
-        tile.center() + point(px(6.), px(4.)),
+        row + point(px(12.), px(1.)),
         Some(MouseButton::Left),
         Modifiers::none(),
     );
@@ -119,14 +125,15 @@ fn favorites_collapse_and_still_take_a_drop(cx: &mut TestAppContext) {
     let at = heading + point(px(1.), px(0.));
     cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
     refresh(cx);
-    // Over the heading it went into the list at once, first; no line to say where.
-    assert_eq!(current(cx).pinned, vec![p("a"), p("c")]);
-    assert!(!drawn(cx, "pin-insertion-mark"));
+    assert!(
+        drawn(cx, "pin-insertion-mark"),
+        "the collapsed heading shows where it goes"
+    );
     cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
     let settings = current(cx);
-    assert_eq!(settings.pinned, vec![p("a"), p("c")]);
-    assert_eq!(settings.favorites, Some(vec![p("b")]));
+    assert_eq!(settings.pinned, vec![p("p00"), p("c")]);
+    assert_eq!(settings.favorites, Some(vec![p("a"), p("b")]));
     assert!(
         settings.is_collapsed(SidebarSection::Favorites),
         "still collapsed"
@@ -137,9 +144,62 @@ fn favorites_collapse_and_still_take_a_drop(cx: &mut TestAppContext) {
     click(cx, at);
     assert!(!collapsed(cx, SidebarSection::Favorites));
     assert!(
-        drawn(cx, "pin-row-0") && drawn(cx, "pin-row-1"),
-        "listed again"
+        drawn(cx, "pin-row-0") && drawn(cx, "pin-row-1") && drawn(cx, "tile-slot-0"),
+        "the tiles and the list are back"
     );
+}
+
+/// #648: the Favorites heading comes before what it owns: Home's row, then a rule, the heading,
+/// the tiles, the list. Read the other way round, the tiles looked like Home's. With Home hidden,
+/// nothing is above the heading and no rule either.
+#[gpui::test]
+fn the_favorites_heading_sits_above_its_tiles(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| {
+        st.favorites = Some(vec![p("a"), p("b")]);
+        st.pinned = vec![p("c")];
+    });
+    refresh(cx);
+    let home = bounds(cx, "open-home");
+    let rule = bounds(cx, "pin-list-label-rule");
+    let heading = bounds(cx, "pin-list-label");
+    let tiles = bounds(cx, "pin-tiles");
+    let row = bounds(cx, "pin-row-0");
+    assert!(home.bottom() <= rule.top(), "{home:?} / {rule:?}");
+    assert!(rule.bottom() <= heading.top(), "{rule:?} / {heading:?}");
+    assert!(
+        heading.bottom() <= tiles.top() && tiles.top() - heading.bottom() < px(8.),
+        "the tiles follow their heading: {heading:?} / {tiles:?}"
+    );
+    assert!(
+        tiles.bottom() <= row.top(),
+        "then the list: {tiles:?} / {row:?}"
+    );
+    assert!(
+        bounds(cx, "this-pc-header").top() > row.bottom(),
+        "This PC comes after"
+    );
+
+    // Only tiles, nothing listed (the Recycle Bin removed too): the heading still heads them.
+    change(cx, |st| {
+        st.pinned = Vec::new();
+        st.recycle_pinned = false;
+    });
+    refresh(cx);
+    assert!(!drawn(cx, "pin-row-0"));
+    assert!(
+        bounds(cx, "pin-list-label").bottom() <= bounds(cx, "pin-tiles").top(),
+        "the heading is drawn for the tiles alone"
+    );
+
+    change(cx, |st| st.hidden_sections = vec![SidebarSection::Home]);
+    refresh(cx);
+    assert!(!drawn(cx, "open-home"));
+    assert!(
+        !drawn(cx, "pin-list-label-rule"),
+        "nothing above to set apart"
+    );
+    assert!(bounds(cx, "pin-list-label").bottom() <= bounds(cx, "pin-tiles").top());
 }
 
 /// Network collapses to its heading and expands again; its add button stays.
@@ -371,6 +431,7 @@ fn with_hide(hide: &str) -> Vec<String> {
         "-".to_owned(),
         t!("home.title").into_owned(),
         t!("sidebar.favorites").into_owned(),
+        t!("shelf.title").into_owned(),
         t!("sidebar.this_pc").into_owned(),
         t!("sidebar.network").into_owned(),
         "-".to_owned(),
@@ -436,20 +497,27 @@ fn sections_hide_from_their_heading_and_come_back(cx: &mut TestAppContext) {
         Some(vec![
             t!("home.title").into_owned(),
             favorites.clone(),
+            t!("shelf.title").into_owned(),
             this_pc.clone(),
             network,
             "-".to_owned(),
             t!("sidebar.follow_folder").into_owned(),
         ])
     );
-    assert_eq!(checks(&ws, cx), Some(vec![true, false, false, true, false]));
+    assert_eq!(
+        checks(&ws, cx),
+        Some(vec![true, false, true, false, true, false])
+    );
     pick(&ws, cx, &this_pc);
     assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Favorites]);
     assert!(drawn(cx, "this-pc-header"), "back");
 
     let at = bounds(cx, "tab-list-end").center();
     right_click(cx, at);
-    assert_eq!(checks(&ws, cx), Some(vec![true, false, true, true, false]));
+    assert_eq!(
+        checks(&ws, cx),
+        Some(vec![true, false, true, true, true, false])
+    );
     pick(&ws, cx, &favorites);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(
@@ -482,7 +550,10 @@ fn home_hides_only_its_row(cx: &mut TestAppContext) {
 
     let at = bounds(cx, "tab-list-end").center();
     right_click(cx, at);
-    assert_eq!(checks(&ws, cx), Some(vec![false, true, true, true, false]));
+    assert_eq!(
+        checks(&ws, cx),
+        Some(vec![false, true, true, true, true, false])
+    );
     pick(&ws, cx, &home);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(drawn(cx, "open-home") && drawn(cx, "tile-slot-0"));
@@ -576,7 +647,10 @@ fn network_hides_and_comes_back(cx: &mut TestAppContext) {
 
     let at = bounds(cx, "tab-list-end").center();
     right_click(cx, at);
-    assert_eq!(checks(&ws, cx), Some(vec![true, true, true, false, false]));
+    assert_eq!(
+        checks(&ws, cx),
+        Some(vec![true, true, true, true, false, false])
+    );
     pick(&ws, cx, &network);
     assert!(current(cx).hidden_sections.is_empty());
     assert!(drawn(cx, "network-header"), "back");
@@ -597,7 +671,7 @@ fn heading_opens_the_sections_menu(cx: &mut TestAppContext, heading: &str) {
     );
     assert_eq!(
         checks(&ws, cx),
-        Some(vec![false, true, true, true, true, false])
+        Some(vec![false, true, true, true, true, true, false])
     );
     // Hidden from this heading's menu, shown again from another's.
     pick(&ws, cx, &this_pc);
@@ -749,10 +823,67 @@ fn section_headings_have_an_icon_and_follow_the_density(cx: &mut TestAppContext)
         );
     }
 
-    // Home hidden: the tiles stay above Favorites, so its heading keeps its rule (#463).
+    // Home hidden: Favorites comes first, its tiles under its heading (#463, #648), so nothing
+    // is above it to set apart.
     change(cx, |st| st.hidden_sections = vec![SidebarSection::Home]);
     refresh(cx);
     assert!(drawn(cx, "pin-list-label"));
-    assert!(drawn(cx, "pin-list-label-rule"), "the tiles are above it");
+    assert!(!drawn(cx, "pin-list-label-rule"), "nothing is above it");
     assert!(drawn(cx, "this-pc-header-rule"));
+}
+
+/// The Shelf hides from its row's menu, and only the section: what it holds stays, and the empty
+/// space's menu shows it again.
+#[gpui::test]
+fn the_shelf_hides_and_comes_back(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let held = vec![(p("a"), true), (p("b"), true)];
+    cx.update(|_, cx| {
+        crate::shelf::ShelfStore::global(cx).update(cx, |s, cx| s.add(held, cx));
+    });
+    refresh(cx);
+    let hide = t!("sidebar.hide_section").into_owned();
+    let shelf = t!("shelf.title").into_owned();
+    let held_count = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| crate::shelf::ShelfStore::global(cx).read(cx).shelf().len())
+    };
+    assert!(drawn(cx, "shelf-row"), "shown by default");
+    assert_eq!(held_count(cx), 2);
+
+    let at = bounds(cx, "shelf-row").center();
+    right_click(cx, at);
+    let rows = menu(&ws, cx).expect("the Shelf row has a menu");
+    assert!(rows.contains(&hide) && rows.contains(&shelf), "{rows:?}");
+    pick(&ws, cx, &hide);
+    assert_eq!(current(cx).hidden_sections, vec![SidebarSection::Shelf]);
+    assert!(!drawn(cx, "shelf-row"), "gone");
+    assert!(drawn(cx, "this-pc-header"), "the other sections stay");
+    assert_eq!(held_count(cx), 2, "what it holds stays");
+
+    let at = bounds(cx, "tab-list-end").center();
+    right_click(cx, at);
+    assert_eq!(
+        checks(&ws, cx),
+        Some(vec![true, true, false, true, true, false])
+    );
+    pick(&ws, cx, &shelf);
+    assert!(current(cx).hidden_sections.is_empty());
+    assert!(drawn(cx, "shelf-row"), "back");
+    assert_eq!(held_count(cx), 2);
+}
+
+/// The Shelf is its own switch: hiding Favorites leaves it, and hiding it leaves Favorites.
+#[gpui::test]
+fn the_shelf_and_favorites_hide_apart(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| st.pinned = vec![p("c")]);
+    change(cx, |st| st.set_hidden(SidebarSection::Favorites, true));
+    refresh(cx);
+    assert!(drawn(cx, "shelf-row"));
+    change(cx, |st| {
+        st.set_hidden(SidebarSection::Favorites, false);
+        st.set_hidden(SidebarSection::Shelf, true);
+    });
+    refresh(cx);
+    assert!(!drawn(cx, "shelf-row") && drawn(cx, "pin-row-0"));
 }

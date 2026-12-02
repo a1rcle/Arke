@@ -1,0 +1,133 @@
+Arke's changes to src/elements/surface.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/elements/surface.rs b/src/elements/surface.rs
+index 043315f90d5da9534922ad5cb5e5a478a8f4b0c3..59b8c70c954bb99a68888a30ee73e38fcc03bf23 100644
+--- a/src/elements/surface.rs
++++ b/src/elements/surface.rs
+@@ -7,6 +7,8 @@ use objc2_core_foundation::CFRetained;
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+ use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
+ use refineable::Refineable;
++#[cfg(target_os = "windows")]
++use std::sync::Arc;
+ 
+ /// A source of a surface's content.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -14,6 +16,9 @@ pub enum SurfaceSource {
+     /// A CoreVideo image buffer
+     #[cfg(any(target_os = "macos", target_os = "ios"))]
+     Surface(CFRetained<CVPixelBuffer>),
++    /// Arke: a Direct3D 11 texture another process draws into and shares (Windows)
++    #[cfg(target_os = "windows")]
++    SharedTexture(SharedTexture),
+ }
+ 
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+@@ -23,6 +28,63 @@ impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
+     }
+ }
+ 
++/// Arke: a ring of Direct3D 11 textures another process draws into (a video player, say) and
++/// shares with this one through NT handles, one of which holds the frame to draw.
++///
++/// The textures are BGRA (`DXGI_FORMAT_B8G8R8A8_UNORM`), made on the adapter this process renders
++/// with, with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`. Both
++/// sides hold a texture's keyed mutex with key 0 while they use it: the producer while it writes a
++/// frame, the renderer while it draws one, so neither sees half a frame. The renderer opens the
++/// ring once (`ID3D11Device1::OpenSharedResource1`) on the first frame that draws it and lets it go
++/// on the first frame that doesn't; the handles stay the caller's to close.
++///
++/// Which texture holds the frame is read when the scene is presented, not when it is painted: a
++/// new frame only needs its index stored in [`SharedTexture::current`] and
++/// [`Window::request_present`], so no view renders again for it.
++#[cfg(target_os = "windows")]
++#[derive(Clone, Debug)]
++pub struct SharedTexture {
++    /// Names the ring: textures opened for one id are never used for another, even when a handle
++    /// value comes back for a later ring after the first one's were closed.
++    pub id: u64,
++    /// The ring's textures, as NT handles valid in this process.
++    pub handles: Arc<[u64]>,
++    /// Which of them holds the frame to draw (an index into `handles`).
++    pub current: Arc<std::sync::atomic::AtomicUsize>,
++    /// The textures' width in pixels.
++    pub width: u32,
++    /// The textures' height in pixels.
++    pub height: u32,
++}
++
++#[cfg(target_os = "windows")]
++impl SharedTexture {
++    /// The texture holding the frame to draw.
++    pub fn current_index(&self) -> usize {
++        self.current.load(std::sync::atomic::Ordering::Acquire)
++    }
++}
++
++#[cfg(target_os = "windows")]
++impl PartialEq for SharedTexture {
++    fn eq(&self, other: &Self) -> bool {
++        self.id == other.id
++            && Arc::ptr_eq(&self.current, &other.current)
++            && self.handles == other.handles
++            && (self.width, self.height) == (other.width, other.height)
++    }
++}
++
++#[cfg(target_os = "windows")]
++impl Eq for SharedTexture {}
++
++#[cfg(target_os = "windows")]
++impl From<SharedTexture> for SurfaceSource {
++    fn from(value: SharedTexture) -> Self {
++        SurfaceSource::SharedTexture(value)
++    }
++}
++
+ /// A surface element.
+ pub struct Surface {
+     source: SurfaceSource,
+@@ -31,7 +93,7 @@ pub struct Surface {
+ }
+ 
+ /// Create a new surface element.
+-#[cfg(any(target_os = "macos", target_os = "ios"))]
++#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
+ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
+     Surface {
+         source: source.into(),
+@@ -89,14 +151,14 @@ impl Element for Surface {
+         _global_id: Option<&GlobalElementId>,
+         _inspector_id: Option<&InspectorElementId>,
+         #[cfg_attr(
+-            not(any(target_os = "macos", target_os = "ios")),
++            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
+             allow(unused_variables)
+         )]
+         bounds: Bounds<Pixels>,
+         _: &mut Self::RequestLayoutState,
+         _: &mut Self::PrepaintState,
+         #[cfg_attr(
+-            not(any(target_os = "macos", target_os = "ios")),
++            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
+             allow(unused_variables)
+         )]
+         window: &mut Window,
+@@ -113,6 +175,17 @@ impl Element for Surface {
+                 // TODO: Add support for corner_radii
+                 window.paint_surface(new_bounds, surface.clone());
+             }
++            // Arke: fitted like an image (letterboxed with `ObjectFit::Contain`); an empty ring
++            // draws nothing.
++            #[cfg(target_os = "windows")]
++            SurfaceSource::SharedTexture(texture) => {
++                if texture.width == 0 || texture.height == 0 || texture.handles.is_empty() {
++                    return;
++                }
++                let size = crate::size(texture.width.into(), texture.height.into());
++                let new_bounds = self.object_fit.get_bounds(bounds, size);
++                window.paint_shared_texture(new_bounds, texture.clone());
++            }
+             #[allow(unreachable_patterns)]
+             _ => {}
+         }

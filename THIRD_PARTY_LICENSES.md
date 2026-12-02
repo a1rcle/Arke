@@ -7,8 +7,8 @@ design references and other third-party material are in `THIRD_PARTY_NOTICES.md`
 
 ## Overview
 
-- Apache License 2.0: 329
-- MIT License: 73
+- Apache License 2.0: 326
+- MIT License: 72
 - Unicode License v3: 25
 - ISC License: 22
 - BSD 3-Clause "New" or "Revised" License: 11
@@ -7150,11 +7150,8 @@ Used by:
 - itoa 1.0.18 (https://github.com/dtolnay/itoa)
 - kem 0.3.0 (https://github.com/RustCrypto/traits)
 - libc 0.2.191 (https://github.com/rust-lang/libc)
-- lyon 1.0.19 (https://github.com/nical/lyon)
-- lyon_algorithms 1.0.22 (https://github.com/nical/lyon)
 - lyon_geom 1.0.20 (https://github.com/nical/lyon)
 - lyon_path 1.0.19 (https://github.com/nical/lyon)
-- lyon_tessellation 1.0.23 (https://github.com/nical/lyon)
 - md5 0.8.1 (https://github.com/stainless-steel/md5)
 - miniz_oxide 0.8.9 (https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
 - miniz_oxide 0.9.1 (https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
@@ -7280,20 +7277,20 @@ limitations under the License.
 
 Used by:
 
-- gpui-pre 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-windows 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-collections 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-derive-refineable 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-http-client 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-macros 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-platform 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-refineable 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-scheduler 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-shared-string 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-sum-tree 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-util 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-ztracing-macro 0.3.11 (https://github.com/zed-industries/zed)
-- gpui-pre-ztracing 0.3.11 (https://github.com/zed-industries/zed)
+- gpui-pre 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-windows 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-collections 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-derive-refineable 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-http-client 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-macros 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-platform 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-refineable 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-scheduler 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-shared-string 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-sum-tree 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-util 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-ztracing-macro 0.3.14 (https://github.com/zed-industries/zed)
+- gpui-pre-ztracing 0.3.14 (https://github.com/zed-industries/zed)
 
 ````text
 Copyright 2022 - 2025 Zed Industries, Inc.
@@ -9833,39 +9830,6 @@ MIT License
 
 Copyright (c) 2019 Yoshua Wuyts
 Copyright (c) Tokio Contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-````
-
-## MIT License
-
-Used by:
-
-- float_next_after 1.0.0 (https://gitlab.com/bronsonbdevost/next_afterf)
-
-````text
-MIT License
-
-Copyright (c) 2020 Scripta Qumranica Electronica
-
-Created by Bronson Brown-deVost
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

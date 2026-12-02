@@ -512,6 +512,21 @@ fn recycling_offers_undo_on_the_notice_and_in_the_progress_center(cx: &mut TestA
     );
 }
 
+/// Ctrl+D recycles like Delete, as in File Explorer.
+#[gpui::test]
+fn ctrl_d_recycles_like_delete(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let dir_path = Path::new(r"C:\k");
+    fs.insert_dir(dir_path, vec![file("a.txt", 1), file("b.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    apply_to_fake_fs(&fs, &shell);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\k");
+    wait_until(cx, &view, "load", loaded(r"C:\k"));
+    wait_watcher(&fs, dir_path);
+    cx.simulate_keystrokes("down ctrl-d");
+    wait_until(cx, &view, "recycled", |v| names(v) == ["b.txt"]);
+}
+
 #[gpui::test]
 fn asks_before_recycling_and_before_changing_extensions(cx: &mut TestAppContext) {
     let fs = FakeFs::new();

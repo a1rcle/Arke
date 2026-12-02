@@ -129,7 +129,8 @@ fn split_panes_copy_to_the_other_side_and_switch_with_tab(cx: &mut TestAppContex
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![dir("one"), dir("two")]);
     fs.insert_many(r"C:\t\one", 3);
-    fs.insert_many(r"C:\t\two", 1);
+    // A name the left side doesn't have, so the copy asks nothing.
+    fs.insert_dir(r"C:\t\two", vec![file("other.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
     let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t\one");
     let left = ws.update(cx, |ws, _| ws.active_view().clone());

@@ -811,9 +811,10 @@ fn shift_click_on_the_menus_delete_button_asks_to_delete_permanently(cx: &mut Te
     view.update(cx, |v, _| assert!(v.confirm_title().is_none()));
     assert!(shell.ops().is_empty());
 
-    // Space confirms.
+    // Space confirms, on its release.
     click_menu_delete(&view, cx, Modifiers::shift());
     cx.simulate_keystrokes("space");
+    super::dialog_keys::release(cx, "space");
     wait_until(cx, &view, "purged", |v| {
         v.running.count() == 0 && names(v).is_empty()
     });
@@ -824,6 +825,65 @@ fn shift_click_on_the_menus_delete_button_asks_to_delete_permanently(cx: &mut Te
             recycle: false,
         }]
     );
+}
+
+/// The path bar's folder menu, when it lists more folders than fit, has the sidebar's scrollbar
+/// (#558): a press on its track below the thumb pages down.
+#[gpui::test]
+fn a_long_path_bar_folder_menu_has_a_scrollbar(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", (0..80).map(|i| dir(&format!("f{i:02}"))).collect());
+    fs.insert_dir(r"C:\a\f00", vec![file("x.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\a\f00");
+    wait_until(cx, &view, "load", loaded(r"C:\a\f00"));
+    let scale = cx.update(|window, _| window.scale_factor());
+    crate::popup::set_test_monitors(vec![Monitor {
+        bounds: ScreenRect::new(0, -4000, 8000, 10_000),
+        work: ScreenRect::new(0, -4000, 8000, 10_000),
+        scale,
+    }]);
+    view.update_in(cx, |v, window, cx| {
+        v.show_folders(
+            std::path::PathBuf::from(r"C:\a"),
+            Some(std::path::PathBuf::from(r"C:\a\f00")),
+            px(200.),
+            false,
+            window,
+            cx,
+        );
+    });
+    // The folders are listed on a thread of their own: the menu is placed at once, showing
+    // "Loading", and only draws its list once they arrive. Wait for the list itself, drawn and
+    // measured by the menu's window, not just for the window.
+    wait_until(cx, &view, "listed", |v| {
+        v.path_popup_for_test()
+            .is_some_and(|(placed, ..)| placed.is_some())
+            && v.path_popup_rows_for_test().is_some()
+            && v.path_popup_scroll_for_test()
+                .is_some_and(|(_, max)| max > px(0.))
+    });
+    cx.run_until_parked();
+
+    let popup = popups(cx).pop().expect("the menu has a window");
+    let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+    popup_cx.run_until_parked();
+    let list = popup_cx
+        .debug_bounds("path-popup-list")
+        .expect("the list is drawn in the menu window");
+    let scrolled =
+        |cx: &mut VisualTestContext| view.update(cx, |v, _| v.path_popup_scroll_for_test());
+    let (top, max) = scrolled(cx).expect("the menu is open");
+    assert_eq!(top, px(0.), "starts at the top");
+    assert!(max > px(0.), "80 folders don't fit: {max:?}");
+
+    // A press on the track, below the thumb, pages down.
+    let at = point(list.right() - px(3.), list.bottom() - px(8.));
+    popup_cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    popup_cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    popup_cx.run_until_parked();
+    cx.run_until_parked();
+    let (top, _) = scrolled(cx).expect("the press on the track doesn't close the menu");
+    assert!(top > px(0.), "paged down, to {top:?}");
 }
 
 /// A plain click on the menu's Delete button still recycles, without asking.
@@ -1389,4 +1449,64 @@ fn a_submenu_closes_when_the_pointer_rests_on_the_icon_row(cx: &mut TestAppConte
         .advance_clock(std::time::Duration::from_millis(300));
     cx.run_until_parked();
     assert_eq!(cues_and_depth(&view, cx).map(|c| c.1), Some(0), "closes");
+}
+
+/// A menu that opens with a submenu row under the pointer (one too tall to flip, which is placed
+/// over the pointer) doesn't open that submenu by itself; it does once the pointer moves (#601).
+#[gpui::test]
+fn a_submenu_row_under_the_opening_pointer_waits_for_the_pointer_to_move(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    right_click(&view, cx, Some(0));
+    wait_until(cx, &view, "more options loaded", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.shell_state().0)
+    });
+    let more = format!("{} ›", t!("menu.more_options"));
+    let ix = menu_labels(&view, cx)
+        .unwrap()
+        .iter()
+        .position(|l| *l == more)
+        .expect("the menu has a 'more options' submenu row");
+    let (popup, _) = level_popup(&view, cx, 0).expect("placed");
+    let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+    let row = view
+        .update(cx, |v, _| {
+            v.context_menu
+                .open
+                .as_ref()
+                .and_then(|m| m.submenu_row_for_test(0, ix))
+        })
+        .expect("the row is drawn")
+        .center();
+    // The menu opened with the pointer on that row.
+    let at = popup_cx.update(|window, _| crate::popup::to_screen(window, row));
+    view.update(cx, |v, _| {
+        if let Some(menu) = v.context_menu.open.as_mut() {
+            menu.opened_at_for_test(at);
+        }
+    });
+    popup_cx.simulate_mouse_move(row, None, Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        cues_and_depth(&view, cx).map(|c| c.1),
+        Some(0),
+        "a pointer that hasn't moved opens nothing"
+    );
+
+    popup_cx.simulate_mouse_move(row + point(px(12.), px(0.)), None, Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(
+        cues_and_depth(&view, cx).map(|c| c.1),
+        Some(1),
+        "opens once it moves"
+    );
 }

@@ -1,5 +1,7 @@
 //! Tab reordering by drag. Dragging over another tab swaps it immediately and the displaced tabs
-//! slide into place, like browsers and Arc.
+//! slide into place, like browsers and Arc, with the favorites' drag (`arke_ui::reorder`): the
+//! dragged tab's place stays empty while its copy follows the pointer, and let go over the tabs
+//! it glides into its place.
 //!
 //! - Each tab reports its bounds during the drag (`on_drag_move`); crossing a tab's midline moves the dragged tab there.
 //! - Swaps use FLIP: the new layout applies at once and tabs animate from their old positions.
@@ -25,7 +27,7 @@ use rust_i18n::t;
 
 use crate::assets::Icon;
 use crate::explorer::DraggedFiles;
-use crate::motion::Slide;
+use crate::reorder::Reorder;
 use crate::theme;
 
 use super::pindrop::{self, PinArea, PinDrops as _};
@@ -50,10 +52,9 @@ pub(super) struct TabDrag {
     pub(super) tab: Option<usize>,
     /// Dragging a pinned folder; an empty list needs a drop target.
     pub(super) pin_dragging: bool,
-    /// Last reported bounds per tab (outer, without animation offset).
-    bounds: HashMap<u64, Bounds<Pixels>>,
-    /// Tabs currently sliding back to 0 from their starting offset.
-    shift: HashMap<u64, Slide<f32>>,
+    /// The tabs' drag to reorder, by tab id: the dragged tab's place stays empty, the others
+    /// slide.
+    pub(super) tabs: Reorder<u64>,
     serial: usize,
     /// Already swapped during this mouse move; blocks further swaps until the next frame.
     moved: bool,
@@ -66,14 +67,13 @@ pub(super) struct TabDrag {
     pin: Option<PathBuf>,
     /// That favorite is outside the sidebar now: its copy under the pointer shows it would go.
     pin_out: bool,
-    /// Where the pointer took hold of the dragged tile, from the tile's top left corner.
-    grab: Point<Pixels>,
     /// Last reported bounds of each cell of the tile grid, in grid order (outer, without the
     /// sliding offset). Kept per cell, not per tile: a cell stays put whichever tile is in it, so
     /// a reorder never reads where a tile was before the last one.
     tile_cells: HashMap<usize, Bounds<Pixels>>,
-    /// Tiles currently sliding back to 0 from their starting offset (x, y).
-    tile_shift: HashMap<PathBuf, Slide<(f32, f32)>>,
+    /// The tiles' drag to reorder: the dragged tile's cell stays empty, the others slide (across
+    /// rows too).
+    pub(super) tiles: Reorder<PathBuf>,
     /// Bumped each time the dragged favorite turns from a list entry into a tile or back: its copy
     /// under the pointer changes shape then.
     morph: u64,
@@ -90,8 +90,9 @@ pub(super) struct TabDrag {
     /// is still there to take it back.
     pub(super) grid_hold: Option<f32>,
     /// The rows of the places list (the favorites' list and everything under it) slide to their
-    /// new places as the favorites change under the drag, like the tiles.
-    pub(super) rows: std::rc::Rc<crate::motion::Flip<PlaceRow>>,
+    /// new places as the favorites change under the drag, like the tiles. The dragged entry's row
+    /// is drawn as the gap where it lands (`workspace/sidebar.rs`), so none is lifted here.
+    pub(super) rows: Reorder<PlaceRow>,
 }
 
 /// A row of the sidebar's places list, as [`TabDrag::rows`] knows it across a change: a pinned
@@ -116,9 +117,10 @@ pub(super) struct PinSnapshot {
 const SPRING_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 
 impl TabDrag {
-    /// Called on each frame so the next mouse move may swap again.
-    pub(super) const fn frame(&mut self) {
+    /// Called on each frame, before the tabs are built, so the next mouse move may swap again.
+    pub(super) fn frame(&mut self) {
         self.moved = false;
+        self.tabs.frame(self.tab.is_some());
     }
 
     /// A drag of the favorite at `path` starts, from the tiles (`tile`) or the list, taken hold of
@@ -126,11 +128,15 @@ impl TabDrag {
     pub(super) fn start_tile(&mut self, path: PathBuf, tile: bool, grab: Point<Pixels>) {
         self.from_tile = tile;
         self.tile = tile.then(|| path.clone());
+        if tile {
+            self.tiles.lift(path.clone(), grab);
+        } else {
+            // From the list: the tiles make room once it comes up there.
+            self.tiles.watch(grab);
+        }
         self.pin = Some(path);
         self.pin_out = false;
-        self.grab = grab;
-        self.tile_shift.clear();
-        self.rows.start();
+        self.rows.watch(grab);
         // The grid may have moved since the last drag (a wider sidebar): every cell reports again.
         self.tile_cells.clear();
     }
@@ -141,7 +147,8 @@ impl TabDrag {
         self.pin = None;
         self.pin_out = false;
         self.grid_hold = None;
-        self.rows.stop();
+        self.tiles.end();
+        self.rows.end();
     }
 
     /// A favorite from the list is being dragged (not yet a tile).
@@ -155,6 +162,7 @@ impl TabDrag {
         if self.tile.is_some() != tile.is_some() {
             self.morph += 1;
         }
+        self.tiles.set_lifted(tile.clone());
         self.tile = tile;
     }
 
@@ -214,47 +222,6 @@ impl TabDrag {
     }
 }
 
-/// Offset each grid item slides back from after a reorder. `slots` are the slot positions, `old`
-/// and `new` the item order before and after; an item now in slot j came from its old slot i.
-fn grid_offsets<K: PartialEq + Clone>(
-    slots: &[(f32, f32)],
-    old: &[K],
-    new: &[K],
-) -> Vec<(K, (f32, f32))> {
-    new.iter()
-        .zip(slots)
-        .filter_map(|(item, &(x, y))| {
-            let was = old.iter().position(|o| o == item)?;
-            let &(ox, oy) = slots.get(was)?;
-            let delta = (ox - x, oy - y);
-            (delta.0.abs() > 0.5 || delta.1.abs() > 0.5).then(|| (item.clone(), delta))
-        })
-        .collect()
-}
-
-/// Offset each tab slides back from after a reorder. `old` is (id, start, length) in old order,
-/// `new_order` is the new order of ids. Gaps between tabs are taken from the old layout.
-fn flip_offsets(old: &[(u64, f32, f32)], new_order: &[u64]) -> Vec<(u64, f32)> {
-    let Some(&(_, start, first_len)) = old.first() else {
-        return Vec::new();
-    };
-    let gap = old.get(1).map_or(0., |&(_, o, _)| o - start - first_len);
-    let lookup: HashMap<u64, (f32, f32)> = old.iter().map(|&(id, o, l)| (id, (o, l))).collect();
-    let mut cursor = start;
-    let mut out = Vec::new();
-    for id in new_order {
-        let Some(&(was, len)) = lookup.get(id) else {
-            continue;
-        };
-        let delta = was - cursor;
-        if delta.abs() > 0.5 {
-            out.push((*id, delta));
-        }
-        cursor += len + gap;
-    }
-    out
-}
-
 /// Whether dragging `from` past `over` (start and length along the strip) at `pos` should move it.
 /// The cursor has to cross the midline in either direction so touching an edge does not swap.
 fn crosses(from: usize, over: usize, pos: f32, start: f32, len: f32) -> bool {
@@ -263,9 +230,9 @@ fn crosses(from: usize, over: usize, pos: f32, start: f32, len: f32) -> bool {
 }
 
 impl Workspace {
-    /// A tab reports its bounds during a drag. Records them and moves the dragged tab once its midline is crossed.
+    /// A tab reports its bounds during a drag: the dragged tab moves here once its midline is
+    /// crossed.
     fn on_tab_drag_move(&mut self, id: u64, e: &DragMoveEvent<DraggedTab>, cx: &mut Context<Self>) {
-        self.tab_drag.bounds.insert(id, e.bounds);
         let Some(from) = self.tab_drag.tab else {
             return;
         };
@@ -299,16 +266,10 @@ impl Workspace {
         if !inside || !crosses(from, over, pos.into(), start.into(), len.into()) {
             return;
         }
-        self.reorder_dragged_tab(from, over, horizontal, cx);
+        self.reorder_dragged_tab(from, over, cx);
     }
 
-    fn reorder_dragged_tab(
-        &mut self,
-        from: usize,
-        to: usize,
-        horizontal: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn reorder_dragged_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         // A pinned tab dragged onto the tabs below the pinned group leaves the group there.
         // Otherwise pinned tabs only reorder among themselves, the others below them.
         let unpin = self.tabs.get(from).is_some_and(|t| t.pinned)
@@ -321,42 +282,12 @@ impl Workspace {
         if to == from {
             return;
         }
-        let axis = |b: &Bounds<Pixels>| -> (f32, f32) {
-            if horizontal {
-                (b.left().into(), b.size.width.into())
-            } else {
-                (b.top().into(), b.size.height.into())
-            }
-        };
-        // Positions before the swap. Only animate when every tab has reported.
-        let old: Option<Vec<(u64, f32, f32)>> = self
-            .tabs
-            .iter()
-            .map(|t| {
-                self.tab_drag.bounds.get(&t.id).map(|b| {
-                    let (o, l) = axis(b);
-                    (t.id, o, l)
-                })
-            })
-            .collect();
+        // The tabs that move slide from where they are drawn (a tab still sliding from the last
+        // swap goes on from where it is).
+        self.tab_drag.tabs.moving();
         self.move_tab(from, to, cx);
         self.tab_drag.tab = Some(to);
         self.tab_drag.moved = true;
-        if let Some(old) = old.filter(|_| crate::motion::enabled()) {
-            let order: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-            let now = std::time::Instant::now();
-            for (id, delta) in flip_offsets(&old, &order) {
-                // A tab still sliding from the last swap continues from where it is drawn.
-                let left = self.tab_drag.shift.get(&id).map_or(0., |s| s.left(now));
-                self.tab_drag.shift.insert(
-                    id,
-                    Slide {
-                        from: delta + left,
-                        started: now,
-                    },
-                );
-            }
-        }
     }
 
     /// Dragging files over a tab: start waiting on enter and switch if the cursor (and drag) is still there
@@ -420,10 +351,14 @@ impl Workspace {
         row: gpui::Stateful<gpui::Div>,
     ) -> gpui::Stateful<gpui::Div> {
         let (check, hovered, external) = (dest.clone(), dest.clone(), dest.clone());
+        let hovered_external = dest.clone();
         let view = self.tabs[ix].view().downgrade();
         row.can_drop(move |value, _, cx| crate::explorer::accepts_drop(value, &check, cx))
             .on_drag_move(move |e: &DragMoveEvent<DraggedFiles>, _, cx| {
                 crate::explorer::report_drop_target(&hovered, e, cx);
+            })
+            .on_drag_move(move |e: &DragMoveEvent<ExternalPaths>, window, cx| {
+                crate::explorer::report_external_target(&hovered_external, e, window, cx);
             })
             .drag_over::<DraggedFiles>(|s, _, _, _| s.bg(theme::signal_wash()))
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::signal_wash()))
@@ -514,8 +449,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Wraps a tab: reports drag bounds, slides recently moved tabs from their old position, and dims
-    /// the dragged tab while keeping its slot.
+    /// Wraps a tab: reports drag bounds, slides recently moved tabs from their old position, and
+    /// leaves the dragged tab's place empty (its copy follows the pointer), as the favorites do.
     pub(super) fn tab_drag_shell(
         &self,
         ix: usize,
@@ -523,24 +458,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = self.tabs[ix].id;
-        let dragged = self.tab_drag.tab == Some(ix);
-        let row = row.opacity(if dragged { 0.4 } else { 1. });
-        // Sliding from its old place: the offset is styled on the row itself, from the slide's
-        // clock, so the row is the same element while it slides and afterwards (a click across
-        // the end of the slide still lands).
-        let now = std::time::Instant::now();
-        let inner = match self.tab_drag.shift.get(&id).filter(|s| s.live(now)) {
-            Some(slide) => {
-                self.sidebar_ui.frame_wanted.set(true);
-                let off = px(slide.left(now));
-                if Self::horizontal_tabs(cx) {
-                    row.left(off)
-                } else {
-                    row.top(off)
-                }
-            }
-            None => row,
-        };
+        let lifted = self.tab_drag.tabs.is_lifted(&id);
+        // Sliding from its old place: only the drawing moves, so the row is the same element
+        // while it slides and afterwards (a click across the end of the slide still lands), and
+        // the slot around it reports where the tab is laid out.
+        let inner = self.tab_drag.tabs.item(
+            id,
+            crate::reorder::draggable(row, lifted).into_any_element(),
+        );
         div()
             .id(("tab-slot", ix))
             .relative()
@@ -554,6 +479,17 @@ impl Workspace {
             }))
             .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<gpui::ExternalPaths>, window, cx| {
                 this.spring_hover(id, e.bounds.contains(&e.event.position), window, cx);
+            }))
+            // Let go over the tabs: its position was already updated during the drag, so it only
+            // glides into its place. Taken by the slot, which is there for its own tab too (the
+            // dragged tab is hidden, and a hidden tab takes no drop).
+            .on_drop(cx.listener(|this, _: &DraggedTab, window, cx| {
+                if let Some(tab) = this.tab_drag.tab.take().and_then(|ix| this.tabs.get(ix)) {
+                    this.tab_drag
+                        .tabs
+                        .settle(tab.id, window.mouse_position(), 1.);
+                }
+                cx.notify();
             }))
             .child(inner)
             .children(self.tab_spring_bar(id))
@@ -583,19 +519,14 @@ impl Workspace {
         let Some(to) = old.iter().position(|p| p == path) else {
             return;
         };
-        // The grid only holds the favorites drawn as tiles: their slots before the move.
-        let old_tiles = self.tile_favorites(cx);
-        let slots = self.tile_slots(old_tiles.len());
-        // A list entry leaving the list closes its gap there.
-        self.tab_drag.rows.moved();
+        // The tiles that move slide over from where they are drawn, across rows too; a list
+        // entry leaving the list closes its gap there.
+        self.tab_drag.tiles.moving();
+        self.tab_drag.rows.moving();
         self.move_pin(&dragged, crate::settings::PinSlot::Tile(to), cx);
         self.tab_drag.moved = true;
         // From the list: it is a tile now, drawn as the gap where it would land.
-        self.tab_drag.set_tile(Some(dragged.clone()));
-        if let Some(slots) = slots {
-            let new_tiles = self.tile_favorites(cx);
-            self.slide_tiles(&slots, &old_tiles, &new_tiles);
-        }
+        self.tab_drag.set_tile(Some(dragged));
     }
 
     /// A favorite from the list over the tiles' empty space, past the last tile (where one that
@@ -632,81 +563,34 @@ impl Workspace {
         }
         let dragged = e.drag(cx).path.clone();
         let end = self.favorites(cx).len();
-        self.tab_drag.rows.moved();
+        self.tab_drag.tiles.moving();
+        self.tab_drag.rows.moving();
         self.move_pin(&dragged, crate::settings::PinSlot::Tile(end), cx);
         self.tab_drag.moved = true;
         self.tab_drag.set_tile(Some(dragged));
     }
 
     /// Where the first `count` cells of the tile grid are, in grid order. `None` until every one
-    /// has reported: then nothing animates.
+    /// has reported.
     fn tile_slots(&self, count: usize) -> Option<Vec<Bounds<Pixels>>> {
         (0..count)
             .map(|cell| self.tab_drag.tile_cells.get(&cell).copied())
             .collect()
     }
 
-    /// The tiles whose slot changed from `old` to `new` order slide over from where they were
-    /// drawn, every one of them (across rows too). A tile still sliding from the last move goes
-    /// on from where it is, so quick moves never jump.
-    fn slide_tiles(&mut self, slots: &[Bounds<Pixels>], old: &[PathBuf], new: &[PathBuf]) {
-        if !crate::motion::enabled() || old.len() != new.len() {
-            return;
-        }
-        let origins: Vec<(f32, f32)> = slots
-            .iter()
-            .map(|b| (b.origin.x.into(), b.origin.y.into()))
-            .collect();
-        let now = std::time::Instant::now();
-        for (p, (dx, dy)) in grid_offsets(&origins, old, new) {
-            let (lx, ly) = self
-                .tab_drag
-                .tile_shift
-                .get(&p)
-                .filter(|s| s.live(now))
-                .map_or((0., 0.), |s| s.left(now));
-            self.tab_drag.tile_shift.insert(
-                p,
-                Slide {
-                    from: (dx + lx, dy + ly),
-                    started: now,
-                },
-            );
-        }
-    }
-
     /// A dragged tile let go over the tiles: the tiles already reordered while it moved, so it
     /// only glides from under the pointer, where its lifted copy was, into its slot.
     pub(super) fn drop_tile(&mut self, path: &Path, window: &Window, cx: &mut Context<Self>) {
-        let old_tiles = self.tile_favorites(cx);
-        let slots = self.tile_slots(old_tiles.len());
-        let grab = self.tab_drag.grab;
+        self.tab_drag.tiles.settle(
+            path.to_path_buf(),
+            window.mouse_position(),
+            super::sidebar::TILE_LIFT,
+        );
         self.tab_drag.pin_dragging = false;
         self.tab_drag.origin = None;
         self.tab_drag.end_tile();
         pindrop::clear(cx);
         cx.notify();
-        let Some(slots) = slots else {
-            return;
-        };
-        let new_tiles = self.tile_favorites(cx);
-        self.slide_tiles(&slots, &old_tiles, &new_tiles);
-        let Some(home) = new_tiles
-            .iter()
-            .position(|p| p == path)
-            .and_then(|ix| slots.get(ix))
-            .filter(|_| crate::motion::enabled() && old_tiles.len() == new_tiles.len())
-        else {
-            return;
-        };
-        let (dx, dy) = settle_offset(window.mouse_position(), grab, *home);
-        self.tab_drag.tile_shift.insert(
-            path.to_path_buf(),
-            Slide {
-                from: (dx, dy),
-                started: std::time::Instant::now(),
-            },
-        );
     }
 
     /// Wraps a favorite tile like [`Self::tab_drag_shell`]: reports drag bounds and slides it from
@@ -724,18 +608,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dragged = self.tab_drag.tile.as_deref() == Some(path) && cx.has_active_drag();
-        let tile = if dragged { tile.invisible() } else { tile };
-        // Sliding from its old slot: styled in place, like a tab's slide.
-        let now = std::time::Instant::now();
-        let inner = match self.tab_drag.tile_shift.get(path).filter(|s| s.live(now)) {
-            Some(slide) => {
-                self.sidebar_ui.frame_wanted.set(true);
-                let (dx, dy) = slide.left(now);
-                tile.left(px(dx)).top(px(dy))
-            }
-            None => tile,
-        };
         let key = path.to_path_buf();
+        // Sliding from its old slot: only the drawing moves, like a tab's slide; the cell holds
+        // still and reports where it is laid out.
+        let inner = self.tab_drag.tiles.item(
+            key.clone(),
+            crate::reorder::draggable(tile, dragged).into_any_element(),
+        );
         // A folder or tab over its edge (all of it, for a tab) goes in beside it
         // (`workspace/pindrop.rs`).
         let mark = self
@@ -784,28 +663,6 @@ impl Workspace {
     }
 }
 
-/// How far a dropped tile is from its slot `home`: from the lifted copy under the pointer at
-/// `mouse` (taken hold of at `grab`, [`super::sidebar::TILE_LIFT`] times the tile's size) to the
-/// slot, center to center.
-fn settle_offset(mouse: Point<Pixels>, grab: Point<Pixels>, home: Bounds<Pixels>) -> (f32, f32) {
-    let lift = super::sidebar::TILE_LIFT;
-    let axis = |mouse: Pixels, grab: Pixels, start: Pixels, len: Pixels| -> f32 {
-        let (mouse, grab, start, len) = (
-            f32::from(mouse),
-            f32::from(grab),
-            f32::from(start),
-            f32::from(len),
-        );
-        // The copy's center: the pointer, less the grab point and plus half the size, all lifted.
-        let lifted = lift.mul_add(len / 2. - grab, mouse);
-        lifted - (start + len / 2.)
-    };
-    (
-        axis(mouse.x, grab.x, home.origin.x, home.size.width),
-        axis(mouse.y, grab.y, home.origin.y, home.size.height),
-    )
-}
-
 #[cfg(test)]
 impl Workspace {
     pub(crate) fn spring_hover_for_test(
@@ -821,108 +678,39 @@ impl Workspace {
 
     /// Where the tile at `path` slides in from (its offset from its slot), while it slides.
     pub(crate) fn tile_slide_from_for_test(&self, path: &Path) -> Option<(f32, f32)> {
-        let now = std::time::Instant::now();
-        self.tab_drag
-            .tile_shift
-            .get(path)
-            .filter(|slide| slide.live(now))
-            .map(|slide| slide.from)
+        self.tab_drag.tiles.sliding_from(&path.to_path_buf())
     }
 
     /// Where the pinned folder `path`'s row slides in from (its offset from where it is laid
     /// out, down), while it slides; `None` for the Recycle Bin's row.
     pub(crate) fn list_row_slide_from_for_test(&self, path: Option<&Path>) -> Option<f32> {
         let key = path.map_or(PlaceRow::Recycle, |p| PlaceRow::Pinned(p.to_path_buf(), 0));
-        self.tab_drag.rows.sliding_from(&key)
+        self.tab_drag.rows.sliding_from(&key).map(|(_, dy)| dy)
     }
 
     /// The favorite tiles sliding from their old slots after a reorder, sorted.
     pub(crate) fn tiles_sliding_for_test(&self) -> Vec<PathBuf> {
-        let now = std::time::Instant::now();
-        let mut sliding: Vec<PathBuf> = self
-            .tab_drag
-            .tile_shift
-            .iter()
-            .filter(|(_, slide)| slide.live(now))
-            .map(|(path, _)| path.clone())
-            .collect();
+        let mut sliding = self.tab_drag.tiles.sliding();
         sliding.sort();
         sliding
+    }
+
+    /// Where tab `ix` slides in from (its offset from its place), while it slides.
+    pub(crate) fn tab_slide_from_for_test(&self, ix: usize) -> Option<(f32, f32)> {
+        self.tab_drag.tabs.sliding_from(&self.tabs.get(ix)?.id)
+    }
+
+    /// Whether tab `ix` is the one lifted by a drag (its place left empty).
+    pub(crate) fn tab_lifted_for_test(&self, ix: usize) -> bool {
+        self.tabs
+            .get(ix)
+            .is_some_and(|tab| self.tab_drag.tabs.is_lifted(&tab.id))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{crosses, flip_offsets, grid_offsets, settle_offset};
-    use gpui::{Bounds, point, px, size};
-
-    #[test]
-    fn grid_moves_slide_tiles_from_their_old_slots() {
-        // Three tiles in a row of 3 (80 apart), the fourth on the next row (60 down).
-        let slots = [(0., 0.), (80., 0.), (160., 0.), (0., 60.)];
-        // Tile a moves to the third slot: b and c slide left one slot, a slides right two.
-        let offsets = grid_offsets(&slots, &['a', 'b', 'c', 'd'], &['b', 'c', 'a', 'd']);
-        assert_eq!(
-            offsets,
-            vec![('b', (80., 0.)), ('c', (80., 0.)), ('a', (-160., 0.))]
-        );
-        // Across rows: d moves to the front, a to c shift right, c wraps down to the next row.
-        let offsets = grid_offsets(&slots, &['a', 'b', 'c', 'd'], &['d', 'a', 'b', 'c']);
-        assert_eq!(
-            offsets,
-            vec![
-                ('d', (0., 60.)),
-                ('a', (-80., 0.)),
-                ('b', (-80., 0.)),
-                ('c', (160., -60.))
-            ]
-        );
-        assert!(grid_offsets(&slots, &['a', 'b'], &['a', 'b']).is_empty());
-    }
-
-    #[test]
-    fn a_dropped_tile_glides_in_from_under_the_pointer() {
-        // A tile 80 x 56 at (100, 40), taken hold of at its center.
-        let home = Bounds::new(point(px(100.), px(40.)), size(px(80.), px(56.)));
-        let grab = point(px(40.), px(28.));
-        let near = |(dx, dy): (f32, f32), (x, y): (f32, f32)| {
-            assert!((dx - x).abs() < 0.01 && (dy - y).abs() < 0.01, "{dx} {dy}");
-        };
-        // Let go right over its slot: nothing to cover.
-        near(
-            settle_offset(point(px(140.), px(68.)), grab, home),
-            (0., 0.),
-        );
-        // 30 to the right of it and 20 down: it starts from there.
-        near(
-            settle_offset(point(px(170.), px(88.)), grab, home),
-            (30., 20.),
-        );
-        // Taken hold of at its top left corner, the lifted copy reaches further right and down.
-        near(
-            settle_offset(point(px(100.), px(40.)), point(px(0.), px(0.)), home),
-            (4., 2.8),
-        );
-    }
-
-    #[test]
-    fn moving_down_slides_the_passed_tabs_up() {
-        // Three tabs 30 tall with a 2 gap: a at 0, b at 32, c at 64.
-        let old = [(1, 0., 30.), (2, 32., 30.), (3, 64., 30.)];
-        // Move a to the end: b and c slide up one slot, a slides down.
-        let offsets = flip_offsets(&old, &[2, 3, 1]);
-        assert_eq!(offsets, vec![(2, 32.), (3, 32.), (1, -64.)]);
-        // Tabs that did not move get no animation.
-        assert!(flip_offsets(&old, &[1, 2, 3]).is_empty());
-    }
-
-    #[test]
-    fn taller_split_tabs_keep_their_size() {
-        // Dual-pane tabs are taller (38).
-        let old = [(1, 0., 38.), (2, 40., 30.)];
-        let offsets = flip_offsets(&old, &[2, 1]);
-        assert_eq!(offsets, vec![(2, 40.), (1, -32.)]);
-    }
+    use super::crosses;
 
     #[test]
     fn swaps_only_past_the_midline() {

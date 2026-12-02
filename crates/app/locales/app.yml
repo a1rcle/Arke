@@ -314,6 +314,14 @@ filter.computer_placeholder:
   es: Buscar en este equipo
   pt-BR: Pesquisar neste computador
   ja: PC を検索
+search.results_in:
+  en: "Search results in %{place}"
+  zh-TW: "「%{place}」的搜尋結果"
+  zh-CN: "“%{place}”的搜索结果"
+  de: "Suchergebnisse in %{place}"
+  es: "Resultados de búsqueda en %{place}"
+  pt-BR: "Resultados da pesquisa em %{place}"
+  ja: "%{place} の検索結果"
 scope.here:
   en: This folder
   zh-TW: 這個資料夾
@@ -738,6 +746,22 @@ filter.remove_named:
   es: Quitar filtro %{name}
   pt-BR: Remover filtro %{name}
   ja: フィルター %{name} を削除
+filter.conditions_one:
+  en: "1 filter"
+  zh-TW: "%{count} 個篩選"
+  zh-CN: "%{count} 个筛选"
+  de: "1 Filter"
+  es: "1 filtro"
+  pt-BR: "1 filtro"
+  ja: "フィルター %{count} 個"
+filter.conditions_other:
+  en: "%{count} filters"
+  zh-TW: "%{count} 個篩選"
+  zh-CN: "%{count} 个筛选"
+  de: "%{count} Filter"
+  es: "%{count} filtros"
+  pt-BR: "%{count} filtros"
+  ja: "フィルター %{count} 個"
 
 # ─── Context bar
 ctx.paste:
@@ -900,14 +924,6 @@ sel.count:
   es: "%{count} seleccionados"
   pt-BR: "%{count} selecionados"
   ja: "%{count} 個選択"
-sel.count_short:
-  en: "%{count}"
-  zh-TW: "%{count} 個"
-  zh-CN: "%{count} 个"
-  de: "%{count}"
-  es: "%{count}"
-  pt-BR: "%{count}"
-  ja: "%{count}"
 sel.copy_to:
   en: Copy to %{name}
   zh-TW: 複製到 %{name}
@@ -972,14 +988,6 @@ sel.delete:
   es: Eliminar
   pt-BR: Excluir
   ja: 削除
-sel.clear:
-  en: Deselect
-  zh-TW: 取消選取
-  zh-CN: 取消选择
-  de: Auswahl aufheben
-  es: Deseleccionar
-  pt-BR: Desmarcar
-  ja: 選択解除
 info.matched_one:
   en: "1 match"
   zh-TW: "符合 %{count} 個"
@@ -1165,13 +1173,13 @@ settings.find_setting:
   pt-BR: Localizar uma configuração
   ja: 設定の検索
 settings.menu:
-  en: Settings…
-  zh-TW: 設定…
-  zh-CN: 设置…
-  de: Einstellungen…
-  es: Configuración…
-  pt-BR: Configurações…
-  ja: 設定…
+  en: Settings
+  zh-TW: 設定
+  zh-CN: 设置
+  de: Einstellungen
+  es: Configuración
+  pt-BR: Configurações
+  ja: 設定
 settings.appearance:
   en: Appearance
   zh-TW: 外觀
@@ -1348,6 +1356,14 @@ tint.accent:
   es: Igual que el énfasis
   pt-BR: Combinar com o destaque
   ja: アクセントに合わせる
+tint.paper:
+  en: Like the file list
+  zh-TW: 與檔案清單相同
+  zh-CN: 与文件列表相同
+  de: Wie die Dateiliste
+  es: Igual que la lista de archivos
+  pt-BR: Igual à lista de arquivos
+  ja: ファイル一覧と同じ
 settings.theme_gray:
   en: Dark gray
   zh-TW: 深灰
@@ -1388,6 +1404,14 @@ material.mica_alt:
   es: Mica Alt
   pt-BR: Mica Alt
   ja: Mica Alt
+material.acrylic:
+  en: Acrylic
+  zh-TW: 壓克力（半透明）
+  zh-CN: 亚克力（半透明）
+  de: Acryl
+  es: Acrílico
+  pt-BR: Acrílico
+  ja: アクリル
 material.solid:
   en: Solid
   zh-TW: 實色
@@ -1628,6 +1652,14 @@ settings.checkboxes_desc:
   es: Seleccione varios elementos sin mantener Ctrl
   pt-BR: Selecione vários itens sem segurar Ctrl
   ja: Ctrl キーを押さずに複数の項目を選択
+settings.status_chip:
+  en: "Status bar under the list"
+  zh-TW: "在清單下方顯示狀態列"
+  zh-CN: "在列表下方显示状态栏"
+  de: Statusleiste unter der Liste
+  es: Barra de estado bajo la lista
+  pt-BR: Barra de status abaixo da lista
+  ja: 一覧の下にステータス バーを表示
 checks.select_all:
   en: Select all
   zh-TW: 全選
@@ -1932,38 +1964,6 @@ menupref.reset:
   es: Restablecer
   pt-BR: Redefinir
   ja: リセット
-menupref.pin:
-  en: Pin / Unpin
-  zh-TW: 釘選／取消釘選
-  zh-CN: 固定/取消固定
-  de: Anheften / Lösen
-  es: Anclar / Desanclar
-  pt-BR: Fixar / Desafixar
-  ja: ピン留め / ピン留め解除
-menupref.archive:
-  en: Compress and extract
-  zh-TW: 壓縮與解壓縮
-  zh-CN: 压缩和解压缩
-  de: Komprimieren und Extrahieren
-  es: Comprimir y extraer
-  pt-BR: Compactar e extrair
-  ja: 圧縮と展開
-menupref.open_with:
-  en: Open with programs you add
-  zh-TW: 以你加入的程式開啟
-  zh-CN: 用你添加的程序打开
-  de: Mit hinzugefügten Programmen öffnen
-  es: Abrir con los programas que agregue
-  pt-BR: Abrir com os programas que você adicione
-  ja: 追加したプログラムで開く
-menupref.view:
-  en: "View, sort and refresh"
-  zh-TW: 檢視方式、排序與重新整理
-  zh-CN: 查看方式、排序和刷新
-  de: Ansicht, Sortierung und Aktualisieren
-  es: Ver, ordenar y actualizar
-  pt-BR: Exibir, ordenar e atualizar
-  ja: 表示、並べ替え、更新
 menupref.folders:
   en: On folders
   zh-TW: 在資料夾上
@@ -2405,13 +2405,13 @@ update.route_desc:
   pt-BR: Só para atualizações. Vazio usa o GitHub diretamente
   ja: 更新にだけ使います。空欄なら GitHub に直接接続します
 update.route_placeholder:
-  en: "https://mirror.example.com/ or 127.0.0.1:7890"
-  zh-TW: "https://mirror.example.com/ 或 127.0.0.1:7890"
-  zh-CN: "https://mirror.example.com/ 或 127.0.0.1:7890"
-  de: "https://mirror.example.com/ oder 127.0.0.1:7890"
-  es: "https://mirror.example.com/ o 127.0.0.1:7890"
-  pt-BR: "https://mirror.example.com/ ou 127.0.0.1:7890"
-  ja: "https://mirror.example.com/ または 127.0.0.1:7890"
+  en: "https://mirror/ or host:port"
+  zh-TW: "https://鏡像/ 或 主機:埠"
+  zh-CN: "https://镜像/ 或 主机:端口"
+  de: "https://mirror/ oder Host:Port"
+  es: "https://espejo/ o host:puerto"
+  pt-BR: "https://espelho/ ou host:porta"
+  ja: "https://ミラー/ または ホスト:ポート"
 update.route_not_https:
   en: "Use an https:// address, or a proxy as host:port"
   zh-TW: "請用 https:// 開頭的網址，或「主機:埠」格式的代理"
@@ -2924,6 +2924,14 @@ settings.last_tab_home:
   es: Abrir Inicio
   pt-BR: Abrir a Página Inicial
   ja: ホームを開く
+settings.portable:
+  en: "Portable mode: everything stays in the data folder next to arke.exe, so the options that would write to Windows (Start menu, startup, folder handling, the search service) are off."
+  zh-TW: "可攜模式：所有檔案都放在 arke.exe 旁的 data 資料夾，所以會寫入 Windows 的選項（開始功能表、開機啟動、資料夾接管、搜尋服務）都已關閉。"
+  zh-CN: "便携模式：所有文件都放在 arke.exe 旁的 data 文件夹，所以会写入 Windows 的选项（开始菜单、开机启动、文件夹接管、搜索服务）都已关闭。"
+  de: "Portabler Modus: Alles bleibt im Ordner data neben arke.exe, daher sind die Optionen, die in Windows schreiben würden (Startmenü, Autostart, Ordnerübernahme, Suchdienst), aus."
+  es: "Modo portátil: todo queda en la carpeta data junto a arke.exe, así que las opciones que escribirían en Windows (menú Inicio, inicio automático, gestión de carpetas, servicio de búsqueda) están desactivadas."
+  pt-BR: "Modo portátil: tudo fica na pasta data ao lado do arke.exe, então as opções que gravariam no Windows (menu Iniciar, inicialização, tratamento de pastas, serviço de pesquisa) estão desativadas."
+  ja: "ポータブルモード: すべてのファイルは arke.exe の隣の data フォルダーに保存されるため、Windows に書き込む設定（スタートメニュー、自動起動、フォルダーの引き継ぎ、検索サービス）はオフです。"
 settings.sidebar_peek:
   en: Open the collapsed sidebar when the pointer rests on it
   zh-TW: 收起的側邊欄在滑鼠停住時展開
@@ -3276,6 +3284,14 @@ settings.search_ranking:
   es: Resultados
   pt-BR: Resultados
   ja: 結果
+settings.search_default:
+  en: Ctrl+F searches
+  zh-TW: Ctrl+F 搜尋範圍
+  zh-CN: Ctrl+F 搜索范围
+  de: Strg+F durchsucht
+  es: Ctrl+F busca en
+  pt-BR: Ctrl+F pesquisa em
+  ja: Ctrl+F の検索範囲
 settings.search_history:
   en: "Put what you open first"
   zh-TW: "常用的排前面"
@@ -4094,6 +4110,30 @@ list.empty:
   es: Esta carpeta está vacía
   pt-BR: Esta pasta está vazia
   ja: このフォルダーは空です
+list.blank_disc:
+  en: This disc is blank
+  zh-TW: 這張光碟是空白的
+  zh-CN: 这张光盘是空白的
+  de: Diese Disc ist leer
+  es: Este disco está en blanco
+  pt-BR: Este disco está em branco
+  ja: このディスクは空白です
+list.blank_disc_hint:
+  en: Arke can't burn discs yet.
+  zh-TW: Arke 還不能燒錄光碟。
+  zh-CN: Arke 暂时还不能刻录光盘。
+  de: Arke kann noch keine Discs brennen.
+  es: Arke todavía no puede grabar discos.
+  pt-BR: O Arke ainda não consegue gravar discos.
+  ja: Arke はまだディスクに書き込めません。
+list.burn_in_explorer:
+  en: Burn with File Explorer
+  zh-TW: 用檔案總管燒錄
+  zh-CN: 用文件资源管理器刻录
+  de: Mit Datei-Explorer brennen
+  es: Grabar con el Explorador de archivos
+  pt-BR: Gravar com o Explorador de Arquivos
+  ja: エクスプローラーで書き込む
 list.no_shares:
   en: No shared folders
   zh-TW: 沒有共用資料夾
@@ -4978,14 +5018,6 @@ error.cloud_pin_failed:
   es: "No se pudo cambiar cómo se conservan estos archivos: %{error}"
   pt-BR: "Não foi possível alterar como estes arquivos são mantidos: %{error}"
   ja: "これらのファイルの保持方法を変更できませんでした: %{error}"
-menupref.cloud:
-  en: Always keep on this device / Free up space
-  zh-TW: 一律保留在此裝置／釋放空間
-  zh-CN: 始终保留在此设备上/释放空间
-  de: Immer auf diesem Gerät behalten / Speicherplatz freigeben
-  es: Mantener siempre en este dispositivo / Liberar espacio
-  pt-BR: Sempre manter neste dispositivo / Liberar espaço
-  ja: 常にこのデバイス上に保持する / 空き領域を増やす
 menupref.cloud_note:
   en: Only in OneDrive and other cloud folders
   zh-TW: 只在 OneDrive 等雲端資料夾裡
@@ -5482,14 +5514,6 @@ error.not_on_remote:
   es: No disponible para elementos de un servidor
   pt-BR: Indisponível para itens em um servidor
   ja: サーバー上の項目では使えません
-jumplist.pinned:
-  en: Pinned
-  zh-TW: "已釘選"
-  zh-CN: 已固定
-  de: Angeheftet
-  es: Anclados
-  pt-BR: Fixados
-  ja: ピン留め済み
 jumplist.recent:
   en: Recent
   zh-TW: 最近
@@ -5732,6 +5756,22 @@ fail.offline:
   es: No se puede acceder a la ubicación de red de “%{name}”
   pt-BR: Não foi possível acessar o local de rede de “%{name}”
   ja: "「%{name}」のネットワークの場所に接続できません"
+fail.name_taken:
+  en: "An item named “%{name}” appeared there meanwhile and was left as it is"
+  zh-TW: "期間那裡出現了名為「%{name}」的項目，已保持原樣"
+  zh-CN: "期间那里出现了名为“%{name}”的项目，已保持原样"
+  de: "Dort ist inzwischen ein Element namens „%{name}“ entstanden; es bleibt, wie es ist"
+  es: "Mientras tanto apareció ahí un elemento llamado “%{name}”, que se dejó como estaba"
+  pt-BR: "Enquanto isso, apareceu ali um item chamado “%{name}”, que ficou como estava"
+  ja: "その間に「%{name}」という項目ができたため、そのままにしました"
+fail.properties_lost:
+  en: "“%{name}” has properties the destination can't keep"
+  zh-TW: "「%{name}」有些屬性在目的地無法保留"
+  zh-CN: "“%{name}”有些属性在目标位置无法保留"
+  de: "„%{name}“ hat Eigenschaften, die das Ziel nicht speichern kann"
+  es: "“%{name}” tiene propiedades que el destino no puede conservar"
+  pt-BR: "“%{name}” tem propriedades que o destino não consegue manter"
+  ja: "「%{name}」には、宛先で保持できないプロパティがあります"
 fail.drive_gone:
   en: "Its drive is no longer connected"
   zh-TW: "所在的磁碟機已經不在了"
@@ -5772,14 +5812,118 @@ fail.many_other:
   es: "Error en %{count} elementos: %{list}"
   pt-BR: "%{count} itens falharam: %{list}"
   ja: "%{count} 個の項目が失敗しました: %{list}"
-fail.list_separator:
-  en: "; "
-  zh-TW: "；"
-  zh-CN: "；"
-  de: "; "
-  es: "; "
-  pt-BR: "; "
-  ja: ";"
+fail.why_names:
+  en: "%{why} (%{names})"
+  zh-TW: "%{why}（%{names}）"
+  zh-CN: "%{why}（%{names}）"
+  de: "%{why} (%{names})"
+  es: "%{why} (%{names})"
+  pt-BR: "%{why} (%{names})"
+  ja: "%{why}（%{names}）"
+fail.more_items:
+  en: " and %{count} more"
+  zh-TW: " 等 %{count} 項"
+  zh-CN: " 等 %{count} 项"
+  de: " und %{count} weitere"
+  es: " y %{count} más"
+  pt-BR: " e mais %{count}"
+  ja: " ほか %{count} 件"
+fail.why_in_use:
+  en: in use by another program
+  zh-TW: 正由其他程式使用中
+  zh-CN: 正由其他程序使用
+  de: von einem anderen Programm verwendet
+  es: en uso por otro programa
+  pt-BR: em uso por outro programa
+  ja: 別のプログラムが使用中
+fail.why_denied:
+  en: no permission
+  zh-TW: 沒有權限
+  zh-CN: 没有权限
+  de: keine Berechtigung
+  es: sin permiso
+  pt-BR: sem permissão
+  ja: アクセス許可がありません
+fail.why_read_only:
+  en: read-only
+  zh-TW: 唯讀
+  zh-CN: 只读
+  de: schreibgeschützt
+  es: de solo lectura
+  pt-BR: somente leitura
+  ja: 読み取り専用
+fail.why_too_long:
+  en: path too long
+  zh-TW: 路徑太長
+  zh-CN: 路径太长
+  de: Pfad zu lang
+  es: ruta demasiado larga
+  pt-BR: caminho longo demais
+  ja: パスが長すぎます
+fail.why_no_bin:
+  en: can't go to the Recycle Bin
+  zh-TW: 無法移到資源回收筒
+  zh-CN: 无法移到回收站
+  de: kann nicht in den Papierkorb verschoben werden
+  es: no se puede enviar a la Papelera de reciclaje
+  pt-BR: não pode ir para a Lixeira
+  ja: ごみ箱に移動できません
+fail.why_bad_name:
+  en: names the Recycle Bin can't take
+  zh-TW: 資源回收筒無法處理的名稱
+  zh-CN: 回收站无法处理的名称
+  de: Namen, die der Papierkorb nicht aufnehmen kann
+  es: nombres que la Papelera de reciclaje no admite
+  pt-BR: nomes que a Lixeira não aceita
+  ja: ごみ箱が受け付けない名前
+fail.why_disk_full:
+  en: not enough space
+  zh-TW: 空間不足
+  zh-CN: 空间不足
+  de: nicht genug Speicherplatz
+  es: no hay espacio suficiente
+  pt-BR: espaço insuficiente
+  ja: 空き領域が足りません
+fail.why_name_taken:
+  en: an item with the same name appeared there meanwhile
+  zh-TW: 期間那裡出現了同名的項目
+  zh-CN: 期间那里出现了同名的项目
+  de: dort ist inzwischen ein Element mit gleichem Namen entstanden
+  es: mientras tanto apareció ahí un elemento con el mismo nombre
+  pt-BR: enquanto isso, apareceu ali um item com o mesmo nome
+  ja: その間に同じ名前の項目ができました
+fail.why_properties_lost:
+  en: "properties the destination can't keep"
+  zh-TW: "有目的地無法保留的屬性"
+  zh-CN: "有目标位置无法保留的属性"
+  de: "Eigenschaften, die das Ziel nicht speichern kann"
+  es: "propiedades que el destino no puede conservar"
+  pt-BR: "propriedades que o destino não consegue manter"
+  ja: "宛先で保持できないプロパティ"
+fail.why_offline:
+  en: network location unreachable
+  zh-TW: 無法連線到網路位置
+  zh-CN: 无法连接到网络位置
+  de: Netzwerkort nicht erreichbar
+  es: ubicación de red inaccesible
+  pt-BR: local de rede inacessível
+  ja: ネットワークの場所に接続できません
+fail.why_gone:
+  en: not found
+  zh-TW: 找不到
+  zh-CN: 找不到
+  de: nicht gefunden
+  es: no encontrado
+  pt-BR: não encontrado
+  ja: 見つかりません
+fail.why_other:
+  en: an unexpected error
+  zh-TW: 發生未預期的錯誤
+  zh-CN: 发生意外错误
+  de: ein unerwarteter Fehler
+  es: un error inesperado
+  pt-BR: um erro inesperado
+  ja: 予期しないエラー
 fail.sentence_gap:
   en: ". "
   zh-TW: "。"
@@ -5844,6 +5988,46 @@ confirm.too_big_many:
   es: "%{count} elementos son demasiado grandes para la Papelera de reciclaje, por lo que solo se pueden eliminar permanentemente. Esta acción no se puede deshacer."
   pt-BR: "%{count} itens são grandes demais para a Lixeira, então só podem ser excluídos permanentemente. Isso não pode ser desfeito."
   ja: "%{count} 個の項目はごみ箱に入れるには大きすぎるため、完全に削除するしかありません。この操作は元に戻せません。"
+confirm.lossy_title:
+  en: "Some properties can't be kept"
+  zh-TW: "部分屬性無法保留"
+  zh-CN: "部分属性无法保留"
+  de: "Einige Eigenschaften können nicht beibehalten werden"
+  es: "Algunas propiedades no se pueden conservar"
+  pt-BR: "Algumas propriedades não podem ser mantidas"
+  ja: "一部のプロパティを保持できません"
+confirm.lossy_one:
+  en: "“%{name}” has properties that can't be copied to the destination."
+  zh-TW: "「%{name}」有些屬性無法複製到目的地。"
+  zh-CN: "“%{name}”有些属性无法复制到目标位置。"
+  de: "„%{name}“ hat Eigenschaften, die nicht an das Ziel kopiert werden können."
+  es: "“%{name}” tiene propiedades que no se pueden copiar al destino."
+  pt-BR: "“%{name}” tem propriedades que não podem ser copiadas para o destino."
+  ja: "「%{name}」には、宛先にコピーできないプロパティがあります。"
+confirm.lossy_many:
+  en: "%{count} items have properties that can't be copied to the destination (%{names})."
+  zh-TW: "有 %{count} 個項目有些屬性無法複製到目的地（%{names}）。"
+  zh-CN: "有 %{count} 个项目有些属性无法复制到目标位置（%{names}）。"
+  de: "%{count} Elemente haben Eigenschaften, die nicht an das Ziel kopiert werden können (%{names})."
+  es: "%{count} elementos tienen propiedades que no se pueden copiar al destino (%{names})."
+  pt-BR: "%{count} itens têm propriedades que não podem ser copiadas para o destino (%{names})."
+  ja: "%{count} 個の項目には、宛先にコピーできないプロパティがあります（%{names}）。"
+confirm.lossy_copy:
+  en: "Copy without them"
+  zh-TW: "不含這些屬性複製"
+  zh-CN: "不含这些属性复制"
+  de: "Ohne sie kopieren"
+  es: "Copiar sin ellas"
+  pt-BR: "Copiar sem elas"
+  ja: "プロパティなしでコピー"
+confirm.lossy_move:
+  en: "Move without them"
+  zh-TW: "不含這些屬性移動"
+  zh-CN: "不含这些属性移动"
+  de: "Ohne sie verschieben"
+  es: "Mover sin ellas"
+  pt-BR: "Mover sem elas"
+  ja: "プロパティなしで移動"
 confirm.no_bin_others_one:
   en: "The other item goes to the Recycle Bin."
   zh-TW: "另外 %{count} 個項目會移到資源回收筒。"
@@ -5860,6 +6044,22 @@ confirm.no_bin_others_other:
   es: Los otros %{count} elementos van a la Papelera de reciclaje.
   pt-BR: Os outros %{count} itens vão para a Lixeira.
   ja: ほかの %{count} 個の項目はごみ箱に移動します。
+ops.lossy_skipped_one:
+  en: "Skipped “%{name}”: the destination can't keep its properties"
+  zh-TW: "已略過「%{name}」：目的地無法保留它的屬性"
+  zh-CN: "已跳过“%{name}”：目标位置无法保留它的属性"
+  de: "„%{name}“ übersprungen: Das Ziel kann seine Eigenschaften nicht behalten"
+  es: "Se omitió «%{name}»: el destino no puede conservar sus propiedades"
+  pt-BR: "“%{name}” ignorado: o destino não consegue manter as propriedades dele"
+  ja: "「%{name}」をスキップしました: 宛先ではプロパティを保持できません"
+ops.lossy_skipped_many:
+  en: "Skipped %{count} items: the destination can't keep their properties (%{names})"
+  zh-TW: "已略過 %{count} 個項目：目的地無法保留它們的屬性（%{names}）"
+  zh-CN: "已跳过 %{count} 个项目：目标位置无法保留它们的属性（%{names}）"
+  de: "%{count} Elemente übersprungen: Das Ziel kann ihre Eigenschaften nicht behalten (%{names})"
+  es: "Se omitieron %{count} elementos: el destino no puede conservar sus propiedades (%{names})"
+  pt-BR: "%{count} itens ignorados: o destino não consegue manter as propriedades deles (%{names})"
+  ja: "%{count} 個の項目をスキップしました: 宛先ではプロパティを保持できません（%{names}）"
 ops.virtual_none:
   en: "The program the files came from didn't hand them over"
   zh-TW: "拖曳來源的程式沒有交出檔案"
@@ -5868,6 +6068,14 @@ ops.virtual_none:
   es: El programa de origen de los archivos no los entregó
   pt-BR: O programa de origem dos arquivos não os entregou
   ja: ファイルの取得元のプログラムがファイルを渡しませんでした
+ops.drop_refused:
+  en: "This folder doesn't take what was dropped"
+  zh-TW: "這個資料夾不接受拖進來的內容"
+  zh-CN: "这个文件夹不接受拖进来的内容"
+  de: Dieser Ordner nimmt das Abgelegte nicht an
+  es: Esta carpeta no acepta lo que se soltó
+  pt-BR: Esta pasta não aceita o que foi solto
+  ja: このフォルダーはドロップされた内容を受け付けません
 ops.virtual_failed:
   en: "Couldn't get “%{name}” from the program it came from: %{error}"
   zh-TW: "無法從來源程式取得「%{name}」：%{error}"
@@ -7386,6 +7594,14 @@ dnd.keys:
   es: Ctrl copiar · Mayús mover · Alt elegir
   pt-BR: Ctrl copiar · Shift mover · Alt escolher
   ja: Ctrl でコピー · Shift で移動 · Alt で選択
+dnd.keys_delete:
+  en: "Shift delete permanently · Alt choose"
+  zh-TW: "Shift 永久刪除 · Alt 選擇"
+  zh-CN: "Shift 永久删除 · Alt 选择"
+  de: Umschalt endgültig löschen · Alt wählen
+  es: Mayús eliminar permanentemente · Alt elegir
+  pt-BR: Shift excluir permanentemente · Alt escolher
+  ja: Shift で完全に削除 · Alt で選択
 dnd.will_ask:
   en: "Release to choose an action"
   zh-TW: "放開後選擇要做什麼"
@@ -7420,6 +7636,22 @@ preview.dimensions:
   es: Dimensiones
   pt-BR: Dimensões
   ja: サイズ
+preview.duration:
+  en: Length
+  zh-TW: 長度
+  zh-CN: 时长
+  de: Länge
+  es: Duración
+  pt-BR: Duração
+  ja: 長さ
+preview.bitrate:
+  en: Bit rate
+  zh-TW: 位元速率
+  zh-CN: 比特率
+  de: Bitrate
+  es: Velocidad de bits
+  pt-BR: Taxa de bits
+  ja: ビット レート
 preview.nothing_selected:
   en: Select an item to preview it
   zh-TW: "選取要預覽的項目"
@@ -7593,6 +7825,22 @@ toast.retry:
   es: Reintentar
   pt-BR: Tentar novamente
   ja: 再試行
+toast.failures_show:
+  en: "Show all %{count}"
+  zh-TW: "顯示全部 %{count} 項"
+  zh-CN: "显示全部 %{count} 项"
+  de: "Alle %{count} anzeigen"
+  es: "Mostrar los %{count}"
+  pt-BR: "Mostrar todos (%{count})"
+  ja: "%{count} 件すべて表示"
+toast.failures_hide:
+  en: Hide list
+  zh-TW: 收合清單
+  zh-CN: 收起列表
+  de: Liste ausblenden
+  es: Ocultar lista
+  pt-BR: Ocultar lista
+  ja: 一覧を閉じる
 toast.open_default:
   en: Open with default app
   zh-TW: 用預設應用程式開啟
@@ -7674,13 +7922,13 @@ sidebar.map_drive:
   pt-BR: Mapear unidade de rede…
   ja: ネットワーク ドライブの割り当て…
 sidebar.disconnect_drive:
-  en: Disconnect network drive…
-  zh-TW: "中斷網路磁碟機連線…"
-  zh-CN: 断开网络驱动器…
-  de: Netzlaufwerk trennen…
-  es: Desconectar unidad de red…
-  pt-BR: Desconectar unidade de rede…
-  ja: ネットワーク ドライブの切断…
+  en: Disconnect network drive
+  zh-TW: "中斷網路磁碟機連線"
+  zh-CN: 断开网络驱动器
+  de: Netzlaufwerk trennen
+  es: Desconectar unidad de red
+  pt-BR: Desconectar unidade de rede
+  ja: ネットワーク ドライブの切断
 sidebar.require_secure:
   en: "Require a secure connection"
   zh-TW: "改回只用加密連線"
@@ -7705,6 +7953,14 @@ recycle.title:
   es: Papelera de reciclaje
   pt-BR: Lixeira
   ja: ごみ箱
+recycle.search_placeholder:
+  en: "Search Recycle Bin (Ctrl+F)"
+  zh-TW: "搜尋資源回收筒（Ctrl+F）"
+  zh-CN: "搜索回收站（Ctrl+F）"
+  de: "Papierkorb durchsuchen (Strg+F)"
+  es: "Buscar en la Papelera de reciclaje (Ctrl+F)"
+  pt-BR: "Pesquisar na Lixeira (Ctrl+F)"
+  ja: "ごみ箱を検索 (Ctrl+F)"
 recycle.loading:
   en: "Loading…"
   zh-TW: "載入中…"
@@ -7745,6 +8001,22 @@ recycle.summary_other:
   es: "%{count} elementos, %{size}"
   pt-BR: "%{count} itens, %{size}"
   ja: "%{count} 個の項目、%{size}"
+recycle.listing_one:
+  en: "Loading… 1 item so far"
+  zh-TW: "載入中… 目前 %{count} 個項目"
+  zh-CN: "正在加载… 已有 %{count} 个项目"
+  de: "Wird geladen… bisher 1 Element"
+  es: "Cargando… 1 elemento hasta ahora"
+  pt-BR: "Carregando… 1 item até agora"
+  ja: "読み込み中… これまでに 1 個の項目"
+recycle.listing_other:
+  en: "Loading… %{count} items so far"
+  zh-TW: "載入中… 目前 %{count} 個項目"
+  zh-CN: "正在加载… 已有 %{count} 个项目"
+  de: "Wird geladen… bisher %{count} Elemente"
+  es: "Cargando… %{count} elementos hasta ahora"
+  pt-BR: "Carregando… %{count} itens até agora"
+  ja: "読み込み中… これまでに %{count} 個の項目"
 recycle.selected:
   en: "%{count} selected, %{size}"
   zh-TW: "已選取 %{count} 個，共 %{size}"
@@ -8305,6 +8577,14 @@ workspaces.delete:
   es: Eliminar
   pt-BR: Excluir
   ja: 削除
+workspaces.deleted:
+  en: Deleted workspace “%{name}”
+  zh-TW: 已刪除工作區「%{name}」
+  zh-CN: 已删除工作区“%{name}”
+  de: Arbeitsbereich „%{name}“ gelöscht
+  es: Espacio de trabajo “%{name}” eliminado
+  pt-BR: Espaço de trabalho “%{name}” excluído
+  ja: "ワークスペース「%{name}」を削除しました"
 workspaces.name_empty:
   en: Type a name
   zh-TW: 請輸入名稱
@@ -8491,6 +8771,22 @@ ops.state_queued_paused:
   es: En cola, cola en pausa
   pt-BR: Na fila, fila pausada
   ja: 待機中（キューは一時停止中）
+ops.state_checking:
+  en: "Checking names…"
+  zh-TW: "正在檢查名稱…"
+  zh-CN: "正在检查名称…"
+  de: Namen werden geprüft…
+  es: Comprobando nombres…
+  pt-BR: Verificando nomes…
+  ja: 名前を確認中…
+ops.state_asking:
+  en: "Waiting for your choice"
+  zh-TW: "等待你的選擇"
+  zh-CN: "等待你的选择"
+  de: Wartet auf deine Auswahl
+  es: Esperando tu elección
+  pt-BR: Aguardando sua escolha
+  ja: 選択を待っています
 ops.state_verifying:
   en: "Verifying…"
   zh-TW: "正在驗證…"
@@ -9133,6 +9429,86 @@ preview.ql_key_pages:
   es: Páginas
   pt-BR: Páginas
   ja: ページ
+preview.ql_key_play:
+  en: Play / pause
+  zh-TW: 播放／暫停
+  zh-CN: 播放/暂停
+  de: Wiedergabe / Pause
+  es: Reproducir / pausar
+  pt-BR: Reproduzir / pausar
+  ja: 再生 / 一時停止
+preview.ql_key_seek:
+  en: Back / forward 5 s
+  zh-TW: 倒轉／快轉 5 秒
+  zh-CN: 后退/前进 5 秒
+  de: 5 s zurück / vor
+  es: Retroceder / avanzar 5 s
+  pt-BR: Voltar / avançar 5 s
+  ja: 5 秒戻る / 進む
+preview.ql_key_fullscreen:
+  en: Full screen
+  zh-TW: 全螢幕
+  zh-CN: 全屏
+  de: Vollbild
+  es: Pantalla completa
+  pt-BR: Tela cheia
+  ja: 全画面表示
+preview.video_fullscreen:
+  en: Full screen
+  zh-TW: 全螢幕
+  zh-CN: 全屏
+  de: Vollbild
+  es: Pantalla completa
+  pt-BR: Tela cheia
+  ja: 全画面表示
+preview.video_exit_fullscreen:
+  en: Exit full screen
+  zh-TW: 結束全螢幕
+  zh-CN: 退出全屏
+  de: Vollbild beenden
+  es: Salir de pantalla completa
+  pt-BR: Sair da tela cheia
+  ja: 全画面表示を終了
+preview.video_play:
+  en: Play
+  zh-TW: 播放
+  zh-CN: 播放
+  de: Wiedergabe
+  es: Reproducir
+  pt-BR: Reproduzir
+  ja: 再生
+preview.video_pause:
+  en: Pause
+  zh-TW: 暫停
+  zh-CN: 暂停
+  de: Pause
+  es: Pausar
+  pt-BR: Pausar
+  ja: 一時停止
+preview.video_mute:
+  en: Mute
+  zh-TW: 靜音
+  zh-CN: 静音
+  de: Stummschalten
+  es: Silenciar
+  pt-BR: Silenciar
+  ja: ミュート
+preview.video_unmute:
+  en: Unmute
+  zh-TW: 取消靜音
+  zh-CN: 取消静音
+  de: Ton einschalten
+  es: Activar sonido
+  pt-BR: Ativar som
+  ja: ミュート解除
+preview.video_cant_play:
+  en: This video can't be played here.
+  zh-TW: 這部影片無法在這裡播放。
+  zh-CN: 无法在此播放该视频。
+  de: Dieses Video kann hier nicht abgespielt werden.
+  es: Este video no se puede reproducir aquí.
+  pt-BR: Este vídeo não pode ser reproduzido aqui.
+  ja: この動画はここでは再生できません。
 preview.no_preview:
   en: No preview available
   zh-TW: 無法預覽
@@ -9952,13 +10328,13 @@ shortcuts.search:
   pt-BR: Pesquisar comandos ou teclas
   ja: コマンドまたはキーを検索
 shortcuts.press:
-  en: Press a key (Esc to cancel)
-  zh-TW: 請按下按鍵（Esc 取消）
-  zh-CN: 请按下按键（Esc 取消）
-  de: Taste drücken (Esc zum Abbrechen)
-  es: Presione una tecla (Esc para cancelar)
-  pt-BR: Pressione uma tecla (Esc para cancelar)
-  ja: キーを押してください (Esc でキャンセル)
+  en: Press a key (Esc to cancel, Backspace to clear)
+  zh-TW: 請按下按鍵（Esc 取消，Backspace 清除）
+  zh-CN: 请按下按键（Esc 取消，Backspace 清除）
+  de: Taste drücken (Esc zum Abbrechen, Rücktaste zum Löschen)
+  es: Presione una tecla (Esc para cancelar, Retroceso para borrar)
+  pt-BR: Pressione uma tecla (Esc para cancelar, Backspace para limpar)
+  ja: キーを押してください (Esc でキャンセル、Backspace で解除)
 shortcuts.none:
   en: Not set
   zh-TW: 未設定
@@ -9967,6 +10343,14 @@ shortcuts.none:
   es: Sin asignar
   pt-BR: Não definido
   ja: 未設定
+shortcuts.no_match:
+  en: No command or key matches
+  zh-TW: 沒有符合的指令或按鍵
+  zh-CN: 没有符合的命令或按键
+  de: Kein Befehl und keine Taste passt
+  es: Ningún comando ni tecla coincide
+  pt-BR: Nenhum comando ou tecla corresponde
+  ja: 一致するコマンドやキーはありません
 shortcuts.taken:
   en: "%{key} is already used by %{command}"
   zh-TW: "%{key} 已被「%{command}」使用"
@@ -9975,6 +10359,30 @@ shortcuts.taken:
   es: "%{key} ya lo usa %{command}"
   pt-BR: "%{key} já é usado por %{command}"
   ja: "%{key} は既に %{command} に使われています"
+shortcuts.global:
+  en: Works in any program
+  zh-TW: 在任何程式裡都有效
+  zh-CN: 在任何程序里都有效
+  de: Funktioniert in jedem Programm
+  es: Funciona en cualquier programa
+  pt-BR: Funciona em qualquer programa
+  ja: どのプログラムでも使えます
+shortcuts.global_taken:
+  en: "%{key} is already used by another program"
+  zh-TW: "%{key} 已被其他程式使用"
+  zh-CN: "%{key} 已被其他程序使用"
+  de: "%{key} wird bereits von einem anderen Programm verwendet"
+  es: "%{key} ya lo usa otro programa"
+  pt-BR: "%{key} já é usado por outro programa"
+  ja: "%{key} は他のプログラムで使われています"
+shortcuts.global_failed:
+  en: "%{key} can't be used in every program"
+  zh-TW: "%{key} 無法用在所有程式"
+  zh-CN: "%{key} 无法用在所有程序"
+  de: "%{key} kann nicht in jedem Programm verwendet werden"
+  es: "%{key} no se puede usar en todos los programas"
+  pt-BR: "%{key} não pode ser usada em todos os programas"
+  ja: "%{key} はすべてのプログラムでは使えません"
 shortcuts.swap:
   en: Swap
   zh-TW: 互換
@@ -10031,6 +10439,22 @@ cmd.new_tab:
   es: Nueva pestaña
   pt-BR: Nova guia
   ja: 新しいタブ
+cmd.duplicate_tab:
+  en: Duplicate tab
+  zh-TW: 複製分頁
+  zh-CN: 复制标签页
+  de: Registerkarte duplizieren
+  es: Duplicar pestaña
+  pt-BR: Duplicar guia
+  ja: タブを複製
+cmd.open_terminal:
+  en: Open in Terminal
+  zh-TW: 在終端機開啟
+  zh-CN: 在终端中打开
+  de: In Terminal öffnen
+  es: Abrir en Terminal
+  pt-BR: Abrir no Terminal
+  ja: ターミナルで開く
 cmd.new_window:
   en: New window
   zh-TW: 新增視窗
@@ -10191,6 +10615,14 @@ cmd.focus_computer_search:
   es: Buscar en este equipo
   pt-BR: Pesquisar neste computador
   ja: PC を検索
+cmd.global_search:
+  en: Bring Arke forward and search this PC
+  zh-TW: 叫出 Arke 並搜尋這台電腦
+  zh-CN: 调出 Arke 并搜索这台电脑
+  de: Arke nach vorn holen und diesen PC durchsuchen
+  es: Traer Arke al frente y buscar en este equipo
+  pt-BR: Trazer o Arke para a frente e pesquisar neste computador
+  ja: Arke を前面に出して PC を検索
 cmd.refresh:
   en: Refresh
   zh-TW: 重新整理
@@ -10980,3 +11412,155 @@ access.compare:
   es: "-"
   pt-BR: "-"
   ja: "M"
+conflict.title:
+  en: "Some names are already taken"
+  zh-TW: "有些名稱已被使用"
+  zh-CN: "有些名称已被占用"
+  de: "Einige Namen sind schon vergeben"
+  es: "Algunos nombres ya existen"
+  pt-BR: "Alguns nomes já existem"
+  ja: "同じ名前の項目があります"
+conflict.one:
+  en: "“%{dest}” already has an item named “%{name}”."
+  zh-TW: "「%{dest}」裡已經有名為「%{name}」的項目。"
+  zh-CN: "“%{dest}”中已有名为“%{name}”的项目。"
+  de: "In „%{dest}“ gibt es schon ein Element namens „%{name}“."
+  es: "“%{dest}” ya tiene un elemento llamado “%{name}”."
+  pt-BR: "“%{dest}” já tem um item chamado “%{name}”."
+  ja: "「%{dest}」には「%{name}」という名前の項目が既にあります。"
+conflict.many:
+  en: "%{count} items have names already taken in “%{dest}”."
+  zh-TW: "有 %{count} 個項目的名稱在「%{dest}」裡已被使用。"
+  zh-CN: "有 %{count} 个项目的名称在“%{dest}”中已被占用。"
+  de: "Die Namen von %{count} Elementen gibt es in „%{dest}“ schon."
+  es: "%{count} elementos tienen nombres que ya existen en “%{dest}”."
+  pt-BR: "%{count} itens têm nomes que já existem em “%{dest}”."
+  ja: "%{count} 個の項目と同じ名前が「%{dest}」に既にあります。"
+conflict.merged:
+  en: "Folders with the same name are merged, and same-named items inside them are listed too."
+  zh-TW: "同名的資料夾會合併，其中同名的項目也列在下面。"
+  zh-CN: "同名的文件夹会合并，其中同名的项目也列在下面。"
+  de: "Ordner mit gleichem Namen werden zusammengeführt; gleichnamige Elemente darin stehen auch in der Liste."
+  es: "Las carpetas con el mismo nombre se combinan; los elementos de dentro con el mismo nombre también aparecen en la lista."
+  pt-BR: "Pastas com o mesmo nome são mescladas; os itens dentro delas com o mesmo nome também aparecem na lista."
+  ja: "同じ名前のフォルダーは統合されます。その中で名前が重なる項目もここに表示されます。"
+conflict.for_all:
+  en: "For all:"
+  zh-TW: "全部："
+  zh-CN: "全部："
+  de: "Für alle:"
+  es: "Para todos:"
+  pt-BR: "Para todos:"
+  ja: "すべて："
+conflict.all_keep_both:
+  en: "Keep both"
+  zh-TW: "全部保留兩者"
+  zh-CN: "全部保留两者"
+  de: "Alle behalten"
+  es: "Conservar ambos"
+  pt-BR: "Manter ambos"
+  ja: "すべて両方を残す"
+conflict.all_replace:
+  en: "Replace all"
+  zh-TW: "全部取代"
+  zh-CN: "全部替换"
+  de: "Alle ersetzen"
+  es: "Reemplazar todos"
+  pt-BR: "Substituir todos"
+  ja: "すべて置き換える"
+conflict.all_skip:
+  en: "Skip all"
+  zh-TW: "全部略過"
+  zh-CN: "全部跳过"
+  de: "Alle überspringen"
+  es: "Omitir todos"
+  pt-BR: "Ignorar todos"
+  ja: "すべてスキップ"
+conflict.keep_both:
+  en: "Keep both"
+  zh-TW: "兩者都保留"
+  zh-CN: "两者都保留"
+  de: "Beide behalten"
+  es: "Conservar ambos"
+  pt-BR: "Manter ambos"
+  ja: "両方を残す"
+conflict.replace:
+  en: "Replace"
+  zh-TW: "取代"
+  zh-CN: "替换"
+  de: "Ersetzen"
+  es: "Reemplazar"
+  pt-BR: "Substituir"
+  ja: "置き換える"
+conflict.skip:
+  en: "Skip"
+  zh-TW: "略過"
+  zh-CN: "跳过"
+  de: "Überspringen"
+  es: "Omitir"
+  pt-BR: "Ignorar"
+  ja: "スキップ"
+conflict.go:
+  en: "Continue"
+  zh-TW: "繼續"
+  zh-CN: "继续"
+  de: "Fortfahren"
+  es: "Continuar"
+  pt-BR: "Continuar"
+  ja: "続行"
+conflict.list:
+  en: "Items whose names are taken"
+  zh-TW: "名稱已被使用的項目"
+  zh-CN: "名称已被占用的项目"
+  de: "Elemente, deren Namen vergeben sind"
+  es: "Elementos cuyo nombre ya existe"
+  pt-BR: "Itens cujo nome já existe"
+  ja: "名前が重なる項目"
+conflict.incoming:
+  en: "This item: %{details}"
+  zh-TW: "這個項目：%{details}"
+  zh-CN: "此项目：%{details}"
+  de: "Dieses Element: %{details}"
+  es: "Este elemento: %{details}"
+  pt-BR: "Este item: %{details}"
+  ja: "この項目：%{details}"
+conflict.existing:
+  en: "Already there: %{details}"
+  zh-TW: "已有的：%{details}"
+  zh-CN: "已有的：%{details}"
+  de: "Schon vorhanden: %{details}"
+  es: "Ya existente: %{details}"
+  pt-BR: "Já existente: %{details}"
+  ja: "既存：%{details}"
+conflict.folder:
+  en: "Folder"
+  zh-TW: "資料夾"
+  zh-CN: "文件夹"
+  de: "Ordner"
+  es: "Carpeta"
+  pt-BR: "Pasta"
+  ja: "フォルダー"
+conflict.newer:
+  en: "Newer"
+  zh-TW: "較新"
+  zh-CN: "较新"
+  de: "Neuer"
+  es: "Más reciente"
+  pt-BR: "Mais recente"
+  ja: "新しい"
+elevate.needed:
+  en: "Administrator permission is needed."
+  zh-TW: "需要系統管理員權限。"
+  zh-CN: "需要管理员权限。"
+  de: "Dafür sind Administratorrechte nötig."
+  es: "Se necesita permiso de administrador."
+  pt-BR: "É necessária permissão de administrador."
+  ja: "管理者の許可が必要です。"
+elevate.continue:
+  en: "Continue as administrator"
+  zh-TW: "以系統管理員身分繼續"
+  zh-CN: "以管理员身份继续"
+  de: "Als Administrator fortfahren"
+  es: "Continuar como administrador"
+  pt-BR: "Continuar como administrador"
+  ja: "管理者として続行"

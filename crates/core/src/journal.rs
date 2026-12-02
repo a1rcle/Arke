@@ -247,6 +247,36 @@ mod fake {
         pub fn list_calls(&self) -> usize {
             self.state.lock().list_calls
         }
+
+        /// Makes [`Journal::list`] return for `root` what the index service lists of what `fs`
+        /// holds there: breadth first, each folder's items together, nothing from inside the
+        /// folders it doesn't go into ([`crate::index::descends_into`]).
+        pub fn set_listing_from(&self, fs: &dyn crate::fs::Fs, root: impl Into<PathBuf>) {
+            let root = root.into();
+            let mut listing: Vec<Listed> = Vec::new();
+            let mut queue = std::collections::VecDeque::from([(root.clone(), super::LISTED_ROOT)]);
+            while let Some((dir, at)) = queue.pop_front() {
+                let Ok(items) = fs.read_dir(&dir) else {
+                    continue;
+                };
+                for entry in items.flatten() {
+                    let ix = u32::try_from(listing.len()).unwrap_or(super::LISTED_ROOT);
+                    let folder = if entry.is_dir_like() { 0x10 } else { 0 };
+                    listing.push(Listed {
+                        parent: at,
+                        name: entry.name.to_string(),
+                        attributes: entry.attributes | folder,
+                        size: entry.size,
+                        mtime: 0,
+                        link: matches!(entry.kind, crate::entry::EntryKind::Link { .. }),
+                    });
+                    if crate::index::descends_into(&entry) {
+                        queue.push_back((dir.join(&*entry.name), ix));
+                    }
+                }
+            }
+            self.set_listing(root, listing);
+        }
     }
 
     impl Journal for FakeJournal {

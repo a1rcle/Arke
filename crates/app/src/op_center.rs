@@ -109,6 +109,11 @@ pub(crate) struct Job {
     pub(crate) redo: Option<u64>,
     /// For a failed job: the operation that tries the failed items again ("Retry").
     pub(crate) retry: Option<crate::shell::FileOp>,
+    /// For a failed job: the items refused for lack of permission, to run again as administrator
+    /// ("Continue as administrator", #586).
+    pub(crate) elevate: Option<crate::shell::FileOp>,
+    /// For a job that failed on several items: every one of them, behind the summary (#575).
+    pub(crate) failures: Option<crate::shell::FailureList>,
     /// Was waiting in the queue at the last poll; the clock restarts when it starts for real.
     was_queued: bool,
     /// Recent (time, items done, bytes done) samples for speed
@@ -167,6 +172,8 @@ impl Job {
             || self.progress.cancel.load(Ordering::Relaxed)
             || self.progress.queued.load(Ordering::Relaxed)
             || self.progress.verifying.load(Ordering::Relaxed)
+            || self.progress.checking.load(Ordering::Relaxed)
+            || self.progress.asking.load(Ordering::Relaxed)
         {
             return None;
         }
@@ -216,6 +223,14 @@ impl Job {
                     t!("ops.state_queued")
                 }
                 .into_owned()
+            }
+            // Before a copy or move: reading the destination for names taken there, then waiting
+            // for the user's choices about them.
+            JobState::Running if self.progress.asking.load(Ordering::Relaxed) => {
+                t!("ops.state_asking").into_owned()
+            }
+            JobState::Running if self.progress.checking.load(Ordering::Relaxed) => {
+                t!("ops.state_checking").into_owned()
             }
             JobState::Running if self.progress.verifying.load(Ordering::Relaxed) => {
                 self.fraction().map_or_else(
@@ -447,6 +462,8 @@ impl OpCenter {
             undo: None,
             redo: None,
             retry: None,
+            elevate: None,
+            failures: None,
             was_queued: false,
             samples: VecDeque::new(),
         });
@@ -543,6 +560,36 @@ impl OpCenter {
         });
     }
 
+    /// The failed job can run again as administrator with this operation; its failure says that
+    /// administrator permission is needed (`needed`).
+    pub(crate) fn set_elevate(cx: &mut App, id: u64, op: crate::shell::FileOp, needed: &str) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        cx.update_global::<Self, _>(|center, _| {
+            if let Some(job) = center.jobs.iter_mut().find(|job| job.id == id) {
+                if let JobState::Failed(why) = &mut job.state {
+                    crate::shell::add_sentence(why, needed);
+                }
+                job.elevate = Some(op);
+            }
+        });
+    }
+
+    /// Takes the job's operation to run as administrator (once: it runs as a new job).
+    pub(crate) fn take_elevate(cx: &mut App, id: u64) -> Option<crate::shell::FileOp> {
+        if !cx.has_global::<Self>() {
+            return None;
+        }
+        cx.update_global::<Self, _>(|center, _| {
+            center
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == id)
+                .and_then(|job| job.elevate.take())
+        })
+    }
+
     /// Takes the job's retry operation (once: the retry runs as a new job).
     pub(crate) fn take_retry(cx: &mut App, id: u64) -> Option<crate::shell::FileOp> {
         if !cx.has_global::<Self>() {
@@ -555,6 +602,35 @@ impl OpCenter {
                 .find(|job| job.id == id)
                 .and_then(|job| job.retry.take())
         })
+    }
+
+    /// The failed job has this list of every failed item behind its summary.
+    pub(crate) fn set_failures(cx: &mut App, id: u64, list: crate::shell::FailureList) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        cx.update_global::<Self, _>(|center, _| {
+            if let Some(job) = center.jobs.iter_mut().find(|job| job.id == id) {
+                job.failures = Some(list);
+            }
+        });
+    }
+
+    /// Opens or closes the full list of a failed job's items.
+    pub(crate) fn toggle_failures(cx: &mut App, id: u64) {
+        if !cx.has_global::<Self>() {
+            return;
+        }
+        cx.update_global::<Self, _>(|center, _| {
+            if let Some(list) = center
+                .jobs
+                .iter_mut()
+                .find(|job| job.id == id)
+                .and_then(|job| job.failures.as_mut())
+            {
+                list.open = !list.open;
+            }
+        });
     }
 
     /// Paste learns its target only after reading the clipboard.
@@ -723,6 +799,8 @@ mod tests {
             undo: None,
             redo: None,
             retry: None,
+            elevate: None,
+            failures: None,
             was_queued: false,
             samples: VecDeque::new(),
         };
@@ -746,6 +824,8 @@ mod tests {
             undo: None,
             redo: None,
             retry: None,
+            elevate: None,
+            failures: None,
             was_queued: false,
             samples: VecDeque::new(),
         };
@@ -821,6 +901,8 @@ mod tests {
             undo: None,
             redo: None,
             retry: None,
+            elevate: None,
+            failures: None,
             was_queued: false,
             samples: VecDeque::new(),
         };
@@ -852,6 +934,8 @@ mod tests {
             undo: None,
             redo: None,
             retry: None,
+            elevate: None,
+            failures: None,
             was_queued: false,
             samples: VecDeque::new(),
         });
@@ -887,6 +971,8 @@ mod tests {
                 undo: None,
                 redo: None,
                 retry: None,
+                elevate: None,
+                failures: None,
                 was_queued: false,
                 samples: VecDeque::new(),
             });

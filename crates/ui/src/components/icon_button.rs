@@ -1,5 +1,5 @@
-//! Icon-only buttons: the top bar's, the small ones beside a tab or a path segment, and the quiet
-//! ones next to content.
+//! Icon-only buttons: the top bar's, the small ones beside a tab or a path segment or in a field
+//! (the ×), and the quiet ones next to content.
 
 use gpui::{
     AnyView, App, ClickEvent, Div, ElementId, Pixels, Rgba, SharedString, Stateful,
@@ -12,12 +12,17 @@ use crate::assets::Icon;
 use crate::keynav::KeyStop;
 use crate::theme;
 
-/// How big an [`IconButton`] is: a square, with the icon in its middle.
+/// How big an [`IconButton`] is: a square, with the icon in its middle. Up to 24 px it has a small
+/// radius ([`theme::r_4`]), from 26 px a button's ([`theme::r_8`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconButtonSize {
-    /// 20 px with a 12 px icon: a tab's pin and close buttons, the path bar's chevrons.
+    /// 20 px with a 12 px icon: a tab's pin and close buttons, the path bar's chevrons, the ×
+    /// that clears a field or takes an item off a list.
     Small,
-    /// A small control's height with a 16 px icon: beside content (the preview pane's title row).
+    /// [`theme::h_ctl_xs`] (24 px) with a 16 px icon: the sidebar's section and tab buttons.
+    Compact,
+    /// A small control's height (26 px) with a 16 px icon: beside content (the preview pane's
+    /// title row), a bar's actions at half width.
     Medium,
     /// A full control's height with a 16 px icon: the top bar.
     #[default]
@@ -29,6 +34,7 @@ impl IconButtonSize {
     fn metrics(self) -> (Pixels, Pixels, Pixels) {
         match self {
             Self::Small => (theme::s_20(), theme::r_4(), theme::icon_sm()),
+            Self::Compact => (theme::h_ctl_xs(), theme::r_4(), theme::icon()),
             Self::Medium => (theme::h_ctl_sm(), theme::r_8(), theme::icon()),
             Self::Large => (theme::h_ctl(), theme::r_8(), theme::icon()),
         }
@@ -39,7 +45,8 @@ impl IconButtonSize {
 /// usually what its tooltip says).
 ///
 /// By default it has no background until the pointer is on it (a strong wash, as the top bar's
-/// buttons); [`Self::quiet`] is the lighter look of buttons beside content.
+/// buttons); [`Self::quiet`] is the lighter look of buttons beside content. Pressed, either keeps
+/// the strong wash and lights its icon up to the text color.
 #[derive(IntoElement)]
 #[must_use]
 #[expect(
@@ -52,6 +59,7 @@ pub struct IconButton {
     label: SharedString,
     size: IconButtonSize,
     quiet: bool,
+    danger: bool,
     selected: bool,
     expanded: Option<bool>,
     disabled: bool,
@@ -73,6 +81,7 @@ impl IconButton {
             label: label.into(),
             size: IconButtonSize::default(),
             quiet: false,
+            danger: false,
             selected: false,
             expanded: None,
             disabled: false,
@@ -96,6 +105,13 @@ impl IconButton {
     /// to content, where the top bar's stronger wash would be heavy.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
+        self
+    }
+
+    /// While `danger`, it deletes or removes something: its icon turns to the danger color under
+    /// the pointer only, as a quiet [`super::ButtonVariant::QuietDanger`] button's text does.
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
         self
     }
 
@@ -167,6 +183,7 @@ impl IconButton {
             label,
             size,
             quiet,
+            danger,
             selected,
             expanded,
             disabled,
@@ -181,7 +198,14 @@ impl IconButton {
         let enabled = !disabled;
         let (side, radius, icon_size) = size.metrics();
         let selector = selector.unwrap_or_else(|| id.to_string());
-        let group = quiet.then(|| SharedString::from(format!("icon-button-{selector}")));
+        // The icon follows the button's pointer state: it lights up while the button is pressed,
+        // and a quiet one's under the pointer too; a danger one's turns red instead.
+        let group = enabled.then(|| SharedString::from(format!("icon-button-{selector}")));
+        let lit = if danger {
+            theme::danger()
+        } else {
+            theme::text()
+        };
         let color = if disabled {
             theme::text_disabled()
         } else if selected {
@@ -203,6 +227,7 @@ impl IconButton {
             .items_center()
             .justify_center()
             .rounded(radius)
+            .focus_visible(|s| s.shadow(theme::focus_ring()))
             .when(selected, |d| d.bg(theme::wash_strong()))
             .when(enabled, |d| {
                 d.cursor_pointer()
@@ -213,6 +238,7 @@ impl IconButton {
                             theme::wash_strong()
                         })
                     })
+                    .active(|s| s.bg(theme::wash_strong()))
                     .when_some(on_click, |d, handler| {
                         d.on_click(move |event, window, cx| handler(event, window, cx))
                     })
@@ -226,8 +252,13 @@ impl IconButton {
                     .when_some(turn, |s, turn| {
                         s.with_transformation(Transformation::rotate(radians(turn)))
                     })
-                    .when_some(group.filter(|_| enabled), |s, group| {
-                        s.group_hover(group, |s| s.text_color(theme::text()))
+                    // An id, so the icon can tell its button is pressed (`group_active`).
+                    .id("icon")
+                    .when_some(group.clone().filter(|_| quiet || danger), |s, group| {
+                        s.group_hover(group, move |s| s.text_color(lit))
+                    })
+                    .when_some(group, |s, group| {
+                        s.group_active(group, move |s| s.text_color(lit))
                     }),
             )
             .when_some(tooltip, |d, build| {

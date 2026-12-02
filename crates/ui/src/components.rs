@@ -1,5 +1,6 @@
 //! Reusable controls drawn the way Arke draws them everywhere: buttons, icon buttons, toggles,
-//! switches, checkboxes, cards, menu rows and a dialog's buttons.
+//! switches, checkboxes, cards, menu rows, a dialog's buttons, the segmented control, keycaps and
+//! the frames of text boxes.
 //!
 //! Each one is built from explicit inputs (its text, icon, state and handlers) and reads nothing
 //! of the app: what it says comes from the caller, in the user's language, and what a click does
@@ -10,14 +11,19 @@
 //! with `.child(...)`. Most implement [`Styled`](gpui::Styled), so a caller can still place one
 //! (`.flex_none()`, `.w_full()`); those also have `into_div()`, the control as the `div` it draws,
 //! for behavior that lives in the app (a tooltip below a toolbar button, a toolbar's own key
-//! handling).
+//! handling). The text box frames ([`field_frame`], [`search_frame`]) and a segment's style
+//! ([`segment`]) are functions on the caller's own element, as what goes in them differs from
+//! place to place.
 
 pub mod button;
 pub mod card;
 pub mod checkbox;
 pub mod dialog_buttons;
+pub mod field;
 pub mod icon_button;
+pub mod keycap;
 pub mod menu_row;
+pub mod segmented;
 pub mod switch;
 pub mod toggle;
 
@@ -25,8 +31,11 @@ pub use button::{Button, ButtonSize, ButtonVariant};
 pub use card::Card;
 pub use checkbox::{CheckState, Checkbox};
 pub use dialog_buttons::DialogButtons;
+pub use field::{field, field_frame, search_field, search_frame};
 pub use icon_button::{IconButton, IconButtonSize};
+pub use keycap::Keycap;
 pub use menu_row::MenuRow;
+pub use segmented::{Segmented, segment, segment_radius};
 pub use switch::Switch;
 pub use toggle::Toggle;
 

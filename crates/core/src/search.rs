@@ -15,10 +15,18 @@
 //! - The name text matches as [`Query::names`] says (#396): exact searches use substring terms;
 //!   [`NameMatch::Similar`] matches fuzzily and lists the exact matches first, the others after
 //!   them ([`SearchResults::similar`]). Switching between them only reparses, no rewalk.
+//! - Chinese names also match by their pinyin (#217): a name with Han characters goes to nucleo
+//!   once more per spelling (`push_hit`), and a hit matched several ways is listed once.
+//! - Where an index covers the root and is current ([`TreeSource`]), it stands in for the walk
+//!   (#563): it goes over just the root's subtree and its items stream to nucleo as they are
+//!   found; only the folders it doesn't enter are walked. Its items know which files are cloud
+//!   placeholders, so a content search reads the same files either way. An index that can't
+//!   stand in (not current, its children table not built yet) leaves the search to the walk.
 
 use std::borrow::Cow;
 use std::io;
-use std::path::PathBuf;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -30,7 +38,7 @@ use crate::content::ContentMatcher;
 use crate::entry::{Entry, EntryKind};
 use crate::filter::entry_accepted;
 use crate::fs::Fs;
-use crate::index::IndexedTree;
+use crate::index::{IndexedTree, ItemSink};
 use crate::index_query::{Clock, NameMatch, Query, exact_text, fuzzy_text};
 use crate::service::Gen;
 
@@ -88,10 +96,12 @@ pub struct SearchResults {
 /// Receives result snapshots on the coordinator thread.
 pub type SearchSink = Arc<dyn Fn(SearchResults) + Send + Sync>;
 
-/// Everything below a folder (any depth) from an index: `(folder, show hidden, cancel)`, `None`
-/// when no index covers the folder (see [`crate::index_service::IndexService::items_under`]).
+/// Everything below a folder (any depth) from an index, handed to the sink as found: `(folder,
+/// show hidden, cancel, sink)`. `None` when no index covers the folder, before anything is
+/// handed over; also when cancelled or when the sink breaks (see
+/// [`crate::index_service::IndexService::items_under`]).
 pub type TreeSource =
-    Arc<dyn Fn(&std::path::Path, bool, &AtomicBool) -> Option<IndexedTree> + Send + Sync>;
+    Arc<dyn Fn(&Path, bool, &AtomicBool, &mut ItemSink<'_>) -> Option<IndexedTree> + Send + Sync>;
 
 enum Cmd {
     Start {
@@ -130,8 +140,8 @@ impl SearchService {
         Self::with_index(fs, sink, None)
     }
 
-    /// Like [`Self::new`], but a search below a network folder that `index` covers takes the
-    /// folder's items from it instead of walking the share.
+    /// Like [`Self::new`], but a search below a folder that `index` covers takes the folder's
+    /// items from it instead of walking all of it.
     pub fn with_index(fs: Arc<dyn Fs>, sink: SearchSink, index: Option<TreeSource>) -> Self {
         let (cmd, rx) = flume::unbounded();
         Self {
@@ -240,6 +250,8 @@ struct Progress {
     errors: AtomicU32,
     done: AtomicBool,
     truncated: AtomicBool,
+    /// Items given to nucleo for pinyin spellings, besides each hit's own ([`push_hit`]).
+    spelled: AtomicU64,
 }
 
 struct Active {
@@ -457,10 +469,14 @@ fn exact_first(hits: Vec<Arc<SearchHit>>, text: &str) -> (Vec<Arc<SearchHit>>, u
     let mut matcher = nucleo::Matcher::new(Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let (mut exact, similar): (Vec<_>, Vec<_>) = hits.into_iter().partition(|hit| {
-        let haystack: &str = if path { &hit.rel } else { &hit.entry.name };
-        pattern
-            .score(nucleo::Utf32Str::new(haystack, &mut buf), &mut matcher)
-            .is_some()
+        if path {
+            pattern
+                .score(nucleo::Utf32Str::new(&hit.rel, &mut buf), &mut matcher)
+                .is_some()
+        } else {
+            // A name with every term in its pinyin is an exact match too (#217).
+            crate::pinyin::name_score(&pattern, &hit.entry.name, &mut matcher, &mut buf).is_some()
+        }
     });
     let count = similar.len();
     exact.extend(similar);
@@ -497,12 +513,34 @@ fn snapshot(nucleo: &Nucleo<Arc<SearchHit>>, a: &Active, searching: bool) -> Sea
     let (hits, matched) = if a.query.is_empty() {
         (Vec::new(), 0)
     } else {
-        let matched = snap.matched_item_count();
-        let take = matched.min(MAX_HITS as u32);
-        let mut hits: Vec<Arc<SearchHit>> = snap
-            .matched_items(0..take)
-            .map(|item| Arc::clone(item.data))
-            .collect();
+        let mut matched = snap.matched_item_count();
+        let spelled = a.walk.progress.spelled.load(Ordering::Relaxed);
+        let mut hits: Vec<Arc<SearchHit>> = if spelled > 0 {
+            // A hit can match through its own item and its spellings' (`push_hit`): the best
+            // one stays, in the same order. A window twice as wide leaves room for those.
+            let take = matched.min(2 * MAX_HITS as u32);
+            let mut seen: std::collections::HashSet<*const SearchHit> =
+                std::collections::HashSet::new();
+            let mut hits = Vec::new();
+            for item in snap.matched_items(0..take) {
+                if seen.insert(Arc::as_ptr(item.data)) && hits.len() < MAX_HITS {
+                    hits.push(Arc::clone(item.data));
+                }
+            }
+            matched = if a.query.text.trim().is_empty() {
+                // No name text: every item matches, each spelling's with its hit's.
+                matched.saturating_sub(u32::try_from(spelled).unwrap_or(u32::MAX))
+            } else {
+                // The items seen twice don't count again (an estimate past the window).
+                matched - (take - u32::try_from(seen.len()).unwrap_or(take))
+            };
+            hits
+        } else {
+            let take = matched.min(MAX_HITS as u32);
+            snap.matched_items(0..take)
+                .map(|item| Arc::clone(item.data))
+                .collect()
+        };
         // No name to rank by: newest first, like "This PC". Content hits stay in the order
         // found so the list doesn't jump while files are read.
         if a.query.text.trim().is_empty() && a.query.content_needle().is_none() {
@@ -567,8 +605,24 @@ fn spawn_walk(
     walk
 }
 
-fn push_hit(injector: &Injector<Arc<SearchHit>>, hit: SearchHit) {
-    injector.push(Arc::new(hit), |hit, cols| {
+/// Hands a hit to nucleo. A name with Han characters goes in once more per pinyin spelling
+/// (#217), each such item with the spelling as its name and no path (a path query matches the
+/// hit's own item), all sharing the hit: [`snapshot`] keeps one per hit. Counted in
+/// [`Progress::spelled`]; other names cost one check of their bytes.
+fn push_hit(injector: &Injector<Arc<SearchHit>>, progress: &Progress, hit: SearchHit) {
+    let spellings = crate::pinyin::spellings(&hit.entry.name);
+    let hit = Arc::new(hit);
+    let extra = spellings.len() as u64;
+    for text in spellings {
+        injector.push(Arc::clone(&hit), move |_, cols| {
+            cols[COL_NAME] = text.as_str().into();
+        });
+    }
+    if extra > 0 {
+        // After the items are in, so the count never runs ahead of them.
+        progress.spelled.fetch_add(extra, Ordering::Relaxed);
+    }
+    injector.push(hit, |hit, cols| {
         cols[COL_NAME] = hit.entry.name.as_ref().into();
         cols[COL_PATH] = hit.rel.as_ref().into();
     });
@@ -594,24 +648,19 @@ fn walk_tree(
     } else {
         (1, CONTENT_THREADS)
     };
-    // On a file server an index that covers the folder stands in for the walk: listing the
-    // share folder by folder is what takes the time there.
-    let mut indexed = if network {
-        spec.index
-            .as_ref()
-            .and_then(|source| source(&spec.root, spec.show_hidden, cancel))
-    } else {
-        None
-    };
+    // An index that covers the folder stands in for the walk, for a content search too: its items
+    // know which files are cloud placeholders, which the walk never reads (reading one downloads
+    // it), and nothing else decides what's read.
+    let index = spec.index.as_ref();
     let Some(matcher) = spec.query.content_needle().and_then(ContentMatcher::new) else {
         gather(
             fs,
             spec,
-            indexed.take(),
+            index,
             list_threads,
             cancel,
             progress,
-            &mut |hit| push_hit(injector, hit),
+            &mut |hit| push_hit(injector, progress, hit),
         );
         return;
     };
@@ -640,7 +689,7 @@ fn walk_tree(
                     progress.read.fetch_add(1, Ordering::Relaxed);
                     if let Some(line) = found {
                         hit.snippet = Some(Arc::from(line));
-                        push_hit(injector, hit);
+                        push_hit(injector, progress, hit);
                     }
                 }
             });
@@ -649,7 +698,7 @@ fn walk_tree(
         gather(
             fs,
             spec,
-            indexed.take(),
+            index,
             list_threads,
             cancel,
             progress,
@@ -658,11 +707,8 @@ fn walk_tree(
                     return;
                 }
                 if let Some(p) = &name_pattern
-                    && p.score(
-                        nucleo::Utf32Str::new(&hit.entry.name, &mut buf),
-                        &mut name_matcher,
-                    )
-                    .is_none()
+                    && crate::pinyin::name_score(p, &hit.entry.name, &mut name_matcher, &mut buf)
+                        .is_none()
                 {
                     return;
                 }
@@ -672,49 +718,90 @@ fn walk_tree(
     });
 }
 
-/// Hands every item below the root to `found`: from `indexed` (an index's items, plus a walk of
-/// the folders it doesn't enter) when given, otherwise by walking.
+/// Hands every item below the root to `found`: from `index` (its items, plus a walk of the folders
+/// it doesn't enter) where it covers the root, otherwise by walking.
 fn gather(
     fs: &Arc<dyn Fs>,
     spec: &WalkSpec,
-    indexed: Option<IndexedTree>,
+    index: Option<&TreeSource>,
     threads: usize,
     cancel: &Arc<AtomicBool>,
     progress: &Progress,
     found: &mut dyn FnMut(SearchHit),
 ) {
-    let Some(tree) = indexed else {
-        walk_items(
-            fs,
-            spec,
-            vec![PathBuf::new()],
-            threads,
-            cancel,
-            progress,
-            found,
-        );
+    let root = vec![PathBuf::new()];
+    let Some(source) = index else {
+        walk_items(fs, spec, root, threads, cancel, progress, found);
         return;
     };
-    let filtered = spec.query.has_filters() || spec.query.content.is_some();
-    for item in tree.items {
-        if cancel.load(Ordering::Relaxed) {
-            return;
+    match from_index(source, spec, cancel, progress, found) {
+        FromIndex::Covered(tree) => {
+            let rest: Vec<PathBuf> = tree
+                .unindexed
+                .iter()
+                .map(String::as_str)
+                .map(rel_path)
+                .collect();
+            if !rest.is_empty() {
+                walk_items(fs, spec, rest, threads, cancel, progress, found);
+            }
         }
-        if !filtered || entry_accepted(&spec.query, &item.entry) {
+        FromIndex::Stopped => {}
+        FromIndex::Uncovered => walk_items(fs, spec, root, threads, cancel, progress, found),
+    }
+}
+
+/// An index's relative `a\b` as a path relative to the root.
+fn rel_path(key: &str) -> PathBuf {
+    key.split('\\').filter(|part| !part.is_empty()).collect()
+}
+
+/// What the index made of a search's root.
+enum FromIndex {
+    /// It handed over what it has there; it doesn't enter these folders.
+    Covered(IndexedTree),
+    /// It doesn't cover the root (or can't stand in for a walk): nothing was handed over.
+    Uncovered,
+    /// Cancelled, or at the [`MAX_ITEMS`] cap, partway.
+    Stopped,
+}
+
+/// Hands the index's items below the root to `found`, as they are found, filtered like a walk
+/// filters them.
+fn from_index(
+    source: &TreeSource,
+    spec: &WalkSpec,
+    cancel: &AtomicBool,
+    progress: &Progress,
+    found: &mut dyn FnMut(SearchHit),
+) -> FromIndex {
+    let filtered = spec.query.has_filters() || spec.query.content.is_some();
+    let mut handed = false;
+    let mut stopped = false;
+    let tree = source(&spec.root, spec.show_hidden, cancel, &mut |rel, entry| {
+        handed = true;
+        if cancel.load(Ordering::Relaxed) {
+            stopped = true;
+            return ControlFlow::Break(());
+        }
+        if !filtered || entry_accepted(&spec.query, &entry) {
             found(SearchHit {
-                rel: Arc::from(item.rel),
-                entry: item.entry,
+                rel: Arc::from(rel),
+                entry,
                 snippet: None,
             });
         }
         if progress.scanned.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_ITEMS {
             progress.truncated.store(true, Ordering::Relaxed);
-            return;
+            stopped = true;
+            return ControlFlow::Break(());
         }
-    }
-    if !tree.unindexed.is_empty() {
-        let start = tree.unindexed.into_iter().map(PathBuf::from).collect();
-        walk_items(fs, spec, start, threads, cancel, progress, found);
+        ControlFlow::Continue(())
+    });
+    match tree {
+        Some(tree) => FromIndex::Covered(tree),
+        None if handed || stopped || cancel.load(Ordering::Relaxed) => FromIndex::Stopped,
+        None => FromIndex::Uncovered,
     }
 }
 
@@ -743,37 +830,7 @@ fn walk_items(
         .any(|c| crate::index::is_skipped_dir(&c.as_os_str().to_string_lossy().to_lowercase()));
     // Set when this walk ends (cap reached, cancelled): queued folders aren't listed.
     let stop = Arc::new(AtomicBool::new(false));
-    let (work_tx, work_rx) = flume::unbounded::<PathBuf>();
-    let (done_tx, done_rx) = flume::unbounded::<(PathBuf, Option<Vec<io::Result<Entry>>>)>();
-    for _ in 0..threads.max(1) {
-        let (work_rx, done_tx) = (work_rx.clone(), done_tx.clone());
-        let (fs, root, stop, cancel) = (
-            Arc::clone(fs),
-            spec.root.clone(),
-            Arc::clone(&stop),
-            Arc::clone(cancel),
-        );
-        let spawned = std::thread::Builder::new()
-            .name("search-list".into())
-            .spawn(move || {
-                while let Ok(rel_dir) = work_rx.recv() {
-                    let listed = if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                        Some(Vec::new())
-                    } else {
-                        fs.read_dir(&root.join(&rel_dir))
-                            .ok()
-                            .map(Iterator::collect)
-                    };
-                    if done_tx.send((rel_dir, listed)).is_err() {
-                        return;
-                    }
-                }
-            });
-        if let Err(err) = spawned {
-            log::error!("failed to spawn search lister thread: {err}");
-        }
-    }
-    drop((work_rx, done_tx));
+    let (work_tx, done_rx) = spawn_listers(fs, &spec.root, threads, &stop, cancel);
     let mut pending = start.len();
     for dir in start {
         let _ = work_tx.send(dir);
@@ -829,6 +886,55 @@ fn walk_items(
     stop.store(true, Ordering::Relaxed);
 }
 
+/// What [`spawn_listers`] gives: where folders to list go, and where their listings come back.
+type Listers = (
+    flume::Sender<PathBuf>,
+    flume::Receiver<(PathBuf, Option<Vec<io::Result<Entry>>>)>,
+);
+
+/// Starts `threads` threads listing the folders (relative to `root`) sent to them. Once `stop` or
+/// `cancel` is set, they answer what's left with empty listings.
+fn spawn_listers(
+    fs: &Arc<dyn Fs>,
+    root: &Path,
+    threads: usize,
+    stop: &Arc<AtomicBool>,
+    cancel: &Arc<AtomicBool>,
+) -> Listers {
+    let (work_tx, work_rx) = flume::unbounded::<PathBuf>();
+    let (done_tx, done_rx) = flume::unbounded::<(PathBuf, Option<Vec<io::Result<Entry>>>)>();
+    for _ in 0..threads.max(1) {
+        let (work_rx, done_tx) = (work_rx.clone(), done_tx.clone());
+        let (fs, root, stop, cancel) = (
+            Arc::clone(fs),
+            root.to_path_buf(),
+            Arc::clone(stop),
+            Arc::clone(cancel),
+        );
+        let spawned = std::thread::Builder::new()
+            .name("search-list".into())
+            .spawn(move || {
+                while let Ok(rel_dir) = work_rx.recv() {
+                    let listed = if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        Some(Vec::new())
+                    } else {
+                        fs.read_dir(&root.join(&rel_dir))
+                            .ok()
+                            .map(Iterator::collect)
+                    };
+                    if done_tx.send((rel_dir, listed)).is_err() {
+                        return;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            log::error!("failed to spawn search lister thread: {err}");
+        }
+    }
+    drop((work_rx, done_tx));
+    (work_tx, done_rx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,18 +948,64 @@ mod tests {
         Entry::new(name, EntryKind::Dir, 0, None, 0)
     }
 
-    /// What an index would hand over: items, and folders it doesn't enter.
-    fn tree(items: Vec<(&str, Entry)>, unindexed: &[&str]) -> IndexedTree {
-        IndexedTree {
-            items: items
-                .into_iter()
-                .map(|(rel, entry)| crate::index::IndexedItem {
-                    rel: rel.to_owned(),
-                    entry,
+    /// An index that covers `at`: hands over `items` in that order and names `unindexed` as the
+    /// folders it doesn't enter. `asked` counts the times it was asked about any folder.
+    fn indexed(
+        at: &str,
+        items: Vec<(&str, Entry)>,
+        unindexed: &[&str],
+        asked: &Arc<AtomicU32>,
+    ) -> TreeSource {
+        let at = PathBuf::from(at);
+        let items: Vec<(String, Entry)> = items
+            .into_iter()
+            .map(|(rel, entry)| (rel.to_owned(), entry))
+            .collect();
+        let unindexed: Vec<String> = unindexed.iter().map(|s| (*s).to_owned()).collect();
+        let asked = Arc::clone(asked);
+        Arc::new(
+            move |root: &Path, _: bool, _: &AtomicBool, found: &mut ItemSink<'_>| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                if root != at {
+                    return None;
+                }
+                for (rel, entry) in &items {
+                    if found(rel.as_str(), entry.clone()).is_break() {
+                        return None;
+                    }
+                }
+                Some(IndexedTree {
+                    unindexed: unindexed.clone(),
                 })
-                .collect(),
-            unindexed: unindexed.iter().map(|s| (*s).to_owned()).collect(),
-        }
+            },
+        )
+    }
+
+    /// A real index of what `fs` holds below `root` (no changes since, children table built as
+    /// the index service builds it), as a search source.
+    fn index_of(fs: &FakeFs, root: &str, skip_build_dirs: bool) -> TreeSource {
+        let mut index = crate::index::Index::build(
+            fs,
+            &[PathBuf::from(root)],
+            2,
+            &AtomicBool::new(false),
+            &crate::index::BuildProgress::default(),
+            &|| {},
+            skip_build_dirs,
+        );
+        index.index_children();
+        let overlay = crate::index::Overlay::default();
+        Arc::new(
+            move |dir: &Path, show_hidden: bool, cancel: &AtomicBool, found: &mut ItemSink<'_>| {
+                index.items_under(dir, &overlay, show_hidden, cancel, found)
+            },
+        )
+    }
+
+    fn sorted(r: &SearchResults) -> Vec<String> {
+        let mut found = rels(r);
+        found.sort();
+        found
     }
 
     fn collect() -> (SearchSink, flume::Receiver<SearchResults>) {
@@ -919,6 +1071,35 @@ mod tests {
         // Blank query shows nothing.
         let g = svc.set_query("", Clock::default());
         assert!(settle(&rx, g).hits.is_empty());
+    }
+
+    /// #217: Chinese names are found by their pinyin, full or initials, Simplified and
+    /// Traditional; a hit matched through several spellings is listed and counted once.
+    #[test]
+    fn chinese_names_are_found_by_pinyin() {
+        let fs = FakeFs::new();
+        fs.insert_dir(
+            r"C:\p",
+            vec![dir("文档"), file("bg.png"), file("银行流水.xlsx")],
+        );
+        fs.insert_dir(r"C:\p\文档", vec![file("报告.docx"), file("報告.pdf")]);
+        let (sink, rx) = collect();
+        let svc = SearchService::new(fs, sink);
+        let g = svc.start(PathBuf::from(r"C:\p"), false, "bg", Clock::default());
+        let r = settle(&rx, g);
+        assert_eq!(sorted(&r), ["bg.png", r"文档\報告.pdf", r"文档\报告.docx"]);
+        assert_eq!(r.matched, 3, "each hit once");
+        let g = svc.set_query("yinhang", Clock::default());
+        assert_eq!(rels(&settle(&rx, g)), ["银行流水.xlsx"]);
+        let g = svc.set_query("wendang", Clock::default());
+        assert_eq!(rels(&settle(&rx, g)), ["文档"]);
+        let g = svc.set_query("报告", Clock::default());
+        assert_eq!(rels(&settle(&rx, g)), [r"文档\报告.docx"]);
+        // Filters alone match every item, spellings' too: still counted once.
+        let g = svc.set_query("ext:pdf", Clock::default());
+        let r = settle(&rx, g);
+        assert_eq!(rels(&r), [r"文档\報告.pdf"]);
+        assert_eq!(r.matched, 1);
     }
 
     /// #396: an exact search lists the names as typed; a similar one lists them first and the
@@ -1049,28 +1230,35 @@ mod tests {
         assert_eq!((rels(&r), r.read), (vec![r"docs\plan.txt".to_owned()], 1));
     }
 
-    /// Below a network folder an index covers, a search takes the items from the index: nothing
-    /// is listed, and a content search opens only the files that qualify. Elsewhere it walks.
+    /// Below a folder an index covers, a search takes the items from the index: nothing is
+    /// listed, and a content search opens only the files that qualify, on a network folder as on
+    /// a local one. Folders no index covers are walked.
     #[test]
-    fn indexed_network_folders_are_not_walked() {
+    fn indexed_folders_are_not_walked() {
         let fs = FakeFs::new();
         fs.insert_dir(r"\\nas\s", vec![dir("docs")]);
         fs.insert_dir(r"\\nas\s\docs", vec![file("plan.txt"), file("pic.jpg")]);
         fs.set_content(r"\\nas\s\docs\plan.txt", b"budget".to_vec());
-        fs.insert_dir(r"C:\local", vec![file("plan.txt")]);
-        fs.set_content(r"C:\local\plan.txt", b"budget".to_vec());
-        let source: TreeSource = Arc::new(|root, _, _| {
-            (root == std::path::Path::new(r"\\nas\s")).then(|| {
-                tree(
-                    vec![
-                        ("docs", dir("docs")),
-                        (r"docs\plan.txt", file("plan.txt")),
-                        (r"docs\pic.jpg", file("pic.jpg")),
-                    ],
-                    &[],
-                )
-            })
-        });
+        fs.insert_dir(r"C:\local", vec![dir("docs")]);
+        fs.insert_dir(r"C:\local\docs", vec![file("plan.txt"), file("pic.jpg")]);
+        fs.set_content(r"C:\local\docs\plan.txt", b"budget".to_vec());
+        fs.insert_dir(r"C:\other", vec![file("plan.txt")]);
+        let items = || {
+            vec![
+                ("docs", dir("docs")),
+                (r"docs\plan.txt", file("plan.txt")),
+                (r"docs\pic.jpg", file("pic.jpg")),
+            ]
+        };
+        let asked = Arc::new(AtomicU32::new(0));
+        let share = indexed(r"\\nas\s", items(), &[], &asked);
+        let local = indexed(r"C:\local", items(), &[], &asked);
+        let source: TreeSource = Arc::new(
+            move |root: &Path, show_hidden: bool, cancel: &AtomicBool, found: &mut ItemSink<'_>| {
+                share(root, show_hidden, cancel, &mut *found)
+                    .or_else(|| local(root, show_hidden, cancel, found))
+            },
+        );
         let (sink, rx) = collect();
         let svc = SearchService::with_index(Arc::clone(&fs) as Arc<dyn Fs>, sink, Some(source));
         let g = svc.start(PathBuf::from(r"\\nas\s"), false, "plan", Clock::default());
@@ -1084,9 +1272,43 @@ mod tests {
         let r = settle(&rx, g);
         assert_eq!((rels(&r), r.read), (vec![r"docs\plan.txt".to_owned()], 1));
         assert_eq!(fs.read_dir_calls(), 0, "the share was never listed");
+
         let g = svc.start(PathBuf::from(r"C:\local"), false, "plan", Clock::default());
+        assert_eq!(rels(&settle(&rx, g)), [r"docs\plan.txt"]);
+        assert_eq!(fs.read_dir_calls(), 0, "the local folder was never listed");
+        let asked_before = asked.load(Ordering::SeqCst);
+        let g = svc.start(
+            PathBuf::from(r"C:\local"),
+            false,
+            "content:budget",
+            Clock::default(),
+        );
+        let r = settle(&rx, g);
+        assert_eq!((rels(&r), r.read), (vec![r"docs\plan.txt".to_owned()], 1));
+        assert_eq!(fs.read_dir_calls(), 0, "nor for a content search");
+        assert!(asked.load(Ordering::SeqCst) > asked_before);
+
+        let g = svc.start(PathBuf::from(r"C:\other"), false, "plan", Clock::default());
         assert_eq!(rels(&settle(&rx, g)), ["plan.txt"]);
-        assert_eq!(fs.read_dir_calls(), 1, "local folders are walked");
+        assert_eq!(fs.read_dir_calls(), 1, "no index covers it: walked");
+    }
+
+    /// An index that can't stand in (not current, its children table not built, not covering the
+    /// folder) answers `None` without handing anything over, and the search walks it all.
+    #[test]
+    fn without_a_current_index_the_folder_is_walked() {
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\big", vec![dir("a"), file("plan.txt")]);
+        fs.insert_dir(r"C:\big\a", vec![file("plan-a.txt")]);
+        let asked = Arc::new(AtomicU32::new(0));
+        let source = indexed(r"C:\elsewhere", vec![], &[], &asked);
+        let (sink, rx) = collect();
+        let svc = SearchService::with_index(Arc::clone(&fs) as Arc<dyn Fs>, sink, Some(source));
+        let g = svc.start(PathBuf::from(r"C:\big"), false, "plan", Clock::default());
+        let r = settle(&rx, g);
+        assert_eq!(sorted(&r), [r"a\plan-a.txt", "plan.txt"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!((fs.read_dir_calls(), r.scanned), (2, 3));
     }
 
     /// Folders the index doesn't enter (build folders, exclusions) are walked on top of what the
@@ -1095,22 +1317,187 @@ mod tests {
     fn folders_the_index_skips_are_walked() {
         let fs = FakeFs::new();
         fs.insert_dir(r"\\nas\s\node_modules", vec![file("plan-lib.js")]);
-        let source: TreeSource = Arc::new(|_, _, _| {
-            Some(tree(
-                vec![
-                    ("plan.txt", file("plan.txt")),
-                    ("node_modules", dir("node_modules")),
-                ],
-                &["node_modules"],
-            ))
-        });
+        let source = indexed(
+            r"\\nas\s",
+            vec![
+                ("plan.txt", file("plan.txt")),
+                ("node_modules", dir("node_modules")),
+            ],
+            &["node_modules"],
+            &Arc::new(AtomicU32::new(0)),
+        );
         let (sink, rx) = collect();
         let svc = SearchService::with_index(Arc::clone(&fs) as Arc<dyn Fs>, sink, Some(source));
         let g = svc.start(PathBuf::from(r"\\nas\s"), false, "plan", Clock::default());
-        let mut found = rels(&settle(&rx, g));
-        found.sort();
-        assert_eq!(found, [r"node_modules\plan-lib.js", "plan.txt"]);
+        assert_eq!(
+            sorted(&settle(&rx, g)),
+            [r"node_modules\plan-lib.js", "plan.txt"]
+        );
         assert_eq!(fs.read_dir_calls(), 1, "only the skipped folder is listed");
+    }
+
+    /// From a real index of the same tree, a search finds exactly what the walk finds: hidden
+    /// items only when shown, links listed but not entered, snapshots and the recycle bin not
+    /// entered, build folders (not in the index) walked, and the same filters. Every hit shows the
+    /// attribute letters a walk shows; cloud placeholders come as placeholders, and a content
+    /// search never reads them: it reads the same files either way.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one tree, every query compared")]
+    fn the_index_finds_what_the_walk_finds() {
+        let fs = FakeFs::new();
+        let attrs = |e: Entry, attributes: u32| Entry { attributes, ..e };
+        let when = |e: Entry, secs: u64| Entry {
+            modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(secs)),
+            ..e
+        };
+        let sized = |e: Entry, size: u64| Entry { size, ..e };
+        fs.insert_dir(
+            r"C:\t",
+            vec![
+                dir("docs"),
+                attrs(dir("secret"), 0x2),
+                Entry::new("loop", EntryKind::Link { is_dir: true }, 0, None, 0),
+                dir("#snapshot"),
+                dir("$RECYCLE.BIN"),
+                dir("node_modules"),
+                attrs(file("hidden-plan.txt"), 0x2),
+                when(sized(file("plan.txt"), 10), 1_700_000_000),
+            ],
+        );
+        fs.insert_dir(
+            r"C:\t\docs",
+            vec![
+                when(sized(file("plan-big.txt"), 5_000_000), 1_600_000_000),
+                when(sized(file("photo-plan.jpg"), 2_000), 1_750_000_000),
+                dir("plan-folder"),
+                // Online-only (OneDrive) and offline (moved to other storage).
+                attrs(sized(file("plan-cloud.txt"), 10), 0x40_0000 | 0x20),
+                attrs(sized(file("plan-offline.txt"), 10), 0x1000),
+                // Read-only, system, archive, compressed (not shown).
+                attrs(file("plan-ro.txt"), 0x1 | 0x20),
+                attrs(file("plan-sys.dll"), 0x4 | 0x20 | 0x800),
+                attrs(file("plan-all.txt"), 0x1 | 0x2 | 0x4 | 0x20),
+            ],
+        );
+        fs.insert_dir(r"C:\t\docs\plan-folder", vec![file("inner.md")]);
+        fs.insert_dir(r"C:\t\secret", vec![file("plan-secret.txt")]);
+        fs.insert_dir(r"C:\t\loop", vec![file("plan-loop.txt")]);
+        fs.insert_dir(r"C:\t\#snapshot", vec![file("plan-old.txt")]);
+        fs.insert_dir(r"C:\t\$RECYCLE.BIN", vec![file("plan-gone.txt")]);
+        fs.insert_dir(r"C:\t\node_modules", vec![file("plan-lib.js")]);
+        for path in [
+            r"C:\t\plan.txt",
+            r"C:\t\hidden-plan.txt",
+            r"C:\t\docs\plan-cloud.txt",
+            r"C:\t\docs\plan-offline.txt",
+            r"C:\t\docs\plan-folder\inner.md",
+            r"C:\t\secret\plan-secret.txt",
+            r"C:\t\node_modules\plan-lib.js",
+        ] {
+            fs.set_content(path, b"the budget for this year".to_vec());
+        }
+        let source = index_of(&fs, r"C:\t", true);
+        // What a hit shows: where, its attribute letters, whether it's a placeholder, the line.
+        let shown = |r: &SearchResults| {
+            let mut hits: Vec<(String, &str, bool, Option<String>)> = r
+                .hits
+                .iter()
+                .map(|h| {
+                    (
+                        h.rel.to_string(),
+                        h.entry.attribute_letters(),
+                        h.entry.is_cloud_placeholder(),
+                        h.snippet.as_deref().map(str::to_owned),
+                    )
+                })
+                .collect();
+            hits.sort();
+            hits
+        };
+        let (sink, rx) = collect();
+        let walk = SearchService::new(Arc::clone(&fs) as Arc<dyn Fs>, sink);
+        let (sink, irx) = collect();
+        let index = SearchService::with_index(Arc::clone(&fs) as Arc<dyn Fs>, sink, Some(source));
+        let root = || PathBuf::from(r"C:\t");
+        for query in [
+            "plan",
+            "plan type:image",
+            "plan ext:txt",
+            "plan size:>1mb",
+            "plan dm:<2021-01-01",
+            "dm:>2024-01-01",
+            "type:folder",
+            "file:",
+            "ext:md",
+            r"docs\plan",
+            "content:budget",
+            "plan content:budget",
+        ] {
+            for show_hidden in [false, true] {
+                let g = walk.start(root(), show_hidden, query, Clock::default());
+                let walked = settle(&rx, g);
+                let listed = fs.read_dir_calls();
+                let g = index.start(root(), show_hidden, query, Clock::default());
+                let from_index = settle(&irx, g);
+                let case = format!("{query:?}, hidden shown: {show_hidden}");
+                assert_eq!(shown(&from_index), shown(&walked), "{case}");
+                assert_eq!(from_index.read, walked.read, "files read: {case}");
+                assert_eq!(
+                    fs.read_dir_calls() - listed,
+                    1,
+                    "only node_modules is listed ({case})"
+                );
+                let placeholder = shown(&from_index)
+                    .into_iter()
+                    .find(|(rel, ..)| rel == r"docs\plan-cloud.txt");
+                if query == "plan" {
+                    assert!(
+                        placeholder.as_ref().is_some_and(|(_, _, cloud, _)| *cloud),
+                        "{case}"
+                    );
+                }
+                if query.contains("content:") {
+                    assert!(placeholder.is_none(), "a placeholder was read ({case})");
+                    assert!(!from_index.hits.is_empty(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// A new search stops the index's pass of the last one: a source that never ends on its own
+    /// sees the search stop asking.
+    #[test]
+    fn a_new_search_stops_the_index_pass() {
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\next", vec![file("plan.txt")]);
+        let (ended_tx, ended_rx) = flume::bounded::<()>(1);
+        let source: TreeSource = Arc::new(
+            move |root: &Path, _: bool, cancel: &AtomicBool, found: &mut ItemSink<'_>| {
+                if root != Path::new(r"C:\endless") {
+                    return None;
+                }
+                let mut i = 0u64;
+                loop {
+                    let name = format!("f{i}.txt");
+                    if cancel.load(Ordering::Relaxed) || found(&name, file(&name)).is_break() {
+                        let _ = ended_tx.try_send(());
+                        return None;
+                    }
+                    i += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            },
+        );
+        let (sink, rx) = collect();
+        let svc = SearchService::with_index(Arc::clone(&fs) as Arc<dyn Fs>, sink, Some(source));
+        let _endless = svc.start(PathBuf::from(r"C:\endless"), false, "f1", Clock::default());
+        std::thread::sleep(Duration::from_millis(50));
+        let g = svc.start(PathBuf::from(r"C:\next"), false, "plan", Clock::default());
+        assert!(
+            ended_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the pass went on"
+        );
+        assert_eq!(rels(&settle(&rx, g)), ["plan.txt"]);
     }
 
     /// Searching inside a snapshot folder on purpose finds what's in it.

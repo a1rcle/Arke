@@ -1,0 +1,1106 @@
+Arke's changes to src/window.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/window.rs b/src/window.rs
+index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c50453d44da3 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -50,11 +50,17 @@ pub struct WindowsWindowState {
+     pub border_offset: WindowBorderOffset,
+     pub appearance: Cell<WindowAppearance>,
+     pub background_appearance: Cell<WindowBackgroundAppearance>,
++    /// zed#63821: whether the window is active, tracked from `WM_ACTIVATE`. Decides
++    /// whether the inactive top border is shown; see
++    /// [`WindowsWindowInner::update_top_border`].
++    pub active: Cell<bool>,
+     pub scale_factor: Cell<f32>,
+     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
+ 
+     pub callbacks: Callbacks,
+     pub frame_signal: Arc<PlatformFrameSignal>,
++    /// Arke: whether the vsync thread should keep ticking this window (see `frame_gate.rs`).
++    pub(crate) frames: Arc<WindowFrames>,
+     pub input_handler: Cell<Option<PlatformInputHandler>>,
+     pub ime_enabled: Cell<bool>,
+     pub pending_surrogate: Cell<Option<u16>>,
+@@ -79,6 +85,17 @@ pub struct WindowsWindowState {
+     /// Shared with [`WindowsPlatformState::cursor_visible`].
+     pub cursor_visible: Arc<AtomicBool>,
+     pub nc_button_pressed: Cell<Option<u32>>,
++    /// Set when a left press in the client area of an inactive window was let through without
++    /// activating it (see `mouse_activate_answer` in `events.rs`). The window is activated
++    /// when that button is released over it; a press that became a drag to another program
++    /// never is.
++    pub activate_on_release: Cell<bool>,
++    /// Buttons pressed in the client area and not yet released, one bit each (see
++    /// `handle_capture_changed_msg` in `events.rs`).
++    pub pressed_buttons: Cell<u8>,
++    /// Arke: touch screen contacts in progress, reported to GPUI as touch events (see
++    /// `touch.rs`).
++    pub touches: Touches,
+ 
+     pub display: Cell<WindowsDisplay>,
+     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
+@@ -87,6 +104,8 @@ pub struct WindowsWindowState {
+     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
+     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+     fullscreen: Cell<Option<StyleAndBounds>>,
++    /// Arke: the window's placement when it went fullscreen, put back when it leaves.
++    fullscreen_placement: Cell<Option<WINDOWPLACEMENT>>,
+     initial_placement: Cell<Option<WindowOpenStatus>>,
+     hwnd: HWND,
+     pub(crate) a11y: RefCell<Option<A11yState>>,
+@@ -109,6 +128,11 @@ pub(crate) struct WindowsWindowInner {
+     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
+     pub(crate) platform_window_handle: HWND,
+     pub(crate) parent_hwnd: Option<HWND>,
++    /// Arke: a `WindowKind::AnchoredPopup` (a menu level). It is owned by its parent window,
++    /// never activated, and never takes focus.
++    pub(crate) popup: bool,
++    /// Arke: mouse input goes to the window below this popup (see `set_popup_mouse_passthrough`).
++    pub(crate) mouse_passthrough: Cell<bool>,
+ }
+ 
+ impl WindowsWindowState {
+@@ -124,6 +148,7 @@ impl WindowsWindowState {
+         disable_direct_composition: bool,
+         invalidate_devices: Arc<AtomicBool>,
+         draw_coordinator: Rc<DrawCoordinator>,
++        vsync_wake: Arc<VSyncWake>,
+     ) -> Result<Self> {
+         let scale_factor = {
+             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+@@ -166,11 +191,14 @@ impl WindowsWindowState {
+             border_offset,
+             appearance: Cell::new(appearance),
+             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
++            // zed#63821
++            active: Cell::new(false),
+             scale_factor: Cell::new(scale_factor),
+             restore_from_minimized: Cell::new(restore_from_minimized),
+             min_size,
+             callbacks,
+             frame_signal: Arc::new(PlatformFrameSignal::new()),
++            frames: Arc::new(WindowFrames::new(vsync_wake)),
+             input_handler: Cell::new(input_handler),
+             ime_enabled: Cell::new(true),
+             pending_surrogate: Cell::new(pending_surrogate),
+@@ -184,8 +212,12 @@ impl WindowsWindowState {
+             current_cursor: Cell::new(current_cursor),
+             cursor_visible,
+             nc_button_pressed: Cell::new(nc_button_pressed),
++            activate_on_release: Cell::new(false),
++            pressed_buttons: Cell::new(0),
++            touches: Touches::default(),
+             display: Cell::new(display),
+             fullscreen: Cell::new(fullscreen),
++            fullscreen_placement: Cell::new(None),
+             initial_placement: Cell::new(initial_placement),
+             hwnd,
+             invalidate_devices,
+@@ -219,9 +251,13 @@ impl WindowsWindowState {
+                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                 ..Default::default()
+             };
+-            GetWindowPlacement(self.hwnd, &mut placement)
+-                .context("failed to get window placement")
+-                .log_err();
++            // A window being destroyed has no placement any more: only a live one is worth an
++            // error in the log (Arke: these filled the log on every close).
++            if GetWindowPlacement(self.hwnd, &mut placement).is_err()
++                && IsWindow(Some(self.hwnd)).as_bool()
++            {
++                log::error!("failed to get window placement");
++            }
+             placement
+         };
+         (
+@@ -282,6 +318,7 @@ impl WindowsWindowInner {
+             context.disable_direct_composition,
+             context.invalidate_devices.clone(),
+             context.draw_coordinator.clone(),
++            context.vsync_wake.clone(),
+         )?;
+ 
+         Ok(Rc::new(Self {
+@@ -300,6 +337,8 @@ impl WindowsWindowInner {
+             platform_window_handle: context.platform_window_handle,
+             system_settings: WindowsSystemSettings::new(),
+             parent_hwnd: context.parent_hwnd,
++            popup: context.popup,
++            mouse_passthrough: Cell::new(false),
+         }))
+     }
+ 
+@@ -318,6 +357,16 @@ impl WindowsWindowInner {
+                     None => {
+                         let (window_bounds, _) = this.state.calculate_window_bounds();
+                         this.state.fullscreen_restore_bounds.set(window_bounds);
++                        // Arke: the whole placement (maximized or not, the restored bounds), put
++                        // back as it was when fullscreen ends.
++                        let mut placement = WINDOWPLACEMENT {
++                            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
++                            ..Default::default()
++                        };
++                        let saved = unsafe { GetWindowPlacement(this.hwnd, &mut placement) };
++                        this.state
++                            .fullscreen_placement
++                            .set(saved.is_ok().then_some(placement));
+ 
+                         let style =
+                             WINDOW_STYLE(unsafe { get_window_long(this.hwnd, GWL_STYLE) } as _);
+@@ -362,6 +411,15 @@ impl WindowsWindowInner {
+                     )
+                 }
+                 .log_err();
++                // Arke: leaving fullscreen puts the placement back exactly (a window that was
++                // maximized is maximized again, with its restored bounds as before).
++                if !this.state.is_fullscreen()
++                    && let Some(placement) = this.state.fullscreen_placement.take()
++                {
++                    unsafe { SetWindowPlacement(this.hwnd, &placement) }
++                        .context("failed to restore the window placement after fullscreen")
++                        .log_err();
++                }
+             })
+             .detach();
+     }
+@@ -433,20 +491,30 @@ struct WindowCreateContext {
+     directx_devices: DirectXDevices,
+     invalidate_devices: Arc<AtomicBool>,
+     draw_coordinator: Rc<DrawCoordinator>,
++    vsync_wake: Arc<VSyncWake>,
+     parent_hwnd: Option<HWND>,
++    popup: bool,
+ }
+ 
+ impl WindowsWindow {
++    /// `popup_owner`: for a `WindowKind::AnchoredPopup`, the window of `PopupOptions::parent`.
+     pub(crate) fn new(
+         handle: AnyWindowHandle,
+         params: WindowParams,
+         creation_info: WindowCreationInfo,
++        popup_owner: Option<HWND>,
+     ) -> Result<Self> {
+-        // Native popups are not implemented on Windows yet. Rejecting lets callers fall back to
+-        // gpui's in-window popovers.
+-        if let WindowKind::AnchoredPopup(_) = params.kind {
+-            return Err(popup::PopupNotSupportedError.into());
+-        }
++        // Arke: a popup is an owned, non-activating `WS_POPUP` placed at its anchor (see
++        // `popup_rect`). Upstream rejects popups on Windows.
++        let popup = match (&params.kind, popup_owner) {
++            (WindowKind::AnchoredPopup(options), Some(owner)) => {
++                Some((owner, popup_rect(owner, options, params.bounds.size)))
++            }
++            (WindowKind::AnchoredPopup(_), None) => {
++                return Err(popup::PopupNotSupportedError.into());
++            }
++            _ => None,
++        };
+ 
+         let WindowCreationInfo {
+             icon,
+@@ -461,6 +529,7 @@ impl WindowsWindow {
+             directx_devices,
+             invalidate_devices,
+             draw_coordinator,
++            vsync_wake,
+         } = creation_info;
+         register_window_class(icon);
+         let parent_hwnd = if params.kind == WindowKind::Dialog {
+@@ -491,7 +560,11 @@ impl WindowsWindow {
+                 .unwrap_or(""),
+         );
+ 
+-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
++        let (mut dwexstyle, dwstyle) = if popup.is_some() {
++            // Owned by its parent, so it stays above it without being topmost over other
++            // programs; no taskbar button or Alt+Tab entry; never activated.
++            (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP)
++        } else if params.kind == WindowKind::PopUp {
+             (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
+         } else {
+             let mut dwstyle = WS_SYSMENU;
+@@ -517,7 +590,15 @@ impl WindowsWindow {
+         }
+ 
+         let hinstance = get_module_handle();
+-        let display = if let Some(display_id) = params.display_id {
++        let popup_display = popup.map(|(_, rect)| {
++            let corner = POINT {
++                x: rect.left,
++                y: rect.top,
++            };
++            let monitor = unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST) };
++            WindowsDisplay::display_id_for_monitor(monitor)
++        });
++        let display = if let Some(display_id) = popup_display.or(params.display_id) {
+             WindowsDisplay::new(display_id)
+         } else {
+             None
+@@ -530,9 +611,9 @@ impl WindowsWindow {
+             handle,
+             hide_title_bar,
+             display,
+-            is_movable: params.is_movable,
+-            is_resizable: params.is_resizable,
+-            is_minimizable: params.is_minimizable,
++            is_movable: params.is_movable && popup.is_none(),
++            is_resizable: params.is_resizable && popup.is_none(),
++            is_minimizable: params.is_minimizable && popup.is_none(),
+             min_size: params.window_min_size,
+             executor,
+             current_cursor,
+@@ -546,19 +627,50 @@ impl WindowsWindow {
+             directx_devices,
+             invalidate_devices,
+             draw_coordinator,
++            vsync_wake,
+             parent_hwnd,
++            popup: popup.is_some(),
+         };
++        // A popup is made at its place, so it gets that monitor's DPI from the start.
++        let (x, y, width, height) = match popup {
++            Some((_, rect)) => (
++                rect.left,
++                rect.top,
++                rect.right - rect.left,
++                rect.bottom - rect.top,
++            ),
++            // A window is made on the monitor it is meant for, so it starts with that monitor's
++            // DPI. Made at `CW_USEDEFAULT` it would start on the primary monitor and, moved by
++            // `SetWindowPlacement` to one with another scale, take `WM_DPICHANGED`'s suggested
++            // rectangle on top of the size already converted for that monitor: scaled twice.
++            None => {
++                let bounds = if display.check_given_bounds(params.bounds) {
++                    params.bounds
++                } else {
++                    display.default_bounds()
++                };
++                let bounds = bounds.to_device_pixels(display.scale_factor());
++                (
++                    bounds.origin.x.0,
++                    bounds.origin.y.0,
++                    bounds.size.width.0,
++                    bounds.size.height.0,
++                )
++            }
++        };
++        let owner = popup.map(|(owner, _)| owner).or(parent_hwnd);
++        let class_name = window_class_for(&params.kind);
+         let creation_result = unsafe {
+             CreateWindowExW(
+                 dwexstyle,
+-                WINDOW_CLASS_NAME,
++                class_name,
+                 &window_name,
+                 dwstyle,
+-                CW_USEDEFAULT,
+-                CW_USEDEFAULT,
+-                CW_USEDEFAULT,
+-                CW_USEDEFAULT,
+-                parent_hwnd,
++                x,
++                y,
++                width,
++                height,
++                owner,
+                 None,
+                 Some(hinstance.into()),
+                 Some(&context as *const _ as *const _),
+@@ -571,9 +683,22 @@ impl WindowsWindow {
+         let hwnd = creation_result?;
+         let this = this.unwrap();
+ 
++        if popup.is_some() {
++            set_non_rude_hwnd(hwnd, true);
++            // zed#63821: always false for a popup, see `needs_win10_top_border`.
++            configure_dwm_dark_mode(hwnd, appearance, this.needs_win10_top_border());
++            this.state.border_offset.update(hwnd)?;
++            if params.show {
++                // Returns whether it was visible before, not an error.
++                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
++            }
++            return Ok(Self(this));
++        }
++
+         register_drag_drop(&this)?;
+         set_non_rude_hwnd(hwnd, true);
+-        configure_dwm_dark_mode(hwnd, appearance);
++        // zed#63821: a dark DWM frame for the Windows 10 top border.
++        configure_dwm_dark_mode(hwnd, appearance, this.needs_win10_top_border());
+         this.state.border_offset.update(hwnd)?;
+         let placement =
+             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+@@ -613,7 +738,11 @@ impl rwh::HasDisplayHandle for WindowsWindow {
+ impl Drop for WindowsWindow {
+     fn drop(&mut self) {
+         self.0.dialog_owner.close();
+-        unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
++        // Arke: a window closed from its title bar is already destroyed by Windows. Hiding,
++        // revoking and destroying it again only logs "invalid window handle" errors.
++        if unsafe { IsWindow(Some(self.0.hwnd)) }.as_bool() {
++            unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
++        }
+         // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
+         // resulting visibility report has nothing to notify.
+         self.0.state.callbacks.visibility_change.take();
+@@ -624,8 +753,14 @@ impl Drop for WindowsWindow {
+             .spawn(async move {
+                 this.dialog_owner.when_idle().await;
+                 let handle = this.hwnd;
++                if !unsafe { IsWindow(Some(handle)) }.as_bool() {
++                    return;
++                }
+                 unsafe {
+-                    RevokeDragDrop(handle).log_err();
++                    // Arke: popups take no drops (see `WindowsWindow::new`).
++                    if !this.popup {
++                        RevokeDragDrop(handle).log_err();
++                    }
+                     DestroyWindow(handle).log_err();
+                 }
+             })
+@@ -695,9 +830,11 @@ impl PlatformWindow for WindowsWindow {
+         let scale_factor = self.scale_factor();
+         let point = unsafe {
+             let mut point: POINT = std::mem::zeroed();
+-            GetCursorPos(&mut point)
+-                .context("unable to get cursor position")
+-                .log_err();
++            // Fails while the screen is locked (another desktop has the cursor): not an error
++            // (Arke: logged as one on every lock).
++            if let Err(err) = GetCursorPos(&mut point) {
++                log::debug!("no cursor position: {err}");
++            }
+             ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
+             point
+         };
+@@ -816,6 +953,11 @@ impl PlatformWindow for WindowsWindow {
+ 
+     fn activate(&self) {
+         let hwnd = self.0.hwnd;
++        if self.0.popup {
++            // Arke: a popup is shown, never activated; focus stays in its parent.
++            unsafe { ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE).ok().log_err() };
++            return;
++        }
+         let this = self.0.clone();
+         self.0
+             .executor
+@@ -939,6 +1081,11 @@ impl PlatformWindow for WindowsWindow {
+                 // DWMSBT_TABBEDWINDOW => MicaAlt
+                 dwm_set_window_composition_attribute(hwnd, 4);
+             }
++            // Arke: DWMSBT_TRANSIENTWINDOW => Acrylic. Like Mica, Windows shows it opaque while
++            // the window is inactive.
++            WindowBackgroundAppearance::AcrylicBackdrop => {
++                dwm_set_window_composition_attribute(hwnd, 3);
++            }
+         }
+     }
+ 
+@@ -957,6 +1104,32 @@ impl PlatformWindow for WindowsWindow {
+         }
+     }
+ 
++    // Arke: the window follows the pointer, as if the title bar (`HTCAPTION`) had been pressed.
++    // Posted rather than sent, since this runs inside the handler of a mouse move and the move
++    // loop must not start in the middle of it.
++    fn start_window_move(&self) {
++        let mut at = POINT::default();
++        // SAFETY: `at` is a valid `POINT` that `GetCursorPos` fills in.
++        if let Err(err) = unsafe { GetCursorPos(&mut at) } {
++            log::debug!("no cursor position: {err}");
++            return;
++        }
++        // SAFETY: releases the mouse capture of this thread; it takes no arguments.
++        unsafe { ReleaseCapture().log_err() };
++        // The screen position goes in the low and high words of `lparam`, as in `WM_NCLBUTTONDOWN`.
++        let lparam = LPARAM(((at.y as u16 as isize) << 16) | (at.x as u16 as isize));
++        // SAFETY: posts a message to this window, which is valid for as long as `self`.
++        unsafe {
++            PostMessageW(
++                Some(self.0.hwnd),
++                WM_NCLBUTTONDOWN,
++                WPARAM(HTCAPTION as usize),
++                lparam,
++            )
++            .log_err();
++        }
++    }
++
+     fn toggle_fullscreen(&self) {
+         if unsafe { IsWindowVisible(self.0.hwnd).as_bool() } {
+             self.0.toggle_fullscreen();
+@@ -974,8 +1147,29 @@ impl PlatformWindow for WindowsWindow {
+         self.state.callbacks.request_frame.set(Some(callback));
+     }
+ 
+-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+-        self.state.callbacks.input.set(Some(callback));
++    // Arke: GPUI calls the frame waker whenever a window needs a frame, so the vsync thread can
++    // stop ticking idle windows (see `frame_gate.rs`).
++    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
++        let frames = Arc::downgrade(&self.state.frames);
++        Some(Rc::new(move || {
++            if let Some(frames) = frames.upgrade() {
++                frames.wake();
++            }
++        }))
++    }
++
++    // GPUI calls this without the frame waker when a window only needs a present.
++    fn schedule_frame(&self) {
++        self.state.frames.wake();
++    }
++
++    fn on_input(&self, mut callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
++        // Arke: noted while it runs, so a hit test arriving meanwhile doesn't ask the app (see
++        // `begin_modal_drag`).
++        self.state.callbacks.input.set(Some(Box::new(move |input| {
++            let _dispatching = DispatchingInput::enter();
++            callback(input)
++        })));
+     }
+ 
+     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+@@ -1036,11 +1230,20 @@ impl PlatformWindow for WindowsWindow {
+     }
+ 
+     fn draw(&self, scene: &Scene) {
++        // zed#63821: the renderer keeps the Windows 10 top border row clear.
++        let top_border_height = self.top_border_height();
+         self.state
+             .renderer
+             .borrow_mut()
+-            .draw(scene, self.state.background_appearance.get())
++            .draw(
++                scene,
++                self.state.background_appearance.get(),
++                top_border_height,
++            )
+             .log_err();
++        // Arke: a window that presented gets one more tick, which serves anything GPUI deferred
++        // meanwhile (a request that came in during a synchronous draw) before it goes idle.
++        self.state.frames.wake();
+     }
+ 
+     #[cfg(feature = "test-support")]
+@@ -1080,8 +1283,34 @@ impl PlatformWindow for WindowsWindow {
+     }
+ 
+     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
++        // Arke: without uiautomationcore.dll (missing on some stripped Windows installs) the
++        // adapter could never answer a screen reader, and its first call into the DLL, which is
++        // delay-loaded, would end the process. With no adapter every a11y path here is a no-op.
++        // See third_party/README.md.
++        // SAFETY: maps the DLL as data from the system folder only (nothing runs, so it is
++        // cheap) and unmaps it again; nothing is called in it.
++        match unsafe {
++            LoadLibraryExW(
++                windows::core::w!("uiautomationcore.dll"),
++                None,
++                LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_AS_DATAFILE,
++            )
++        } {
++            Ok(module) => {
++                let _ = unsafe { FreeLibrary(module) };
++            }
++            Err(_) => {
++                log::info!("uiautomationcore.dll is missing; screen reader support is off");
++                return;
++            }
++        }
+         let action_handler = A11yActionHandler(callbacks.action);
+-        let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
++        // Whether the window is active, as `WM_ACTIVATE` will report it from now on. The first
++        // `WM_ACTIVATE` usually comes before this, while there is no adapter to tell, and the
++        // window isn't always the foreground one yet at this point; when it becomes so, no second
++        // `WM_ACTIVATE` follows. Asking for the foreground window here left the adapter thinking
++        // the window never had focus, so screen readers were given no focused element at all.
++        let is_focused = self.is_active();
+ 
+         let adapter = accesskit_windows::Adapter::new(
+             accesskit_windows::HWND(self.0.hwnd.0),
+@@ -1144,7 +1373,13 @@ impl accesskit::ActionHandler for A11yActionHandler {
+ }
+ 
+ #[implement(IDropTarget)]
+-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
++struct WindowsDragDropHandler(
++    pub Rc<WindowsWindowInner>,
++    /// The files as the source listed them when the drag entered.
++    RefCell<SmallVec<[PathBuf; 2]>>,
++    /// Arke: the keys last reported to GPUI from the drag's key state (`drop_effect.rs`).
++    Cell<Option<Modifiers>>,
++);
+ 
+ impl WindowsDragDropHandler {
+     fn handle_drag_drop(&self, input: PlatformInput) {
+@@ -1153,6 +1388,84 @@ impl WindowsDragDropHandler {
+             self.0.state.callbacks.input.set(Some(func));
+         }
+     }
++
++    /// Arke: tells GPUI the keys held during the drag, when they changed. Another program has
++    /// the keyboard while it drags, so the window hears them from nowhere else (#609).
++    fn report_keys(&self, keys: MODIFIERKEYS_FLAGS) {
++        let modifiers = crate::drop_effect::drag_modifiers(keys);
++        if self.2.replace(Some(modifiers)) == Some(modifiers) {
++            return;
++        }
++        let capslock = self
++            .0
++            .state
++            .last_reported_capslock
++            .get()
++            .unwrap_or_else(current_capslock);
++        self.handle_drag_drop(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
++            modifiers,
++            capslock,
++        }));
++    }
++}
++
++/// The files a data object lists (`CF_HDROP`); else, when it describes virtual files, the marker
++/// path of those; else, when it lists files but names none, the marker of a drop for the shell
++/// to take (see `virtual_drop.rs`); else `None`.
++pub(crate) unsafe fn dropped_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
++    let listed = unsafe { listed_paths(idata_obj) };
++    let marker = |root: &str| SmallVec::from_elem(PathBuf::from(root), 1);
++    match listed {
++        Some(paths) if !paths.is_empty() => Some(paths),
++        listed => {
++            if crate::virtual_drop::offers_virtual_files(idata_obj) {
++                Some(marker(crate::virtual_drop::VIRTUAL_DROP_ROOT))
++            } else {
++                listed.map(|_| marker(crate::virtual_drop::SHELL_DROP_ROOT))
++            }
++        }
++    }
++}
++
++/// The files a data object lists (`CF_HDROP`), or `None` if it lists none.
++unsafe fn listed_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
++    let config = FORMATETC {
++        cfFormat: CF_HDROP.0,
++        ptd: std::ptr::null_mut() as _,
++        dwAspect: DVASPECT_CONTENT.0,
++        lindex: -1,
++        tymed: TYMED_HGLOBAL.0 as _,
++    };
++    unsafe {
++        if idata_obj.QueryGetData(&config as _) != S_OK {
++            return None;
++        }
++        // Arke: some sources (WeChat) say they have CF_HDROP while the drag passes over but only
++        // hand it over on the drop (#482); that refusal isn't an error.
++        let mut idata = match idata_obj.GetData(&config as _) {
++            Ok(idata) => idata,
++            Err(err) if err.code() == windows::Win32::Foundation::DV_E_FORMATETC => {
++                log::debug!("drop source holds CF_HDROP back until the drop: {err}");
++                return None;
++            }
++            Err(err) => {
++                log::error!("reading the dropped files: {err}");
++                return None;
++            }
++        };
++        if idata.u.hGlobal.is_invalid() {
++            return None;
++        }
++        let hdrop = HDROP(idata.u.hGlobal.0);
++        let mut paths = SmallVec::<[PathBuf; 2]>::new();
++        with_file_names(hdrop, |file_name| {
++            if let Some(path) = PathBuf::from_str(&file_name).log_err() {
++                paths.push(path);
++            }
++        });
++        ReleaseStgMedium(&mut idata);
++        Some(paths)
++    }
+ }
+ 
+ #[allow(non_snake_case)]
+@@ -1160,36 +1473,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+     fn DragEnter(
+         &self,
+         pdataobj: windows::core::Ref<IDataObject>,
+-        _grfkeystate: MODIFIERKEYS_FLAGS,
++        grfkeystate: MODIFIERKEYS_FLAGS,
+         pt: &POINTL,
+         pdweffect: *mut DROPEFFECT,
+     ) -> windows::core::Result<()> {
+         unsafe {
+             let idata_obj = pdataobj.ok()?;
+-            let config = FORMATETC {
+-                cfFormat: CF_HDROP.0,
+-                ptd: std::ptr::null_mut() as _,
+-                dwAspect: DVASPECT_CONTENT.0,
+-                lindex: -1,
+-                tymed: TYMED_HGLOBAL.0 as _,
+-            };
+             let cursor_position = POINT { x: pt.x, y: pt.y };
+-            if idata_obj.QueryGetData(&config as _) == S_OK {
+-                *pdweffect = DROPEFFECT_COPY;
+-                let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
+-                    return Ok(());
+-                };
+-                if idata.u.hGlobal.is_invalid() {
+-                    return Ok(());
+-                }
+-                let hdrop = HDROP(idata.u.hGlobal.0);
+-                let mut paths = SmallVec::<[PathBuf; 2]>::new();
+-                with_file_names(hdrop, |file_name| {
+-                    if let Some(path) = PathBuf::from_str(&file_name).log_err() {
+-                        paths.push(path);
+-                    }
+-                });
+-                ReleaseStgMedium(&mut idata);
++            if let Some(paths) = dropped_paths(idata_obj) {
++                // Arke: what the source allows comes in; the effect a drop here would have goes
++                // back, as the app answers with the keys held (`drop_effect.rs`, #609).
++                let allowed = *pdweffect;
++                *self.1.borrow_mut() = paths.clone();
+                 let mut cursor_position = cursor_position;
+                 ScreenToClient(self.0.hwnd, &mut cursor_position)
+                     .ok()
+@@ -1203,9 +1498,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                     ),
+                     paths: ExternalPaths(paths),
+                 });
+-                self.handle_drag_drop(input);
++                self.2.set(None);
++                self.report_keys(grfkeystate);
++                *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
+             } else {
+                 *pdweffect = DROPEFFECT_NONE;
++                crate::virtual_drop::log_formats(idata_obj);
+             }
+             self.0
+                 .drop_target_helper
+@@ -1217,17 +1515,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+ 
+     fn DragOver(
+         &self,
+-        _grfkeystate: MODIFIERKEYS_FLAGS,
++        grfkeystate: MODIFIERKEYS_FLAGS,
+         pt: &POINTL,
+         pdweffect: *mut DROPEFFECT,
+     ) -> windows::core::Result<()> {
+-        let mut cursor_position = POINT { x: pt.x, y: pt.y };
++        let screen_position = POINT { x: pt.x, y: pt.y };
++        let mut cursor_position = screen_position;
+         unsafe {
+-            *pdweffect = DROPEFFECT_COPY;
+-            self.0
+-                .drop_target_helper
+-                .DragOver(&cursor_position, *pdweffect)
+-                .log_err();
+             ScreenToClient(self.0.hwnd, &mut cursor_position)
+                 .ok()
+                 .log_err();
+@@ -1240,7 +1534,17 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 scale_factor,
+             ),
+         });
+-        self.handle_drag_drop(input);
++        // Arke: the keys first, then the move, whose handlers say what a drop would do
++        // (`drop_effect.rs`, #609); the cursor shows that.
++        self.report_keys(grfkeystate);
++        unsafe {
++            let allowed = *pdweffect;
++            *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
++            self.0
++                .drop_target_helper
++                .DragOver(&screen_position, *pdweffect)
++                .log_err();
++        }
+ 
+         Ok(())
+     }
+@@ -1251,6 +1555,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+         }
+         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
+         self.handle_drag_drop(input);
++        self.2.set(None);
++        crate::drop_effect::drag_ended();
+ 
+         Ok(())
+     }
+@@ -1258,13 +1564,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+     fn Drop(
+         &self,
+         pdataobj: windows::core::Ref<IDataObject>,
+-        _grfkeystate: MODIFIERKEYS_FLAGS,
++        grfkeystate: MODIFIERKEYS_FLAGS,
+         pt: &POINTL,
+         pdweffect: *mut DROPEFFECT,
+     ) -> windows::core::Result<()> {
+         let idata_obj = pdataobj.ok()?;
+         let mut cursor_position = POINT { x: pt.x, y: pt.y };
++        // Arke: what the source allows, for the app to keep to (`drop_effect.rs`).
++        // SAFETY: OLE passes a valid pointer.
++        let allowed = unsafe { *pdweffect };
+         unsafe {
++            // Arke: always reported as a copy, whatever Arke does: Arke moves the files itself,
++            // and a source told "moved" may delete them.
+             *pdweffect = DROPEFFECT_COPY;
+             self.0
+                 .drop_target_helper
+@@ -1275,14 +1586,42 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 .log_err();
+         }
+         let scale_factor = self.0.state.scale_factor.get();
+-        let input = PlatformInput::FileDrop(FileDropEvent::Submit {
+-            position: logical_point(
+-                cursor_position.x as f32,
+-                cursor_position.y as f32,
+-                scale_factor,
+-            ),
++        let position = logical_point(
++            cursor_position.x as f32,
++            cursor_position.y as f32,
++            scale_factor,
++        );
++        // Ask for the files again: some sources only make them now. An archive manager (7-Zip,
++        // NanaZip) lists placeholder paths while the drag is under way, extracts to a temp folder
++        // when asked after the button is released, and deletes that folder once the drop
++        // returns. When the list changed, the drag is entered again with it, so the drop sees
++        // the real files (and can take them before this returns).
++        if let Some(paths) = unsafe { dropped_paths(idata_obj) }
++            && *self.1.borrow() != paths
++        {
++            *self.1.borrow_mut() = paths.clone();
++            self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
++            self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Entered {
++                position,
++                paths: ExternalPaths(paths),
++            }));
++        }
++        crate::virtual_drop::log_drop(idata_obj, &self.1.borrow());
++        // Arke: the keys held as the button was released decide what the drop does (#609).
++        self.report_keys(grfkeystate);
++        self.2.set(None);
++        let input = PlatformInput::FileDrop(FileDropEvent::Submit { position });
++        crate::drop_effect::dropping(allowed, || {
++            let paths = self.1.borrow().clone();
++            if crate::virtual_drop::is_virtual_drop(&paths)
++                || crate::virtual_drop::is_shell_drop(&paths)
++            {
++                // Virtual files, or a drop for the shell: the drop handler takes the data object.
++                crate::virtual_drop::offered_while(idata_obj, || self.handle_drag_drop(input));
++            } else {
++                self.handle_drag_drop(input);
++            }
+         });
+-        self.handle_drag_drop(input);
+ 
+         Ok(())
+     }
+@@ -1423,24 +1762,132 @@ enum WindowOpenState {
+     Windowed,
+ }
+ 
+-const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
++/// Arke: the class of normal windows, which other programs find Arke's windows by
++/// (`ahk_class ArkeWindow`). Upstream registers every window as `Zed::Window`.
++const WINDOW_CLASS_NAME: PCWSTR = w!("ArkeWindow");
++/// Arke: the class of every other kind (menus, tooltips, dialogs), so a search for
++/// `ArkeWindow` never lands on a popup.
++const POPUP_CLASS_NAME: PCWSTR = w!("ArkeWindow.Popup");
++
++/// Arke: the class a window of `kind` is made with.
++fn window_class_for(kind: &WindowKind) -> PCWSTR {
++    if matches!(kind, WindowKind::Normal) {
++        WINDOW_CLASS_NAME
++    } else {
++        POPUP_CLASS_NAME
++    }
++}
+ 
+ fn register_window_class(icon_handle: HICON) {
+     static ONCE: Once = Once::new();
+     ONCE.call_once(|| {
+-        let wc = WNDCLASSW {
+-            lpfnWndProc: Some(window_procedure),
+-            hIcon: icon_handle,
+-            lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
+-            style: CS_HREDRAW | CS_VREDRAW,
+-            hInstance: get_module_handle().into(),
+-            hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
+-            ..Default::default()
+-        };
+-        unsafe { RegisterClassW(&wc) };
++        for class in [WINDOW_CLASS_NAME, POPUP_CLASS_NAME] {
++            let wc = WNDCLASSW {
++                lpfnWndProc: Some(window_procedure),
++                hIcon: icon_handle,
++                lpszClassName: PCWSTR(class.as_ptr()),
++                style: CS_HREDRAW | CS_VREDRAW,
++                hInstance: get_module_handle().into(),
++                hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
++                ..Default::default()
++            };
++            unsafe { RegisterClassW(&wc) };
++        }
+     });
+ }
+ 
++/// Arke: `COPYDATASTRUCT::dwData` of the integration API's `WM_COPYDATA` messages ("ARKE"), both
++/// requests and replies.
++pub const COPYDATA_ID: usize = 0x454B_5241;
++
++/// Answers a `WM_COPYDATA` request: the window it was sent to (HWND) and the request bytes, to the
++/// reply bytes.
++type CopyDataHandler = Box<dyn Fn(isize, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
++
++static COPYDATA_HANDLER: std::sync::OnceLock<CopyDataHandler> = std::sync::OnceLock::new();
++
++/// How long a reply waits for the sender's window to take it.
++const COPYDATA_REPLY_TIMEOUT_MS: u32 = 5000;
++
++/// Arke: answers `WM_COPYDATA` messages tagged [`COPYDATA_ID`] sent to any of this process's
++/// windows. `handler` gets the HWND the message was sent to and the request bytes, and returns
++/// the reply bytes (`None`: not answered, the message gets the default handling). The reply goes
++/// straight back to the sender's window (the message's `wParam`) as a `WM_COPYDATA` tagged
++/// [`COPYDATA_ID`], before the message returns `TRUE`, as Total Commander does.
++///
++/// The handler runs inside the window procedure, on the UI thread, at any point GPUI lets Windows
++/// deliver a sent message: it must not touch GPUI's app or entities. Only the first handler set
++/// is kept.
++pub fn set_copydata_handler(
++    handler: impl Fn(isize, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static,
++) {
++    let _ = COPYDATA_HANDLER.set(Box::new(handler));
++}
++
++/// Runs as one of this process's windows is destroyed, with its HWND.
++type DestroyHandler = Box<dyn Fn(isize) + Send + Sync>;
++
++static DESTROY_HANDLER: std::sync::OnceLock<DestroyHandler> = std::sync::OnceLock::new();
++
++/// Arke: `handler` runs with the HWND of each of this process's windows as it is destroyed
++/// (`WM_DESTROY`), while the window still exists: what the app set on a window that Windows
++/// keeps until it is taken off again (the taskbar's relaunch properties) is taken off there.
++///
++/// Like [`set_copydata_handler`]'s, the handler runs inside the window procedure, on the UI
++/// thread: it must not touch GPUI's app or entities. Only the first handler set is kept.
++pub fn set_destroy_handler(handler: impl Fn(isize) + Send + Sync + 'static) {
++    let _ = DESTROY_HANDLER.set(Box::new(handler));
++}
++
++/// Arke: a `WM_COPYDATA` for [`set_copydata_handler`]; `None` leaves the message to the default
++/// handling.
++unsafe fn answer_copydata(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
++    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
++    let handler = COPYDATA_HANDLER.get()?;
++    let data = lparam.0 as *const COPYDATASTRUCT;
++    if data.is_null() {
++        return None;
++    }
++    // SAFETY: for WM_COPYDATA, lParam points to a COPYDATASTRUCT valid during the message.
++    let data = unsafe { &*data };
++    if data.dwData != COPYDATA_ID {
++        return None;
++    }
++    let request: &[u8] = if data.lpData.is_null() || data.cbData == 0 {
++        &[]
++    } else {
++        // SAFETY: lpData holds cbData bytes, valid during the message.
++        unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) }
++    };
++    let reply = handler(hwnd.0 as isize, request)?;
++    let sender = HWND(wparam.0 as *mut _);
++    let len = u32::try_from(reply.len()).ok();
++    if let Some(len) = len
++        && !sender.is_invalid()
++        && sender != hwnd
++        && unsafe { IsWindow(Some(sender)) }.as_bool()
++    {
++        let answer = COPYDATASTRUCT {
++            dwData: COPYDATA_ID,
++            cbData: len,
++            lpData: reply.as_ptr() as *mut _,
++        };
++        // A timeout, so a sender that stopped answering can't hang this window.
++        unsafe {
++            SendMessageTimeoutW(
++                sender,
++                WM_COPYDATA,
++                WPARAM(hwnd.0 as usize),
++                LPARAM(&answer as *const COPYDATASTRUCT as isize),
++                SMTO_ABORTIFHUNG | SMTO_BLOCK,
++                COPYDATA_REPLY_TIMEOUT_MS,
++                None,
++            )
++        };
++    }
++    Some(LRESULT(1))
++}
++
+ unsafe extern "system" fn window_procedure(
+     hwnd: HWND,
+     msg: u32,
+@@ -1465,6 +1912,21 @@ unsafe extern "system" fn window_procedure(
+         };
+     }
+ 
++    // Arke: the integration API. It never touches the window state, which may be borrowed.
++    if msg == WM_COPYDATA
++        && let Some(answer) = unsafe { answer_copydata(hwnd, wparam, lparam) }
++    {
++        return answer;
++    }
++
++    // Arke: the app's cleanup for a window going away (see `set_destroy_handler`). It never
++    // touches the window state either; the message then goes on as usual.
++    if msg == WM_DESTROY
++        && let Some(handler) = DESTROY_HANDLER.get()
++    {
++        handler(hwnd.0 as isize);
++    }
++
+     let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsWindowInner>;
+     if ptr.is_null() {
+         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+@@ -1487,6 +1949,72 @@ unsafe extern "system" fn window_procedure(
+     result
+ }
+ 
++/// Arke: lets mouse input through a popup (`WindowKind::AnchoredPopup`) to the window below it in
++/// this thread, as while a closed menu fades out, or stops letting it through. `hwnd` is the
++/// popup's window handle; other windows are left alone.
++pub fn set_popup_mouse_passthrough(hwnd: isize, passthrough: bool) {
++    if let Some(window) = window_from_hwnd(HWND(hwnd as _))
++        && window.popup
++    {
++        window.mouse_passthrough.set(passthrough);
++    }
++}
++
++thread_local! {
++    /// Arke: an OLE drag started from inside GPUI's event dispatch is running on this thread.
++    static IN_MODAL_DRAG: Cell<bool> = const { Cell::new(false) };
++}
++
++/// Arke: marks this thread as running Windows' modal drag loop (`DoDragDrop`) until the guard is
++/// dropped. The loop is entered from inside GPUI's event dispatch, so the app is borrowed and
++/// asking it where the window controls are can only fail: each `WM_NCHITTEST` (every mouse move
++/// over the window) logged a "RefCell already borrowed" error (#338, #343). Meanwhile the hit
++/// test answers without asking; nothing during a drag is a title bar or a caption button.
++pub fn begin_modal_drag() -> ModalDragGuard {
++    IN_MODAL_DRAG.with(|d| d.set(true));
++    ModalDragGuard(())
++}
++
++/// Ends the modal drag mark when dropped (see [`begin_modal_drag`]).
++#[must_use]
++pub struct ModalDragGuard(());
++
++impl Drop for ModalDragGuard {
++    fn drop(&mut self) {
++        IN_MODAL_DRAG.with(|d| d.set(false));
++    }
++}
++
++thread_local! {
++    /// Arke: how many input callbacks are running on this thread (nested ones included).
++    static DISPATCHING_INPUT: Cell<u32> = const { Cell::new(0) };
++}
++
++/// Arke: marks an input callback as running. The app is borrowed for as long as one runs, so a
++/// `WM_NCHITTEST` that something inside it lets through (a message loop run by a handler, such as
++/// Windows' drag loop) can't ask the app where the window controls are: that only failed and
++/// logged a "RefCell already borrowed" error on every mouse move (#338, #343).
++struct DispatchingInput;
++
++impl DispatchingInput {
++    fn enter() -> Self {
++        DISPATCHING_INPUT.with(|n| n.set(n.get() + 1));
++        Self
++    }
++}
++
++impl Drop for DispatchingInput {
++    fn drop(&mut self) {
++        DISPATCHING_INPUT.with(|n| n.set(n.get().saturating_sub(1)));
++    }
++}
++
++/// Whether asking the app for a hit test now could only fail: in Windows' modal drag loop, or
++/// inside an input callback.
++pub(crate) fn in_modal_drag() -> bool {
++    IN_MODAL_DRAG.with(Cell::get) || DISPATCHING_INPUT.with(Cell::get) > 0
++}
++
+ pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
+     if hwnd.is_invalid() {
+         return None;
+@@ -1517,7 +2045,7 @@ fn get_module_handle() -> HMODULE {
+ 
+ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
+     let window_handle = window.hwnd;
+-    let handler = WindowsDragDropHandler(window.clone());
++    let handler = WindowsDragDropHandler(window.clone(), RefCell::default(), Cell::new(None));
+     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
+     // we call `RevokeDragDrop`.
+     // So, it's safe to drop it here.
+@@ -1574,6 +2102,56 @@ fn calculate_client_rect(
+     }
+ }
+ 
++/// Arke: where a popup is made, in physical screen pixels: the `anchor` point of `anchor_rect`
++/// (in the owner's client area, logical pixels) plus `offset`, extending toward `gravity`. `size`
++/// is in logical pixels of the monitor at that point. `constraint_adjustment` is not applied:
++/// Arke places its menus itself against the monitor's work area and moves them there with
++/// `SetWindowPos`.
++fn popup_rect(owner: HWND, options: &popup::PopupOptions, size: Size<Pixels>) -> RECT {
++    use popup::{PopupAnchor as A, PopupGravity as G};
++    let owner_scale = unsafe { GetDpiForWindow(owner) } as f32 / USER_DEFAULT_SCREEN_DPI as f32;
++    let mut origin = POINT::default();
++    unsafe { ClientToScreen(owner, &mut origin).ok().log_err() };
++    let rect = options.anchor_rect;
++    let center = rect.center();
++    let (ax, ay) = match options.anchor {
++        A::Center => (center.x, center.y),
++        A::Top => (center.x, rect.top()),
++        A::Bottom => (center.x, rect.bottom()),
++        A::Left => (rect.left(), center.y),
++        A::Right => (rect.right(), center.y),
++        A::TopLeft => (rect.left(), rect.top()),
++        A::BottomLeft => (rect.left(), rect.bottom()),
++        A::TopRight => (rect.right(), rect.top()),
++        A::BottomRight => (rect.right(), rect.bottom()),
++    };
++    let x = origin.x + ((ax + options.offset.x).as_f32() * owner_scale).round() as i32;
++    let y = origin.y + ((ay + options.offset.y).as_f32() * owner_scale).round() as i32;
++    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
++    let (mut dpi_x, mut dpi_y) = (USER_DEFAULT_SCREEN_DPI, USER_DEFAULT_SCREEN_DPI);
++    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.log_err();
++    let scale = dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32;
++    let width = (size.width.as_f32() * scale).round() as i32;
++    let height = (size.height.as_f32() * scale).round() as i32;
++    let (left, top) = match options.gravity {
++        G::Center => (x - width / 2, y - height / 2),
++        G::Top => (x - width / 2, y - height),
++        G::Bottom => (x - width / 2, y),
++        G::Left => (x - width, y - height / 2),
++        G::Right => (x, y - height / 2),
++        G::TopLeft => (x - width, y - height),
++        G::BottomLeft => (x - width, y),
++        G::TopRight => (x, y - height),
++        G::BottomRight => (x, y),
++    };
++    RECT {
++        left,
++        top,
++        right: left + width,
++        bottom: top + height,
++    }
++}
++
+ fn retrieve_window_placement(
+     hwnd: HWND,
+     display: WindowsDisplay,

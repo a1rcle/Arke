@@ -1,0 +1,29 @@
+Arke's changes to Cargo.toml. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index c23d6ac98229403f4883573301685e9da4bfd515..1d835508542adb289be9b5dcc9ad572eb1c3df26 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -81,20 +81,14 @@ package = "gpui-pre-util"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.image]
+ version = "0.25.1"
++# Arke: only the formats Arke decodes (see third_party/README.md); upstream also has dds, exr,
++# ff, hdr, ico, pnm, qoi and tga. `ico` comes from Arke's own `image` entry.
+ features = [
+     "bmp",
+-    "dds",
+-    "exr",
+-    "ff",
+     "gif",
+-    "hdr",
+-    "ico",
+     "jpeg",
+     "png",
+-    "pnm",
+-    "qoi",
+     "rayon",
+-    "tga",
+     "tiff",
+     "webp",
+ ]

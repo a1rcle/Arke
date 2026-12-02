@@ -335,6 +335,60 @@ fn the_pane_row_works_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(region, "list", "Escape goes back to the list");
 }
 
+/// The search panel (scope, filters, contents) and the pane row (sort, view, preview, split...)
+/// are one Tab stop each: from the search box a single Tab enters the panel, a second one leaves it
+/// for the list, and the arrows reach every control inside. Tab goes over the row's buttons in one
+/// step (#322).
+#[gpui::test]
+fn the_search_panel_and_the_pane_row_are_one_tab_stop_each(cx: &mut TestAppContext) {
+    use crate::explorer::scope::{PanelItem, Scope};
+    use arke_core::index_query::Facet;
+    let (ws, cx) = window(cx);
+    let stop = |cx: &mut VisualTestContext| {
+        tree(cx);
+        cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx))
+    };
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    let panel = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| view.update(cx, |v, _| v.panel_state_for_test(window)))
+    };
+
+    cx.simulate_keystrokes("ctrl-f");
+    assert_eq!(stop(cx), "search");
+    assert!(!panel(cx).0, "the box has the keyboard");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(stop(cx), "search");
+    assert_eq!(panel(cx), (true, PanelItem::Scope(Scope::Here), None));
+    // Every control of the panel is reached with the arrows, not with more Tabs.
+    cx.simulate_keystrokes("down");
+    assert_eq!(panel(cx).1, PanelItem::Filter(Facet::Type));
+    cx.simulate_keystrokes("down");
+    assert_eq!(panel(cx).1, PanelItem::Contents);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(stop(cx), "list0", "the second Tab leaves the panel");
+
+    // Backwards: the box, then the row.
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(stop(cx), "search");
+    cx.simulate_keystrokes("shift-tab");
+    let row = stop(cx);
+    assert!(row.starts_with("toolbar:"), "{row}");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(stop(cx), "path", "one Shift+Tab crosses the whole row");
+    cx.simulate_keystrokes("tab");
+    assert!(stop(cx).starts_with("toolbar:"));
+    // The arrows move inside the row, and Tab leaves it from any button.
+    cx.simulate_keystrokes("right right");
+    let inside = stop(cx);
+    assert!(inside.starts_with("toolbar:") && inside != row, "{inside}");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        stop(cx),
+        "search",
+        "Tab from the middle of the row leaves it"
+    );
+}
+
 /// What a screen reader presses works: a toggle button by Click, a menu button by Expand (it
 /// reports itself open), and the context menu it opens is named.
 #[gpui::test]
@@ -841,6 +895,54 @@ fn settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     );
 }
 
+/// A closed dropdown changes its value with the arrows, Home and End, as a Windows combo box
+/// does, and Alt+Down opens the list (#322).
+#[gpui::test]
+fn arrows_change_a_closed_dropdown(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    settings_at(cx, 1);
+    cx.simulate_keystrokes("down tab");
+    assert_eq!(focus_desc(&tree(cx)).as_deref(), Some("ComboBox View"));
+    let combo = |t: &Value| named_as(t, "ComboBox", "View")["aria"]["value"].clone();
+    let first = settings_now(cx).default_view;
+    cx.simulate_keystrokes("end");
+    let last = settings_now(cx).default_view;
+    assert_ne!(last, first, "End picks the last view");
+    let t = tree(cx);
+    assert_eq!(
+        named_as(&t, "ComboBox", "View")["aria"]["expanded"],
+        Value::Bool(false),
+        "the list stays closed"
+    );
+    assert_eq!(
+        focus_desc(&t).as_deref(),
+        Some("ComboBox View"),
+        "the focus stays"
+    );
+    let at_end = combo(&t);
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        settings_now(cx).default_view,
+        last,
+        "Down stops at the last"
+    );
+    cx.simulate_keystrokes("up");
+    assert_ne!(
+        settings_now(cx).default_view,
+        last,
+        "Up picks the one before"
+    );
+    assert_ne!(combo(&tree(cx)), at_end, "and the value is read as it");
+    cx.simulate_keystrokes("home");
+    assert_eq!(settings_now(cx).default_view, first, "Home picks the first");
+    cx.simulate_keystrokes("alt-down");
+    assert_eq!(
+        named_as(&tree(cx), "ComboBox", "View")["aria"]["expanded"],
+        Value::Bool(true),
+        "Alt+Down opens the list"
+    );
+}
+
 /// The theme tiles are one stop: the arrows pick the next or previous tile, and the picked one is
 /// read as focused (#322).
 #[gpui::test]
@@ -1088,19 +1190,19 @@ fn home_cards_are_named_and_read_as_the_keyboard_moves(cx: &mut TestAppContext) 
     });
     let home = tree(cx);
     assert_eq!(unnamed(&home), Vec::<String>::new(), "Home");
-    let link = |t: &Value, name: &str| nodes(t).any(|n| role(n) == "Link" && label(n) == name);
+    let link = |t: &Value, name: &str| nodes(t).any(|n| role(n) == "Button" && label(n) == name);
     assert!(link(&home, "w"), "the favorite's card");
     assert!(link(&home, "Local Disk (C:)"), "the drive's card");
 
     // The first key brings the ring up on the first card.
     cx.simulate_keystrokes("home");
     let t = tree(cx);
-    assert_eq!(focused(&t), ("Link".to_owned(), "w".to_owned()));
+    assert_eq!(focused(&t), ("Button".to_owned(), "w".to_owned()));
     cx.simulate_keystrokes("down");
     let t = tree(cx);
     assert_eq!(
         focused(&t),
-        ("Link".to_owned(), "Local Disk (C:)".to_owned())
+        ("Button".to_owned(), "Local Disk (C:)".to_owned())
     );
 }
 
@@ -1120,7 +1222,7 @@ fn tab_from_the_first_home_card_walks_on(cx: &mut TestAppContext) {
         ws.open_home_for_test(false, window, cx);
     });
     let start = focused(&tree(cx));
-    assert_eq!(start.0, "Link", "{start:?}");
+    assert_eq!(start.0, "Button", "{start:?}");
     let mut went = vec![start.clone()];
     let mut sidebar = false;
     for _ in 0..8 {

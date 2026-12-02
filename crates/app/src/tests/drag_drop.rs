@@ -634,3 +634,324 @@ fn right_button_drag_asks_what_to_do_on_drop(cx: &mut TestAppContext) {
     });
     assert_eq!(shell.ops().len(), 1);
 }
+
+/// A folder dropped where nothing happens (on itself, or on its own folder's empty space) takes
+/// its drag card and the target it named with it, whichever target turned the drop down (#578):
+/// a target that refuses the drop has GPUI end the drag without drawing the window again.
+#[gpui::test]
+fn a_no_op_drop_leaves_no_drag_card_behind(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\n", vec![dir("sub"), file("a.txt", 1)]);
+    fs.insert_dir(r"C:\n\sub", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\n");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\n"));
+    cx.run_until_parked();
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let on_sub = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+    let empty = point(bounds.left() + px(60.), bounds.top() + row * 4.5);
+    for (what, target) in [
+        ("its own row", on_sub),
+        ("its own folder's empty space", empty),
+    ] {
+        cx.simulate_mouse_down(on_sub, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            on_sub + point(px(30.), px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.has_active_drag(), "{what}: the drag runs"));
+        assert!(
+            cx.debug_bounds("drag-card").is_some(),
+            "{what}: the card follows the pointer"
+        );
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(!cx.has_active_drag(), "{what}: the drop ended the drag");
+            assert!(
+                !crate::explorer::drop_hover_for_test(cx),
+                "{what}: no target is left named"
+            );
+        });
+        assert!(
+            cx.debug_bounds("drag-card").is_none(),
+            "{what}: the card is gone"
+        );
+        assert!(shell.ops().is_empty(), "{what}: nothing moved");
+    }
+}
+
+/// The folder tree of #596: a file three levels down, with one folder per level.
+fn nested_folders() -> Arc<FakeFs> {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\r", vec![dir("1")]);
+    fs.insert_dir(r"C:\r\1", vec![dir("2")]);
+    fs.insert_dir(r"C:\r\1\2", vec![dir("3")]);
+    fs.insert_dir(r"C:\r\1\2\3", vec![file("file", 1)]);
+    fs
+}
+
+/// Picks up the list's first row (the drag starts once the pointer has moved a little).
+fn pick_up_first_row(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let start = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        start + point(px(30.), px(4.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(cx.has_active_drag()));
+}
+
+/// Drops the drag on the blank area of `view`'s list, below its rows.
+fn drop_on_blank_area(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let blank = point(bounds.left() + px(60.), bounds.top() + row * 4.5);
+    assert!(bounds.contains(&blank), "the list has room below its rows");
+    cx.simulate_mouse_move(blank, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(blank, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// #596: a file dragged up to a folder that the path bar opened on the way (the spring-loaded
+/// folder opens in the very list the drag started in) and dropped on the blank area moves there,
+/// as it does into a folder whose tab the drag switched to. The list now shows another folder, so
+/// what the drag carries can't be read from it at the drop.
+#[gpui::test]
+fn a_drop_into_a_folder_the_path_bar_opened_takes_the_dragged_file(cx: &mut TestAppContext) {
+    use gpui::{point, px};
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, nested_folders(), Arc::clone(&shell), r"C:\r\1\2\3");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\r\1\2\3"));
+    cx.run_until_parked();
+    pick_up_first_row(&view, cx);
+
+    // Held on the path bar's "2": the list opens C:\r\1\2.
+    cx.update(|window, cx| {
+        crate::spring::hover_at(
+            "crumb-2".into(),
+            crate::spring::Action::Open(PathBuf::from(r"C:\r\1\2")),
+            crate::spring::Target::Explorer(view.downgrade()),
+            true,
+            point(px(10.), px(10.)),
+            window,
+            cx,
+        );
+    });
+    cx.executor().advance_clock(crate::spring::DELAY);
+    cx.run_until_parked();
+    wait_until(cx, &view, "the spring-loaded folder", loaded(r"C:\r\1\2"));
+    cx.run_until_parked();
+
+    drop_on_blank_area(&view, cx);
+    wait_shell("move", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\r\1\2\3\file")],
+            dest: PathBuf::from(r"C:\r\1\2"),
+        }],
+        "the file picked up moves, not the folder now at its place in the list"
+    );
+    cx.update(|_, cx| {
+        assert!(
+            !cx.has_global::<crate::explorer::ListDragStart>(),
+            "the drag is over: what it carried is forgotten"
+        );
+    });
+}
+
+/// #596, the way that worked: the drag switches to a tab showing the folder, and the drop on its
+/// blank area moves the file there.
+#[gpui::test]
+fn a_drop_into_a_folder_a_tab_shows_takes_the_dragged_file(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, nested_folders(), Arc::clone(&shell), r"C:\r\1\2\3");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\r\1\2\3"));
+    first.update(cx, |_, cx| {
+        cx.emit(ExplorerEvent::OpenInNewTab {
+            path: PathBuf::from(r"C:\r\1\2"),
+            activate: false,
+        });
+    });
+    cx.run_until_parked();
+    pick_up_first_row(&first, cx);
+
+    cx.update(|window, cx| ws.update(cx, |ws, cx| ws.spring_hover_for_test(1, true, window, cx)));
+    cx.executor().advance_clock(crate::spring::DELAY);
+    cx.run_until_parked();
+    assert_eq!(
+        ws.update(cx, |ws, _| ws.active),
+        1,
+        "the drag switched tabs"
+    );
+    let second = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &second, "the second tab", loaded(r"C:\r\1\2"));
+    cx.run_until_parked();
+
+    drop_on_blank_area(&second, cx);
+    wait_shell("move", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\r\1\2\3\file")],
+            dest: PathBuf::from(r"C:\r\1\2"),
+        }]
+    );
+}
+
+/// Drops `paths` from another program on the list's blank area with `modifiers` held, as
+/// Windows hands them over: the drag's keys first, then the drag. Returns what the cursor showed
+/// over the list.
+#[expect(
+    clippy::option_option,
+    reason = "not told yet, or told that a drop does nothing"
+)]
+fn drop_from_another_program(
+    cx: &mut VisualTestContext,
+    view: &Entity<Explorer>,
+    paths: &[&str],
+    modifiers: gpui::Modifiers,
+) -> Option<Option<crate::platform::DropEffect>> {
+    use gpui::{ExternalPaths, FileDropEvent, point, px};
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let at = point(bounds.left() + px(200.), bounds.top() + row * 6.);
+    let _ = crate::platform::sys::take_shown_drop_effect();
+    cx.simulate_modifiers_change(modifiers);
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths: ExternalPaths(paths.iter().map(|p| PathBuf::from(*p)).collect()),
+    });
+    let over = at + point(px(1.), px(0.));
+    cx.simulate_event(FileDropEvent::Pending { position: over });
+    cx.run_until_parked();
+    let shown = crate::platform::sys::take_shown_drop_effect();
+    cx.simulate_event(FileDropEvent::Submit { position: over });
+    cx.run_until_parked();
+    shown
+}
+
+/// Files dragged in from the desktop or another program follow the keys held during the drag,
+/// as in File Explorer (#609): Shift moves them from another drive, Ctrl copies them on the same
+/// drive, Ctrl+Shift makes shortcuts; with no key, the same drive moves and another copies. The
+/// cursor shows the same.
+#[gpui::test]
+fn keys_held_while_dragging_from_another_program_decide_the_drop(cx: &mut TestAppContext) {
+    use crate::platform::DropEffect;
+    use gpui::Modifiers;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![]);
+    fs.insert_dir(r"C:\src", vec![file("near.txt", 1)]);
+    fs.insert_dir(r"D:\src", vec![file("far.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\a");
+    wait_until(cx, &view, "load", loaded(r"C:\a"));
+    cx.run_until_parked();
+    let keys = |control: bool, shift: bool| Modifiers {
+        control,
+        shift,
+        ..Modifiers::default()
+    };
+
+    let cases = [
+        (r"D:\src\far.txt", keys(false, true), DropEffect::Move),
+        (r"D:\src\far.txt", keys(false, false), DropEffect::Copy),
+        (r"C:\src\near.txt", keys(false, false), DropEffect::Move),
+        (r"C:\src\near.txt", keys(true, false), DropEffect::Copy),
+    ];
+    for (n, (path, modifiers, effect)) in cases.into_iter().enumerate() {
+        let shown = drop_from_another_program(cx, &view, &[path], modifiers);
+        assert_eq!(shown, Some(Some(effect)), "{path} with {modifiers:?}");
+        wait_shell_in(cx, "the drop", || shell.ops().len() > n);
+        let (sources, dest) = (vec![PathBuf::from(path)], PathBuf::from(r"C:\a"));
+        let expected = if effect == DropEffect::Move {
+            FileOp::Move { sources, dest }
+        } else {
+            FileOp::Copy { sources, dest }
+        };
+        assert_eq!(shell.ops()[n], expected, "{path} with {modifiers:?}");
+    }
+
+    let shown = drop_from_another_program(cx, &view, &[r"D:\src\far.txt"], keys(true, true));
+    assert_eq!(shown, Some(Some(DropEffect::Link)));
+    wait_shell_in(cx, "the shortcut", || {
+        !shell.shortcuts_made.lock().is_empty()
+    });
+    assert_eq!(
+        *shell.shortcuts_made.lock(),
+        [(
+            vec![PathBuf::from(r"D:\src\far.txt")],
+            PathBuf::from(r"C:\a")
+        )]
+    );
+    assert_eq!(
+        shell.ops().len(),
+        cases.len(),
+        "no copy or move for shortcuts"
+    );
+}
+
+/// Alt pressed (and never released) in the window before a drag from another program (#639,
+/// #609): the window's own modifiers stay at Alt, since the program the files come from has the
+/// keyboard while it drags. The drop follows the keys Windows reports with the drag, so with no
+/// Alt there it moves or copies at once and the copy/move menu doesn't open; a drag that does
+/// have Alt held still asks.
+#[gpui::test]
+fn a_stale_alt_does_not_open_the_menu_for_a_drop_from_another_program(cx: &mut TestAppContext) {
+    use crate::platform::DropEffect;
+    use gpui::Modifiers;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![]);
+    fs.insert_dir(r"C:\src", vec![file("near.txt", 1)]);
+    fs.insert_dir(r"D:\src", vec![file("far.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\a");
+    wait_until(cx, &view, "load", loaded(r"C:\a"));
+    cx.run_until_parked();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+
+    // Alt+A in the other program, or Alt+Tab: this window saw Alt go down and never up.
+    cx.simulate_modifiers_change(alt);
+    assert!(cx.update(|window, _| window.modifiers().alt));
+
+    // The drag's own key state says no Alt.
+    let shown = drop_from_another_program(cx, &view, &[r"C:\src\near.txt"], Modifiers::default());
+    assert_eq!(shown, Some(Some(DropEffect::Move)), "the cursor");
+    wait_shell_in(cx, "the move", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\src\near.txt")],
+            dest: PathBuf::from(r"C:\a"),
+        }]
+    );
+    assert_eq!(menu_labels(&view, cx), None, "no copy/move menu");
+
+    // From another drive it copies, the same way.
+    cx.simulate_modifiers_change(alt);
+    let shown = drop_from_another_program(cx, &view, &[r"D:\src\far.txt"], Modifiers::default());
+    assert_eq!(shown, Some(Some(DropEffect::Copy)), "the cursor");
+    wait_shell_in(cx, "the copy", || shell.ops().len() > 1);
+    assert_eq!(menu_labels(&view, cx), None, "no copy/move menu");
+
+    // Alt really held with the drag: it asks, and does nothing until answered.
+    let _ = drop_from_another_program(cx, &view, &[r"D:\src\far.txt"], alt);
+    assert_eq!(menu_labels(&view, cx).map(|l| l.len()), Some(5));
+    assert_eq!(shell.ops().len(), 2, "nothing was done yet");
+}

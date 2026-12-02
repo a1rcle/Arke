@@ -1,9 +1,14 @@
 //! Thumbnail and system icon cache, one per app, shared by all tabs and windows.
 //!
-//! - Thumbnails: 3 background threads read via `Fs::read` and decode with `arke_core::thumbs`.
+//! - Thumbnails: up to 3 background threads read via `Fs::read` and decode with
+//!   `arke_core::thumbs` (a loader's threads start with work and end after a while without any,
+//!   `arke_core::loader`).
 //!   Each result is also kept compressed ([`arke_core::thumb_cache`]) in memory and on disk, so
 //!   seeing it again costs a 0.1–0.2 ms decode instead of reading the original.
-//! - System icons: 1 background thread (COM STA), only for `.exe`, `.lnk`, `.ico`.
+//! - Design files (PSD, PSB, AI) get the thumbnail they carry, on the same threads
+//!   (`arke_core::design`, #365); one without falls back to its type's icon.
+//! - System icons: 1 background thread (COM STA), only for `.exe`, `.lnk`, `.ico`, and folders'
+//!   custom icons from their `desktop.ini` (#274).
 //! - Both only on local fixed drives (cached per drive letter; the check itself runs in the
 //!   background).
 //! - The visible tab calls [`MediaStore::want`] every frame with visible items first; requests
@@ -23,8 +28,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::Entry;
 use arke_core::filetype::{
-    MAX_THUMBNAIL_SOURCE, can_pdf_thumbnail, can_thumbnail, can_video_thumbnail, wants_system_icon,
-    wants_type_icon,
+    MAX_THUMBNAIL_SOURCE, can_audio_thumbnail, can_design_thumbnail, can_pdf_thumbnail,
+    can_thumbnail, can_video_thumbnail, design_file, wants_system_icon, wants_type_icon,
 };
 use arke_core::loader::Loader;
 use arke_core::thumb_cache::{ThumbCache, ThumbKey};
@@ -69,10 +74,14 @@ pub(crate) fn thumb_cache() -> &'static ThumbCache {
 pub(crate) enum MediaKind {
     Thumbnail,
     SystemIcon,
-    /// A video's thumbnail: a frame, from Windows, made in a separate process (`thumb_host.rs`).
+    /// A video's thumbnail: a frame, from Windows, made in a separate process (`thumb_host.rs`);
+    /// for an audio file its cover art, the same way.
     Video,
     /// A PDF's first page, rendered by Windows in process (the same renderer as the preview).
     Pdf,
+    /// A folder's custom icon, named by its `desktop.ini` (#274), at `px` (up to the 256 px of
+    /// an `.ico`'s largest frame, which then fills a large tile like a thumbnail).
+    FolderIcon,
 }
 
 impl MediaKind {
@@ -105,6 +114,32 @@ struct PerFileIcons {
 
 static PER_FILE_ICONS: LazyLock<Mutex<PerFileIcons>> = LazyLock::new(Mutex::default);
 static PROBE: OnceLock<flume::Sender<String>> = OnceLock::new();
+
+/// A file as listed: path, modified time and size (an edited file is another one).
+type FileVersion = (PathBuf, Option<SystemTime>, u64);
+
+/// Design files found to carry no thumbnail (or one that doesn't decode) this run: they get their
+/// type's icon instead, and aren't read again until they change.
+static NO_PREVIEW: LazyLock<Mutex<HashSet<FileVersion>>> = LazyLock::new(Mutex::default);
+/// Forgotten past this many, so a long session over many folders doesn't grow it for good.
+const NO_PREVIEW_MAX: usize = 4096;
+
+fn has_no_preview(path: &Path, entry: &Entry) -> bool {
+    NO_PREVIEW
+        .lock()
+        .contains(&(path.to_path_buf(), entry.modified, entry.size))
+}
+
+fn remember_no_preview(key: &MediaKey) {
+    let mut known = NO_PREVIEW.lock();
+    if known.len() >= NO_PREVIEW_MAX {
+        known.clear();
+    }
+    known.insert((key.path.clone(), key.modified, key.size));
+}
+
+/// Largest side a folder's custom icon is asked at: an `.ico`'s largest frame.
+const FOLDER_ICON_MAX: u32 = 256;
 
 fn icon_is_per_file(ext: &str) -> bool {
     let mut state = PER_FILE_ICONS.lock();
@@ -161,6 +196,23 @@ impl MediaKey {
 
     /// Key for the file at `path` (whose listing entry is `entry`).
     pub(crate) fn at(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
+        if entry.is_dir_like() {
+            return Self::folder_icon(path, entry, thumbnail_px);
+        }
+        // A design file's own thumbnail (#365), until it turns out to have none: then its type's
+        // icon, below. Without thumbnails (Details) that icon at once.
+        if let Some(px) = thumbnail_px
+            && can_design_thumbnail(entry)
+            && !has_no_preview(&path, entry)
+        {
+            return Some(Self {
+                path,
+                modified: entry.modified,
+                size: entry.size,
+                kind: MediaKind::Thumbnail,
+                px,
+            });
+        }
         if wants_type_icon(entry)
             && !entry.is_cloud_placeholder()
             && icon_is_per_file(entry.extension())
@@ -180,7 +232,7 @@ impl MediaKey {
         }
         let (kind, px) = if wants_system_icon(entry) {
             (MediaKind::SystemIcon, 0)
-        } else if can_video_thumbnail(entry) {
+        } else if can_video_thumbnail(entry) || can_audio_thumbnail(entry) {
             (MediaKind::Video, thumbnail_px?)
         } else if can_pdf_thumbnail(entry) {
             (MediaKind::Pdf, thumbnail_px?)
@@ -197,6 +249,35 @@ impl MediaKey {
             kind,
             px,
         })
+    }
+
+    /// Key for a folder's custom icon: only folders Windows would read a `desktop.ini` for (the
+    /// read-only or system attribute, `localized::may_have_name`), so most folders ask nothing; a
+    /// folder whose `desktop.ini` names no icon keeps the theme's. With thumbnails (the icons
+    /// view) it is asked at the thumbnail size, so it fills the tile as Explorer's extra large
+    /// icons do; otherwise at the list icon's size ([`Self::with_icon_px`]).
+    fn folder_icon(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
+        (crate::localized::may_have_name(entry.attributes) && !entry.is_cloud_placeholder()).then(
+            || Self {
+                path,
+                modified: entry.modified,
+                size: 0,
+                kind: MediaKind::FolderIcon,
+                px: thumbnail_px.map_or(0, |px| px.min(FOLDER_ICON_MAX)),
+            },
+        )
+    }
+
+    /// Key for the custom icon of the folder at `path`, as a favorite shows it (`px`: the
+    /// physical size it is drawn at). Not knowing the folder's attributes, the loader checks them.
+    pub(crate) fn favorite_icon(path: PathBuf, px: u32) -> Self {
+        Self {
+            path,
+            modified: None,
+            size: 0,
+            kind: MediaKind::FolderIcon,
+            px,
+        }
     }
 
     /// Key for the icon Windows has for `entry`'s type ([`wants_type_icon`]): one per
@@ -217,7 +298,10 @@ impl MediaKey {
     /// A system icon key that wants its icon at `px` physical pixels (see [`icon_source_px`]), so
     /// it is drawn 1:1 instead of being shrunk by the GPU. Other kinds are returned as they are.
     pub(crate) fn with_icon_px(mut self, px: u32) -> Self {
-        if self.kind == MediaKind::SystemIcon {
+        // A folder icon asked at the thumbnail size keeps it.
+        if self.kind == MediaKind::SystemIcon
+            || (self.kind == MediaKind::FolderIcon && self.px == 0)
+        {
             self.px = px;
         }
         self
@@ -295,6 +379,40 @@ pub(crate) fn icon_source_px(logical: f32, scale: f32) -> u32 {
     )]
     let px = physical as u32;
     px.min(SYSTEM_ICON_SIZE)
+}
+
+/// The custom icon of the folder `dir` at `px`, as its `desktop.ini` names it (#274); `None`
+/// when it names none, the folder isn't one Windows reads a `desktop.ini` for, or the icon is one
+/// Windows itself gave a folder of its own (Documents, Downloads...: those keep Arke's icons).
+/// Reads the disk: background thread. Nothing is ever written.
+fn folder_icon(
+    fs: &dyn arke_core::Fs,
+    shell: &dyn crate::shell::Shell,
+    dir: &Path,
+    px: u32,
+) -> Option<Thumbnail> {
+    if !fs
+        .stat(dir)
+        .is_ok_and(|e| crate::localized::may_have_name(e.attributes))
+    {
+        return None;
+    }
+    let spec = crate::localized::read_icon(fs, dir)?;
+    let expand = |text: &str| shell.expand_env(text);
+    let file = crate::localized::icon_file(dir, &spec.file, expand);
+    let windows = PathBuf::from(shell.expand_env("%SystemRoot%"));
+    if crate::localized::is_windows_default(&file, spec.index, &windows) {
+        return None;
+    }
+    shell.icon_resource(&file, spec.index, px).or_else(|| {
+        // Some tools write the file as `@name.ico`.
+        let bare = spec.file.strip_prefix('@')?;
+        shell.icon_resource(
+            &crate::localized::icon_file(dir, bare, expand),
+            spec.index,
+            px,
+        )
+    })
 }
 
 /// Side to ask Windows for a system icon of a key with `px` (0: the fixed size).
@@ -493,24 +611,50 @@ impl MediaStore {
             Loader::new("thumbnail", 3, move |key: &MediaKey| {
                 #[cfg(test)]
                 THUMBNAIL_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let thumb = thumb_cache().load(&key.thumb_key(), || {
-                    fs.read(&key.path, MAX_THUMBNAIL_SOURCE)
+                let design = key
+                    .path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .and_then(|ext| design_file(&ext.to_ascii_lowercase()));
+                let thumb = thumb_cache().load(&key.thumb_key(), || match design {
+                    // Only the part that holds the picture is read, however big the file is.
+                    Some(design) => arke_core::thumbs::design_thumbnail(
+                        fs.as_ref(),
+                        &key.path,
+                        design,
+                        key.px.max(1),
+                    ),
+                    None => fs
+                        .read(&key.path, MAX_THUMBNAIL_SOURCE)
                         .ok()
-                        .and_then(|bytes| decode_thumbnail(&bytes, key.px.max(1)).ok())
+                        .and_then(|bytes| decode_thumbnail(&bytes, key.px.max(1)).ok()),
                 });
+                if design.is_some() && thumb.is_none() {
+                    remember_no_preview(key);
+                }
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
             })
         };
         let icons = {
             let shell = Arc::clone(&services.shell);
+            let fs = Arc::clone(&services.fs);
             let tx = tx.clone();
             Loader::new("system-icon", 1, move |key: &MediaKey| {
                 // Asked at the size it is drawn at (Windows then returns its hand-made small
                 // frame), and brought down to exactly that: drawn from a bigger bitmap the GPU
                 // samples every few source pixels and drops one-pixel lines.
-                let icon = match key.type_icon_extension() {
-                    Some(ext) => shell.type_icon(ext, key.px),
-                    None => shell.file_icon(&key.path, icon_request_px(key.px)),
+                let icon = if key.kind == MediaKind::FolderIcon {
+                    let px = if key.px == 0 {
+                        SYSTEM_ICON_SIZE
+                    } else {
+                        key.px
+                    };
+                    folder_icon(fs.as_ref(), shell.as_ref(), &key.path, px)
+                } else {
+                    match key.type_icon_extension() {
+                        Some(ext) => shell.type_icon(ext, key.px),
+                        None => shell.file_icon(&key.path, icon_request_px(key.px)),
+                    }
                 }
                 .and_then(|icon| fit_icon(icon, key.px));
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), icon));
@@ -617,7 +761,7 @@ impl MediaStore {
                 // again).
                 match key.kind {
                     MediaKind::Thumbnail => self.thumbs.acknowledge(&key),
-                    MediaKind::SystemIcon => self.icons.acknowledge(&key),
+                    MediaKind::SystemIcon | MediaKind::FolderIcon => self.icons.acknowledge(&key),
                     MediaKind::Video => self.videos.acknowledge(&key),
                     MediaKind::Pdf => self.pdfs.acknowledge(&key),
                 }
@@ -865,7 +1009,7 @@ impl MediaStore {
             }
             match key.kind {
                 MediaKind::Thumbnail => thumbs.push(key.clone()),
-                MediaKind::SystemIcon => icons.push(key.clone()),
+                MediaKind::SystemIcon | MediaKind::FolderIcon => icons.push(key.clone()),
                 MediaKind::Video => videos.push(key.clone()),
                 MediaKind::Pdf => pdfs.push(key.clone()),
             }

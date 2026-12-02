@@ -95,6 +95,10 @@ impl RingState {
 }
 
 /// One list row, copied out of the global state so events can be attached while drawing.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the job, copied for one frame"
+)]
 struct Row {
     id: u64,
     icon: Icon,
@@ -110,6 +114,10 @@ struct Row {
     redo: Option<u64>,
     /// A failed job that can be tried again on the failed items.
     retry: bool,
+    /// A failed job whose refused items can run again as administrator.
+    elevate: bool,
+    /// A job that failed on several items: the list of every one, and whether it is open.
+    failures: Option<crate::shell::FailureList>,
     /// Waiting in the queue.
     queued: bool,
 }
@@ -201,6 +209,8 @@ impl Explorer {
                     .redo
                     .filter(|id| crate::explorer::RedoStack::has(cx, *id)),
                 retry: job.retry.is_some(),
+                elevate: job.elevate.is_some(),
+                failures: job.failures.clone(),
                 queued: job.queued(),
             })
             .collect();
@@ -467,11 +477,13 @@ fn rule(selector: String) -> gpui::Div {
 /// One job (`ix`: its place in the list): the icon, then the title, status line and progress
 /// bar, then its button (Cancel, Retry, Undo or Redo) or a check. The icon and the button are
 /// centered on the text between them, so they sit with the job rather than on its first line.
-fn job_row(ix: usize, row: Row, cx: &mut Context<Explorer>) -> AnyElement {
+fn job_row(ix: usize, mut row: Row, cx: &mut Context<Explorer>) -> AnyElement {
     let running = row.state == JobState::Running;
     let failed = matches!(row.state, JobState::Failed(_));
     let trailing = match &row.state {
         JobState::Running if !row.stopping => Some(cancel_button(ix, &row, cx)),
+        // Refused for lack of permission: run those items again as administrator (#586).
+        JobState::Failed(_) if row.elevate => Some(elevate_button(ix, row.id, cx)),
         // Failed on some items: Retry those (what was done, if anything, stays undoable via
         // Ctrl+Z).
         JobState::Failed(_) if row.retry => Some(retry_button(ix, row.id, cx)),
@@ -494,6 +506,8 @@ fn job_row(ix: usize, row: Row, cx: &mut Context<Explorer>) -> AnyElement {
     } else {
         theme::text_muted()
     };
+    let failures = row.failures.take().filter(|_| failed);
+    let job = usize::try_from(row.id).unwrap_or(0);
     div()
         .id(("op-center-job", usize::try_from(row.id).unwrap_or(0)))
         .debug_selector(move || format!("op-center-row-{ix}"))
@@ -532,6 +546,10 @@ fn job_row(ix: usize, row: Row, cx: &mut Context<Explorer>) -> AnyElement {
                         .text_color(tint)
                         .child(row.detail),
                 )
+                .when_some(failures, |d, list| {
+                    d.child(failures_toggle(ix, job, &list, cx))
+                        .when(list.open, |d| d.child(failures_list(job, &list)))
+                })
                 .when(running, |d| {
                     d.child(
                         div()
@@ -556,6 +574,49 @@ fn job_row(ix: usize, row: Row, cx: &mut Context<Explorer>) -> AnyElement {
                 }),
         )
         .children(trailing)
+        .into_any_element()
+}
+
+/// "Show all 12" under a failed row's summary, which opens the list of every failed item.
+fn failures_toggle(
+    ix: usize,
+    job: usize,
+    list: &crate::shell::FailureList,
+    cx: &mut Context<Explorer>,
+) -> AnyElement {
+    let label = if list.open {
+        t!("toast.failures_hide")
+    } else {
+        t!("toast.failures_show", count = list.lines.len())
+    }
+    .into_owned();
+    text_button(
+        ("op-center-failures", job),
+        label.clone(),
+        true,
+        cx.listener(move |_, _: &ClickEvent, _, cx| {
+            OpCenter::toggle_failures(cx, job as u64);
+            cx.notify();
+        }),
+    )
+    .debug_selector(move || format!("op-center-failures-{ix}"))
+    .a11y_button(label)
+    .self_start()
+    .into_any_element()
+}
+
+/// Every failed item of a row, name and reason each; it scrolls when the list is long.
+fn failures_list(job: usize, list: &crate::shell::FailureList) -> AnyElement {
+    div()
+        .id(("op-center-failure-list", job))
+        .max_h(crate::theme::scaled_px(160.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(theme::s_2())
+        .text_size(theme::fs_12())
+        .text_color(theme::text_muted())
+        .children(list.lines.iter().map(|line| div().child(line.clone())))
         .into_any_element()
 }
 
@@ -604,44 +665,25 @@ fn title_line(ix: usize, title: TitleParts) -> impl IntoElement {
         }))
 }
 
-/// A quiet text button (Cancel, Undo, Pause queue): the same height and padding in the header
-/// and the rows. Greyed out and inert unless `enabled`.
+/// A quiet text button (Cancel, Undo, Pause queue): a subtle button, the same in the header and
+/// the rows. Greyed out and inert unless `enabled`.
 fn text_button(
-    button: gpui::Stateful<gpui::Div>,
+    id: impl Into<gpui::ElementId>,
     label: String,
     enabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    button
-        .flex_none()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_6())
-        .flex()
-        .items_center()
-        .rounded(theme::r_4())
-        .whitespace_nowrap()
-        .text_size(theme::fs_12())
-        .text_color(if enabled {
-            theme::text_muted()
-        } else {
-            theme::text_disabled()
-        })
-        .when(enabled, |d| {
-            d.cursor_pointer()
-                .hover(|s| s.bg(theme::wash_strong()).text_color(theme::text()))
-                .on_click(on_click)
-        })
-        .child(label)
+    crate::components::Button::new(id, label)
+        .variant(crate::components::ButtonVariant::Subtle)
+        .disabled(!enabled)
+        .into_div()
+        .when(enabled, |d| d.on_click(on_click))
 }
 
 /// "Clear finished": removes the finished jobs from the list.
 fn clear_button(enabled: bool, cx: &mut Context<Explorer>) -> AnyElement {
     text_button(
-        div()
-            .id("op-center-clear")
-            .debug_selector(|| "op-center-clear".to_owned())
-            .a11y_button(t!("ops.center_clear"))
-            .a11y_disabled(!enabled),
+        "op-center-clear",
         t!("ops.center_clear").into_owned(),
         enabled,
         cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -653,6 +695,9 @@ fn clear_button(enabled: bool, cx: &mut Context<Explorer>) -> AnyElement {
             cx.notify();
         }),
     )
+    .debug_selector(|| "op-center-clear".to_owned())
+    .a11y_button(t!("ops.center_clear"))
+    .a11y_disabled(!enabled)
     .into_any_element()
 }
 
@@ -660,10 +705,7 @@ fn clear_button(enabled: bool, cx: &mut Context<Explorer>) -> AnyElement {
 fn cancel_button(ix: usize, row: &Row, cx: &mut Context<Explorer>) -> AnyElement {
     let progress = Arc::clone(&row.progress);
     text_button(
-        div()
-            .id(("op-center-cancel", usize::try_from(row.id).unwrap_or(0)))
-            .debug_selector(move || format!("op-center-action-{ix}"))
-            .a11y_button(t!("toast.cancel")),
+        ("op-center-cancel", usize::try_from(row.id).unwrap_or(0)),
         t!("toast.cancel").into_owned(),
         true,
         cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -673,16 +715,15 @@ fn cancel_button(ix: usize, row: &Row, cx: &mut Context<Explorer>) -> AnyElement
             cx.notify();
         }),
     )
+    .debug_selector(move || format!("op-center-action-{ix}"))
+    .a11y_button(t!("toast.cancel"))
     .into_any_element()
 }
 
 /// "Retry" on a failed row: runs the operation again on the items that failed.
 fn retry_button(ix: usize, row: u64, cx: &mut Context<Explorer>) -> AnyElement {
     text_button(
-        div()
-            .id(("op-center-retry", usize::try_from(row).unwrap_or(0)))
-            .debug_selector(move || format!("op-center-action-{ix}"))
-            .a11y_button(t!("toast.retry")),
+        ("op-center-retry", usize::try_from(row).unwrap_or(0)),
         t!("toast.retry").into_owned(),
         true,
         cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -691,38 +732,56 @@ fn retry_button(ix: usize, row: u64, cx: &mut Context<Explorer>) -> AnyElement {
             }
         }),
     )
+    .debug_selector(move || format!("op-center-action-{ix}"))
+    .a11y_button(t!("toast.retry"))
+    .into_any_element()
+}
+
+/// "Continue as administrator" on a failed row: runs the items refused for lack of permission
+/// again, with the system's permission prompt.
+fn elevate_button(ix: usize, row: u64, cx: &mut Context<Explorer>) -> AnyElement {
+    text_button(
+        ("op-center-elevate", usize::try_from(row).unwrap_or(0)),
+        t!("elevate.continue").into_owned(),
+        true,
+        cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if let Some(op) = OpCenter::take_elevate(cx, row) {
+                this.continue_elevated(op, cx);
+            }
+        }),
+    )
+    .debug_selector(move || format!("op-center-action-{ix}"))
+    .a11y_button(t!("elevate.continue"))
     .into_any_element()
 }
 
 /// "Undo" on a finished row: undoes that operation like Ctrl+Z would, even if newer ones exist.
 fn undo_button(ix: usize, row: u64, undo: u64, cx: &mut Context<Explorer>) -> AnyElement {
     text_button(
-        div()
-            .id(("op-center-undo", usize::try_from(row).unwrap_or(0)))
-            .debug_selector(move || format!("op-center-action-{ix}"))
-            .a11y_button(t!("toast.undo")),
+        ("op-center-undo", usize::try_from(row).unwrap_or(0)),
         t!("toast.undo").into_owned(),
         true,
         cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.undo_op(undo, cx);
         }),
     )
+    .debug_selector(move || format!("op-center-action-{ix}"))
+    .a11y_button(t!("toast.undo"))
     .into_any_element()
 }
 
 /// "Redo" on a finished undo: redoes that operation like Ctrl+Y would.
 fn redo_button(ix: usize, row: u64, redo: u64, cx: &mut Context<Explorer>) -> AnyElement {
     text_button(
-        div()
-            .id(("op-center-redo", usize::try_from(row).unwrap_or(0)))
-            .debug_selector(move || format!("op-center-action-{ix}"))
-            .a11y_button(t!("toast.redo")),
+        ("op-center-redo", usize::try_from(row).unwrap_or(0)),
         t!("toast.redo").into_owned(),
         true,
         cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.redo_op(redo, cx);
         }),
     )
+    .debug_selector(move || format!("op-center-action-{ix}"))
+    .a11y_button(t!("toast.redo"))
     .into_any_element()
 }
 
@@ -736,12 +795,7 @@ fn pause_button(enabled: bool, paused: bool, cx: &mut Context<Explorer>) -> AnyE
         t!("ops.queue_pause")
     };
     text_button(
-        div()
-            .id("op-center-pause")
-            .debug_selector(|| "op-center-pause".to_owned())
-            .a11y_toggle(t!("ops.queue_pause"), paused)
-            .aria_description(t!("ops.queue_pause_tip").into_owned())
-            .a11y_disabled(!enabled),
+        "op-center-pause",
         label.into_owned(),
         enabled,
         cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -749,6 +803,10 @@ fn pause_button(enabled: bool, paused: bool, cx: &mut Context<Explorer>) -> AnyE
             cx.notify();
         }),
     )
+    .debug_selector(|| "op-center-pause".to_owned())
+    .a11y_toggle(t!("ops.queue_pause"), paused)
+    .aria_description(t!("ops.queue_pause_tip").into_owned())
+    .a11y_disabled(!enabled)
     .when(paused, |d| d.text_color(theme::text()))
     .tooltip_below(t!("ops.queue_pause_tip").into_owned())
     .into_any_element()

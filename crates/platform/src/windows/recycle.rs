@@ -1,9 +1,14 @@
 //! Recycle Bin contents.
 //!
-//! Enumerated through the shell (`FOLDERID_RecycleBinFolder`), so name, original location,
-//! deletion time and size come from shell32 itself. Read only; restore and purge live in
-//! `windows/fileops.rs`.
+//! Read straight from the bins' `$I` records: each holds the item's original path, deletion time
+//! and size (a folder's is the sum of its files, written when it was deleted), so a listing is one
+//! directory listing per bin plus one small read per item. Nothing walks into a folder, opens an
+//! item, or asks a property handler, which is what made the shell's listing slow on a big bin
+//! (#660). The items come a batch at a time, so the page shows the first ones at once. The shell
+//! (`FOLDERID_RecycleBinFolder`) is the fallback when the user's bin folders can't be named. Read
+//! only; restore and purge live in `windows/fileops.rs`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,8 +81,162 @@ fn is_subst_target(device: &str) -> bool {
     device.starts_with(r"\??\")
 }
 
+/// Items handed to the caller at a time while listing.
+const CHUNK: usize = 64;
+
 /// Lists the Recycle Bin across all drives. Call from a background thread.
 pub fn list() -> Result<Vec<RecycledItem>, crate::error::PlatformError> {
+    let mut all = Vec::new();
+    list_each(&mut |items| {
+        all.extend(items);
+        true
+    })?;
+    Ok(all)
+}
+
+/// Lists the Recycle Bin across all drives, handing `found` the items a few at a time as they are
+/// read; `found` returns `false` to stop there. Call from a background thread.
+pub fn list_each(
+    found: &mut dyn FnMut(Vec<RecycledItem>) -> bool,
+) -> Result<(), crate::error::PlatformError> {
+    let Some(sid) = crate::windows::fast_recycle::user_sid() else {
+        log::warn!("recycle bin: the user's SID is unknown, listing through the shell");
+        return shell_list(found);
+    };
+    for root in bin_drives() {
+        let bin = root.join("$Recycle.Bin");
+        // NTFS keeps a folder per user; exFAT and FAT drives keep the items in the bin itself
+        // (#330).
+        let mine = bin.join(&sid);
+        let dir = if mine.is_dir() { mine } else { bin };
+        if !list_bin(&dir, found) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The roots of the drives whose bins Windows shows: local fixed drives, but not `subst` ones
+/// (one on a drive's root would show that drive's bin twice). Network, removable and optical
+/// drives keep no bin.
+fn bin_drives() -> Vec<PathBuf> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // GetDriveTypeW result (WinBase.h).
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: only reads which drive letters exist.
+    let mask = unsafe { GetLogicalDrives() };
+    crate::windows::devnotify::letters(mask)
+        .filter(|&letter| {
+            let root = windows::core::HSTRING::from(format!(r"{letter}:\"));
+            // SAFETY: root is a NUL-terminated wide string that outlives the call, which reads
+            // local mount info only (never waits on a network).
+            let fixed = unsafe { GetDriveTypeW(&root) } == DRIVE_FIXED;
+            fixed && !crate::windows::dos_device(letter).is_some_and(|d| is_subst_target(&d))
+        })
+        .map(|letter| PathBuf::from(format!(r"{letter}:\")))
+        .collect()
+}
+
+/// Lists one bin folder (`X:\$Recycle.Bin\<SID>`, or `X:\$Recycle.Bin` on FAT) into `found`;
+/// `false` once `found` asked to stop. A folder that can't be listed has nothing to show.
+///
+/// One directory listing gives every `$I` record and whether each `$R` item is a folder; then
+/// each record is read (a few hundred bytes). A record without its `$R` item (half written or
+/// half deleted) is left out, as Windows leaves it out.
+pub(crate) fn list_bin(dir: &Path, found: &mut dyn FnMut(Vec<RecycledItem>) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    // `$R` items by the part of the name they share with their `$I` record, and whether each is
+    // a folder: the listing has the kind, so nothing is looked up per item. A deleted link is not
+    // a folder, as before.
+    let mut data: HashMap<String, bool> = HashMap::new();
+    let mut records: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type()) else {
+            continue;
+        };
+        if let Some(tag) = name.strip_prefix("$R") {
+            data.insert(tag.to_owned(), kind.is_dir());
+        } else if name.starts_with("$I") && kind.is_file() {
+            records.push(name);
+        }
+    }
+    let mut batch = Vec::with_capacity(CHUNK.min(records.len()));
+    let mut unreadable = 0usize;
+    for record in &records {
+        let tag = &record[2..];
+        let Some(&is_dir) = data.get(tag) else {
+            continue;
+        };
+        // `\\?\`, so a name with a trailing period or space is found too.
+        let read = std::fs::read(arke_core::path::verbatim(&dir.join(record)));
+        let now = dir.join(format!("$R{tag}")).to_string_lossy().into_owned();
+        let Some(item) = read
+            .ok()
+            .and_then(|bytes| item_from_record(&bytes, now, is_dir))
+        else {
+            unreadable += 1;
+            continue;
+        };
+        batch.push(item);
+        if batch.len() >= CHUNK && !found(std::mem::take(&mut batch)) {
+            return false;
+        }
+    }
+    if unreadable > 0 {
+        log::warn!(
+            "recycle bin: {unreadable} of {} records unreadable",
+            records.len()
+        );
+    }
+    batch.is_empty() || found(batch)
+}
+
+/// The item a `$I` record describes, `now` being its `$R` item. `None` if the record isn't one
+/// of the versions Windows writes (1: Vista to 8.1, the path in a fixed `MAX_PATH` field; 2:
+/// Windows 10 and later, the path's length and then the path) or is cut short.
+pub(crate) fn item_from_record(bytes: &[u8], now: String, is_dir: bool) -> Option<RecycledItem> {
+    use crate::windows::fast_recycle::{HEAD_LEN, head};
+    // Version 1's path field: MAX_PATH UTF-16 units.
+    const V1_PATH_BYTES: usize = 520;
+    let head = head(bytes)?;
+    let path = match head.version {
+        1 => bytes.get(HEAD_LEN..bytes.len().min(HEAD_LEN + V1_PATH_BYTES))?,
+        2 => {
+            let len = u32::from_le_bytes(bytes.get(HEAD_LEN..HEAD_LEN + 4)?.try_into().ok()?);
+            let start = HEAD_LEN + 4;
+            bytes.get(start..bytes.len().min(start + 2 * len as usize))?
+        }
+        _ => return None,
+    };
+    let units: Vec<u16> = path
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    // A name that isn't valid Unicode couldn't be put back under it: left out, as the shell's
+    // listing left it out.
+    let original = PathBuf::from(String::from_utf16(&units).ok()?);
+    let name = original.file_name()?.to_str()?.to_owned();
+    let from = original.parent()?.to_path_buf();
+    Some(RecycledItem {
+        now,
+        name,
+        from,
+        deleted: u64::try_from(head.deleted).ok().and_then(time_from_ticks),
+        size: head.size,
+        is_dir,
+    })
+}
+
+/// Through the shell, for when the bin folders can't be named. Slower: the shell reads each item's
+/// properties.
+fn shell_list(
+    found: &mut dyn FnMut(Vec<RecycledItem>) -> bool,
+) -> Result<(), crate::error::PlatformError> {
     let _com = Com::init()?;
     // Every call below runs on this thread, where COM is initialized, on interfaces freshly
     // obtained here.
@@ -88,9 +247,9 @@ pub fn list() -> Result<Vec<RecycledItem>, crate::error::PlatformError> {
     // SAFETY: as above.
     let Ok(items) = (unsafe { bin.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) })
     else {
-        return Ok(Vec::new());
+        return Ok(());
     };
-    let mut found = Vec::new();
+    let mut batch = Vec::with_capacity(CHUNK);
     loop {
         let mut slot = [None];
         let mut fetched = 0u32;
@@ -104,10 +263,16 @@ pub fn list() -> Result<Vec<RecycledItem>, crate::error::PlatformError> {
         };
         // SAFETY: as above; `item` was obtained on this thread.
         if let Some(entry) = unsafe { describe(&item) } {
-            found.push(entry);
+            batch.push(entry);
+        }
+        if batch.len() >= CHUNK && !found(std::mem::take(&mut batch)) {
+            return Ok(());
         }
     }
-    Ok(found)
+    if !batch.is_empty() {
+        found(batch);
+    }
+    Ok(())
 }
 
 /// Name, original location, deletion time and size of one item. Items without an original
@@ -191,8 +356,11 @@ fn full_name(display: String, now: &Path, is_dir: bool) -> String {
 
 /// FILETIME (100 ns ticks since 1601, UTC) to `SystemTime`.
 fn system_time(ft: FILETIME) -> Option<SystemTime> {
-    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
-    // Before 1970 counts as unknown.
+    time_from_ticks((u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime))
+}
+
+/// 100 ns ticks since 1601 (UTC) to `SystemTime`; before 1970 counts as unknown.
+fn time_from_ticks(ticks: u64) -> Option<SystemTime> {
     arke_core::time::system_time_from_filetime(ticks).filter(|t| *t >= UNIX_EPOCH)
 }
 
@@ -233,6 +401,126 @@ mod tests {
         assert_eq!(full_name("conf.d".into(), dir, true), "conf.d");
         let bare = Path::new("C:/$Recycle.Bin/S-1-5-21/$RAB12CD");
         assert_eq!(full_name("Makefile".into(), bare, false), "Makefile");
+    }
+
+    /// 2023-11-14 22:13:20 UTC as FILETIME ticks.
+    const TICKS: i64 = 116_444_736_000_000_000 + 1_700_000_000 * 10_000_000;
+
+    /// A version 1 record (Vista to 8.1): the path in a fixed field of MAX_PATH units.
+    fn v1_record(size: u64, deleted: i64, path: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1i64.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&deleted.to_le_bytes());
+        let mut units: Vec<u16> = path.encode_utf16().collect();
+        units.resize(260, 0);
+        for unit in units {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn records_of_both_versions_are_read() {
+        use crate::windows::fast_recycle::encode;
+        let when = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let v2 = encode(2, 42, TICKS, Path::new(r"C:\Users\me\Videos\big folder"));
+        let item = item_from_record(&v2, r"C:\$Recycle.Bin\S-1-5\$RAB12CD".into(), true);
+        assert_eq!(
+            item,
+            Some(RecycledItem {
+                now: r"C:\$Recycle.Bin\S-1-5\$RAB12CD".into(),
+                name: "big folder".into(),
+                from: PathBuf::from(r"C:\Users\me\Videos"),
+                deleted: when,
+                size: 42,
+                is_dir: true,
+            })
+        );
+        let v1 = v1_record(7, TICKS, r"D:\old\notes.txt");
+        let item = item_from_record(&v1, r"D:\$Recycle.Bin\S-1-5\$RXY.txt".into(), false)
+            .expect("a version 1 record");
+        assert_eq!(
+            (
+                item.name.as_str(),
+                item.from.as_path(),
+                item.size,
+                item.deleted
+            ),
+            ("notes.txt", Path::new(r"D:\old"), 7, when)
+        );
+        // Cut short, another version, or no name: left out.
+        assert_eq!(item_from_record(&v2[..20], String::new(), false), None);
+        let v9 = encode(9, 1, TICKS, Path::new(r"C:\x.txt"));
+        assert_eq!(item_from_record(&v9, String::new(), false), None);
+        let root = encode(2, 1, TICKS, Path::new(r"C:\"));
+        assert_eq!(item_from_record(&root, String::new(), false), None);
+    }
+
+    /// A bin folder made in a temp folder (the real bin is never touched): every record with its
+    /// item is listed, a few at a time, with folders told from files by the listing; a record
+    /// without its item, or an item without its record, is not. Stopping stops.
+    #[test]
+    fn a_bin_folder_is_listed_from_its_records_in_batches() {
+        use crate::windows::fast_recycle::encode;
+        let temp = crate::windows::long_tempdir("arke-test-binlist-");
+        let dir = temp.path();
+        let total = CHUNK * 2 + 5;
+        for ix in 0..total {
+            let tag = format!("{ix:06}");
+            let original = format!(r"C:\from\item {ix}");
+            std::fs::write(
+                dir.join(format!("$I{tag}")),
+                encode(2, ix as u64, TICKS, Path::new(&original)),
+            )
+            .unwrap();
+            // Every third item is a folder: its size is in the record, nothing walks it.
+            if ix % 3 == 0 {
+                std::fs::create_dir(dir.join(format!("$R{tag}"))).unwrap();
+                std::fs::write(dir.join(format!("$R{tag}")).join("inside.bin"), "x").unwrap();
+            } else {
+                std::fs::write(dir.join(format!("$R{tag}")), "x").unwrap();
+            }
+        }
+        let orphan = encode(2, 1, TICKS, Path::new(r"C:\from\orphan.txt"));
+        std::fs::write(dir.join("$IORPHAN.txt"), orphan).unwrap();
+        std::fs::write(dir.join("$RNORECORD.txt"), "x").unwrap();
+
+        let mut batches = Vec::new();
+        assert!(list_bin(dir, &mut |items| {
+            batches.push(items);
+            true
+        }));
+        assert!(batches.iter().all(|b| !b.is_empty() && b.len() <= CHUNK));
+        let mut items: Vec<RecycledItem> = batches.into_iter().flatten().collect();
+        items.sort_by_key(|item| item.size);
+        assert_eq!(
+            items.len(),
+            total,
+            "neither the orphan nor the item without record"
+        );
+        for (ix, item) in items.iter().enumerate() {
+            assert_eq!(item.name, format!("item {ix}"));
+            assert_eq!(item.from, Path::new(r"C:\from"));
+            assert_eq!(item.is_dir, ix % 3 == 0, "{}", item.name);
+            let now = dir.join(format!("$R{ix:06}"));
+            assert_eq!(Path::new(&item.now), now);
+        }
+
+        // Asked to stop after the first batch: no more come.
+        let mut calls = 0;
+        assert!(!list_bin(dir, &mut |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 1);
+        // A folder that isn't there has nothing to list.
+        let mut listed = 0;
+        assert!(list_bin(&dir.join("missing"), &mut |items| {
+            listed += items.len();
+            true
+        }));
+        assert_eq!(listed, 0);
     }
 
     #[test]

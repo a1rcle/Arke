@@ -32,6 +32,13 @@ pub(crate) fn hold_temp_drop(paths: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
     hold_in(paths, &temp, &drops_root(&temp))
 }
 
+/// Whether any of `paths` is in the temp folder, where such a program puts what it lets be
+/// dragged out, to delete it once the drop returns (see the module docs).
+pub(crate) fn in_temp_folder<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+    let temp = std::env::temp_dir();
+    paths.into_iter().any(|p| is_same_or_inside(p, &temp))
+}
+
 /// `%TEMP%\Arke drops`.
 fn drops_root(temp: &Path) -> PathBuf {
     temp.join("Arke drops")

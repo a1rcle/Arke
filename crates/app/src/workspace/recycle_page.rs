@@ -12,6 +12,7 @@ use super::Workspace;
 use super::sidebar::SidebarAction;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::page_filter::FilterPage as _;
 use crate::recycle_bin::{RecycleBin, RecycleEvent};
 use crate::settings::SettingsStore;
 use crate::theme;
@@ -122,11 +123,26 @@ impl Workspace {
         }
     }
 
-    /// Reloads on window activation; another program may have changed the bin.
+    /// Reloads on window activation; another program may have changed the bin. A listing still
+    /// running goes on rather than starting over (#660).
     pub(super) fn recycle_refresh(&self, cx: &mut App) {
         if let Some(page) = &self.pages.recycle {
-            page.view.update(cx, RecycleBin::reload);
+            page.view.update(cx, RecycleBin::refresh);
         }
+    }
+
+    /// The Recycle Bin page as the search box's interface sees it, while the active tab shows
+    /// it.
+    pub(super) fn recycle_filter_page<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a dyn crate::page_filter::FilterPage> {
+        let page = self
+            .pages
+            .recycle
+            .as_ref()
+            .filter(|p| self.shows(&p.owner))?;
+        Some(page.view.read(cx) as &dyn crate::page_filter::FilterPage)
     }
 
     #[cfg(test)]
@@ -144,7 +160,7 @@ impl Workspace {
         self.close_recycle(window, cx);
     }
 
-    /// Pinned-list row for the Recycle Bin. Click opens it here (Ctrl or middle click: new tab).
+    /// Pinned-list row for the Recycle Bin. Click opens it here (Ctrl: new tab; middle click: a new tab behind).
     pub(super) fn render_recycle_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.recycle_open();
         let menu = vec![
@@ -197,7 +213,7 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.open_recycle(true, window, cx);
+                    this.open_page_in_background(super::pages::PageKind::Recycle, window, cx);
                 }),
             )
             .on_mouse_down(
@@ -238,6 +254,8 @@ impl Workspace {
             .as_ref()
             .filter(|p| self.shows(&p.owner))?;
         let pinned = SettingsStore::global(cx).read(cx).settings.recycle_pinned;
+        // The search box, where a folder's is (#559).
+        let search = page.view.read(cx).search_box();
         let top_bar = div()
             .h(theme::h_bar())
             .flex_none()
@@ -265,6 +283,8 @@ impl Workspace {
                     ),
             )
             .child(super::drag_area("recycle-drag", cx).flex_1().h_full())
+            .children(search.map(crate::page_filter::title_slot))
+            .child(super::drag_area("recycle-drag-end", cx).flex_1().h_full())
             // Unpinned from the sidebar: offer to pin it back.
             .when(!pinned, |d| {
                 d.child(crate::explorer::ghost_button(

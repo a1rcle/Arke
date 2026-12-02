@@ -8,7 +8,14 @@
 //! taken with [`take_dropped_data_object`]. A data object that also lists files on disk is
 //! dropped as those files, as before.
 //!
-//! When a drag offers neither, its formats are logged, so a report says what the source offered.
+//! A source that lists files but names none (an archive manager that extracts straight into the
+//! folder it is dropped on, Bandizip's "fast drag and drop", #553) works only through the drop
+//! target of the folder in the shell, which runs the folder's drag-and-drop handlers as File
+//! Explorer does. Such a drop lists the marker [`SHELL_DROP_ROOT`], and its data object can be
+//! taken the same way, to hand on to that drop target.
+//!
+//! When a drag offers none of these, its formats are logged, so a report says what the source
+//! offered.
 
 use std::{
     cell::RefCell,
@@ -37,13 +44,22 @@ thread_local! {
     static DROPPED: RefCell<Option<IDataObject>> = const { RefCell::new(None) };
 }
 
+/// The one path a drop for the shell's drop target lists (see the module docs).
+pub const SHELL_DROP_ROOT: &str = r"\\?\shell-drop";
+
 /// Whether these dropped paths are a drop of virtual files (see the module docs).
 pub fn is_virtual_drop(paths: &[PathBuf]) -> bool {
     matches!(paths, [only] if only.as_path() == Path::new(VIRTUAL_DROP_ROOT))
 }
 
-/// The data object of a drop of virtual files, while that drop is being dispatched (inside the
-/// `on_drop` handler, on the thread that received it). `None` afterwards or once taken.
+/// Whether these dropped paths are a drop for the shell's drop target (see the module docs).
+pub fn is_shell_drop(paths: &[PathBuf]) -> bool {
+    matches!(paths, [only] if only.as_path() == Path::new(SHELL_DROP_ROOT))
+}
+
+/// The data object of a drop of virtual files or for the shell, while that drop is being
+/// dispatched (inside the `on_drop` handler, on the thread that received it). `None` afterwards
+/// or once taken.
 pub fn take_dropped_data_object() -> Option<IDataObject> {
     DROPPED.with(|dropped| dropped.borrow_mut().take())
 }
@@ -151,6 +167,8 @@ pub(crate) fn log_formats(data: &IDataObject) {
 fn describe_choice(offers_virtual: bool, paths: &[PathBuf]) -> String {
     if is_virtual_drop(paths) {
         "virtual files (FileGroupDescriptor + FileContents)".to_owned()
+    } else if is_shell_drop(paths) {
+        "CF_HDROP naming no files: handed to the folder's shell drop target".to_owned()
     } else if offers_virtual {
         format!(
             "CF_HDROP, {} path(s); virtual files are offered too and left unused",
@@ -183,6 +201,10 @@ mod tests {
         assert!(describe_choice(true, &marker).starts_with("virtual files"));
         assert_eq!(describe_choice(false, &files), "CF_HDROP, 2 path(s)");
         assert!(describe_choice(true, &files).contains("left unused"));
+        let shell = [PathBuf::from(SHELL_DROP_ROOT)];
+        assert!(describe_choice(false, &shell).contains("shell drop target"));
+        assert!(is_shell_drop(&shell) && !is_virtual_drop(&shell));
+        assert!(!is_shell_drop(&marker) && !is_shell_drop(&files));
     }
 
     #[test]

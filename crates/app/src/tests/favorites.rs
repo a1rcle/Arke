@@ -63,9 +63,10 @@ fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext
     (ws, cx)
 }
 
-/// Over the file list, outside the sidebar.
+/// Over the file list, outside the sidebar: its blank space below the folders, where nothing
+/// takes a favorite.
 fn over_the_content() -> Point<Pixels> {
-    point(px(700.), px(160.))
+    point(px(700.), px(600.))
 }
 
 fn click(cx: &mut VisualTestContext, at: Point<Pixels>) {
@@ -281,6 +282,37 @@ fn a_favorite_let_go_over_the_tab_strip_goes_back(cx: &mut TestAppContext) {
     assert!(shell.ops().is_empty());
 }
 
+/// A favorite let go on a folder of the file list stays (#16): the folder looks like it takes the
+/// drop, so removing the favorite there would be a surprise. Nothing goes into the folder either.
+#[gpui::test]
+fn a_favorite_let_go_on_a_folder_stays(cx: &mut TestAppContext) {
+    let (_ws, shell, cx) = window_and_shell(cx);
+    change(cx, |st| st.favorites = Some(vec![p("a"), p("b"), p("c")]));
+    refresh(cx);
+    let folder = bounds(cx, "row-3").center();
+    let tile = bounds(cx, "tile-slot-1");
+    pick_up(cx, tile);
+    cx.simulate_mouse_move(folder, Some(MouseButton::Left), Modifiers::none());
+    refresh(cx);
+    assert!(
+        !drawn(cx, "pin-remove-cue"),
+        "over a folder it doesn't show it would go"
+    );
+    cx.simulate_mouse_up(folder, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    refresh(cx);
+    cx.update(|_, cx| assert!(!cx.has_active_drag()));
+    assert_eq!(current(cx).favorites, Some(vec![p("a"), p("b"), p("c")]));
+    assert!(!drawn(cx, "toast-notice-action-0"), "nothing was removed");
+    assert!(shell.ops().is_empty(), "nothing moved into the folder");
+
+    // Past the folders, over the list's blank space, it is removed.
+    let tile = bounds(cx, "tile-slot-1");
+    pick_up(cx, tile);
+    drop_outside(cx);
+    assert_eq!(current(cx).favorites, Some(vec![p("a"), p("c")]));
+}
+
 /// A dragged tile is lifted under the pointer, a little bigger, held where it was taken; its slot
 /// is left empty and moves with it, the other tiles sliding around it (across rows too). Let go,
 /// it keeps that slot and glides in from where its lifted copy was.
@@ -343,7 +375,9 @@ fn a_dragged_tile_leaves_a_gap_and_settles_into_it(cx: &mut TestAppContext) {
         "the order is kept"
     );
     // Held 6, 4 right of and below its center, the lifted copy's center was that much (lifted)
-    // up and left of the pointer: the tile glides in from there.
+    // up and left of the pointer: the tile glides in from there, from the next time it is drawn.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
     let (dx, dy) = ws
         .update(cx, |ws, _| ws.tile_slide_from_for_test(&p("a")))
         .expect("it settles into its slot");
@@ -701,10 +735,12 @@ fn a_row_picked_up_under_tiles_scrolled_away_stays_put(cx: &mut TestAppContext) 
     cx.simulate_resize(gpui::size(px(1200.), px(360.)));
     refresh(cx);
     let grid = bounds(cx, "pin-tiles");
-    let over = bounds(cx, "sidebar-places-frame").center();
+    let places = bounds(cx, "sidebar-places-frame");
+    let over = places.center();
+    // The Favorites heading is above the tiles (#648): past it as well.
     cx.simulate_event(ScrollEvent {
         position: over,
-        delta: ScrollDelta::Pixels(point(px(0.), -(grid.size.height + px(12.)))),
+        delta: ScrollDelta::Pixels(point(px(0.), -(grid.bottom() - places.top() + px(12.)))),
         ..ScrollEvent::default()
     });
     cx.run_until_parked();

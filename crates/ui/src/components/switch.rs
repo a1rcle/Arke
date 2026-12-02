@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, Div, ElementId, Role, SharedString, StyleRefinement,
-    Window, div, prelude::*,
+    AnimationExt as _, AnyElement, App, Div, ElementId, Rgba, Role, SharedString, Stateful,
+    StyleRefinement, Window, div, prelude::*,
 };
 
 use super::ToggleHandler;
@@ -23,7 +23,8 @@ thread_local! {
 const TRAVEL: f32 = 18.;
 
 /// A switch: an accent track with the thumb on the right while on. The one just clicked slides
-/// its thumb and fades its color.
+/// its thumb and fades its color. Pressed, an accent track deepens and an off thumb darkens; one
+/// that can't be used turns gray (see [`track_color`]).
 ///
 /// Screen readers read it as a switch with its state. Settings rows name it themselves: by
 /// default its name is the row's title, from [`crate::a11y::label_scope`]; elsewhere give it one
@@ -66,7 +67,7 @@ impl Switch {
         self
     }
 
-    /// Dimmed and inert: no click, not a Tab stop, and read as unavailable (content search where
+    /// Grey and inert: no click, not a Tab stop, and read as unavailable (content search where
     /// it can't be used).
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -99,21 +100,18 @@ impl Switch {
     }
 
     /// Just the drawing, for a row that takes the click and tells screen readers about the switch
-    /// itself (the search panel's content search). `usable` false dims it.
+    /// itself (the search panel's content search). `usable` false greys it.
     pub fn look(on: bool, usable: bool) -> Div {
-        track(on)
-            .bg(track_color(on))
-            .when(!usable, |d| d.opacity(0.4))
-            .child(
-                thumb()
-                    .ml(travel(if on { 1. } else { 0. }))
-                    .bg(thumb_color(on)),
-            )
+        track(on, usable).bg(track_color(on, usable)).child(
+            thumb()
+                .ml(travel(if on { 1. } else { 0. }))
+                .bg(thumb_color(on, usable)),
+        )
     }
 }
 
 /// The track, without its fill.
-fn track(on: bool) -> Div {
+fn track(on: bool, enabled: bool) -> Div {
     div()
         .flex_none()
         .w(theme::scaled_px(40.))
@@ -123,10 +121,10 @@ fn track(on: bool) -> Div {
         .px(theme::scaled_px(3.))
         .rounded(theme::R_FULL)
         .border_1()
-        .border_color(if on {
-            theme::clear()
-        } else {
-            theme::line_strong()
+        .border_color(match (on, enabled) {
+            (true, _) => theme::clear(),
+            (false, true) => theme::line_strong(),
+            (false, false) => theme::line(),
         })
 }
 
@@ -140,20 +138,31 @@ fn travel(at: f32) -> gpui::Pixels {
     theme::scaled_px(TRAVEL * at)
 }
 
-fn track_color(on: bool) -> gpui::Rgba {
-    if on {
-        theme::signal()
-    } else {
-        theme::wash_strong()
+/// The track's fill. One that can't be used is gray, not a faded accent: under Mica a faded
+/// track lets the desktop show through.
+fn track_color(on: bool, enabled: bool) -> Rgba {
+    match (on, enabled) {
+        (true, true) => theme::signal(),
+        (false, true) => theme::wash_strong(),
+        (true, false) => theme::fill_disabled(),
+        (false, false) => theme::wash(),
     }
 }
 
-fn thumb_color(on: bool) -> gpui::Rgba {
-    if on {
-        theme::on_signal()
-    } else {
-        theme::text_muted()
+fn thumb_color(on: bool, enabled: bool) -> Rgba {
+    match (on, enabled) {
+        (true, true) => theme::on_signal(),
+        (false, true) => theme::text_muted(),
+        (true, false) => theme::text_on_disabled(),
+        (false, false) => theme::text_disabled(),
     }
+}
+
+/// `thumb` with an id, so it can darken while the switch (the `group`) is pressed.
+fn pressable(thumb: Div, group: Option<SharedString>) -> Stateful<Div> {
+    thumb.id("thumb").when_some(group, |d, group| {
+        d.group_active(group, |s| s.bg(theme::text()))
+    })
 }
 
 impl Styled for Switch {
@@ -182,22 +191,27 @@ impl RenderOnce for Switch {
         });
         // Animation progress 0 to 1: on moves right (0 to 1), off moves left (1 to 0).
         let place = move |t: f32| if on { t } else { 1. - t };
+        // Pressed, an off switch darkens its thumb (an on one deepens its track, below).
+        let press = (enabled && !on).then(|| SharedString::from(format!("switch-{id}")));
         let thumb: AnyElement = match playing {
-            Some(serial) => thumb()
+            Some(serial) => pressable(thumb(), press.clone())
                 .with_animation(("switch-thumb", serial), motion::fast(), move |el, t| {
                     let at = place(t);
-                    el.ml(travel(at))
-                        .bg(theme::blend(thumb_color(false), thumb_color(true), at))
+                    el.ml(travel(at)).bg(theme::blend(
+                        thumb_color(false, enabled),
+                        thumb_color(true, enabled),
+                        at,
+                    ))
                 })
                 .into_any_element(),
-            None => thumb()
+            None => pressable(thumb(), press.clone())
                 .ml(travel(if on { 1. } else { 0. }))
-                .bg(thumb_color(on))
+                .bg(thumb_color(on, enabled))
                 .into_any_element(),
         };
         let selector = id.to_string();
         let clicked = id.clone();
-        let el = track(on)
+        let el = track(on, enabled)
             .id(id)
             .debug_selector(move || selector)
             .role(Role::Switch)
@@ -215,10 +229,14 @@ impl RenderOnce for Switch {
         let mut el = el
             .when(key_stop && enabled, KeyStop::key_stop)
             .when(claim, StatefulInteractiveElement::aria_active_descendant)
-            .when(disabled, |d| d.opacity(0.4))
             .child(thumb)
             .when(enabled, |d| {
-                d.cursor_pointer().when_some(on_toggle, |d, handler| {
+                d.cursor_pointer()
+                    .when_some(press, InteractiveElement::group)
+                    // Only pressed: under the pointer the track keeps its color, so the fade of
+                    // the switch just clicked (the pointer is still on it) shows.
+                    .when(on, |d| d.active(|s| s.bg(theme::accent_pressed())))
+                    .when_some(on_toggle, |d, handler| {
                     d.on_click(move |_, window, cx| {
                         let serial = LAST_TOGGLE
                             .with_borrow(|last| last.as_ref().map_or(0, |(_, serial)| serial + 1));
@@ -232,13 +250,13 @@ impl RenderOnce for Switch {
             Some(serial) => el
                 .with_animation(("switch-track", serial), motion::fast(), move |el, t| {
                     el.bg(theme::blend(
-                        track_color(false),
-                        track_color(true),
+                        track_color(false, enabled),
+                        track_color(true, enabled),
                         place(t),
                     ))
                 })
                 .into_any_element(),
-            None => el.bg(track_color(on)).into_any_element(),
+            None => el.bg(track_color(on, enabled)).into_any_element(),
         }
     }
 }

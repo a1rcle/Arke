@@ -88,7 +88,10 @@ const EST_GAP: f32 = 14.;
 const OWN_RESIZE: Duration = Duration::from_millis(500);
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", CloseProperties, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", CloseProperties, Some(CONTEXT)),
+        KeyBinding::new("ctrl-w", CloseProperties, Some(CONTEXT)),
+    ]);
 }
 
 /// The item a window shows.
@@ -264,7 +267,13 @@ pub(crate) fn open(
             },
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| Properties::new(services, targets, window, cx)),
+        move |window, cx| {
+            // Pinned from its taskbar button, it starts Arke too (#589).
+            if let Some(hwnd) = crate::shell::window_ref(window) {
+                crate::platform::sys::label_app_window(hwnd);
+            }
+            cx.new(|cx| Properties::new(services, targets, window, cx))
+        },
     );
     match opened {
         Ok(handle) => Some(handle),
@@ -2159,24 +2168,8 @@ fn button(
     label: impl std::fmt::Display,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let label = SharedString::from(label.to_string());
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .a11y_row_button(label.clone())
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::line_strong())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .text_color(theme::text())
-        .hover(|s| s.bg(theme::wash()))
-        .child(label)
+    crate::components::Button::new(id, label.to_string())
+        .in_row()
         .on_click(on_click)
         .into_any_element()
 }
@@ -2188,33 +2181,9 @@ fn action(
     label: impl std::fmt::Display,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let label = SharedString::from(label.to_string());
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .a11y_row_button(label.clone())
-        .h(theme::h_ctl_sm())
-        .px(theme::s_8())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(theme::s_6())
-        .rounded(theme::r_8())
-        .bg(theme::card())
-        .border_1()
-        .border_color(theme::line())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .text_color(theme::text())
-        .hover(|s| s.bg(theme::wash()))
-        .child(
-            svg()
-                .path(icon.path())
-                .size(px(14.))
-                .flex_none()
-                .text_color(theme::text_muted()),
-        )
-        .child(label)
+    crate::components::Button::new(id, label.to_string())
+        .icon(icon)
+        .in_row()
         .on_click(on_click)
         .into_any_element()
 }
@@ -2258,13 +2227,15 @@ fn check_box(state: Tri) -> gpui::Div {
             Tri::On => Some(
                 svg()
                     .path(Icon::Check.path())
-                    .size(px(12.))
+                    .size(theme::icon_sm())
                     .text_color(theme::on_signal())
                     .into_any_element(),
             ),
+            // The bar follows the box's size, as in `arke_ui::components::Checkbox`; its 2 px
+            // thickness is a hairline.
             Tri::Mixed => Some(
                 div()
-                    .w(px(8.))
+                    .w(theme::scaled_px(8.))
                     .h(px(2.))
                     .rounded(px(1.))
                     .bg(theme::on_signal())
@@ -2868,7 +2839,7 @@ impl Properties {
                     .text_size(theme::fs_12())
                     .child(
                         div()
-                            .size(px(8.))
+                            .size(theme::scaled_px(8.))
                             .flex_none()
                             .rounded(theme::R_FULL)
                             .bg(category_color(*category)),
@@ -2912,7 +2883,7 @@ impl Properties {
                             .child(
                                 svg()
                                     .path(Icon::Folder.path())
-                                    .size(px(14.))
+                                    .size(theme::icon())
                                     .flex_none()
                                     .text_color(theme::text_muted()),
                             )

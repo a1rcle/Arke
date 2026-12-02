@@ -30,11 +30,15 @@ use crate::workspace::{CloseTab, NewTab, Workspace};
 
 mod a11y_tree;
 mod archive_password;
+mod blank_disc;
 mod click_parity;
 mod column_view;
 mod compress;
+mod conflicts;
+mod dialog_keys;
 mod dividers;
 mod drag_threshold;
+mod elevate;
 mod external_programs;
 mod extract_queue;
 mod favorites;
@@ -51,6 +55,7 @@ mod menu_customize;
 mod menu_parts;
 mod motion;
 mod ops_panel;
+mod page_filter;
 mod place_names;
 mod popup_menus;
 mod preview_info;
@@ -59,12 +64,15 @@ mod preview_resave;
 mod preview_shelf;
 mod preview_text;
 mod properties_card;
+mod properties_lost;
 mod properties_window;
 mod quick_look;
+mod quick_look_video;
 mod quiet_toasts;
 mod quiet_update;
 mod remote;
 mod scale;
+mod search_columns;
 mod search_select;
 mod settings_search;
 mod sidebar_keys;
@@ -73,6 +81,7 @@ mod sidebar_tree;
 mod similar_results;
 mod small_behaviors;
 mod sort_options;
+mod status_chip;
 mod stuck_drag;
 mod tab_drag;
 mod tab_strip;
@@ -87,6 +96,7 @@ mod text_input_menu;
 mod toast_layout;
 mod too_big_for_bin;
 mod top_bar;
+mod touch;
 mod views;
 #[cfg(windows)]
 mod virtual_drop;
@@ -129,6 +139,125 @@ unsafe impl Sync for FakeClipboardData {}
 /// What a folder visit reports when the shell selects items in it.
 type SelectCallback = Box<dyn Fn(Vec<Arc<str>>) + Send>;
 
+/// A video host with no decoding, for Quick Look's player: each video opens as a 64 × 36 clip of
+/// a minute with sound (`broken*` and `nocodec*` fail to open; `nocodec*` still has a thumbnail,
+/// `broken*` none; `noplayer*` can't be played here at all; `slow*` opens but its first frame never
+/// comes), plays
+/// and pauses when told, and seeks where it is told. It hands out no texture handles, so nothing
+/// real is ever drawn or closed. Every command it gets is kept, with its session; a test can send
+/// a session reports of its own ([`FakeVideoHost::report`]) and see whether Quick Look gave up on
+/// it ([`FakeVideoHost::abandoned`]).
+#[derive(Default)]
+struct FakeVideoHost {
+    commands: Arc<Mutex<Vec<(u64, crate::video_host::Command)>>>,
+    sessions: std::sync::atomic::AtomicU64,
+    /// Each session's report channel and its abandoned flag.
+    open: Mutex<Vec<FakeVideoSession>>,
+}
+
+/// A session of [`FakeVideoHost`]: its id, where its reports go, and its abandoned flag.
+type FakeVideoSession = (
+    u64,
+    flume::Sender<crate::video_host::Report>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl FakeVideoHost {
+    fn open(&self, path: &Path) -> Option<crate::video_host::VideoSession> {
+        use crate::video_host::{Command, PlayState, Report, VideoSession};
+        let name = path
+            .file_name()
+            .map_or_default(|n| n.to_string_lossy().into_owned());
+        if name.starts_with("noplayer") {
+            return None;
+        }
+        let id = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        let (commands, from_session) = flume::unbounded::<Command>();
+        let (to_session, reports) = flume::unbounded();
+        let log = Arc::clone(&self.commands);
+        let injected = to_session.clone();
+        std::thread::spawn(move || {
+            let send = |report| {
+                let _ = to_session.send(report);
+            };
+            if name.starts_with("broken") || name.starts_with("nocodec") {
+                send(Report::Error {
+                    session: id,
+                    text: "no codec (test)".into(),
+                });
+            } else {
+                send(Report::Opened {
+                    session: id,
+                    width: 64,
+                    height: 36,
+                    duration: Some(60.),
+                    has_audio: true,
+                    handles: Vec::new(),
+                    adapter: 0,
+                });
+                if !name.starts_with("slow") {
+                    send(Report::Frame {
+                        session: id,
+                        index: 0,
+                        position: 0.,
+                    });
+                }
+            }
+            // Each command is answered before it is kept, so a test that sees it kept knows its
+            // answer is on the way.
+            for command in &from_session {
+                match &command {
+                    Command::Play => send(Report::State {
+                        session: id,
+                        state: PlayState::Playing,
+                    }),
+                    Command::Pause => send(Report::State {
+                        session: id,
+                        state: PlayState::Paused,
+                    }),
+                    Command::Seek { seconds } => send(Report::Frame {
+                        session: id,
+                        index: 1,
+                        position: *seconds,
+                    }),
+                    Command::Close => send(Report::Closed { session: id }),
+                    _ => {}
+                }
+                let closed = command == Command::Close;
+                log.lock().push((id, command));
+                if closed {
+                    break;
+                }
+            }
+        });
+        let session = VideoSession::new(id, commands, reports, |_| {});
+        self.open
+            .lock()
+            .push((id, injected, session.abandoned_flag()));
+        Some(session)
+    }
+
+    /// Sends session `id` a report, as its host would.
+    fn report(&self, id: u64, report: crate::video_host::Report) {
+        if let Some((_, sender, _)) = self.open.lock().iter().find(|(s, _, _)| *s == id) {
+            let _ = sender.send(report);
+        }
+    }
+
+    /// Whether Quick Look gave up on session `id` (its host would be ended, not kept).
+    fn abandoned(&self, id: u64) -> bool {
+        self.open
+            .lock()
+            .iter()
+            .any(|(s, _, flag)| *s == id && flag.load(Ordering::Relaxed))
+    }
+
+    /// The commands the host got so far, with their sessions.
+    fn commands(&self) -> Vec<(u64, crate::video_host::Command)> {
+        self.commands.lock().clone()
+    }
+}
+
 #[derive(Default)]
 struct FakeShell {
     /// What Windows' Quick Access has pinned (`None`: unreadable).
@@ -154,6 +283,12 @@ struct FakeShell {
     type_icon_sizes: Mutex<Vec<u32>>,
     /// Videos asked for a thumbnail; ones named `broken*` have none.
     video_thumbs: Mutex<Vec<PathBuf>>,
+    /// Files asked for their details; ones named `silent*` have none.
+    detail_reads: Mutex<Vec<PathBuf>>,
+    /// Videos played in Quick Look (`Shell::open_video`), by the fake host below.
+    videos: FakeVideoHost,
+    /// Icon files asked for an icon (file, index, size); only `.ico` files have one.
+    resource_icons: Mutex<Vec<(PathBuf, i32, u32)>>,
     system_menus: Mutex<Vec<Vec<PathBuf>>>,
     shell_invoked: Mutex<Vec<(u64, u32)>>,
     shell_released: Mutex<Vec<u64>>,
@@ -194,6 +329,15 @@ struct FakeShell {
     undone: Mutex<Vec<crate::shell::Undo>>,
     /// Fake recycle bin, plus names that were permanently deleted.
     recycled: Mutex<Vec<crate::shell::RecycledItem>>,
+    /// The fake bin is listed this many items at a time (0: all at once).
+    recycle_chunk: std::sync::atomic::AtomicUsize,
+    /// While set, listing the bin waits for a message on it before each batch after the first (a
+    /// slow bin: big folders, a busy disk).
+    recycle_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// Listing the bin fails with this after the items (an unreadable bin).
+    recycle_error: Mutex<Option<String>>,
+    /// Bin listings started.
+    recycle_listings: std::sync::atomic::AtomicUsize,
     purged: Mutex<Vec<String>>,
     /// While set, permanently deleting each Recycle Bin item waits for a message on it.
     purge_gate: Mutex<Option<flume::Receiver<()>>>,
@@ -207,6 +351,8 @@ struct FakeShell {
     dragged_images: Mutex<Vec<Option<(PathBuf, usize)>>>,
     /// Commands run from the path bar (command line, folder).
     ran: Mutex<Vec<(String, PathBuf)>>,
+    /// Folders a terminal was opened in.
+    terminals: Mutex<Vec<PathBuf>>,
     /// When dragging out to another app, simulate dragging back into Arke.
     drag_returns: std::sync::atomic::AtomicBool,
     /// Another program's window is on top of Arke at the cursor.
@@ -242,6 +388,8 @@ struct FakeShell {
     cloud_placeholders: Mutex<Vec<Arc<str>>>,
     /// What panes told the shell they show (`None`: left), and the last visit's callbacks.
     folder_visits: Mutex<Vec<(u64, Option<PathBuf>)>>,
+    /// Panes whose announced folder was shown again (F5).
+    folder_revisits: Mutex<Vec<u64>>,
     visit_changed: Mutex<Option<Box<dyn Fn() + Send>>>,
     visit_select: Mutex<Option<SelectCallback>>,
     /// Network probe handed to the directory service (servers and their shares).
@@ -272,11 +420,47 @@ struct FakeShell {
     unblocked: Mutex<Vec<PathBuf>>,
     /// Windows' own Properties window was asked for these items.
     native_properties: Mutex<Vec<Vec<PathBuf>>>,
+    /// Drives holding a blank disc.
+    blank_discs: Mutex<Vec<PathBuf>>,
+    /// Operations run as administrator ("Continue as administrator", #586).
+    elevated: Mutex<Vec<crate::shell::SettledOp>>,
+    /// Copies and moves run as settled with the user (`Shell::file_op_settled`).
+    settled: Mutex<Vec<crate::shell::SettledOp>>,
+    /// Items a copy or move leaves out because the destination can't keep some of their
+    /// properties (an exFAT drive, #613), unless it runs without them
+    /// (`SettledOp::drop_properties`).
+    lose_properties: Mutex<Vec<PathBuf>>,
+    /// Copies and moves that reached `file_op_tracked` without being settled first: those are
+    /// what Windows could have asked about. Arke itself never sends one.
+    unsettled: Mutex<Vec<FileOp>>,
+    /// Asking for administrator permission can help (`Shell::can_elevate`).
+    elevation: std::sync::atomic::AtomicBool,
+    /// While set, an operation run as administrator reports its first item done and waits for a
+    /// message on it, or for its cancel.
+    elevate_gate: Mutex<Option<flume::Receiver<()>>>,
 }
 
 impl FakeShell {
     fn ops(&self) -> Vec<FileOp> {
         self.ops.lock().clone()
+    }
+
+    /// A tracked operation, settled or not.
+    fn tracked(
+        &self,
+        op: &FileOp,
+        owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        let out = self.file_op_undoable(op, owner);
+        if self.counts_done.load(Ordering::Relaxed)
+            && let FileOp::Copy { sources, .. } | FileOp::Move { sources, .. } = op
+        {
+            progress
+                .done
+                .fetch_add(sources.len() as u64, Ordering::Relaxed);
+        }
+        out
     }
 
     fn clipboard(&self) -> Option<ClipboardFiles> {
@@ -314,7 +498,9 @@ impl Shell for FakeShell {
     }
 
     fn expand_env(&self, input: &str) -> String {
-        input.replace("%HOME%", r"C:\home")
+        input
+            .replace("%HOME%", r"C:\home")
+            .replace("%SystemRoot%", r"C:\Windows")
     }
 
     fn format_time(&self, _: SystemTime) -> String {
@@ -327,15 +513,103 @@ impl Shell for FakeShell {
         owner: Option<WindowRef>,
         progress: &Arc<crate::shell::OpProgress>,
     ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
-        let out = self.file_op_undoable(op, owner);
-        if self.counts_done.load(Ordering::Relaxed)
-            && let FileOp::Copy { sources, .. } | FileOp::Move { sources, .. } = op
-        {
-            progress
-                .done
-                .fetch_add(sources.len() as u64, Ordering::Relaxed);
+        if matches!(op, FileOp::Copy { .. } | FileOp::Move { .. }) {
+            self.unsettled.lock().push(op.clone());
         }
-        out
+        self.tracked(op, owner, progress)
+    }
+
+    fn file_op_settled(
+        &self,
+        op: &crate::shell::SettledOp,
+        owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op_settled called on the UI thread"
+        );
+        self.settled.lock().push(op.clone());
+        let losing = self.lose_properties.lock().clone();
+        let (lost, kept): (Vec<_>, Vec<_>) = op
+            .items
+            .iter()
+            .partition(|item| !op.drop_properties && losing.contains(&item.source));
+        if lost.is_empty() {
+            return self.tracked(&op.op, owner, progress);
+        }
+        // As the copy engine does: the rest goes, and those items are not made at all.
+        let (result, undo) = match &op.op {
+            FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } if !kept.is_empty() => {
+                let sources = kept.iter().map(|item| item.source.clone()).collect();
+                let dest = dest.clone();
+                let rest = if op.is_move() {
+                    FileOp::Move { sources, dest }
+                } else {
+                    FileOp::Copy { sources, dest }
+                };
+                self.tracked(&rest, owner, progress)
+            }
+            _ => (Ok(OpOutcome::Done), None),
+        };
+        let failed = lost
+            .into_iter()
+            .map(|item| {
+                crate::shell::ItemFailure::new(
+                    item.source.clone(),
+                    FailReason::PropertiesLost,
+                    String::new(),
+                )
+            })
+            .collect();
+        let result = match result {
+            Ok(OpOutcome::Done) => Err(ShellError::Items { failed }),
+            other => other,
+        };
+        (result, undo)
+    }
+
+    fn can_elevate(&self, _: &[PathBuf]) -> bool {
+        self.elevation.load(Ordering::Relaxed)
+    }
+
+    fn file_op_elevated(
+        &self,
+        op: &crate::shell::SettledOp,
+        _owner: Option<WindowRef>,
+        progress: &Arc<crate::shell::OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op_elevated called on the UI thread"
+        );
+        let items = match &op.op {
+            FileOp::Copy { sources, .. } | FileOp::Move { sources, .. } => sources.len(),
+            FileOp::Delete { paths, .. } => paths.len(),
+            _ => 1,
+        } as u64;
+        let gate = self.elevate_gate.lock().clone();
+        if gate.is_some() {
+            // What the copy engine's progress sink reports: its own units, and items as they
+            // finish.
+            progress.work_total.store(4, Ordering::Relaxed);
+            progress.work_done.store(1, Ordering::Relaxed);
+            progress.done.store(1, Ordering::Relaxed);
+        }
+        self.elevated.lock().push(op.clone());
+        if let Some(gate) = gate {
+            // The next item waits on the cancel, as the sink's does.
+            loop {
+                if progress.cancel.load(Ordering::Relaxed) {
+                    return Ok(OpOutcome::Cancelled);
+                }
+                if gate.recv_timeout(Duration::from_millis(5)).is_ok() {
+                    break;
+                }
+            }
+        }
+        progress.done.store(items, Ordering::Relaxed);
+        Ok(OpOutcome::Done)
     }
 
     fn file_op(&self, op: &FileOp, _owner: Option<WindowRef>) -> Result<OpOutcome, ShellError> {
@@ -539,12 +813,37 @@ impl Shell for FakeShell {
         Ok(OpOutcome::Done)
     }
 
-    fn recycle_bin(&self) -> Result<Vec<crate::shell::RecycledItem>, ShellError> {
+    fn recycle_bin(
+        &self,
+        found: &mut dyn FnMut(Vec<crate::shell::RecycledItem>) -> bool,
+    ) -> Result<(), ShellError> {
         assert!(
             !arke_core::fs::is_ui_thread(),
             "recycle bin read on the UI thread"
         );
-        Ok(self.recycled.lock().clone())
+        self.recycle_listings.fetch_add(1, Ordering::Relaxed);
+        let items = self.recycled.lock().clone();
+        let chunk = match self.recycle_chunk.load(Ordering::Relaxed) {
+            0 => items.len().max(1),
+            n => n,
+        };
+        let gate = self.recycle_gate.lock().clone();
+        for (ix, batch) in items.chunks(chunk).enumerate() {
+            if ix > 0
+                && let Some(gate) = &gate
+                && gate.recv_timeout(Duration::from_secs(20)).is_err()
+            {
+                break;
+            }
+            if !found(batch.to_vec()) {
+                return Ok(());
+            }
+        }
+        let error = self.recycle_error.lock().clone();
+        match error {
+            Some(why) => Err(ShellError::Io(std::io::Error::other(why))),
+            None => Ok(()),
+        }
     }
 
     fn recycle_restore(
@@ -898,6 +1197,15 @@ impl Shell for FakeShell {
         ))
     }
 
+    fn open_terminal(&self, dir: &Path) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_terminal called on the UI thread"
+        );
+        self.terminals.lock().push(dir.to_path_buf());
+        Ok(())
+    }
+
     fn run_in(&self, command_line: &str, dir: &Path) -> Result<(), ShellError> {
         assert!(
             !arke_core::fs::is_ui_thread(),
@@ -975,6 +1283,19 @@ impl Shell for FakeShell {
         assert!(!arke_core::fs::is_ui_thread());
         self.revealed.lock().push((path.to_path_buf(), select));
         Ok(())
+    }
+
+    fn is_optical(&self, root: &Path) -> bool {
+        self.blank_discs.lock().iter().any(|d| d == root)
+    }
+
+    fn disc_media(&self, root: &Path) -> crate::shell::DiscMedia {
+        assert!(!arke_core::fs::is_ui_thread());
+        if self.blank_discs.lock().iter().any(|d| d == root) {
+            crate::shell::DiscMedia::Blank
+        } else {
+            crate::shell::DiscMedia::NotOptical
+        }
     }
 
     fn decode_ansi(&self, bytes: &[u8]) -> String {
@@ -1136,6 +1457,10 @@ impl Shell for FakeShell {
         }
     }
 
+    fn folder_revisit(&self, slot: u64) {
+        self.folder_revisits.lock().push(slot);
+    }
+
     fn recent_files_enabled(&self) -> bool {
         assert!(
             !arke_core::fs::is_ui_thread(),
@@ -1222,6 +1547,49 @@ impl Shell for FakeShell {
                 rgba: vec![128; (max_side * (max_side * 9 / 16) * 4) as usize],
             }),
         )
+    }
+
+    fn media_details(
+        &self,
+        path: &Path,
+    ) -> Result<Option<arke_core::media_info::MediaDetails>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "media_details called on the UI thread"
+        );
+        self.detail_reads.lock().push(path.to_path_buf());
+        let name = path
+            .file_name()
+            .map_or_default(|n| n.to_string_lossy().into_owned());
+        Ok((!name.starts_with("silent")).then(|| {
+            arke_core::media_info::MediaDetails::from_raw(1920, 1080, 1_870_000_000, 4_500_000)
+        }))
+    }
+
+    fn open_video(&self, path: &Path, _max: (u32, u32)) -> Option<crate::video_host::VideoSession> {
+        self.videos.open(path)
+    }
+
+    fn icon_resource(
+        &self,
+        path: &Path,
+        index: i32,
+        px: u32,
+    ) -> Option<arke_core::thumbs::Thumbnail> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "icon_resource called on the UI thread"
+        );
+        self.resource_icons
+            .lock()
+            .push((path.to_path_buf(), index, px));
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ico"))
+            .then(|| arke_core::thumbs::Thumbnail {
+                width: px,
+                height: px,
+                rgba: vec![255; (px * px * 4) as usize],
+            })
     }
 }
 
@@ -1818,6 +2186,7 @@ fn saved_tab(path: &str, home: bool) -> crate::settings::SessionTab {
         pinned: false,
         synced: false,
         home,
+        page: None,
     }
 }
 

@@ -1,4 +1,5 @@
-//! System icons (for `.exe`, `.lnk`, `.ico` only) and local-disk detection.
+//! System icons (for `.exe`, `.lnk`, `.ico` only), icons from icon files and program resources
+//! (folders' custom icons), and local-disk detection.
 //!
 //! Icons come from `IShellItemImageFactory::GetImage(SIIGBF_ICONONLY)`, which skips
 //! thumbnail providers (third-party shell extensions). An STA is initialized on the
@@ -14,9 +15,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_ICONONLY,
-    SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF,
+    SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO};
 use windows::core::{Owned, PCWSTR};
 
 use crate::windows::fileops::Com;
@@ -73,6 +75,47 @@ pub fn file_icon(path: &Path, size: u32) -> Option<Thumbnail> {
     // SAFETY: GetImage hands us ownership of the HBITMAP; deleted on drop, after it is read.
     let bitmap = unsafe { Owned::new(bitmap) };
     bitmap_pixels(*bitmap)
+}
+
+/// Largest icon frame Windows keeps (the `.ico` format's largest).
+const LARGEST_ICON: u32 = 256;
+
+/// The icon at `index` in an icon file or a program's resources (`.ico`, `.icl`, `.dll`, `.exe`;
+/// a negative index is a resource id, as `desktop.ini`'s `IconResource` writes it), `px` pixels
+/// wide: the frame made for that size where there is one, else the nearest larger one shrunk, so
+/// a 256 px `.ico` frame stays sharp at 256. The file is read as data; nothing in it runs. `None`
+/// when it has no such icon.
+pub fn resource_icon(path: &Path, index: i32, px: u32) -> Option<Thumbnail> {
+    let w = wide(path.as_os_str());
+    let side = px.clamp(16, LARGEST_ICON);
+    let mut large = HICON::default();
+    // SAFETY: w is NUL-terminated and outlives the call; `large` is a valid out pointer, and no
+    // small icon is asked for.
+    unsafe {
+        SHDefExtractIconW(
+            PCWSTR(w.as_ptr()),
+            index,
+            0,
+            Some(&raw mut large),
+            None,
+            side,
+        )
+    }
+    .ok()
+    .ok()?;
+    if large.is_invalid() {
+        return None;
+    }
+    // SAFETY: SHDefExtractIconW made this icon for the caller; destroyed on drop.
+    let icon = unsafe { Owned::new(large) };
+    let mut parts = ICONINFO::default();
+    // SAFETY: icon is a valid icon; parts is a valid out struct.
+    unsafe { GetIconInfo(*icon, &raw mut parts) }.ok()?;
+    // SAFETY: GetIconInfo made both bitmaps for this caller; deleted on drop, after they are read.
+    let color = unsafe { Owned::new(parts.hbmColor) };
+    // SAFETY: as above.
+    let mask = unsafe { Owned::new(parts.hbmMask) };
+    icon_pixels(*color, *mask)
 }
 
 /// Windows' thumbnail of a file (for videos: a frame), fitted within `size`. `None` if Windows
@@ -237,6 +280,23 @@ mod tests {
         assert!(!is_local_disk(Path::new(r"relative\a.png")));
         assert!(is_fixed_disk(Path::new(&format!(r"{system}\Windows"))));
         assert!(!is_fixed_disk(Path::new(r"\\server\share\a.png")));
+    }
+
+    /// An icon from a system library at a list size and at the largest, by index and by resource
+    /// id; one that isn't there is `None`.
+    #[test]
+    fn icons_come_from_a_library_at_the_size_asked() {
+        let windir = std::env::var("windir").unwrap_or_else(|_| r"C:\Windows".into());
+        let shell32 = Path::new(&windir).join(r"System32\shell32.dll");
+        let small = resource_icon(&shell32, 3, 20).expect("a folder icon");
+        assert_eq!((small.width, small.height), (20, 20));
+        let large = resource_icon(&shell32, 3, 256).expect("its largest frame");
+        assert_eq!((large.width, large.height), (256, 256));
+        assert!(large.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        let imageres = Path::new(&windir).join(r"System32\imageres.dll");
+        assert!(resource_icon(&imageres, -3, 48).is_some(), "by resource id");
+        assert!(resource_icon(&shell32, 100_000, 48).is_none());
+        assert!(resource_icon(Path::new(r"C:\no\such\file.ico"), 0, 48).is_none());
     }
 
     #[test]

@@ -116,12 +116,24 @@ impl Render for HeaderGhost {
 
 impl Explorer {
     /// The Details columns after Name that are switched on, left to right. A split pane is half
-    /// as wide, so it always leaves Type out.
+    /// as wide: Type gives way there only when the columns don't leave Name its minimum, so a
+    /// wide screen's panes show it as the setting says and a narrow one's don't (the other
+    /// columns keep to their sizes and scroll).
     pub(super) fn detail_columns(&self) -> impl Iterator<Item = Col> + use<> {
-        let split = self.pane.split;
-        crate::prefs::order()
+        let order = crate::prefs::order();
+        let drop_type = self.pane.split && {
+            let others = order
+                .iter()
+                .filter(|col| col.shown())
+                .fold(px(0.), |sum, col| {
+                    sum + layout::col_gap() + crate::prefs::width(*col)
+                });
+            let pad = layout::row_pad_l() + layout::row_pad_r();
+            self.measured.pane_width - layout::list_chrome() < pad + layout::name_min() + others
+        };
+        order
             .into_iter()
-            .filter(move |&col| col.shown() && !(split && col == Col::Type))
+            .filter(move |&col| col.shown() && !(drop_type && col == Col::Type))
     }
 
     /// The fixed-width columns of the Details view or search results in this pane (`None` in the
@@ -130,7 +142,7 @@ impl Explorer {
     pub(super) fn compute_columns(&self, held_name: Option<Pixels>) -> Option<layout::Columns> {
         let others: Vec<Pixels> = if self.search.mode {
             vec![
-                theme::col_location(),
+                crate::prefs::width(Col::Location),
                 crate::prefs::modified_width(),
                 crate::prefs::size_width(),
             ]
@@ -181,6 +193,10 @@ impl Explorer {
 
     // ───────────────────────── Header ─────────────────────────
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one header row: every column's label, sort arrow and resize handle"
+    )]
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The columns, laid out like the rows below (same padding and gaps). What's right of them
         // is blank, like the list.
@@ -210,13 +226,17 @@ impl Explorer {
                 ),
             )
             .child(
-                self.search_header_cell(
-                    SearchColumn::Location,
-                    t!("col.location").into_owned(),
+                self.resizable(
+                    self.search_header_cell(
+                        SearchColumn::Location,
+                        t!("col.location").into_owned(),
+                        cx,
+                    )
+                    .w(crate::prefs::width(Col::Location))
+                    .flex_none(),
+                    Col::Location,
                     cx,
-                )
-                .w(theme::col_location())
-                .flex_none(),
+                ),
             )
             .child(
                 self.resizable(
@@ -588,6 +608,8 @@ impl Explorer {
                     Some(LinkState::Known(target)) => text_w(target, theme::fs_12()),
                     _ => px(0.),
                 },
+                // Only search results have it.
+                Col::Location => px(0.),
             });
         }
         Some(widths)
@@ -601,6 +623,7 @@ impl Explorer {
     ) -> Option<Vec<Pixels>> {
         let results = self.search.results.as_ref()?;
         let mut widths = Vec::new();
+        let base = self.search_in_name().map(std::path::PathBuf::from);
         // "Similar results" is a row of its own (`explorer/similar.rs`), not a hit.
         let similar = self.similar_row().map(|(at, _)| at);
         for row in self.rows_on_screen(&self.search.scroll) {
@@ -614,6 +637,10 @@ impl Explorer {
             widths.push(match col {
                 Col::Name => self.name_lead(None) + text_w(&entry.name, theme::fs_14()),
                 Col::Modified => text_w(&self.date_text(entry.modified, true), theme::fs_12()),
+                Col::Location => text_w(
+                    &super::view::hit_location(base.as_deref(), hit),
+                    theme::fs_12(),
+                ),
                 Col::Size if !entry.is_dir_like() => {
                     text_w(&arke_core::format::format_size(entry.size), theme::fs_14())
                 }
@@ -657,8 +684,8 @@ impl Explorer {
                 Col::Extension => text_cell(col, shown_extension(entry)),
                 Col::Attributes => text_cell(col, entry.attribute_letters()),
                 Col::LinkTarget => self.link_target_cell(entry),
-                // Never listed after Name.
-                Col::Name => div().into_any_element(),
+                // Never listed after Name (Location only exists in search results).
+                Col::Name | Col::Location => div().into_any_element(),
             })
             .collect()
     }
@@ -1011,14 +1038,6 @@ struct SideScroll {
     /// Receives the offset the row was drawn at (tests read it).
     seen: Rc<std::cell::Cell<Option<Pixels>>>,
     content: Option<Pixels>,
-}
-
-impl IntoElement for SideScroll {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl gpui::Element for SideScroll {

@@ -678,7 +678,7 @@ mod tests {
         )));
         for classic in [
             "PhotoViewer.FileAssoc.Tiff",
-            "WPS.Docx.6",
+            "Word.Document.12",
             "pngfile",
             "App",
             "",

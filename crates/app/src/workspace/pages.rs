@@ -48,7 +48,7 @@ pub(super) struct Pages {
 
 /// Which page a list view shows.
 #[derive(Clone, Copy)]
-enum PageKind {
+pub(super) enum PageKind {
     Settings,
     Recycle,
     Home,
@@ -178,6 +178,40 @@ impl Workspace {
         let view = self.active_view().clone();
         view.update(cx, |e, cx| act(e, window, cx));
         cx.notify();
+    }
+
+    /// The page the active tab shows, as its search box sees it (`None`: a folder shows, or a
+    /// page without a box: Settings has its own search, What's new none).
+    pub(super) fn shown_filter_page<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a dyn crate::page_filter::FilterPage> {
+        self.recycle_filter_page(cx)
+            .or_else(|| self.home_filter_page(cx))
+    }
+
+    /// The search box of the page the active tab shows, while the page can be searched.
+    pub(super) fn shown_page_search(
+        &self,
+        cx: &App,
+    ) -> Option<gpui::Entity<crate::page_filter::SearchBox>> {
+        let page = self.shown_filter_page(cx)?;
+        page.filter_target()?;
+        page.search_box()
+    }
+
+    /// Ctrl+F on a page: the page's own search box takes it (#559), whatever the page; returns
+    /// `false` when the page has none, so the key goes to the folder under it as before (#77).
+    pub(super) fn focus_page_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(search) = self.shown_page_search(cx) else {
+            return false;
+        };
+        search.update(cx, |search, cx| search.focus(window, cx));
+        true
     }
 
     /// History stepped to `page` in `view`: shows it over the tab. Every tab has its own Home
@@ -364,10 +398,43 @@ impl Workspace {
         true
     }
 
-    /// Opens a tab for a page, at the current folder, right after the active tab.
+    /// A middle click on a page's entry (Home, Settings, the Recycle Bin): the page opens in a
+    /// new tab behind the active one, which stays shown. A page that exists once and is open
+    /// already isn't opened again: its tab flashes instead, as a folder's does (#599).
+    pub(super) fn open_page_in_background(
+        &mut self,
+        kind: PageKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = match kind {
+            PageKind::Settings => self.pages.settings.as_ref().map(|p| &p.owner),
+            PageKind::Recycle => self.pages.recycle.as_ref().map(|p| &p.owner),
+            PageKind::Home | PageKind::WhatsNew => None,
+        };
+        if let Some(ix) = existing.and_then(|owner| self.tab_of(owner)) {
+            self.flash_tab(ix, cx);
+            return;
+        }
+        let Some(back) = self.tabs.get(self.active).map(|t| t.id) else {
+            return;
+        };
+        match kind {
+            PageKind::Home => self.open_home_fresh(true, true, window, cx),
+            PageKind::Settings => self.open_settings(&super::OpenSettings, window, cx),
+            PageKind::Recycle => self.open_recycle(true, window, cx),
+            PageKind::WhatsNew => return,
+        }
+        // The page took the tab it opened as the active one: the tab that was shown comes back.
+        if let Some(ix) = self.tabs.iter().position(|t| t.id == back) {
+            self.activate(ix, window, cx);
+        }
+    }
+
+    /// Opens a tab for a page, at the current folder, at the end of the tabs.
     pub(super) fn open_page_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.current_dir(cx);
-        let at = self.active + 1;
+        let at = self.tabs.len();
         self.pages.opener = Some(self.active_view().entity_id());
         self.open_tab(path, at, true, window, cx);
     }
@@ -474,12 +541,47 @@ impl Workspace {
         self.close_home(window, cx);
     }
 
+    /// A middle click on Home (the rail's button or the sidebar's row, #657).
+    pub(crate) fn open_home_in_background_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page_in_background(PageKind::Home, window, cx);
+    }
+
+    /// A middle click on the Settings button.
+    pub(crate) fn open_settings_in_background_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page_in_background(PageKind::Settings, window, cx);
+    }
+
+    /// A middle click on the Recycle Bin row.
+    pub(crate) fn open_recycle_in_background_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_page_in_background(PageKind::Recycle, window, cx);
+    }
+
     pub(crate) fn open_settings_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(&super::settings_panel::OpenSettings, window, cx);
     }
 
     pub(crate) fn close_settings_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_settings(&super::settings_panel::CloseSettings, window, cx);
+    }
+
+    /// The search box of the page the active tab shows, if it has one.
+    pub(crate) fn page_search_for_test(
+        &self,
+        cx: &App,
+    ) -> Option<gpui::Entity<crate::page_filter::SearchBox>> {
+        self.shown_page_search(cx)
     }
 
     /// Page shown in the active tab, if any.

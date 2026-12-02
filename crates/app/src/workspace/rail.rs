@@ -111,6 +111,9 @@ pub(super) struct SidebarUi {
     pub(super) snap_tiles: std::cell::Cell<bool>,
     /// Rows of favorite tiles drawn last frame.
     pub(super) tile_rows: std::cell::Cell<usize>,
+    /// Index among the places of the tiles' grid drawn last frame: under the Favorites heading
+    /// (and the rule above it), not first (#648).
+    pub(super) tiles_item: std::cell::Cell<usize>,
     /// Height of the tile grid drawn last frame, with the "Move to the tiles" slot
     /// (`Workspace::keep_rows_under_tiles_still`).
     pub(super) grid_height: std::cell::Cell<Option<f32>>,
@@ -123,6 +126,11 @@ pub(super) struct SidebarUi {
     pub(super) frame_wanted: std::cell::Cell<bool>,
     /// The keyboard in the sidebar (`sidebar_keys`).
     pub(super) keys: super::sidebar_keys::SidebarKeys,
+    /// The highlight of the current folder among the places (a tile or a row) travels to the
+    /// new one when it changes (#605).
+    pub(super) places_glide: crate::motion::Glide<PathBuf>,
+    /// The highlight of the active tab, in the sidebar's list or on the strip, the same way.
+    pub(super) tabs_glide: crate::motion::Glide<u64>,
 }
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -387,7 +395,7 @@ impl Workspace {
             .child(Self::rail_settings(settings_open, cx))
     }
 
-    /// Home: open (Ctrl: in a new tab), or closed again while it is open.
+    /// Home: open (Ctrl: in a new tab); while it is shown it stays, closing no tab (#581).
     fn rail_home(home_open: bool, cx: &mut Context<Self>) -> AnyElement {
         rail_button(
             "rail-home",
@@ -396,12 +404,14 @@ impl Workspace {
             home_open,
         )
         .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-            if home_open {
-                this.close_home(window, cx);
-            } else {
-                this.open_home(e.modifiers().control, window, cx);
-            }
+            this.open_home(e.modifiers().control, window, cx);
         }))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.open_page_in_background(super::pages::PageKind::Home, window, cx);
+            }),
+        )
         .into_any_element()
     }
 
@@ -421,6 +431,12 @@ impl Workspace {
                 this.open_settings(&super::settings_panel::OpenSettings, window, cx);
             }
         }))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                this.open_page_in_background(super::pages::PageKind::Settings, window, cx);
+            }),
+        )
         .into_any_element()
     }
 
@@ -528,18 +544,23 @@ impl Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    this.open_in_background(background.clone(), window, cx);
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.open_middle_clicked(background.clone(), e.modifiers, window, cx);
                 }),
             )
             .into_any_element()
     }
 
     /// The pinned list: pinned folders, then the Recycle Bin (when pinned) and the Shelf. With
-    /// Favorites hidden (#323) only the Shelf stays, as in the full sidebar.
+    /// Favorites hidden (#323) only the Shelf stays, as in the full sidebar, unless it is hidden
+    /// too.
     fn rail_pins(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         // Named first, with the settings borrowed rather than the names copied on every frame:
         // drawing the buttons needs `cx` to itself.
+        let hidden_shelf = SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .is_hidden(SidebarSection::Shelf);
         let (pinned, recycle_pinned): (Vec<(PathBuf, String)>, bool) = {
             let settings = &SettingsStore::global(cx).read(cx).settings;
             if settings.is_hidden(SidebarSection::Favorites) {
@@ -589,13 +610,15 @@ impl Workspace {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                        this.open_recycle(true, window, cx);
+                        this.open_page_in_background(super::pages::PageKind::Recycle, window, cx);
                     }),
                 )
                 .into_any_element(),
             );
         }
-        out.push(Self::rail_shelf(cx));
+        if !hidden_shelf {
+            out.push(Self::rail_shelf(cx));
+        }
         out
     }
 
@@ -636,15 +659,14 @@ impl Workspace {
         .drag_over::<DraggedFiles>(|s, _, _, _| s.bg(theme::signal_wash()))
         .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::signal_wash()))
         .on_drop(cx.listener(|this, dragged: &DraggedFiles, _, cx| {
-            let items = dragged
-                .source
-                .upgrade()
-                .map_or_default(|e| e.read(cx).drag_items(dragged.ix));
+            let items = dragged.items(cx);
             this.add_to_shelf_from_drop(items, cx);
         }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-            // Virtual files aren't anywhere the shelf could point to.
-            if crate::platform::sys::is_virtual_drop(paths.paths()) {
+            // Virtual files, and a source naming none, aren't anywhere the shelf could point to.
+            if crate::platform::sys::is_virtual_drop(paths.paths())
+                || crate::platform::sys::is_shell_drop(paths.paths())
+            {
                 return;
             }
             let (paths, _) = crate::explorer::hold_temp_drop(paths.paths().to_vec());

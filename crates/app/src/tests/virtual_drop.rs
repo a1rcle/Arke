@@ -293,8 +293,9 @@ fn files_on_disk_win_over_virtual_ones() {
 
 /// Live: the data object File Explorer itself makes for items inside a zip folder (what a drag
 /// out of a zip hands over), read on a single-threaded apartment like Arke's window thread,
-/// which keeps handling messages while the worker reads through it. Only this test's own temp
-/// folder is touched.
+/// which keeps handling messages while the worker reads through it; and the one a paste of them
+/// reads, made again from their shell items (the clipboard's copy refuses their contents). Only
+/// this test's own temp folder is touched.
 ///
 /// Run with `cargo nextest run -p arke-app --run-ignored only -E 'test(zip_folder)'`.
 #[test]
@@ -341,46 +342,56 @@ fn zip_folder_items_are_taken_like_a_drop() {
         ("readme.txt", vec![("readme.txt", b"read me".to_vec())]),
         ("2026", vec![(r"2026\photo.bin", photo)]),
     ] {
-        let data = data_of(inner);
-        let paths = gpui_windows::drop_paths(&data);
+        let dragged = data_of(inner);
+        let paths = gpui_windows::drop_paths(&dragged);
         assert!(
             paths
                 .as_deref()
                 .is_some_and(crate::platform::sys::is_virtual_drop),
             "a zip item is handed over as a virtual file: {paths:?}"
         );
-        let drop = crate::platform::VirtualDrop::take(&data).unwrap();
-        log::info!("{inner}: read later: {}", drop.reads_later());
-        let stage = base.join(format!("stage-{inner}"));
-        std::fs::create_dir_all(&stage).unwrap();
-        let progress = Arc::new(crate::shell::OpProgress::default());
-        let worker = {
-            let stage = stage.clone();
-            let progress = Arc::clone(&progress);
-            std::thread::spawn(move || {
-                let _com = crate::platform::windows::virtual_drop::ComThread::init();
-                drop.extract(&stage, &progress)
-            })
-        };
-        // Keep handling messages, as Arke's window thread does, while the worker calls back
-        // into this apartment.
-        while !worker.is_finished() {
-            let mut msg = MSG::default();
-            // SAFETY: plain message pumping on this thread; msg is a valid out pointer.
-            while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                // Only says whether a character message was posted; nothing to do either way.
-                // SAFETY: msg came from PeekMessageW.
-                let _ = unsafe { TranslateMessage(&raw const msg) };
-                // SAFETY: msg came from PeekMessageW.
-                unsafe { DispatchMessageW(&raw const msg) };
+        // What a paste reads instead of the clipboard's copy of the data object: the one its
+        // shell items give.
+        let pasted = crate::platform::windows::virtual_drop::from_shell_items(&dragged)
+            .expect("a zip item's shell items give a data object with virtual files");
+        for (how, data) in [("drop", dragged), ("paste", pasted)] {
+            let drop = crate::platform::VirtualDrop::take(&data).unwrap();
+            log::info!("{inner} ({how}): read later: {}", drop.reads_later());
+            let stage = base.join(format!("stage-{how}-{inner}"));
+            std::fs::create_dir_all(&stage).unwrap();
+            let progress = Arc::new(crate::shell::OpProgress::default());
+            let worker = {
+                let stage = stage.clone();
+                let progress = Arc::clone(&progress);
+                std::thread::spawn(move || {
+                    let _com = crate::platform::windows::virtual_drop::ComThread::init();
+                    drop.extract(&stage, &progress)
+                })
+            };
+            // Keep handling messages, as Arke's window thread does, while the worker calls back
+            // into this apartment.
+            while !worker.is_finished() {
+                let mut msg = MSG::default();
+                // SAFETY: plain message pumping on this thread; msg is a valid out pointer.
+                while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    // Only says whether a character message was posted; nothing to do either way.
+                    // SAFETY: msg came from PeekMessageW.
+                    let _ = unsafe { TranslateMessage(&raw const msg) };
+                    // SAFETY: msg came from PeekMessageW.
+                    unsafe { DispatchMessageW(&raw const msg) };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let out = worker.join().unwrap();
-        assert!(out.failed.is_none(), "{:?}", out.failed);
-        assert!(!out.cancelled);
-        for (rel, bytes) in expect {
-            assert_eq!(std::fs::read(stage.join(rel)).unwrap(), bytes, "{rel}");
+            let out = worker.join().unwrap();
+            assert!(out.failed.is_none(), "{how}: {:?}", out.failed);
+            assert!(!out.cancelled);
+            for (rel, bytes) in &expect {
+                assert_eq!(
+                    std::fs::read(stage.join(rel)).unwrap(),
+                    *bytes,
+                    "{how}: {rel}"
+                );
+            }
         }
     }
     // SAFETY: pairs with CoInitializeEx above.

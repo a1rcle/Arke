@@ -1,0 +1,16 @@
+Arke's changes to src/scene.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/scene.rs b/src/scene.rs
+index cccc92489295ac175a66fe1c70d728a43e973f49..2e74977d1032caec543695b8b8d0d8d5572bb2c1 100644
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -1172,6 +1172,9 @@ pub struct PaintSurface {
+     pub content_mask: ContentMask<ScaledPixels>,
+     #[cfg(any(target_os = "macos", target_os = "ios"))]
+     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
++    /// Arke: the shared texture ring and which of its frames to draw (Windows)
++    #[cfg(target_os = "windows")]
++    pub texture: crate::SharedTexture,
+ }
+ 
+ impl From<PaintSurface> for Primitive {

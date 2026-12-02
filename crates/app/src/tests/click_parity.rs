@@ -218,3 +218,59 @@ fn single_click_mode_launches_a_file_once_per_run(cx: &mut TestAppContext) {
     );
     single_click(false);
 }
+
+/// Middle click on a folder opens it in a background tab; with Ctrl it opens and switches to it
+/// (#591).
+#[gpui::test]
+fn ctrl_middle_click_opens_a_folder_tab_in_front(cx: &mut TestAppContext) {
+    single_click(false);
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![dir("a"), dir("b")]);
+    for name in ["a", "b"] {
+        fs.insert_many(format!(r"C:\t\{name}"), 1);
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    cx.run_until_parked();
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let at = |n: f32| point(bounds.left() + px(60.), bounds.top() + row * (n + 0.5));
+    let middle = |cx: &mut VisualTestContext, n: f32, modifiers: Modifiers| {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Middle,
+            position: at(n),
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Middle,
+            position: at(n),
+            modifiers,
+            click_count: 1,
+        });
+        cx.run_until_parked();
+    };
+    let state =
+        |cx: &mut VisualTestContext| ws.update(cx, |ws, cx| (tab_paths(ws, cx).len(), ws.active));
+
+    middle(cx, 0., Modifiers::none());
+    assert_eq!(
+        state(cx),
+        (2, 0),
+        "plain middle click stays in the background"
+    );
+
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    middle(cx, 1., ctrl);
+    let (tabs, active) = state(cx);
+    assert_eq!(tabs, 3);
+    assert_eq!(
+        ws.update(cx, |ws, cx| tab_paths(ws, cx)[active].clone()),
+        Some(PathBuf::from(r"C:\t\b")),
+        "Ctrl+middle click switches to the new tab"
+    );
+}

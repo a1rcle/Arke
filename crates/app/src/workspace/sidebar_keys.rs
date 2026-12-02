@@ -278,6 +278,9 @@ impl Workspace {
         if self.sidebar_focus.is_focused(window) {
             return Region::Sidebar;
         }
+        if self.page_search_focused(window, cx) {
+            return Region::Search;
+        }
         let view = self.active_view().read(cx);
         if view.toolbar_held(window) {
             return Region::Toolbar;
@@ -335,6 +338,9 @@ impl Workspace {
         if self.sidebar_focus.is_focused(window) {
             return Some(Stop::Sidebar);
         }
+        if self.page_search_focused(window, cx) {
+            return Some(Stop::Search);
+        }
         let view = self.active_view().read(cx);
         if view.toolbar_held(window) {
             return Some(Stop::Toolbar);
@@ -372,11 +378,18 @@ impl Workspace {
             ring.push(Stop::Sidebar);
         }
         // A page replaces the panes, the path bar, the pane row and the search box with it: they
-        // aren't drawn, so the keyboard can't be left on them.
+        // aren't drawn, so the keyboard can't be left on them. A page's own search box (#559) is
+        // reached with Ctrl+F and F6, and isn't in the round either (see `step_stop`).
         if !page {
             ring.extend([Stop::PathBar, Stop::Toolbar, Stop::Search]);
         }
         ring
+    }
+
+    /// Whether the keyboard is in the search box of the page the active tab shows.
+    fn page_search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.shown_page_search(cx)
+            .is_some_and(|search| search.read(cx).is_focused(window, cx))
     }
 
     /// Tab (`forward`) or Shift+Tab: one stop on. `false` when the keyboard isn't on a stop, so
@@ -390,19 +403,35 @@ impl Workspace {
         let Some(now) = self.stop(window, cx) else {
             return false;
         };
-        // Each button of the pane row is a stop of its own.
-        if now == Stop::Toolbar
-            && self
-                .active_view()
-                .update(cx, |e, cx| e.toolbar_walk(forward, cx))
-        {
-            return true;
-        }
         // The Home page's sections are stops of their own.
         if now == Stop::List(0) && self.home_open() && self.home_tab_section(forward, cx) {
             return true;
         }
         let ring = self.stops(cx);
+        // From a page's own search box: Tab goes on into the page, Shift+Tab to the stop before
+        // it, as from the folder's box.
+        if now == Stop::Search && self.page_focus(cx).is_some() {
+            let next = if forward {
+                ring[0]
+            } else {
+                ring[ring.len() - 1]
+            };
+            self.focus_stop(next, forward, window, cx);
+            return true;
+        }
+        // Home's path bar (#479) is reached with Ctrl+L and F6, not in the round: Tab goes on
+        // into the page under it, Shift+Tab back to the stop before the page.
+        if now == Stop::PathBar && !ring.contains(&Stop::PathBar) {
+            self.active_view()
+                .update(cx, |e, cx| e.cancel_path_edit(window, cx));
+            let next = if forward {
+                Stop::List(0)
+            } else {
+                ring[ring.len() - 1]
+            };
+            self.focus_stop(next, forward, window, cx);
+            return true;
+        }
         let at = ring.iter().position(|s| *s == now).unwrap_or(0);
         let next = if forward {
             ring[(at + 1) % ring.len()]
@@ -435,11 +464,6 @@ impl Workspace {
                 } else {
                     self.activate_pane(tab, pane, window, cx);
                 }
-            }
-            // Backwards into the pane row: its last button.
-            Stop::Toolbar if !forward => {
-                self.active_view()
-                    .update(cx, |e, cx| e.focus_toolbar_last(window, cx));
             }
             Stop::Toolbar => self.focus_region(Region::Toolbar, window, cx),
             Stop::Sidebar => self.focus_region(Region::Sidebar, window, cx),
@@ -489,13 +513,21 @@ impl Workspace {
                 window.focus(&self.sidebar_focus, cx);
                 cx.notify();
             }
-            Region::PathBar => view.update(cx, |e, cx| {
-                e.focus_path_bar(&crate::explorer::FocusPathBar, window, cx);
-            }),
+            Region::PathBar => match self.home_focus(cx) {
+                // Home draws the path bar too (#479).
+                Some(home) => view.update(cx, |e, cx| e.edit_path_on_home(home, window, cx)),
+                None => view.update(cx, |e, cx| {
+                    e.focus_path_bar(&crate::explorer::FocusPathBar, window, cx);
+                }),
+            },
             Region::Toolbar => view.update(cx, |e, cx| e.focus_toolbar(window, cx)),
-            Region::Search => view.update(cx, |e, cx| {
-                e.focus_filter(&crate::explorer::FocusFilter, window, cx);
-            }),
+            Region::Search => {
+                if !self.focus_page_search(window, cx) {
+                    view.update(cx, |e, cx| {
+                        e.focus_filter(&crate::explorer::FocusFilter, window, cx);
+                    });
+                }
+            }
             Region::List => self.focus_active(window, cx),
         }
     }
@@ -625,6 +657,7 @@ impl Workspace {
 ///
 /// On a page that replaces the panes (Home, the Recycle Bin), the stops are the page and the
 /// sidebar only; each section of the Home page (favorites, drives, ...) is a stop of its own.
+/// Home's path bar (#479) is reached with Ctrl+L and F6; Tab from it goes on into the page.
 ///
 /// File Explorer's own order jumps around the window; this one follows F6, so the two keys
 /// agree about where things are. The tab strip and the preview are not stops.

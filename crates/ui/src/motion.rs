@@ -25,7 +25,9 @@
 //!
 //! Nothing that should be instant is animated: folder switches, tab switches, list navigation,
 //! selection, typing, scrolling, resizing by drag. Hover and press styles are instant too (GPUI has
-//! no style transitions, and Windows list hover is immediate).
+//! no style transitions, and Windows list hover is immediate). The one thing that moves with a
+//! switch is the sidebar's highlight of the current folder or tab ([`Glide`]): the switch is done
+//! at once, the highlight travels to it over [`BASE`].
 //!
 //! Exits: GPUI drops an element as soon as render stops returning it, so a surface that fades out is
 //! kept as a [`Leaving`] ghost. The real state closes at once (focus, key bindings and every "is it
@@ -42,8 +44,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, ElementId, InteractiveElement, IntoElement,
-    ParentElement, Styled, Window, div, px,
+    Animation, AnimationExt, AnyElement, App, Bounds, Context, ElementId, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Point, Rgba, Styled, Window, div, px,
 };
 
 /// A control changing state in place.
@@ -407,25 +409,43 @@ impl Slide<(f32, f32)> {
     }
 }
 
-/// Rows of a list that slide to their new places when the list changes under a drag, wherever
-/// the change moved them (a reorder, a row coming or going above them). Each row is drawn through
-/// [`Flip::row`], which notes where it was drawn; [`Flip::moved`] says the list is about to
-/// change, and on the next frame each row that moved starts from where it was drawn before, as
-/// tiles and tabs do. Rows are laid out in their final place at once: only the drawing moves.
+/// Items of a list or a grid that slide to their new places when it changes under a drag,
+/// wherever the change moved them (a reorder, an item coming or going before them), across and
+/// down alike: rows, tiles, cards and tabs on top. Each item is drawn through [`Flip::row`],
+/// which notes where it was drawn; [`Flip::moved`] says the list is about to change, and on the
+/// next frame each item that moved starts from where it was drawn before. Items are laid out in
+/// their final place at once: only the drawing moves.
 ///
-/// Off until [`Flip::start`] (and once [`Flip::stop`]ped, after its slides end): then rows are
+/// Let go, the dragged item glides into its place from where its copy under the pointer was
+/// ([`Flip::settle`]).
+///
+/// Off until [`Flip::start`] (and once [`Flip::stop`]ped, after its slides end): then items are
 /// drawn as they are, with nothing noted.
 pub struct Flip<K> {
     state: std::cell::RefCell<FlipState<K>>,
 }
 
+/// An item let go: where the pointer was, where it had taken hold of the item (from its top left
+/// corner) and how much bigger its copy under the pointer was drawn.
+#[derive(Clone, Copy, Debug)]
+struct Settle {
+    mouse: Point<Pixels>,
+    grab: Point<Pixels>,
+    scale: f32,
+}
+
+/// Where each item was drawn (its top left corner, with its slide).
+type Spots<K> = std::collections::HashMap<K, (f32, f32)>;
+
 struct FlipState<K> {
     on: bool,
-    /// Where each row was drawn last frame (its top, with its slide).
-    drawn: std::collections::HashMap<K, f32>,
-    /// Taken by [`Flip::moved`]: where the rows were before the change. Kept for one frame.
-    before: Option<(std::collections::HashMap<K, f32>, bool)>,
-    slides: std::collections::HashMap<K, Slide<f32>>,
+    /// Where each item was drawn last frame.
+    drawn: Spots<K>,
+    /// Taken by [`Flip::moved`]: where the items were before the change. Kept for one frame.
+    before: Option<(Spots<K>, bool)>,
+    slides: std::collections::HashMap<K, Slide<(f32, f32)>>,
+    /// The item let go ([`Flip::settle`]): it glides in when it is next drawn. Kept for one frame.
+    settle: Option<(K, Settle, bool)>,
 }
 
 impl<K> Default for Flip<K> {
@@ -436,19 +456,47 @@ impl<K> Default for Flip<K> {
                 drawn: std::collections::HashMap::new(),
                 before: None,
                 slides: std::collections::HashMap::new(),
+                settle: None,
             }),
         }
     }
 }
 
+/// How far a dropped item is from its place `home`: from its copy under the pointer at `mouse`
+/// (taken hold of at `grab`, drawn `scale` times the item's size around that point) to the place,
+/// center to center.
+pub fn settle_offset(
+    mouse: Point<Pixels>,
+    grab: Point<Pixels>,
+    home: Bounds<Pixels>,
+    scale: f32,
+) -> (f32, f32) {
+    let axis = |mouse: Pixels, grab: Pixels, start: Pixels, len: Pixels| -> f32 {
+        let (mouse, grab, start, len) = (
+            f32::from(mouse),
+            f32::from(grab),
+            f32::from(start),
+            f32::from(len),
+        );
+        // The copy's center: the pointer, less the grab point and plus half the size, all scaled.
+        let lifted = scale.mul_add(len / 2. - grab, mouse);
+        lifted - (start + len / 2.)
+    };
+    (
+        axis(mouse.x, grab.x, home.origin.x, home.size.width),
+        axis(mouse.y, grab.y, home.origin.y, home.size.height),
+    )
+}
+
 impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
-    /// A drag starts: rows note where they are drawn.
+    /// A drag starts: items note where they are drawn.
     pub fn start(&self) {
         let mut st = self.state.borrow_mut();
         st.on = true;
         st.drawn.clear();
         st.before = None;
         st.slides.clear();
+        st.settle = None;
     }
 
     /// The drag ended: slides still running finish, nothing new is noted.
@@ -456,7 +504,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
         self.state.borrow_mut().on = false;
     }
 
-    /// The list is about to change: the rows that move slide from where they are drawn now.
+    /// The list is about to change: the items that move slide from where they are drawn now.
     pub fn moved(&self) {
         if !enabled() {
             return;
@@ -467,8 +515,22 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
         }
     }
 
-    /// Called once a frame, before the rows are built: the positions taken by [`Self::moved`]
-    /// are used by the frame after it only, and finished slides go.
+    /// Item `key` was let go with the pointer at `mouse`, its copy taken hold of at `grab` and
+    /// drawn `scale` times its size: next time it is drawn, it glides from there into its place.
+    pub fn settle(&self, key: K, mouse: Point<Pixels>, grab: Point<Pixels>, scale: f32) {
+        if !enabled() {
+            return;
+        }
+        let mut st = self.state.borrow_mut();
+        // Its own glide, not one from the last change.
+        if let Some((before, _)) = st.before.as_mut() {
+            before.remove(&key);
+        }
+        st.settle = Some((key, Settle { mouse, grab, scale }, false));
+    }
+
+    /// Called once a frame, before the items are built: the positions taken by [`Self::moved`]
+    /// and the item let go are used by the frame after it only, and finished slides go.
     pub fn frame(&self) {
         let mut st = self.state.borrow_mut();
         match &mut st.before {
@@ -476,20 +538,26 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
             Some((_, seen)) => *seen = true,
             None => {}
         }
+        match &mut st.settle {
+            Some((_, _, seen)) if *seen => st.settle = None,
+            Some((_, _, seen)) => *seen = true,
+            None => {}
+        }
         let now = Instant::now();
         st.slides.retain(|_, s| s.live(now));
-        if !st.on && st.before.is_none() && st.slides.is_empty() {
+        if !st.on && st.before.is_none() && st.slides.is_empty() && st.settle.is_none() {
             st.drawn.clear();
         }
     }
 
-    /// Whether rows are drawn through [`Self::row`] now: during a drag and while slides run.
+    /// Whether items are drawn through [`Self::row`] now: during a drag and while slides run.
     pub fn wanted(&self) -> bool {
         let st = self.state.borrow();
-        st.on || st.before.is_some() || !st.slides.is_empty()
+        st.on || st.before.is_some() || !st.slides.is_empty() || st.settle.is_some()
     }
 
-    /// `child`, the row known as `key`, drawn where it slides (or as it is when not [`Self::wanted`]).
+    /// `child`, the item known as `key`, drawn where it slides (or as it is when not
+    /// [`Self::wanted`]).
     pub fn row(self: &std::rc::Rc<Self>, key: K, child: AnyElement) -> AnyElement {
         if !self.wanted() {
             return child;
@@ -502,20 +570,21 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
         .into_any_element()
     }
 
-    /// The row `key` is laid out with its top at `y`: how far down from there it is drawn now.
-    fn place(&self, key: &K, y: f32) -> f32 {
+    /// The item `key` is laid out at `bounds`: how far from there it is drawn now.
+    fn place(&self, key: &K, bounds: Bounds<Pixels>) -> (f32, f32) {
+        let (x, y) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
         let now = Instant::now();
         let mut st = self.state.borrow_mut();
         let was = st
             .before
             .as_mut()
             .and_then(|(before, _)| before.remove(key));
-        if let Some(was) = was {
-            if (was - y).abs() > 0.5 {
+        if let Some((wx, wy)) = was {
+            if (wx - x).abs() > 0.5 || (wy - y).abs() > 0.5 {
                 st.slides.insert(
                     key.clone(),
                     Slide {
-                        from: was - y,
+                        from: (wx - x, wy - y),
                         started: now,
                     },
                 );
@@ -523,20 +592,28 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
                 st.slides.remove(key);
             }
         }
-        let dy = st
+        if st.settle.as_ref().is_some_and(|(k, ..)| k == key)
+            && let Some((_, settle, _)) = st.settle.take()
+        {
+            let from = settle_offset(settle.mouse, settle.grab, bounds, settle.scale);
+            if from.0.abs() > 0.5 || from.1.abs() > 0.5 {
+                st.slides.insert(key.clone(), Slide { from, started: now });
+            }
+        }
+        let (dx, dy) = st
             .slides
             .get(key)
             .filter(|s| s.live(now))
-            .map_or(0., |s| s.left(now));
+            .map_or((0., 0.), |s| s.left(now));
         if st.on {
-            st.drawn.insert(key.clone(), y + dy);
+            st.drawn.insert(key.clone(), (x + dx, y + dy));
         }
-        dy
+        (dx, dy)
     }
 
-    /// Tests: where the row `key` is sliding from, if it is sliding.
+    /// Tests: where the item `key` is sliding from, if it is sliding.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn sliding_from(&self, key: &K) -> Option<f32> {
+    pub fn sliding_from(&self, key: &K) -> Option<(f32, f32)> {
         let now = Instant::now();
         self.state
             .borrow()
@@ -545,21 +622,26 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
             .filter(|s| s.live(now))
             .map(|s| s.from)
     }
+
+    /// Tests: the items sliding now.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sliding(&self) -> Vec<K> {
+        let now = Instant::now();
+        self.state
+            .borrow()
+            .slides
+            .iter()
+            .filter(|(_, s)| s.live(now))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
 }
 
-/// A row drawn through [`Flip::row`]: laid out as its child is, drawn moved by its slide.
+/// An item drawn through [`Flip::row`]: laid out as its child is, drawn moved by its slide.
 struct FlipRow<K> {
     key: K,
     flip: std::rc::Rc<Flip<K>>,
     child: AnyElement,
-}
-
-impl<K: Eq + std::hash::Hash + Clone + 'static> IntoElement for FlipRow<K> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl<K: Eq + std::hash::Hash + Clone + 'static> gpui::Element for FlipRow<K> {
@@ -581,7 +663,7 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> gpui::Element for FlipRow<K> {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        // The child's own layout: the row takes the same place as without the wrapper.
+        // The child's own layout: the item takes the same place as without the wrapper.
         (self.child.request_layout(window, cx), ())
     }
 
@@ -589,16 +671,16 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> gpui::Element for FlipRow<K> {
         &mut self,
         _id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: gpui::Bounds<gpui::Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let dy = self.flip.place(&self.key, f32::from(bounds.origin.y));
-        if dy != 0. {
+        let (dx, dy) = self.flip.place(&self.key, bounds);
+        if dx != 0. || dy != 0. {
             window.request_animation_frame();
         }
-        window.with_element_offset(gpui::point(px(0.), px(dy)), |window| {
+        window.with_element_offset(gpui::point(px(dx), px(dy)), |window| {
             self.child.prepaint(window, cx);
         });
     }
@@ -607,13 +689,174 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> gpui::Element for FlipRow<K> {
         &mut self,
         _id: Option<&gpui::GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: gpui::Bounds<gpui::Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.child.paint(window, cx);
+    }
+}
+
+/// How the highlight of the current item is drawn: its fill and, if it has one, its outline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// The fill.
+    pub fill: Rgba,
+    /// The outline (1 px, inside).
+    pub line: Option<Rgba>,
+    /// The corner radius.
+    pub radius: Pixels,
+}
+
+/// The highlight of a list's current item (the open folder, the active tab) moving to the new
+/// one when that changes, instead of jumping. The change itself is instant (the new item is the
+/// current one, the list shows it at once); only the highlight travels, over [`BASE`], eased
+/// out, changing its shape and look on the way (a tile to a row).
+///
+/// The owner keeps one [`Glide`] per list and:
+/// - calls [`Glide::target`] once a frame, before the items are built, with the current item;
+/// - leaves the current item's own highlight off while [`Glide::moving`];
+/// - puts [`Glide::mark`] in the current item (it notes where the item is drawn);
+/// - draws [`Glide::layer`] before the list, under it, clipped to the list's scroll area: that
+///   is where the travelling highlight is painted.
+///
+/// When nothing moves it asks for no frames, and the mark only notes a position.
+pub struct Glide<K> {
+    state: std::rc::Rc<std::cell::RefCell<GlideState<K>>>,
+}
+
+struct GlideState<K> {
+    /// The current item, as of the last [`Glide::target`].
+    key: Option<K>,
+    /// Where the current item's highlight is this frame, as its mark notes while it is drawn.
+    to: Option<(Bounds<Pixels>, Look)>,
+    /// Where it was drawn last frame (`to`, moved on by the layer once painted).
+    drawn: Option<(Bounds<Pixels>, Look)>,
+    /// A move under way: where it started from and when.
+    from: Option<(Bounds<Pixels>, Look, Instant)>,
+}
+
+impl<K> Default for Glide<K> {
+    fn default() -> Self {
+        Self {
+            state: std::rc::Rc::new(std::cell::RefCell::new(GlideState {
+                key: None,
+                to: None,
+                drawn: None,
+                from: None,
+            })),
+        }
+    }
+}
+
+impl<K: PartialEq + Clone + 'static> Glide<K> {
+    /// Once a frame, before the items are built: `key` is the current item. When it changed and
+    /// the last one's highlight was drawn, the highlight moves from there.
+    pub fn target(&self, key: Option<&K>) {
+        let mut st = self.state.borrow_mut();
+        if st.key.as_ref() == key {
+            return;
+        }
+        st.key = key.cloned();
+        st.from = match (enabled(), key, st.drawn) {
+            (true, Some(_), Some((bounds, look))) => Some((bounds, look, Instant::now())),
+            _ => None,
+        };
+    }
+
+    /// Whether the highlight is on its way: the current item leaves its own off meanwhile.
+    pub fn moving(&self) -> bool {
+        self.state.borrow().from.is_some()
+    }
+
+    /// Notes where the current item is drawn, highlighted as `look`. Put in the item, which has
+    /// to be `relative`.
+    pub fn mark(&self, look: Look) -> AnyElement {
+        let state = std::rc::Rc::clone(&self.state);
+        gpui::canvas(
+            move |bounds, _, _| state.borrow_mut().to = Some((bounds, look)),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// Where the moving highlight is painted, `clip` being the visible part of the list (its
+    /// scroll area). Placed before the list, so the items are drawn over it.
+    pub fn layer(&self, clip: gpui::ScrollHandle) -> AnyElement {
+        let state = std::rc::Rc::clone(&self.state);
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let mut st = state.borrow_mut();
+                // The items noted themselves while they were prepainted, before any painting.
+                let to = st.to.take();
+                st.drawn = to;
+                let Some((from, from_look, started)) = st.from else {
+                    return;
+                };
+                let Some((bounds, look)) = to else {
+                    // The current item isn't drawn: nothing to move to.
+                    st.from = None;
+                    return;
+                };
+                let elapsed = Instant::now().saturating_duration_since(started);
+                let t = (elapsed.as_secs_f32() / BASE.as_secs_f32()).min(1.);
+                if t >= 1. {
+                    // Drawn where it lands once more; the item draws its own from the next frame.
+                    st.from = None;
+                }
+                drop(st);
+                window.request_animation_frame();
+                let k = ease_out(t);
+                let lerp = |a: Pixels, b: Pixels| a + (b - a) * k;
+                let at = Bounds::new(
+                    gpui::point(
+                        lerp(from.origin.x, bounds.origin.x),
+                        lerp(from.origin.y, bounds.origin.y),
+                    ),
+                    gpui::size(
+                        lerp(from.size.width, bounds.size.width),
+                        lerp(from.size.height, bounds.size.height),
+                    ),
+                );
+                let clear = Rgba { a: 0., ..look.fill };
+                let line_from = from_look.line.unwrap_or(clear);
+                let line_to = look.line.unwrap_or(clear);
+                let fill = crate::theme::blend(from_look.fill, look.fill, k);
+                let line = crate::theme::blend(line_from, line_to, k);
+                let has_line = from_look.line.is_some() || look.line.is_some();
+                let mask = gpui::ContentMask {
+                    bounds: clip.bounds(),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    window.paint_quad(gpui::quad(
+                        at,
+                        lerp(from_look.radius, look.radius),
+                        fill,
+                        if has_line { px(1.) } else { px(0.) },
+                        line,
+                        gpui::BorderStyle::Solid,
+                    ));
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
+    /// Tests: the highlight is moving, from where and to where it lands.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn moving_from(&self) -> Option<Bounds<Pixels>> {
+        self.state.borrow().from.map(|(bounds, ..)| bounds)
     }
 }
 
@@ -658,6 +901,37 @@ mod tests {
     fn exits_are_shorter_than_entrances() {
         assert!(EXIT < BASE);
         assert!(FAST <= EXIT);
+    }
+
+    #[test]
+    fn a_dropped_item_glides_in_from_under_the_pointer() {
+        use gpui::{point, size};
+        // A tile 80 x 56 at (100, 40), taken hold of at its center, drawn 1.1 times bigger.
+        let home = Bounds::new(point(px(100.), px(40.)), size(px(80.), px(56.)));
+        let grab = point(px(40.), px(28.));
+        let near = |(dx, dy): (f32, f32), (x, y): (f32, f32)| {
+            assert!((dx - x).abs() < 0.01 && (dy - y).abs() < 0.01, "{dx} {dy}");
+        };
+        // Let go right over its place: nothing to cover.
+        near(
+            settle_offset(point(px(140.), px(68.)), grab, home, 1.1),
+            (0., 0.),
+        );
+        // 30 to the right of it and 20 down: it starts from there.
+        near(
+            settle_offset(point(px(170.), px(88.)), grab, home, 1.1),
+            (30., 20.),
+        );
+        // Taken hold of at its top left corner, the lifted copy reaches further right and down.
+        near(
+            settle_offset(point(px(100.), px(40.)), point(px(0.), px(0.)), home, 1.1),
+            (4., 2.8),
+        );
+        // Not lifted (a row, a tab): the copy's corner is where the item's was taken.
+        near(
+            settle_offset(point(px(110.), px(50.)), point(px(10.), px(10.)), home, 1.),
+            (0., 0.),
+        );
     }
 
     /// Menus open faster than any other surface, and only fade: no offset, so they appear exactly

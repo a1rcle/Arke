@@ -11,7 +11,12 @@ use windows::{
         UI::{
             Controls::*,
             HiDpi::*,
-            Input::{Ime::*, KeyboardAndMouse::*},
+            Input::{
+                Ime::*,
+                KeyboardAndMouse::*,
+                // Arke: touch screen contacts (see `handle_pointer_msg`).
+                Pointer::{GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_FLAGS, POINTER_INFO},
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -156,6 +161,13 @@ impl WindowsWindowInner {
             WM_CAPTURECHANGED => self.handle_capture_changed_msg(lparam),
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
+            // Arke: a finger on a touch screen is a touch, not a mouse (see `touch.rs`).
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+                self.handle_pointer_msg(handle, wparam)
+            }
+            WM_POINTERCAPTURECHANGED => self.handle_pointer_capture_changed_msg(wparam),
+            // Arke: touching a menu leaves focus in the window it belongs to, as clicking does.
+            WM_POINTERACTIVATE if self.popup => Some(PA_NOACTIVATE as isize),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
@@ -179,7 +191,7 @@ impl WindowsWindowInner {
         }
     }
 
-    fn handle_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+    fn handle_move_msg(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
         let origin = logical_point(
             lparam.signed_loword() as f32,
             lparam.signed_hiword() as f32,
@@ -594,6 +606,64 @@ impl WindowsWindowInner {
         self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
+    }
+
+    /// Arke: a touch screen contact went down, moved or lifted. It is reported to GPUI as a touch
+    /// event and not passed on, so Windows makes no mouse messages for it; GPUI's recognizer
+    /// turns taps into clicks and drags into scrolling (#378). Other pointers (pen, touchpad)
+    /// go to `DefWindowProc`, which makes mouse messages of them as before.
+    fn handle_pointer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
+        let pointer = u32::from(wparam.loword());
+        let mut info = POINTER_INFO::default();
+        // SAFETY: a valid out pointer.
+        unsafe { GetPointerInfo(pointer, &raw mut info) }.ok()?;
+        if info.pointerType != PT_TOUCH {
+            return None;
+        }
+        let touches = &self.state.touches;
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return touches.missed(pointer, info.pointerFlags).then_some(0);
+        };
+        let Some((id, phase)) = touches.event(pointer, info.pointerFlags) else {
+            self.state.callbacks.input.set(Some(func));
+            return None;
+        };
+        let mut at = info.ptPixelLocation;
+        // SAFETY: `handle` is this window; a valid in/out pointer.
+        unsafe { ScreenToClient(handle, &raw mut at).ok().log_err() };
+        let position = logical_point(at.x as f32, at.y as f32, self.state.scale_factor.get());
+        if !touches.moved_to(id, position) && phase == TouchPhase::Moved {
+            self.state.callbacks.input.set(Some(func));
+            return Some(0);
+        }
+        for unheard in touches.take_unheard() {
+            func(touch_event(unheard, TouchPhase::Cancelled, position));
+        }
+        func(touch_event(id, phase, position));
+        self.state.callbacks.input.set(Some(func));
+        Some(0)
+    }
+
+    /// Arke: the window lost a pointer it was following; a touch on it is cancelled.
+    fn handle_pointer_capture_changed_msg(&self, wparam: WPARAM) -> Option<isize> {
+        let pointer = u32::from(wparam.loword());
+        let touches = &self.state.touches;
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return touches
+                .missed(pointer, POINTER_FLAGS(POINTER_FLAG_CANCELED.0))
+                .then_some(0);
+        };
+        let Some(id) = touches.lost(pointer) else {
+            self.state.callbacks.input.set(Some(func));
+            return None;
+        };
+        let position = self.state.mouse_position.get();
+        for unheard in touches.take_unheard() {
+            func(touch_event(unheard, TouchPhase::Cancelled, position));
+        }
+        func(touch_event(id, TouchPhase::Cancelled, position));
+        self.state.callbacks.input.set(Some(func));
+        Some(0)
     }
 
     /// The mouse capture left this window. GPUI keeps a press armed (a click or a drag waiting
@@ -1157,7 +1227,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_display_change_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if new_monitor.is_invalid() {
             log::error!("No monitor detected!");
@@ -1168,12 +1238,20 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn set_display(&self, display: WindowsDisplay) {
+    // Windows can deliver `WM_DISPLAYCHANGE` and `WM_MOVE` while GPUI is
+    // updating a window (e.g. a clipboard read during a draw pumps sent
+    // messages), so report the change after that update completes.
+    fn set_display(self: &Rc<Self>, display: WindowsDisplay) {
         self.state.display.set(display);
-        if let Some(mut callback) = self.state.callbacks.display_changed.take() {
-            callback();
-            self.state.callbacks.display_changed.set(Some(callback));
-        }
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                if let Some(mut callback) = this.state.callbacks.display_changed.take() {
+                    callback();
+                    this.state.callbacks.display_changed.set(Some(callback));
+                }
+            })
+            .detach();
     }
 
     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -2071,6 +2149,17 @@ pub(crate) fn mouse_activate_answer(hit_test: u32, mouse_message: u32) -> u32 {
     } else {
         MA_ACTIVATE
     }
+}
+
+/// Arke: a touch event for GPUI's recognizer (see `handle_pointer_msg`).
+fn touch_event(id: TouchId, phase: TouchPhase, position: Point<Pixels>) -> PlatformInput {
+    PlatformInput::Touch(TouchEvent {
+        id,
+        phase,
+        position,
+        predicted_position: None,
+        force: None,
+    })
 }
 
 /// One bit per mouse button, for the window state's `pressed_buttons`.

@@ -8,11 +8,18 @@
 //! - Items done but not yet received by the UI are not queued again either; the UI calls
 //!   [`Loader::acknowledge`] once it takes them. Otherwise a wanted-list change in between
 //!   would do the same item twice.
+//! - Workers start when there is work and end after [`IDLE_EXIT`] without any, so a loader with
+//!   nothing to do (no window open, a folder without pictures) holds no threads (#658).
 
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a worker waits for work before it ends. Starting it again costs tens of microseconds,
+/// once, when work comes after such a pause.
+pub const IDLE_EXIT: Duration = Duration::from_secs(30);
 
 struct State<K> {
     queue: VecDeque<K>,
@@ -20,12 +27,20 @@ struct State<K> {
     in_flight: HashSet<K>,
     /// Done, waiting for the UI to take it.
     delivered: HashSet<K>,
+    /// Workers running, busy or waiting.
+    workers: usize,
+    /// Workers waiting for work.
+    idle: usize,
     shutdown: bool,
 }
 
 struct Shared<K> {
     state: Mutex<State<K>>,
     ready: Condvar,
+    name: String,
+    max_workers: usize,
+    idle_exit: Duration,
+    work: Box<dyn Fn(&K) + Send + Sync>,
 }
 
 /// Priority load queue served by a pool of worker threads; dropping it stops the workers.
@@ -37,29 +52,35 @@ impl<K> Loader<K>
 where
     K: Clone + Eq + Hash + Send + 'static,
 {
-    /// Spawns `threads` workers. `work` runs on a background thread and may block.
+    /// Up to `threads` workers, started as work comes. `work` runs on a background thread and may
+    /// block.
     pub fn new(name: &str, threads: usize, work: impl Fn(&K) + Send + Sync + 'static) -> Self {
+        Self::with_idle_exit(name, threads, IDLE_EXIT, work)
+    }
+
+    /// [`Loader::new`] whose workers end after `idle_exit` without work.
+    pub fn with_idle_exit(
+        name: &str,
+        threads: usize,
+        idle_exit: Duration,
+        work: impl Fn(&K) + Send + Sync + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 wanted: HashSet::new(),
                 in_flight: HashSet::new(),
                 delivered: HashSet::new(),
+                workers: 0,
+                idle: 0,
                 shutdown: false,
             }),
             ready: Condvar::new(),
+            name: name.to_owned(),
+            max_workers: threads.max(1),
+            idle_exit,
+            work: Box::new(work),
         });
-        let work = Arc::new(work);
-        for i in 0..threads.max(1) {
-            let shared = Arc::clone(&shared);
-            let work = Arc::clone(&work);
-            let spawned = std::thread::Builder::new()
-                .name(format!("{name}-{i}"))
-                .spawn(move || worker(&shared, &*work));
-            if let Err(err) = spawned {
-                log::error!("failed to spawn {name} worker thread: {err}");
-            }
-        }
         Self { shared }
     }
 
@@ -72,8 +93,27 @@ where
             .filter(|k| !state.in_flight.contains(k) && !state.delivered.contains(k))
             .collect();
         state.queue = queue;
+        // Workers for the items no waiting worker will take, up to the limit. They count as
+        // running from here, so the next call doesn't start them again.
+        let missing = state
+            .queue
+            .len()
+            .saturating_sub(state.idle)
+            .min(self.shared.max_workers.saturating_sub(state.workers));
+        let first = state.workers;
+        state.workers += missing;
         drop(state);
         self.shared.ready.notify_all();
+        for index in first..first + missing {
+            let shared = Arc::clone(&self.shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("{}-{index}", self.shared.name))
+                .spawn(move || worker(&shared));
+            if let Err(err) = spawned {
+                self.shared.state.lock().workers -= 1;
+                log::error!("failed to spawn {} worker thread: {err}", self.shared.name);
+            }
+        }
     }
 
     /// The UI took the result for `key`; wanting it again later (e.g. after cache eviction) redoes
@@ -85,6 +125,11 @@ where
     /// Number of queued items not yet started.
     pub fn queued(&self) -> usize {
         self.shared.state.lock().queue.len()
+    }
+
+    /// Worker threads running now, busy or waiting for work.
+    pub fn workers(&self) -> usize {
+        self.shared.state.lock().workers
     }
 }
 
@@ -100,12 +145,14 @@ impl<K> Drop for Loader<K> {
     }
 }
 
-fn worker<K: Clone + Eq + Hash>(shared: &Shared<K>, work: &(dyn Fn(&K) + Send + Sync)) {
+fn worker<K: Clone + Eq + Hash>(shared: &Shared<K>) {
     loop {
         let key = {
             let mut state = shared.state.lock();
             loop {
                 if state.shutdown {
+                    state.workers -= 1;
+                    drop(state);
                     return;
                 }
                 if let Some(key) = state.queue.pop_front() {
@@ -119,11 +166,20 @@ fn worker<K: Clone + Eq + Hash>(shared: &Shared<K>, work: &(dyn Fn(&K) + Send + 
                     }
                     continue;
                 }
-                shared.ready.wait(&mut state);
+                state.idle += 1;
+                let waited = shared.ready.wait_for(&mut state, shared.idle_exit);
+                state.idle -= 1;
+                // Nothing came: end. Work queued just as the wait ran out is taken first.
+                if waited.timed_out() && state.queue.is_empty() {
+                    state.workers -= 1;
+                    drop(state);
+                    return;
+                }
             }
         };
         // A panic in `work` fails only this item; the thread survives.
-        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&key))).is_ok();
+        let ok =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (shared.work)(&key))).is_ok();
         let mut state = shared.state.lock();
         state.in_flight.remove(&key);
         if ok {
@@ -218,5 +274,39 @@ mod tests {
         loader.set_wanted(vec![1, 2]);
         wait_for(|| done.lock().len() == 1);
         assert_eq!(*done.lock(), [2]);
+    }
+
+    /// #658: no thread before there is work, no more than the work needs, none once it has been
+    /// idle a while, and work after that pause is still done.
+    #[test]
+    fn workers_start_with_work_and_end_when_idle() {
+        let (done, record) = recorder();
+        let loader = Loader::with_idle_exit("t", 3, Duration::from_millis(300), record);
+        assert_eq!(loader.workers(), 0);
+        loader.set_wanted(vec![1]);
+        assert_eq!(loader.workers(), 1, "one item needs one worker");
+        wait_for(|| done.lock().len() == 1);
+        wait_for(|| loader.workers() == 0);
+
+        loader.set_wanted(vec![2, 3, 4, 5]);
+        assert_eq!(loader.workers(), 3, "never more than the limit");
+        wait_for(|| done.lock().len() == 5);
+        wait_for(|| loader.workers() == 0);
+        let mut done = done.lock().clone();
+        done.sort_unstable();
+        assert_eq!(done, [1, 2, 3, 4, 5]);
+    }
+
+    /// A worker waiting for work takes new items instead of another one starting.
+    #[test]
+    fn a_waiting_worker_takes_new_work() {
+        let (done, record) = recorder();
+        let loader = Loader::with_idle_exit("t", 3, Duration::from_secs(30), record);
+        loader.set_wanted(vec![1]);
+        wait_for(|| done.lock().len() == 1);
+        wait_for(|| loader.shared.state.lock().idle == 1);
+        loader.set_wanted(vec![2]);
+        wait_for(|| done.lock().len() == 2);
+        assert_eq!(loader.workers(), 1);
     }
 }

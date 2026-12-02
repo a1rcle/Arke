@@ -320,6 +320,282 @@ fn freed_thumbnails_come_back_from_the_compressed_copy_at_once(cx: &mut TestAppC
     fs.release_all();
 }
 
+/// A `w`×`h` JPEG, as design files embed their thumbnails.
+fn jpeg_bytes(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([30, 120, 200]));
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut out)
+        .encode_image(&img)
+        .unwrap();
+    out
+}
+
+/// A Photoshop file whose image resources hold `jpeg` as its thumbnail (resource 1036).
+fn psd_with_thumbnail(jpeg: &[u8]) -> Vec<u8> {
+    let mut thumb = Vec::new();
+    for v in [
+        1u32,
+        160,
+        90,
+        480,
+        43200,
+        u32::try_from(jpeg.len()).unwrap(),
+    ] {
+        thumb.extend_from_slice(&v.to_be_bytes());
+    }
+    thumb.extend_from_slice(&24u16.to_be_bytes());
+    thumb.extend_from_slice(&1u16.to_be_bytes());
+    thumb.extend_from_slice(jpeg);
+    let mut resource = b"8BIM".to_vec();
+    resource.extend_from_slice(&1036u16.to_be_bytes());
+    // An empty name, padded to two bytes.
+    resource.extend_from_slice(&[0, 0]);
+    resource.extend_from_slice(&u32::try_from(thumb.len()).unwrap().to_be_bytes());
+    let odd = thumb.len() % 2 == 1;
+    resource.extend(thumb);
+    if odd {
+        resource.push(0);
+    }
+    let mut out = b"8BPS".to_vec();
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    out.extend_from_slice(&3u16.to_be_bytes());
+    out.extend_from_slice(&900u32.to_be_bytes());
+    out.extend_from_slice(&1600u32.to_be_bytes());
+    out.extend_from_slice(&8u16.to_be_bytes());
+    out.extend_from_slice(&3u16.to_be_bytes());
+    // No color mode data.
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&u32::try_from(resource.len()).unwrap().to_be_bytes());
+    out.extend(resource);
+    // The layers and the image data would follow.
+    out.extend_from_slice(&[0; 32]);
+    out
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ABC[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Design files show the thumbnail they carry (#365), read by Arke itself: Photoshop's from its
+/// image resources, Illustrator's from its XMP. One without a thumbnail falls back to its type's
+/// icon from then on. Windows is never asked for their thumbnails.
+#[gpui::test]
+fn design_files_show_the_thumbnail_they_carry(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\art365",
+        vec![
+            file("logo.ai", 100),
+            file("plain.ai", 100),
+            file("poster.psd", 100),
+        ],
+    );
+    let jpeg = jpeg_bytes(160, 90);
+    fs.set_content(r"C:\art365\poster.psd", psd_with_thumbnail(&jpeg));
+    let xmp = format!(
+        "%PDF-1.6\n<x:xmpmeta><xmpGImg:format>JPEG</xmpGImg:format><xmpGImg:image>{}</xmpGImg:image></x:xmpmeta>",
+        base64(&jpeg)
+    );
+    fs.set_content(r"C:\art365\logo.ai", xmp.into_bytes());
+    fs.set_content(r"C:\art365\plain.ai", b"%PDF-1.6\nno metadata".to_vec());
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\art365");
+    wait_until(cx, &view, "load", loaded(r"C:\art365"));
+
+    cx.simulate_keystrokes("ctrl-shift-2");
+    let expected = vec![
+        (PathBuf::from(r"C:\art365\logo.ai"), MediaKind::Thumbnail),
+        (PathBuf::from(r"C:\art365\poster.psd"), MediaKind::Thumbnail),
+    ];
+    let px = view.update(cx, |v, _| v.thumbnail_px());
+    let plain_key = || {
+        MediaKey::sized(Path::new(r"C:\art365"), &file("plain.ai", 100), Some(px))
+            .map(|key| key.path)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected || plain_key() != Some(PathBuf::from("*.ai")) {
+        assert!(
+            Instant::now() < deadline,
+            "{:?} {:?}",
+            loaded_media(&view, cx),
+            plain_key()
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        shell.video_thumbs.lock().is_empty(),
+        "Windows' thumbnails aren't asked for"
+    );
+    assert!(
+        shell.type_icons.lock().iter().any(|ext| ext == "ai"),
+        "the type's icon is asked for in its place"
+    );
+}
+
+/// Songs get the cover art they hold, from the same host as video frames; one without keeps its
+/// icon (#449). Neither wears the play mark videos get in the icons view (#481).
+#[gpui::test]
+fn songs_show_their_cover_and_videos_a_play_mark(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\music449",
+        vec![
+            file("broken.flac", 100),
+            file("song.mp3", 100),
+            file("trip.mp4", 100),
+        ],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\music449");
+    wait_until(cx, &view, "load", loaded(r"C:\music449"));
+
+    cx.simulate_keystrokes("ctrl-shift-1");
+    let expected = vec![
+        (PathBuf::from(r"C:\music449\song.mp3"), MediaKind::Video),
+        (PathBuf::from(r"C:\music449\trip.mp4"), MediaKind::Video),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected
+        || !shell
+            .video_thumbs
+            .lock()
+            .contains(&PathBuf::from(r"C:\music449\broken.flac"))
+    {
+        assert!(Instant::now() < deadline, "{:?}", loaded_media(&view, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let badge = cx
+        .debug_bounds("video-badge")
+        .expect("the video's play mark");
+    let frame = cx
+        .debug_bounds("name:trip.mp4")
+        .expect("the video's name under its tile");
+    assert!(
+        badge.origin.x < frame.origin.x + frame.size.width && badge.origin.y < frame.origin.y,
+        "the mark sits on the video's tile, above its name: {badge:?} {frame:?}"
+    );
+}
+
+/// Folders customized in File Explorer show their own icon (#274), from the file their
+/// `desktop.ini` names: at the list icon's size in Details, at the tile's in large icons (the
+/// largest frame of an `.ico`). Only folders Windows reads a `desktop.ini` for (read-only or
+/// system), and never the icons Windows gives its own folders. Nothing is written.
+#[gpui::test]
+fn customized_folders_show_their_own_icon(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let folder =
+        |name: &str, attributes: u32| Entry::new(name, EntryKind::Dir, 0, None, attributes);
+    fs.insert_dir(
+        r"C:\art274",
+        vec![
+            folder("Covers", 0x11),
+            folder("Docs", 0x11),
+            folder("Plain", 0x10),
+            folder("Team", 0x14),
+        ],
+    );
+    let utf16 = |text: &str| {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    };
+    let cover = "[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n";
+    fs.set_content(r"C:\art274\Covers\desktop.ini", utf16(cover));
+    fs.set_content(r"C:\art274\Plain\desktop.ini", utf16(cover));
+    fs.set_content(
+        r"C:\art274\Docs\desktop.ini",
+        utf16("[.ShellClassInfo]\r\nIconResource=%SystemRoot%\\system32\\imageres.dll,-112\r\n"),
+    );
+    fs.set_content(
+        r"C:\art274\Team\desktop.ini",
+        b"[.ShellClassInfo]\r\nIconFile=\"D:\\icons\\team.ico\"\r\nIconIndex=2\r\n".to_vec(),
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\art274");
+    wait_until(cx, &view, "load", loaded(r"C:\art274"));
+
+    let expected = vec![
+        (PathBuf::from(r"C:\art274\Covers"), MediaKind::FolderIcon),
+        (PathBuf::from(r"C:\art274\Team"), MediaKind::FolderIcon),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loaded_media(&view, cx) != expected {
+        assert!(Instant::now() < deadline, "{:?}", loaded_media(&view, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asked = shell.resource_icons.lock().clone();
+    let cover_ico = PathBuf::from(r"C:\art274\Covers\cover.ico");
+    assert!(
+        asked
+            .iter()
+            .any(|(file, index, px)| *file == cover_ico && *index == 0 && *px <= 64),
+        "the list asks at its icon's size: {asked:?}"
+    );
+    assert!(
+        asked
+            .iter()
+            .any(|(file, index, _)| file == Path::new(r"D:\icons\team.ico") && *index == 2),
+        "{asked:?}"
+    );
+    assert!(
+        asked
+            .iter()
+            .all(|(file, ..)| !file.starts_with(r"C:\art274\Plain")
+                && !file.starts_with(r"C:\Windows")),
+        "neither a plain folder's desktop.ini nor Windows' own folder icon: {asked:?}"
+    );
+
+    // Extra large icons: the icon at the tile's size, which fills it like a thumbnail.
+    cx.simulate_keystrokes("ctrl-shift-1");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !shell
+        .resource_icons
+        .lock()
+        .iter()
+        .any(|(file, _, px)| *file == cover_ico && *px >= 192)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            shell.resource_icons.lock()
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Read off the UI thread, as everything that reads the disk.
+    let ini = std::thread::spawn(move || {
+        arke_core::Fs::read(&*fs, Path::new(r"C:\art274\Covers\desktop.ini"), 1024).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(ini, utf16(cover), "desktop.ini is left as it was");
+}
+
 /// Network locations get no thumbnails and no system icons (local disks only).
 #[gpui::test]
 fn network_folders_get_no_thumbnails_or_system_icons(cx: &mut TestAppContext) {

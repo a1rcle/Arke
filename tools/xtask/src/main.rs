@@ -11,10 +11,12 @@
 //!                                                 print the version a build would get
 //! cargo xtask i18n <status|missing|merge> ...     translation helper for the locale files (i18n.rs)
 //! cargo xtask licenses                            regenerate THIRD_PARTY_LICENSES.md (cargo-about)
-//! cargo xtask build <stable|rc|nightly> [--number N] [--arch x64|arm64]
+//! cargo xtask build <stable|rc|nightly> [--number N] [--arch x64|arm64] [--fast]
 //!                                                 package the exes into dist/ (exe, installer,
 //!                                                 each with a .sha256, notes,
-//!                                                 THIRD_PARTY_LICENSES.md)
+//!                                                 THIRD_PARTY_LICENSES.md); --fast builds the
+//!                                                 `release-fast` profile into dist-fast/, for
+//!                                                 trying a build on a device, never published
 //! cargo xtask publish <stable|rc|nightly> [--number N] [--arch x64|arm64] [--prebuilt]
 //!                                                 build (or with --prebuilt take what is in dist/),
 //!                                                 then upload to GitHub Releases (repo from
@@ -696,9 +698,22 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
     println!("building Arke {version} ({channel})...");
     let arches = arches(args)?;
     let target_dir = root().join("target").join("dist");
+    // `--fast`: thin LTO and 16 codegen units (`release-fast` in Cargo.toml), many minutes less
+    // than the fat-LTO release. Its exes go to dist-fast/, so `publish --prebuilt` never finds
+    // them; release builds, size budgets and performance numbers stay on `release`.
+    let fast = args.iter().any(|a| a == "--fast");
+    let profile = if fast { "release-fast" } else { "release" };
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(&cargo);
-    command.args(["build", "--release", "-p", "arke-app", "--bin", "arke"]);
+    command.args([
+        "build",
+        "--profile",
+        profile,
+        "-p",
+        "arke-app",
+        "--bin",
+        "arke",
+    ]);
     for arch in &arches {
         command.args(["--target", arch.target]);
     }
@@ -712,16 +727,13 @@ fn cmd_build(args: &[String]) -> Result<(String, Vec<PathBuf>)> {
         .status()
         .with_context(|| format!("running {cargo} build"))?;
     ensure!(status.success(), "build failed");
-    let dist = root().join("dist");
+    let dist = root().join(if fast { "dist-fast" } else { "dist" });
     std::fs::create_dir_all(&dist).with_context(|| format!("creating {}", dist.display()))?;
     let mut packaged = Vec::new();
     for arch in arches {
         let file_name = exe_name(&version, arch);
         let exe = dist.join(&file_name);
-        let built = target_dir
-            .join(arch.target)
-            .join("release")
-            .join("arke.exe");
+        let built = target_dir.join(arch.target).join(profile).join("arke.exe");
         std::fs::copy(&built, &exe)
             .with_context(|| format!("copying {} to {}", built.display(), exe.display()))?;
         let (hash, len) = write_sha256(&exe)?;
@@ -805,6 +817,10 @@ fn cmd_publish(args: &[String]) -> Result<()> {
         .ok()
         .context("GITHUB_TOKEN must be set (with write access to that repo)")?;
     let channel = args.first().cloned().unwrap_or_default();
+    ensure!(
+        !args.iter().any(|a| a == "--fast"),
+        "--fast builds are for trying on a device; publish builds the release profile"
+    );
     // Before creating the release: nothing goes out unsigned.
     let key = signing_key()?;
     let (version, packaged) = if args.iter().any(|a| a == "--prebuilt") {

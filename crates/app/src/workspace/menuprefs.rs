@@ -6,18 +6,18 @@
 //! Stores stable keys in `Settings::menu_hidden` and `Settings::menu_order` (`menu_order.rs`);
 //! `explorer/menu.rs` applies them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Focusable, Pixels, SharedString,
-    Window, canvas, div, prelude::*, px, svg,
+    AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Pixels, SharedString, Window,
+    canvas, div, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
 use super::Workspace;
-use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::menu_order::{self, Slot};
+use crate::reorder::Reorder;
 use crate::settings::{Settings, SettingsStore};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, UiFont as _};
@@ -46,8 +46,9 @@ pub(crate) struct MenuPref {
     /// The switch's element id; `None` for basic entries, which are always shown.
     switch_id: Option<&'static str>,
     icon: Icon,
-    /// Name and description locale keys.
-    label: &'static str,
+    /// Locale keys of the menu's own labels for this entry, joined with " / " when one row covers
+    /// several rows of the menu (#655): the list reads as the menu does.
+    label: &'static [&'static str],
     note: Option<&'static str>,
 }
 
@@ -57,140 +58,140 @@ pub(crate) const MENU_PREFS: &[MenuPref] = &[
         key: "open",
         switch_id: None,
         icon: Icon::Open,
-        label: "menu.open",
+        label: &["menu.open"],
         note: None,
     },
     MenuPref {
         key: "new_tab",
         switch_id: Some("menu-pref-new_tab"),
         icon: Icon::TabOpen,
-        label: "menu.open_in_new_tab",
+        label: &["menu.open_in_new_tab"],
         note: Some("menupref.folders"),
     },
     MenuPref {
         key: "new",
         switch_id: None,
         icon: Icon::Plus,
-        label: "menu.new",
+        label: &["menu.new"],
         note: None,
     },
     MenuPref {
         key: "view",
         switch_id: Some("menu-pref-view"),
         icon: Icon::ViewList,
-        label: "menupref.view",
+        label: &["menu.view", "settings.sort_by", "menu.refresh"],
         note: Some("menupref.blank"),
     },
     MenuPref {
         key: "search_folder",
         switch_id: Some("menu-pref-search_folder"),
         icon: Icon::Search,
-        label: "menu.search_in_folder",
+        label: &["menu.search_in_folder"],
         note: Some("menupref.folders"),
     },
     MenuPref {
         key: "pin",
         switch_id: Some("menu-pref-pin"),
         icon: Icon::Pin,
-        label: "menupref.pin",
+        label: &["sidebar.add_favorite", "sidebar.remove_favorite"],
         note: None,
     },
     MenuPref {
         key: "terminal",
         switch_id: Some("menu-pref-terminal"),
         icon: Icon::Terminal,
-        label: "menu.open_terminal",
+        label: &["menu.open_terminal"],
         note: None,
     },
     MenuPref {
         key: "archive",
         switch_id: Some("menu-pref-archive"),
         icon: Icon::Zip,
-        label: "menupref.archive",
+        label: &["menu.compress", "menu.extract_here"],
         note: None,
     },
     MenuPref {
         key: "set_background",
         switch_id: Some("menu-pref-set_background"),
         icon: Icon::Image,
-        label: "menu.set_background",
+        label: &["menu.set_background"],
         note: Some("menupref.images"),
     },
     MenuPref {
         key: "import_settings",
         switch_id: Some("menu-pref-import_settings"),
         icon: Icon::Settings,
-        label: "menu.import_settings",
+        label: &["menu.import_settings"],
         note: Some("menupref.json"),
     },
     MenuPref {
         key: "move_new_folder",
         switch_id: Some("menu-pref-move_new_folder"),
         icon: Icon::FolderPlus,
-        label: "menu.move_to_new_folder",
+        label: &["menu.move_to_new_folder"],
         note: None,
     },
     MenuPref {
         key: "new_window",
         switch_id: Some("menu-pref-new_window"),
         icon: Icon::External,
-        label: "menu.open_new_window",
+        label: &["menu.open_new_window"],
         note: Some("menupref.folders"),
     },
     MenuPref {
         key: "open_with",
         switch_id: Some("menu-pref-open_with"),
         icon: Icon::OpenWith,
-        label: "menupref.open_with",
+        label: &["menu.choose_app"],
         note: None,
     },
     MenuPref {
         key: "shelf",
         switch_id: Some("menu-pref-shelf"),
         icon: Icon::Shelf,
-        label: "menu.add_to_shelf",
+        label: &["menu.add_to_shelf"],
         note: None,
     },
     MenuPref {
         key: "cloud",
         switch_id: Some("menu-pref-cloud"),
         icon: Icon::Cloud,
-        label: "menupref.cloud",
+        label: &["menu.keep_on_device", "menu.free_up_space"],
         note: Some("menupref.cloud_note"),
     },
     MenuPref {
         key: "copy_path",
         switch_id: Some("menu-pref-copy_path"),
         icon: Icon::CopyPath,
-        label: "menu.copy_path",
+        label: &["menu.copy_path"],
         note: None,
     },
     MenuPref {
         key: "relative_path",
         switch_id: Some("menu-pref-relative_path"),
         icon: Icon::CopyPath,
-        label: "menu.copy_relative_path",
+        label: &["menu.copy_relative_path"],
         note: Some("menupref.tree"),
     },
     MenuPref {
         key: "reveal",
         switch_id: Some("menu-pref-reveal"),
         icon: Icon::Explorer,
-        label: "menu.reveal_in_explorer",
+        label: &["menu.reveal_in_explorer"],
         note: None,
     },
     MenuPref {
         key: "properties",
         switch_id: Some("menu-pref-properties"),
         icon: Icon::Info,
-        label: "menu.properties",
+        label: &["menu.properties"],
         note: None,
     },
     MenuPref {
         key: "more_options",
         switch_id: Some("menu-pref-more_options"),
         icon: Icon::Menu,
-        label: "menu.more_options",
+        label: &["menu.more_options"],
         note: Some("menupref.more_note"),
     },
 ];
@@ -214,9 +215,14 @@ fn toggle(key: &'static str) -> impl Fn(&mut Settings) + 'static {
     }
 }
 
+/// A row of the lists that reorder by drag: whether it is a pinned command, and its key (an
+/// entry's key, or a pinned command's pin key).
+type RowKey = (bool, SharedString);
+
 thread_local! {
-    /// The row being dragged: an entry's key, or a pinned command's pin key.
-    static DRAGGING: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+    /// The drag to reorder the entries or the pinned commands, as the favorites tiles do
+    /// (`arke_ui::reorder`): the row taken leaves its place empty, the others slide.
+    static REORDER: Reorder<RowKey> = Reorder::default();
     /// How wide the list's rows were drawn, for the row that follows the pointer.
     static ROW_W: Cell<f32> = const { Cell::new(320.) };
 }
@@ -270,16 +276,15 @@ impl Render for MenuRowPreview {
 }
 
 /// `row` dragged as `drag`: it takes the place of the rows of its list it is dragged over, saved
-/// as it goes, so the preview follows. While dragged, its place in the list is dimmed. A grip in
-/// the row's left padding shows on hover, so the rows read as draggable.
-fn draggable(
-    row: gpui::Stateful<gpui::Div>,
-    drag: DraggedMenuRow,
-    cx: &App,
-) -> gpui::Stateful<gpui::Div> {
+/// as it goes, so the preview follows; the other rows slide to their places and its own stays
+/// empty while a copy follows the pointer, as with the favorites tiles (`arke_ui::reorder`). A
+/// grip in the row's left padding shows on hover, so the rows read as draggable.
+fn draggable(row: gpui::Stateful<gpui::Div>, drag: DraggedMenuRow) -> AnyElement {
     let (key, pinned) = (drag.key.clone(), drag.pinned);
-    let lifted = cx.has_active_drag() && DRAGGING.with_borrow(|d| d.as_deref() == Some(&*key));
+    let row_key: RowKey = (pinned, key.clone());
+    let lifted = REORDER.with(|r| r.is_lifted(&row_key));
     let group = SharedString::from(format!("menu-drag-{}-{key}", u8::from(pinned)));
+    let slot_id = SharedString::from(format!("menu-slot-{}-{key}", u8::from(pinned)));
     let grip = div()
         .absolute()
         .left_0()
@@ -299,13 +304,9 @@ fn draggable(
             d.invisible()
                 .group_hover(group.clone(), gpui::Styled::visible)
         });
-    row.relative()
-        .group(group)
-        .child(grip)
-        .cursor_grab()
-        .when(lifted, |d| d.opacity(0.4))
-        .on_drag(drag, |row, _, _, cx| {
-            DRAGGING.with_borrow_mut(|d| *d = Some(row.key.clone()));
+    let row = crate::reorder::draggable(row.relative().group(group).child(grip), lifted)
+        .on_drag(drag, |row, grab, _, cx| {
+            REORDER.with(|r| r.lift((row.pinned, row.key.clone()), grab));
             let width = px(ROW_W.get());
             cx.new(|_| MenuRowPreview {
                 row: row.clone(),
@@ -314,7 +315,19 @@ fn draggable(
         })
         .on_drag_move(move |e: &DragMoveEvent<DraggedMenuRow>, _, cx| {
             reorder(&key, pinned, e, cx);
+        });
+    // The row's place: it takes the drop even under the row being dragged, which is hidden and
+    // so takes none. Let go over the list, the row glides from under the pointer into its place.
+    div()
+        .id(slot_id)
+        .flex()
+        .flex_col()
+        .child(REORDER.with(|r| r.item(row_key, row.into_any_element())))
+        .on_drop(|row: &DraggedMenuRow, window, _| {
+            let key = (row.pinned, row.key.clone());
+            REORDER.with(|r| r.settle(key, window.mouse_position(), 1.));
         })
+        .into_any_element()
 }
 
 /// The dragged row is over row `key` of the list: it takes that row's place, once the pointer is
@@ -342,6 +355,8 @@ fn reorder(key: &SharedString, pinned: bool, e: &DragMoveEvent<DraggedMenuRow>, 
         if !past(from, to) {
             return;
         }
+        // The rows that move slide from where they are.
+        REORDER.with(Reorder::moving);
         SettingsStore::global(cx).update(cx, |store, cx| {
             store.update(
                 |s| {
@@ -364,6 +379,7 @@ fn reorder(key: &SharedString, pinned: bool, e: &DragMoveEvent<DraggedMenuRow>, 
         if !past(from, to) {
             return;
         }
+        REORDER.with(Reorder::moving);
         let order = menu_order::stored(&menu_order::moved(&order, from, to));
         SettingsStore::global(cx).update(cx, |store, cx| {
             store.update(|s| s.menu_order = order, cx);
@@ -371,7 +387,7 @@ fn reorder(key: &SharedString, pinned: bool, e: &DragMoveEvent<DraggedMenuRow>, 
     }
 }
 
-fn pref_row(ix: usize, pref: &'static MenuPref, s: &Settings, cx: &App) -> AnyElement {
+fn pref_row(ix: usize, pref: &'static MenuPref, s: &Settings) -> AnyElement {
     let on = pref.switch_id.is_none() || !hidden(s, pref.key);
     let row = div()
         .id(SharedString::from(format!("menu-row-{}", pref.key)))
@@ -428,26 +444,13 @@ fn pref_row(ix: usize, pref: &'static MenuPref, s: &Settings, cx: &App) -> AnyEl
         icon: pref.icon,
         label: label(pref).into(),
     };
-    draggable(row, drag, cx).into_any_element()
+    draggable(row, drag)
 }
 
 /// "Reset": every entry on again, in the built-in order; shown only when something changed.
 fn reset_button() -> AnyElement {
-    div()
-        .id("menu-pref-reset")
-        .debug_selector(|| "menu-pref-reset".to_owned())
-        .a11y_button(t!("menupref.reset"))
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::line_strong())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .hover(|s| s.bg(theme::wash()))
-        .child(t!("menupref.reset").to_string())
+    crate::components::Button::new("menu-pref-reset", t!("menupref.reset").into_owned())
+        .into_div()
         .on_click(|_, _, cx| {
             crate::settings::SettingsStore::global(cx).update(cx, |store, cx| {
                 store.update(
@@ -469,12 +472,13 @@ pub(super) fn menu_section(
     window: &Window,
     cx: &mut Context<Workspace>,
 ) -> Vec<AnyElement> {
-    let app: &App = cx;
+    // Before the rows: a drag that ended puts its row back.
+    REORDER.with(|r| r.frame(cx.has_active_drag()));
     let rows: Vec<AnyElement> = menu_order::resolve(&s.menu_order)
         .into_iter()
         .filter_map(pref)
         .enumerate()
-        .map(|(ix, pref)| pref_row(ix, pref, s, app))
+        .map(|(ix, pref)| pref_row(ix, pref, s))
         .collect();
     let list = div()
         .relative()
@@ -511,7 +515,7 @@ pub(super) fn menu_section(
         .child(preview_menu(s));
     let changed = !s.menu_hidden.is_empty() || !s.menu_order.is_empty();
     let reset = changed.then(reset_button);
-    let pinned = pinned_card(s, cx);
+    let pinned = pinned_card(s);
     vec![
         div()
             .flex()
@@ -520,6 +524,8 @@ pub(super) fn menu_section(
             .child(
                 div()
                     .flex_1()
+                    // Wraps instead of running off the page's edge.
+                    .min_w_0()
                     .text_size(theme::fs_12())
                     .text_color(theme::text_subtle())
                     .child(t!("menupref.intro").to_string()),
@@ -541,32 +547,24 @@ pub(super) fn menu_section(
 
 /// Windows commands pinned to the main menu, each removable, dragged to reorder them. Pinning
 /// happens via the pin button under "More options".
-fn pinned_card(s: &Settings, cx: &App) -> AnyElement {
+fn pinned_card(s: &Settings) -> AnyElement {
     let rows: Vec<AnyElement> = s
         .menu_pinned
         .iter()
         .enumerate()
         .map(|(ix, key)| {
             let remove = key.clone();
-            let button = div()
-                .id(("menu-pinned-remove", ix))
-                .h(theme::h_ctl_sm())
-                .px(theme::s_12())
-                .flex()
-                .items_center()
-                .rounded(theme::r_8())
-                .border_1()
-                .border_color(theme::line_strong())
-                .cursor_pointer()
-                .text_size(theme::fs_12())
-                .hover(|s| s.bg(theme::wash()))
-                .child(t!("openwith.remove").to_string())
-                .on_click(move |_: &ClickEvent, _, cx: &mut App| {
-                    let remove = remove.clone();
-                    SettingsStore::global(cx).update(cx, |store, cx| {
-                        store.update(|st| st.menu_pinned.retain(|k| *k != remove), cx);
-                    });
+            let button = crate::components::Button::new(
+                ("menu-pinned-remove", ix),
+                t!("openwith.remove").into_owned(),
+            )
+            .into_div()
+            .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+                let remove = remove.clone();
+                SettingsStore::global(cx).update(cx, |store, cx| {
+                    store.update(|st| st.menu_pinned.retain(|k| *k != remove), cx);
                 });
+            });
             let row = super::settings_panel::row(
                 Icon::Pin,
                 SharedString::from(key.clone()),
@@ -586,9 +584,7 @@ fn pinned_card(s: &Settings, cx: &App) -> AnyElement {
                     .debug_selector(move || selector)
                     .child(row),
                 drag,
-                cx,
             )
-            .into_any_element()
         })
         .collect();
     let rows = if rows.is_empty() {
@@ -618,48 +614,24 @@ fn open_with_card(
     let mut rows: Vec<AnyElement> = Vec::new();
     for (ix, exe) in s.open_with_extra.iter().enumerate().take(EXTRA_IDS.len()) {
         let remove = exe.clone();
-        let button = div()
-            .id(EXTRA_IDS[ix])
-            .h(theme::h_ctl_sm())
-            .px(theme::s_12())
-            .flex()
-            .items_center()
-            .rounded(theme::r_8())
-            .border_1()
-            .border_color(theme::line_strong())
-            .cursor_pointer()
-            .text_size(theme::fs_12())
-            .hover(|s| s.bg(theme::wash()))
-            .child(t!("openwith.remove").to_string())
-            .on_click(move |_: &ClickEvent, _, cx: &mut App| {
-                let remove = remove.clone();
-                SettingsStore::global(cx).update(cx, |store, cx| {
-                    store.update(|st| st.open_with_extra.retain(|p| *p != remove), cx);
-                });
-            })
-            .into_any_element();
+        let button =
+            crate::components::Button::new(EXTRA_IDS[ix], t!("openwith.remove").into_owned())
+                .into_div()
+                .on_click(move |_: &ClickEvent, _, cx: &mut App| {
+                    let remove = remove.clone();
+                    SettingsStore::global(cx).update(cx, |store, cx| {
+                        store.update(|st| st.open_with_extra.retain(|p| *p != remove), cx);
+                    });
+                })
+                .into_any_element();
         rows.push(app_row(
             crate::explorer::app_name(exe),
             Some(exe.display().to_string()),
             button,
         ));
     }
-    let focused = input.focus_handle(cx).is_focused(window);
-    let field = div()
+    let field = crate::components::field(input, window, cx)
         .mt(theme::s_4())
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
-        .child(input.clone())
         .into_any_element();
     // Last row: paste a path, or browse for the program. The + and the button line up with the
     // text box, not with the label and box together (#281).
@@ -762,8 +734,26 @@ impl Workspace {
     }
 }
 
+/// One label of the real menu, as it reads there (the archive's name is an example one).
+fn menu_label(key: &str, locale: &str) -> String {
+    if key == "menu.compress" {
+        t!("menu.compress", name = "Photos.zip", locale = locale).into_owned()
+    } else {
+        t!(key, locale = locale).into_owned()
+    }
+}
+
+/// The entry's name in the list: the menu's own words (#655).
+fn label_in(pref: &MenuPref, locale: &str) -> String {
+    pref.label
+        .iter()
+        .map(|key| menu_label(key, locale))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
 fn label(pref: &MenuPref) -> String {
-    t!(pref.label).into_owned()
+    label_in(pref, &rust_i18n::locale())
 }
 
 /// A row of the preview (`None` in a list of them is a separator).
@@ -793,7 +783,7 @@ fn preview_rows(s: &Settings) -> Vec<Option<PreviewRow>> {
         .into_iter()
         .next()
         .map_or_else(
-            || t!("menupref.open_with").into_owned(),
+            || t!("menu.choose_app").into_owned(),
             |app| t!("menu.open_with", name = app.name.as_str()).into_owned(),
         );
     let row = |key: &'static str, icon: Icon, label: &str| {
@@ -980,6 +970,46 @@ fn preview_actions() -> AnyElement {
 #[cfg(test)]
 mod tests {
     use crate::menu_order::{CORE, DEFAULT};
+
+    /// Every language in the locale file.
+    const LOCALES: [&str; 7] = ["en", "zh-TW", "zh-CN", "de", "es", "pt-BR", "ja"];
+
+    /// Each row of the list is made of labels the real menu builds with the same keys, so the
+    /// list and the menu can't drift apart (#655), and reads as them in every language.
+    #[test]
+    fn rows_are_named_as_the_menu_names_them() {
+        let menu = include_str!("../explorer/menu.rs");
+        for pref in super::MENU_PREFS {
+            assert!(!pref.label.is_empty(), "{}", pref.key);
+            for key in pref.label {
+                assert!(
+                    menu.contains(&format!("t!(\"{key}\"")),
+                    "{}: the menu has no row named {key}",
+                    pref.key
+                );
+            }
+            for locale in LOCALES {
+                let parts: Vec<String> = pref
+                    .label
+                    .iter()
+                    .map(|key| super::menu_label(key, locale))
+                    .collect();
+                assert_eq!(
+                    super::label_in(pref, locale),
+                    parts.join(" / "),
+                    "{} in {locale}",
+                    pref.key
+                );
+                assert!(
+                    parts
+                        .iter()
+                        .all(|p| !p.is_empty() && !p.starts_with("menu.")),
+                    "{} in {locale}: {parts:?}",
+                    pref.key
+                );
+            }
+        }
+    }
 
     /// The list has a row for every entry the order knows, in the built-in order; basic entries
     /// have no switch.

@@ -10,10 +10,19 @@
 //! The variables are read on every call, never cached, so a process started with `APPDATA` and
 //! `LOCALAPPDATA` pointing at a temp profile (the live checks and the crash log test do this)
 //! keeps all of its files there. Every function gives `None` when the variable isn't set, and
-//! does no file system access (string work only), so it is safe to call from any thread.
-//! Callers that must stay out of the real profile in tests (`cfg!(test)`) check that themselves.
+//! does no file system access after the first call (see below), so it is safe to call from any
+//! thread. Callers that must stay out of the real profile in tests (`cfg!(test)`) check that
+//! themselves.
+//!
+//! **Portable mode** (#345): when a file named `portable` or a folder named `data` sits next to
+//! `arke.exe`, every file above (the roaming and the local ones) goes in that `data` folder
+//! instead, side by side, and the variables are not looked at. That is found once per process (a
+//! look at two names in the exe's folder, on the first call), since the exe doesn't move while
+//! it runs. [`portable_dir`] says whether it is on; what else portable mode turns off is the
+//! app's to decide.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The folder name under each root.
 pub const APP_DIR: &str = "Arke";
@@ -30,14 +39,59 @@ pub(crate) fn local_root() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-/// `%APPDATA%\Arke`.
-pub(crate) fn roaming_dir() -> Option<PathBuf> {
-    roaming_root().map(|root| root.join(APP_DIR))
+/// The folder next to `arke.exe` that holds everything in portable mode.
+pub const PORTABLE_DATA_DIR: &str = "data";
+
+/// Names of the marker file that turns portable mode on without a `data` folder (the second for
+/// a file Explorer shows without its extension).
+const PORTABLE_MARKERS: [&str; 2] = ["portable", "portable.txt"];
+
+/// The `data` folder next to `arke.exe` when this copy is portable, `None` otherwise. Found on
+/// the first call.
+pub fn portable_dir() -> Option<&'static Path> {
+    static PORTABLE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PORTABLE
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            detect_portable(exe.parent()?)
+        })
+        .as_deref()
 }
 
-/// `%LOCALAPPDATA%\Arke`.
+/// Whether this copy of Arke keeps its files next to its exe.
+pub fn is_portable() -> bool {
+    portable_dir().is_some()
+}
+
+/// `exe_dir\data` when `exe_dir` has a `data` folder or a `portable` marker file.
+pub fn detect_portable(exe_dir: &Path) -> Option<PathBuf> {
+    let data = exe_dir.join(PORTABLE_DATA_DIR);
+    let marked = data.is_dir() || PORTABLE_MARKERS.iter().any(|m| exe_dir.join(m).is_file());
+    marked.then_some(data)
+}
+
+/// `%APPDATA%\Arke`, or the portable `data` folder.
+pub(crate) fn roaming_dir() -> Option<PathBuf> {
+    roaming_dir_in(portable_dir())
+}
+
+/// `%LOCALAPPDATA%\Arke`, or the portable `data` folder.
 pub fn local_dir() -> Option<PathBuf> {
-    local_root().map(|root| root.join(APP_DIR))
+    local_dir_in(portable_dir())
+}
+
+fn roaming_dir_in(portable: Option<&Path>) -> Option<PathBuf> {
+    match portable {
+        Some(data) => Some(data.to_path_buf()),
+        None => roaming_root().map(|root| root.join(APP_DIR)),
+    }
+}
+
+fn local_dir_in(portable: Option<&Path>) -> Option<PathBuf> {
+    match portable {
+        Some(data) => Some(data.to_path_buf()),
+        None => local_root().map(|root| root.join(APP_DIR)),
+    }
 }
 
 /// `%APPDATA%\Arke\<name>`: a file next to the settings.
@@ -123,6 +177,42 @@ mod tests {
         } else {
             assert_eq!(log_file(), None);
         }
+    }
+
+    /// Portable mode is a `data` folder or a marker file next to the exe; nothing is created.
+    #[test]
+    fn portable_is_a_data_folder_or_a_marker_next_to_the_exe() {
+        let exe_dir = tempfile::tempdir().unwrap();
+        let dir = exe_dir.path();
+        assert_eq!(detect_portable(dir), None, "a plain folder");
+        // A marker file turns it on without the folder, which is not made here.
+        std::fs::write(dir.join("portable"), "").unwrap();
+        assert_eq!(detect_portable(dir), Some(dir.join("data")));
+        assert!(!dir.join("data").exists());
+        std::fs::remove_file(dir.join("portable")).unwrap();
+        std::fs::write(dir.join("portable.txt"), "").unwrap();
+        assert_eq!(detect_portable(dir), Some(dir.join("data")));
+        std::fs::remove_file(dir.join("portable.txt")).unwrap();
+        // So does the folder; a file named like it does not.
+        std::fs::create_dir(dir.join("data")).unwrap();
+        assert_eq!(detect_portable(dir), Some(dir.join("data")));
+        // A folder named like the marker is not the marker file.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join("portable")).unwrap();
+        assert_eq!(detect_portable(other.path()), None);
+    }
+
+    /// Both roots become the one `data` folder, whatever the variables say.
+    #[test]
+    fn portable_replaces_both_roots() {
+        let data = Path::new(r"D:\tool\data");
+        assert_eq!(roaming_dir_in(Some(data)), Some(data.to_path_buf()));
+        assert_eq!(local_dir_in(Some(data)), Some(data.to_path_buf()));
+        assert_eq!(
+            roaming_dir_in(None),
+            roaming_root().map(|r| r.join(APP_DIR))
+        );
+        assert_eq!(local_dir_in(None), local_root().map(|r| r.join(APP_DIR)));
     }
 
     #[test]

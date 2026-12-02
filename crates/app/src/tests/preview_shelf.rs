@@ -166,13 +166,14 @@ fn cloud_states_come_from_the_scan(cx: &mut TestAppContext) {
 
 /// A folder inside a sync root is announced to the shell while the pane shows it (some sync
 /// clients only fill a folder when a shell window shows it, #319); one outside isn't. A hint that
-/// its items changed shows items added without a watcher event, without F5; a "Show in folder"
-/// caller that found the announcement selects in the pane.
+/// its items changed shows items added without a watcher event, without F5; F5 tells the shell of
+/// the visit again on the same announcement; a "Show in folder" caller that found the
+/// announcement selects in the pane.
 #[gpui::test]
 fn cloud_folders_are_announced_and_rechecked(cx: &mut TestAppContext) {
     const ONLINE_ONLY: u32 = 0x400 | 0x40_0000;
     let fs = FakeFs::new();
-    let cloud = Path::new(r"C:\wps");
+    let cloud = Path::new(r"C:\Cloud");
     fs.insert_dir(cloud, vec![file("local.txt", 2)]);
     fs.insert_dir(r"C:\plain", vec![file("x.txt", 1)]);
     let shell = Arc::new(FakeShell::default());
@@ -180,11 +181,11 @@ fn cloud_folders_are_announced_and_rechecked(cx: &mut TestAppContext) {
         sync_root: true,
         ..Default::default()
     };
-    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\wps");
-    wait_until(cx, &view, "load", loaded(r"C:\wps"));
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\Cloud");
+    wait_until(cx, &view, "load", loaded(r"C:\Cloud"));
     wait_shell_in(cx, "announced", || !shell.folder_visits.lock().is_empty());
     let slot = view.entity_id().as_u64();
-    let announced = (slot, Some(PathBuf::from(r"C:\wps")));
+    let announced = (slot, Some(PathBuf::from(r"C:\Cloud")));
     assert_eq!(
         *shell.folder_visits.lock(),
         std::slice::from_ref(&announced)
@@ -202,6 +203,18 @@ fn cloud_folders_are_announced_and_rechecked(cx: &mut TestAppContext) {
     });
     // The list changed, so the folder was scanned again, but it isn't announced twice.
     cx.run_until_parked();
+    assert_eq!(
+        *shell.folder_visits.lock(),
+        std::slice::from_ref(&announced)
+    );
+
+    // F5 tells the shell of the visit again, on the same announcement.
+    view.update_in(cx, |v, window, cx| {
+        v.refresh(&crate::explorer::Refresh, window, cx);
+    });
+    wait_until(cx, &view, "refreshed", loaded(r"C:\Cloud"));
+    cx.run_until_parked();
+    assert_eq!(*shell.folder_revisits.lock(), [slot]);
     assert_eq!(
         *shell.folder_visits.lock(),
         std::slice::from_ref(&announced)
@@ -248,15 +261,15 @@ fn cloud_folders_are_announced_and_rechecked(cx: &mut TestAppContext) {
 fn a_recheck_racing_a_watcher_delta_still_shows_the_items(cx: &mut TestAppContext) {
     const ONLINE_ONLY: u32 = 0x400 | 0x40_0000;
     let fs = FakeFs::new();
-    let cloud = Path::new(r"C:\wps");
+    let cloud = Path::new(r"C:\Cloud");
     fs.insert_dir(cloud, vec![file("local.txt", 2)]);
     let shell = Arc::new(FakeShell::default());
     *shell.cloud.lock() = crate::shell::CloudScan {
         sync_root: true,
         ..Default::default()
     };
-    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\wps");
-    wait_until(cx, &view, "load", loaded(r"C:\wps"));
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\Cloud");
+    wait_until(cx, &view, "load", loaded(r"C:\Cloud"));
     wait_shell_in(cx, "announced", || !shell.folder_visits.lock().is_empty());
 
     // The recheck's listing waits while the client fills the folder without a watcher event.
@@ -282,7 +295,7 @@ fn a_recheck_racing_a_watcher_delta_still_shows_the_items(cx: &mut TestAppContex
 }
 
 /// Items that list as plain ones next to placeholders are not synced only if the items themselves
-/// say they aren't placeholders: WPS Cloud's in-sync folders and files listed without their
+/// say they aren't placeholders: a sync client's in-sync folders and files listed without their
 /// reparse point attribute and showed a red mark, File Explorer a green check (#319).
 #[gpui::test]
 fn placeholders_listed_as_plain_items_are_not_marked_not_synced(cx: &mut TestAppContext) {
@@ -290,7 +303,7 @@ fn placeholders_listed_as_plain_items_are_not_marked_not_synced(cx: &mut TestApp
     const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
     let fs = FakeFs::new();
     fs.insert_dir(
-        r"C:\wps",
+        r"C:\Cloud",
         vec![
             Entry::new(
                 "online.docx",
@@ -310,8 +323,8 @@ fn placeholders_listed_as_plain_items_are_not_marked_not_synced(cx: &mut TestApp
         ..Default::default()
     };
     *shell.cloud_placeholders.lock() = vec![Arc::from("sub1"), Arc::from("top.txt")];
-    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\wps");
-    wait_until(cx, &view, "load", loaded(r"C:\wps"));
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\Cloud");
+    wait_until(cx, &view, "load", loaded(r"C:\Cloud"));
     wait_until(cx, &view, "states", |v| {
         v.cloud.sync_of("fresh.txt") == Some(CloudSync::NotSynced)
     });

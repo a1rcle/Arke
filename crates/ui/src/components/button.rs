@@ -1,9 +1,9 @@
-//! Text buttons: the small outlined and filled buttons of settings rows, cards and bars, and the
-//! larger ones of dialogs.
+//! Text buttons: the small outlined and filled buttons of settings rows, cards and bars, the
+//! larger ones of dialogs, the quiet ones of the context bar and the subtle ones of lists.
 
 use gpui::{
-    AnyView, App, ClickEvent, Div, ElementId, SharedString, Stateful, StyleRefinement, Window, div,
-    prelude::*, svg,
+    AnyView, App, ClickEvent, Div, ElementId, Pixels, Rgba, SharedString, Stateful,
+    StyleRefinement, Window, div, prelude::*, svg,
 };
 
 use super::{ClickHandler, TooltipBuilder};
@@ -20,9 +20,20 @@ pub enum ButtonVariant {
     /// Outlined: every other action (Cancel, Reset, Browse, Remove).
     #[default]
     Standard,
-    /// Text only until the pointer is on it: an action that shouldn't compete with the others
-    /// (the welcome guide's Skip).
+    /// Muted text and a 12 px icon, no outline or fill until the pointer is on it, then the
+    /// strong wash: a small action inside a list or a panel (Cancel and Undo in the operations
+    /// list, the Shelf's Copy here). Always [`theme::h_ctl_xs`] high, whatever its size, with a
+    /// small radius ([`theme::r_4`]) and little padding, so a row of them lines up with the text
+    /// around it.
     Subtle,
+    /// Muted text and a 16 px icon, no outline or fill until the pointer is on it, then a light
+    /// wash: an action in a bar that shouldn't compete with what the bar is about (the context
+    /// bar's and the Recycle Bin's commands, the welcome guide's Skip).
+    Quiet,
+    /// [`Self::Quiet`] that turns to the danger color under the pointer: a bar's Delete. A red
+    /// label sitting in a bar all the time would draw the eye to the one button you least want
+    /// to hit by accident.
+    QuietDanger,
     /// Filled in the danger color: the OK of a dialog that deletes or removes.
     Danger,
     /// Outlined in the danger color: opens something destructive without shouting next to the
@@ -40,17 +51,24 @@ impl ButtonVariant {
 /// How big a [`Button`] is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
-    /// A small control with 12 px text: buttons in settings rows, cards and bars.
+    /// [`theme::h_ctl_sm`] high with 12 px text: buttons in settings rows, cards and bars.
     #[default]
     Small,
-    /// A full control height in the text size around it: a dialog's buttons.
+    /// [`theme::h_ctl`] high (a text box's height) with 14 px text: a dialog's buttons, an empty
+    /// state's.
     Regular,
 }
 
 /// A text button, with an optional icon before the text.
 ///
 /// The common case is `Button::new(id, label).on_click(...)`: a small outlined button, as in the
-/// settings rows. Screen readers read it as a button named by its text.
+/// settings rows. Screen readers read it as a button named by its text. An icon alone is an
+/// [`super::IconButton`].
+///
+/// Every variant has the same states: a wash under the pointer and the strong one while pressed
+/// (a filled one takes [`theme::accent_hover`] and [`theme::accent_pressed`], or the danger
+/// color's), gray when disabled ([`theme::fill_disabled`] for a filled one), and the keyboard
+/// ring ([`theme::focus_ring`]) while it has the focus from the keyboard.
 #[derive(IntoElement)]
 #[must_use]
 pub struct Button {
@@ -147,6 +165,12 @@ impl Button {
         self
     }
 
+    /// A [`ButtonVariant::Subtle`] button's padding before its icon: a row of them lines its
+    /// icons up with what is above when it starts this much further left.
+    pub fn subtle_padding() -> Pixels {
+        theme::s_6()
+    }
+
     /// The button as the `div` it draws, for what the app adds itself (a tooltip below it, a
     /// toolbar's key handling). A click handler added to it runs even while disabled.
     pub fn into_div(self) -> Stateful<Div> {
@@ -166,6 +190,7 @@ impl Button {
         } = self;
         let enabled = !disabled;
         let selector = selector.unwrap_or_else(|| id.to_string());
+        let look = Look::of(style, size, disabled);
         // The icon lights up with the text under the pointer.
         let group = icon.map(|_| SharedString::from(format!("button-{selector}")));
         let mut el = div().id(id).debug_selector(move || selector);
@@ -181,79 +206,147 @@ impl Button {
         } else {
             el.a11y_button(label.clone()).a11y_disabled(disabled)
         };
+        // A little less room before an icon, so the icon and the text look centered; a subtle
+        // button's padding is small already.
+        let pad = if icon.is_some() && style != ButtonVariant::Subtle {
+            look.pad - theme::s_4()
+        } else {
+            look.pad
+        };
         let mut el = el
             .when(key_stop && enabled, KeyStop::key_stop)
             .when_some(group.clone(), InteractiveElement::group)
+            .h(look.height)
+            .px(pad)
             .flex()
             .flex_none()
             .items_center()
-            .rounded(theme::r_8())
-            .map(|d| match size {
-                ButtonSize::Small => d
-                    .h(theme::h_ctl_sm())
-                    .px(theme::s_12())
-                    .text_size(theme::fs_12()),
-                ButtonSize::Regular => d.h(theme::h_ctl()).px(theme::s_16()),
-            })
-            .when(icon.is_some(), |d| d.gap(theme::s_6()))
-            .map(|d| match style {
-                ButtonVariant::Primary => d.bg(theme::signal()).text_color(theme::on_signal()),
-                ButtonVariant::Danger => d.bg(theme::danger()).text_color(theme::on_signal()),
-                ButtonVariant::Standard => d.border_1().border_color(theme::line_strong()),
-                ButtonVariant::Subtle => d.text_color(theme::text_muted()),
-                ButtonVariant::DangerOutline => d
-                    .border_1()
-                    .border_color(theme::danger())
-                    .text_color(theme::danger()),
+            .justify_center()
+            .gap(look.gap)
+            .rounded(look.radius)
+            .whitespace_nowrap()
+            .text_size(look.text_size)
+            .text_color(look.text)
+            .focus_visible(|s| s.shadow(theme::focus_ring()))
+            .map(|d| match (style, enabled) {
+                // A filled button that can't be used turns gray rather than fading: a faded
+                // accent lets Mica show through and still reads as the one to press.
+                (ButtonVariant::Primary | ButtonVariant::Danger, false) => {
+                    d.bg(theme::fill_disabled())
+                }
+                (ButtonVariant::Primary, true) => d.bg(theme::signal()),
+                (ButtonVariant::Danger, true) => d.bg(theme::danger()),
+                (ButtonVariant::Standard, true) => d.border_1().border_color(theme::line_strong()),
+                (ButtonVariant::DangerOutline, true) => d.border_1().border_color(theme::danger()),
+                // An outline that can't be used keeps its shape, fainter.
+                (ButtonVariant::Standard | ButtonVariant::DangerOutline, false) => {
+                    d.border_1().border_color(theme::line())
+                }
+                (ButtonVariant::Subtle | ButtonVariant::Quiet | ButtonVariant::QuietDanger, _) => d,
             })
             .when(enabled, |d| {
                 d.cursor_pointer()
-                    .hover(move |s| match style {
-                        ButtonVariant::Primary | ButtonVariant::Danger => s.opacity(0.9),
-                        ButtonVariant::Standard => s.bg(theme::wash()),
-                        ButtonVariant::Subtle => s.bg(theme::wash()).text_color(theme::text()),
-                        ButtonVariant::DangerOutline => s.bg(theme::danger_surface()),
-                    })
+                    .hover(move |s| s.bg(look.hover).text_color(look.hover_text))
+                    .active(move |s| s.bg(look.pressed))
                     .when_some(on_click, |d, handler| {
                         d.on_click(move |event, window, cx| handler(event, window, cx))
                     })
-            })
-            // Filled buttons fade, as the network dialog's OK while it connects; the others grey
-            // their text, as the operations list's buttons.
-            .when(disabled && style.filled(), |d| d.opacity(0.6))
-            .when(disabled && !style.filled(), |d| {
-                d.text_color(theme::text_disabled())
             })
             .children(icon.map(|icon| {
                 svg()
                     .path(icon.path())
                     .flex_none()
-                    .size(theme::icon())
-                    .text_color(icon_color(style, disabled))
+                    .size(look.icon_size)
+                    .text_color(look.icon_color)
                     .when_some(group.filter(|_| enabled && !style.filled()), |s, group| {
-                        s.group_hover(group, move |s| {
-                            s.text_color(if style == ButtonVariant::DangerOutline {
-                                theme::danger()
-                            } else {
-                                theme::text()
-                            })
-                        })
+                        s.group_hover(group, move |s| s.text_color(look.hover_text))
                     })
             }))
-            .child(label)
-            .when_some(tooltip, |d, build| d.tooltip(move |window, cx| build(window, cx)));
+            .child(div().min_w_0().truncate().child(label))
+            .when_some(tooltip, |d, build| {
+                d.tooltip(move |window, cx| build(window, cx))
+            });
         el.style().refine(&refine);
         el
     }
 }
 
-/// The icon's color at rest: the text's on a fill, muted beside outlined or plain text.
-fn icon_color(style: ButtonVariant, disabled: bool) -> gpui::Rgba {
-    match style {
-        _ if disabled && !style.filled() => theme::text_disabled(),
-        ButtonVariant::Primary | ButtonVariant::Danger => theme::on_signal(),
-        ButtonVariant::DangerOutline => theme::danger(),
-        ButtonVariant::Standard | ButtonVariant::Subtle => theme::text_muted(),
+/// What a [`Button`] looks like, from its variant, size and state.
+#[derive(Clone, Copy)]
+struct Look {
+    height: Pixels,
+    /// Padding at each end.
+    pad: Pixels,
+    text_size: Pixels,
+    radius: Pixels,
+    /// Between the icon and the text.
+    gap: Pixels,
+    icon_size: Pixels,
+    /// The text's color at rest, and under the pointer.
+    text: Rgba,
+    hover_text: Rgba,
+    /// The icon's color at rest (it takes `hover_text` under the pointer).
+    icon_color: Rgba,
+    /// The fill under the pointer, and while pressed.
+    hover: Rgba,
+    pressed: Rgba,
+}
+
+impl Look {
+    fn of(style: ButtonVariant, size: ButtonSize, disabled: bool) -> Self {
+        let subtle = style == ButtonVariant::Subtle;
+        let (height, pad, text_size) = match (subtle, size) {
+            (true, _) => (theme::h_ctl_xs(), Button::subtle_padding(), theme::fs_12()),
+            (false, ButtonSize::Small) => (theme::h_ctl_sm(), theme::s_12(), theme::fs_12()),
+            (false, ButtonSize::Regular) => (theme::h_ctl(), theme::s_16(), theme::fs_14()),
+        };
+        let (radius, gap, icon_size) = if subtle {
+            (theme::r_4(), theme::s_4(), theme::icon_sm())
+        } else {
+            (theme::r_8(), theme::s_6(), theme::icon())
+        };
+        let (text, hover_text) = match style {
+            _ if disabled && style.filled() => {
+                (theme::text_on_disabled(), theme::text_on_disabled())
+            }
+            _ if disabled => (theme::text_disabled(), theme::text_disabled()),
+            ButtonVariant::Primary | ButtonVariant::Danger => {
+                (theme::on_signal(), theme::on_signal())
+            }
+            ButtonVariant::Standard => (theme::text(), theme::text()),
+            ButtonVariant::DangerOutline => (theme::danger(), theme::danger()),
+            ButtonVariant::Subtle | ButtonVariant::Quiet => (theme::text_muted(), theme::text()),
+            ButtonVariant::QuietDanger => (theme::text_muted(), theme::danger()),
+        };
+        // Beside text in the text color, an icon sits a step quieter, as in menus.
+        let icon_color = if !disabled && style == ButtonVariant::Standard {
+            theme::text_muted()
+        } else {
+            text
+        };
+        let (hover, pressed) = match style {
+            ButtonVariant::Primary => (theme::accent_hover(), theme::accent_pressed()),
+            ButtonVariant::Danger => (theme::danger_hover(), theme::danger_pressed()),
+            ButtonVariant::Standard | ButtonVariant::Quiet | ButtonVariant::QuietDanger => {
+                (theme::wash(), theme::wash_strong())
+            }
+            // It hovers at the strong wash already: pressing keeps it.
+            ButtonVariant::Subtle => (theme::wash_strong(), theme::wash_strong()),
+            ButtonVariant::DangerOutline => (theme::danger_surface(), theme::danger_surface()),
+        };
+        Self {
+            height,
+            pad,
+            text_size,
+            radius,
+            gap,
+            icon_size,
+            text,
+            hover_text,
+            icon_color,
+            hover,
+            pressed,
+        }
     }
 }
 
@@ -336,5 +429,69 @@ mod tests {
                 .into_any_element()
         });
         assert!(aria(cx, "What's new, View").contains("\"role\": \"Button\""));
+    }
+
+    fn near(a: Pixels, b: Pixels) -> bool {
+        f32::from(a - b).abs() < 0.5
+    }
+
+    /// Every variant is its size's height whatever it shows (an outline or none, an icon, enabled
+    /// or not), a subtle button is always the extra-small height, an icon button is a square of
+    /// its size, and a text box is as high as a dialog's buttons.
+    #[gpui::test]
+    fn buttons_of_a_size_line_up(cx: &mut TestAppContext) {
+        use crate::components::{IconButton, IconButtonSize, field_frame};
+        let cx = open(cx, || {
+            let labelled = |id: &'static str, variant: ButtonVariant| {
+                Button::new(id, "Label").variant(variant)
+            };
+            gpui::div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(labelled("primary", ButtonVariant::Primary))
+                .child(labelled("standard", ButtonVariant::Standard).icon(Icon::Copy))
+                .child(labelled("quiet", ButtonVariant::QuietDanger).icon(Icon::Copy))
+                .child(labelled("disabled", ButtonVariant::Primary).disabled(true))
+                .child(labelled("regular", ButtonVariant::Standard).size(ButtonSize::Regular))
+                .child(
+                    labelled("subtle", ButtonVariant::Subtle)
+                        .icon(Icon::Copy)
+                        .size(ButtonSize::Regular),
+                )
+                .child(
+                    IconButton::new("icon", Icon::More, "More")
+                        .size(IconButtonSize::Medium)
+                        .quiet(),
+                )
+                .child(IconButton::new("compact", Icon::More, "More").size(IconButtonSize::Compact))
+                .child(
+                    field_frame(false)
+                        .w(theme::scaled_px(100.))
+                        .debug_selector(|| "field".to_owned()),
+                )
+                .into_any_element()
+        });
+        let bounds = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            cx.debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} is drawn"))
+        };
+        for id in ["primary", "standard", "quiet", "disabled"] {
+            let h = bounds(cx, id).size.height;
+            assert!(near(h, theme::h_ctl_sm()), "{id}: {h:?}");
+        }
+        let regular = bounds(cx, "regular").size.height;
+        assert!(near(regular, theme::h_ctl()), "{regular:?}");
+        let field = bounds(cx, "field").size.height;
+        assert!(near(field, regular), "{field:?} / {regular:?}");
+        let subtle = bounds(cx, "subtle").size.height;
+        assert!(near(subtle, theme::h_ctl_xs()), "{subtle:?}");
+        for (id, side) in [("icon", theme::h_ctl_sm()), ("compact", theme::h_ctl_xs())] {
+            let square = bounds(cx, id).size;
+            assert!(
+                near(square.width, side) && near(square.height, side),
+                "{id}: {square:?}"
+            );
+        }
     }
 }

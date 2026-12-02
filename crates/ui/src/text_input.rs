@@ -171,6 +171,9 @@ pub struct TextInput {
     menu: Option<EditMenu>,
     /// Closes the edit menu when the window goes to the background.
     activation: Option<gpui::Subscription>,
+    /// The most UTF-16 units the text may hold ([`Self::set_max_len`]); typing or pasting past it
+    /// keeps what fits, as a Windows edit box does.
+    max_len: Option<usize>,
 }
 
 /// Steps kept for Undo.
@@ -284,7 +287,14 @@ impl TextInput {
             erasing: None,
             menu: None,
             activation: None,
+            max_len: None,
         }
+    }
+
+    /// Caps what typing and pasting can make the text: at most `units` UTF-16 units. Text set
+    /// from outside ([`Self::set_text`]) isn't cut.
+    pub fn set_max_len(&mut self, units: usize) {
+        self.max_len = Some(units);
     }
 
     /// Make this a password field: content drawn as dots, copy and cut do nothing (passwords stay
@@ -317,6 +327,11 @@ impl TextInput {
             .char_indices()
             .nth(display / MASK.len())
             .map_or(self.content.len(), |(at, _)| at)
+    }
+
+    /// The selected byte range (empty: the caret).
+    pub fn selection(&self) -> Range<usize> {
+        self.selected_range.clone()
     }
 
     /// The text, including an uncommitted IME composition (see [`Self::committed_text`]).
@@ -1048,6 +1063,19 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
+        // Past the cap, only what fits goes in (a finished IME composition too).
+        let new_text = match self.max_len {
+            Some(max) => {
+                let kept = self.content[..range.start].encode_utf16().count()
+                    + self.content[range.end..].encode_utf16().count();
+                fit_utf16(new_text, max.saturating_sub(kept))
+            }
+            None => new_text,
+        };
+        if new_text.is_empty() && range.is_empty() && self.marked_range.is_none() {
+            // Nothing fits and nothing is replaced: the text stays as it is.
+            return;
+        }
 
         let erasing = self.erasing.take();
         self.remember(&range, new_text, erasing);
@@ -1188,14 +1216,6 @@ struct PrepaintState {
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     scroll_x: Pixels,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for TextElement {
@@ -1468,11 +1488,6 @@ impl TextInput {
     /// How many steps Undo can take back.
     pub const fn undo_steps(&self) -> usize {
         self.undo.len()
-    }
-
-    /// The selected byte range (empty: the caret).
-    pub fn selection(&self) -> Range<usize> {
-        self.selected_range.clone()
     }
 
     /// Window position of the left edge of the character at byte `offset`, as drawn last, in the
@@ -1777,6 +1792,41 @@ mod mask_tests {
 }
 
 #[cfg(test)]
+mod max_len_tests {
+    use super::*;
+
+    /// Typing or pasting past the cap keeps what fits, as a Windows edit box does, and never cuts
+    /// a character outside the Basic Multilingual Plane in half (#645).
+    #[gpui::test]
+    fn text_past_the_cap_keeps_what_fits(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| {
+            let mut input = TextInput::new("", cx);
+            input.set_max_len(5);
+            input
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "abcdefg", window, cx);
+                assert_eq!(input.text(), "abcde");
+                // Full: typing changes nothing.
+                input.replace_text_in_range(None, "x", window, cx);
+                assert_eq!(input.text(), "abcde");
+                // Over a selection, the selected text makes room.
+                input.select_range(0..2, cx);
+                input.replace_text_in_range(None, "😀😀", window, cx);
+                assert_eq!(input.text(), "😀cde", "the second emoji doesn't fit whole");
+                // Text set from outside isn't cut.
+                input.set_text("abcdefgh", cx);
+                assert_eq!(input.text(), "abcdefgh");
+            });
+        });
+        assert_eq!(fit_utf16("ab😀", 3), "ab");
+        assert_eq!(fit_utf16("ab😀", 4), "ab😀");
+        assert_eq!(fit_utf16("", 0), "");
+    }
+}
+
+#[cfg(test)]
 mod scroll_tests {
     use super::*;
 
@@ -1900,6 +1950,18 @@ mod stale_layout_tests {
         cx.simulate_mouse_move(left, None, gpui::Modifiers::none());
         assert_eq!(range(cx), 5..11);
     }
+}
+
+/// The longest start of `text` that takes at most `units` UTF-16 units, cut between characters.
+fn fit_utf16(text: &str, units: usize) -> &str {
+    let mut used = 0;
+    for (at, ch) in text.char_indices() {
+        used += ch.len_utf16();
+        if used > units {
+            return &text[..at];
+        }
+    }
+    text
 }
 
 /// Whether a character (the first of a grapheme) belongs to a word: letters, digits and `_`.

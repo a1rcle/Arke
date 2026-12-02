@@ -1,5 +1,7 @@
 //! Type-to-select in the file list.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::entry::Entry;
@@ -9,6 +11,9 @@ use crate::entry::Entry;
 pub struct TypeAhead {
     buffer: String,
     last_input: Option<Instant>,
+    /// Lowercase pinyin spellings of names with Han characters, filled as the pinyin pass
+    /// reaches them (#659) and dropped when a new prefix starts. A name's spellings never change.
+    spelled: HashMap<Arc<str>, Vec<String>>,
 }
 
 /// Pause after which the next key starts a new prefix.
@@ -28,6 +33,7 @@ impl TypeAhead {
             .is_none_or(|t| now.duration_since(t) > TYPEAHEAD_TIMEOUT)
         {
             self.buffer.clear();
+            self.spelled.clear();
         }
         self.last_input = Some(now);
         self.buffer.push_str(&text.to_lowercase());
@@ -40,10 +46,53 @@ impl TypeAhead {
             let mut buf = [0u8; 4];
             let prefix = first.encode_utf8(&mut buf);
             let start = current.map_or(0, |c| c + 1);
-            return find_prefix(entries, prefix, start);
+            return find_prefix(entries, prefix, start)
+                .or_else(|| self.find_spelled(entries, prefix, start));
         }
         // Otherwise search from the current item, inclusive, so typing more letters stays put.
-        find_prefix(entries, &self.buffer, current.unwrap_or(0))
+        let start = current.unwrap_or(0);
+        find_prefix(entries, &self.buffer, start).or_else(|| {
+            let typed = std::mem::take(&mut self.buffer);
+            let found = self.find_spelled(entries, &typed, start);
+            self.buffer = typed;
+            found
+        })
+    }
+
+    /// First item from `start` (wrapping around) with a Chinese name whose pinyin, full or
+    /// initials, starts with the typed text (`wd` or `wendang` for 文档, #659). Only tried when
+    /// no name starts with it. Names without Han characters cost one ASCII check; the others
+    /// are spelled once per typing and stop at the first match.
+    fn find_spelled(&mut self, entries: &[Entry], typed: &str, start: usize) -> Option<usize> {
+        // Pinyin is ASCII letters (and digits kept from the name), so other text can't match.
+        if !typed.is_ascii() {
+            return None;
+        }
+        let n = entries.len();
+        if n == 0 {
+            return None;
+        }
+        let start = start % n;
+        for i in (start..n).chain(0..start) {
+            let entry = &entries[i];
+            let name = entry.shown_name();
+            if !crate::pinyin::has_han(name) {
+                continue;
+            }
+            let spelled = self
+                .spelled
+                .entry(Arc::clone(&entry.name))
+                .or_insert_with(|| {
+                    crate::pinyin::spellings(name)
+                        .into_iter()
+                        .map(|s| s.to_lowercase())
+                        .collect()
+                });
+            if spelled.iter().any(|s| s.starts_with(typed)) {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// A type-ahead is in progress (last key still within the timeout), so space is part of
@@ -58,6 +107,7 @@ impl TypeAhead {
     /// Forgets the typed prefix (e.g. after navigating).
     pub fn reset(&mut self) {
         self.buffer.clear();
+        self.spelled.clear();
         self.last_input = None;
     }
 }
@@ -100,5 +150,61 @@ mod tests {
         // Starts over after the timeout.
         let later = now + Duration::from_secs(2);
         assert_eq!(t.input("C", later, &e, Some(1)), Some(3));
+    }
+
+    fn type_all(
+        t: &mut TypeAhead,
+        e: &[Entry],
+        text: &str,
+        mut at: Option<usize>,
+    ) -> Option<usize> {
+        let now = Instant::now();
+        for c in text.chars() {
+            at = t.input(&c.to_string(), now, e, at);
+        }
+        at
+    }
+
+    #[test]
+    fn chinese_names_are_found_by_pinyin() {
+        let e = list(&["alpha.txt", "文档", "照片"]);
+        let mut t = TypeAhead::default();
+        // Initials and full pinyin (#659).
+        assert_eq!(type_all(&mut t, &e, "wd", Some(0)), Some(1));
+        t.reset();
+        assert_eq!(type_all(&mut t, &e, "wendang", Some(0)), Some(1));
+        t.reset();
+        assert_eq!(type_all(&mut t, &e, "zp", Some(0)), Some(2));
+        t.reset();
+        assert_eq!(type_all(&mut t, &e, "zhaopian", Some(0)), Some(2));
+        t.reset();
+        assert_eq!(type_all(&mut t, &e, "wx", Some(0)), None);
+    }
+
+    #[test]
+    fn a_name_match_wins_over_pinyin() {
+        let e = list(&["文档", "wd-notes.txt"]);
+        let mut t = TypeAhead::default();
+        assert_eq!(type_all(&mut t, &e, "wd", Some(0)), Some(1));
+    }
+
+    #[test]
+    fn mixed_names_and_no_han_names() {
+        let e = list(&["readme.md", "2024文档.txt"]);
+        let mut t = TypeAhead::default();
+        assert_eq!(type_all(&mut t, &e, "2024wd", Some(0)), Some(1));
+        t.reset();
+        // Nothing has Han characters: no match stays no match.
+        let plain = list(&["alpha", "beta"]);
+        assert_eq!(type_all(&mut t, &plain, "wd", Some(0)), None);
+    }
+
+    #[test]
+    fn repeated_letter_cycles_pinyin_matches() {
+        let e = list(&["文档", "文件", "照片"]);
+        let mut t = TypeAhead::default();
+        assert_eq!(type_all(&mut t, &e, "w", Some(2)), Some(0));
+        assert_eq!(type_all(&mut t, &e, "w", Some(0)), Some(1));
+        assert_eq!(type_all(&mut t, &e, "w", Some(1)), Some(0));
     }
 }

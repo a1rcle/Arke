@@ -449,29 +449,11 @@ pub(super) fn search_box(
 ) -> AnyElement {
     let focused = search.input.focus_handle(cx).is_focused(window);
     let typed = !search.input.read(cx).text().is_empty();
-    div()
+    crate::components::search_frame(focused, typed)
         .debug_selector(|| "settings-search".to_owned())
         .flex_shrink(1.)
         .w(theme::scaled_px(320.))
         .min_w(theme::scaled_px(140.))
-        .h(theme::h_ctl())
-        .flex()
-        .items_center()
-        .gap(theme::s_6())
-        .pl(theme::s_12())
-        .pr(theme::s_4())
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(if typed {
-                theme::line_strong()
-            } else {
-                theme::clear()
-            })
-        })
         .child(
             svg()
                 .path(Icon::Search.path())
@@ -496,34 +478,23 @@ pub(super) fn search_box(
 
 /// The × in the box: empties it, the cursor stays in it.
 fn clear_button(cx: &mut Context<Workspace>) -> impl IntoElement {
-    div()
-        .id("settings-search-clear")
-        .debug_selector(|| "settings-search-clear".to_owned())
-        .a11y_button(t!("a11y.clear_filter"))
-        .size(theme::s_20())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(theme::r_4())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::wash_strong()))
-        .child(
-            svg()
-                .path(Icon::Close.path())
-                .size(theme::icon_sm())
-                .text_color(theme::text_muted()),
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            let Some(page) = &mut this.pages.settings else {
-                return;
-            };
-            let input = page.search.input.clone();
-            page.search.cursor = 0;
-            input.update(cx, |i, cx| i.set_text("", cx));
-            window.focus(&input.focus_handle(cx), cx);
-            cx.notify();
-        }))
+    crate::components::IconButton::new(
+        "settings-search-clear",
+        Icon::Close,
+        t!("a11y.clear_filter"),
+    )
+    .size(crate::components::IconButtonSize::Small)
+    .into_div()
+    .on_click(cx.listener(|this, _, window, cx| {
+        let Some(page) = &mut this.pages.settings else {
+            return;
+        };
+        let input = page.search.input.clone();
+        page.search.cursor = 0;
+        input.update(cx, |i, cx| i.set_text("", cx));
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }))
 }
 
 impl Workspace {

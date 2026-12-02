@@ -93,6 +93,9 @@ pub struct WindowsWindowState {
     /// Buttons pressed in the client area and not yet released, one bit each (see
     /// `handle_capture_changed_msg` in `events.rs`).
     pub pressed_buttons: Cell<u8>,
+    /// Arke: touch screen contacts in progress, reported to GPUI as touch events (see
+    /// `touch.rs`).
+    pub touches: Touches,
 
     pub display: Cell<WindowsDisplay>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
@@ -101,6 +104,8 @@ pub struct WindowsWindowState {
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
+    /// Arke: the window's placement when it went fullscreen, put back when it leaves.
+    fullscreen_placement: Cell<Option<WINDOWPLACEMENT>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
@@ -209,8 +214,10 @@ impl WindowsWindowState {
             nc_button_pressed: Cell::new(nc_button_pressed),
             activate_on_release: Cell::new(false),
             pressed_buttons: Cell::new(0),
+            touches: Touches::default(),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
+            fullscreen_placement: Cell::new(None),
             initial_placement: Cell::new(initial_placement),
             hwnd,
             invalidate_devices,
@@ -350,6 +357,16 @@ impl WindowsWindowInner {
                     None => {
                         let (window_bounds, _) = this.state.calculate_window_bounds();
                         this.state.fullscreen_restore_bounds.set(window_bounds);
+                        // Arke: the whole placement (maximized or not, the restored bounds), put
+                        // back as it was when fullscreen ends.
+                        let mut placement = WINDOWPLACEMENT {
+                            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                            ..Default::default()
+                        };
+                        let saved = unsafe { GetWindowPlacement(this.hwnd, &mut placement) };
+                        this.state
+                            .fullscreen_placement
+                            .set(saved.is_ok().then_some(placement));
 
                         let style =
                             WINDOW_STYLE(unsafe { get_window_long(this.hwnd, GWL_STYLE) } as _);
@@ -394,6 +411,15 @@ impl WindowsWindowInner {
                     )
                 }
                 .log_err();
+                // Arke: leaving fullscreen puts the placement back exactly (a window that was
+                // maximized is maximized again, with its restored bounds as before).
+                if !this.state.is_fullscreen()
+                    && let Some(placement) = this.state.fullscreen_placement.take()
+                {
+                    unsafe { SetWindowPlacement(this.hwnd, &placement) }
+                        .context("failed to restore the window placement after fullscreen")
+                        .log_err();
+                }
             })
             .detach();
     }
@@ -613,7 +639,24 @@ impl WindowsWindow {
                 rect.right - rect.left,
                 rect.bottom - rect.top,
             ),
-            None => (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT),
+            // A window is made on the monitor it is meant for, so it starts with that monitor's
+            // DPI. Made at `CW_USEDEFAULT` it would start on the primary monitor and, moved by
+            // `SetWindowPlacement` to one with another scale, take `WM_DPICHANGED`'s suggested
+            // rectangle on top of the size already converted for that monitor: scaled twice.
+            None => {
+                let bounds = if display.check_given_bounds(params.bounds) {
+                    params.bounds
+                } else {
+                    display.default_bounds()
+                };
+                let bounds = bounds.to_device_pixels(display.scale_factor());
+                (
+                    bounds.origin.x.0,
+                    bounds.origin.y.0,
+                    bounds.size.width.0,
+                    bounds.size.height.0,
+                )
+            }
         };
         let owner = popup.map(|(owner, _)| owner).or(parent_hwnd);
         let class_name = window_class_for(&params.kind);
@@ -1038,6 +1081,11 @@ impl PlatformWindow for WindowsWindow {
                 // DWMSBT_TABBEDWINDOW => MicaAlt
                 dwm_set_window_composition_attribute(hwnd, 4);
             }
+            // Arke: DWMSBT_TRANSIENTWINDOW => Acrylic. Like Mica, Windows shows it opaque while
+            // the window is inactive.
+            WindowBackgroundAppearance::AcrylicBackdrop => {
+                dwm_set_window_composition_attribute(hwnd, 3);
+            }
         }
     }
 
@@ -1053,6 +1101,32 @@ impl PlatformWindow for WindowsWindow {
                 status.state = WindowOpenState::Maximized;
                 self.state.initial_placement.set(Some(status));
             }
+        }
+    }
+
+    // Arke: the window follows the pointer, as if the title bar (`HTCAPTION`) had been pressed.
+    // Posted rather than sent, since this runs inside the handler of a mouse move and the move
+    // loop must not start in the middle of it.
+    fn start_window_move(&self) {
+        let mut at = POINT::default();
+        // SAFETY: `at` is a valid `POINT` that `GetCursorPos` fills in.
+        if let Err(err) = unsafe { GetCursorPos(&mut at) } {
+            log::debug!("no cursor position: {err}");
+            return;
+        }
+        // SAFETY: releases the mouse capture of this thread; it takes no arguments.
+        unsafe { ReleaseCapture().log_err() };
+        // The screen position goes in the low and high words of `lparam`, as in `WM_NCLBUTTONDOWN`.
+        let lparam = LPARAM(((at.y as u16 as isize) << 16) | (at.x as u16 as isize));
+        // SAFETY: posts a message to this window, which is valid for as long as `self`.
+        unsafe {
+            PostMessageW(
+                Some(self.0.hwnd),
+                WM_NCLBUTTONDOWN,
+                WPARAM(HTCAPTION as usize),
+                lparam,
+            )
+            .log_err();
         }
     }
 
@@ -1303,6 +1377,8 @@ struct WindowsDragDropHandler(
     pub Rc<WindowsWindowInner>,
     /// The files as the source listed them when the drag entered.
     RefCell<SmallVec<[PathBuf; 2]>>,
+    /// Arke: the keys last reported to GPUI from the drag's key state (`drop_effect.rs`).
+    Cell<Option<Modifiers>>,
 );
 
 impl WindowsDragDropHandler {
@@ -1312,16 +1388,43 @@ impl WindowsDragDropHandler {
             self.0.state.callbacks.input.set(Some(func));
         }
     }
+
+    /// Arke: tells GPUI the keys held during the drag, when they changed. Another program has
+    /// the keyboard while it drags, so the window hears them from nowhere else (#609).
+    fn report_keys(&self, keys: MODIFIERKEYS_FLAGS) {
+        let modifiers = crate::drop_effect::drag_modifiers(keys);
+        if self.2.replace(Some(modifiers)) == Some(modifiers) {
+            return;
+        }
+        let capslock = self
+            .0
+            .state
+            .last_reported_capslock
+            .get()
+            .unwrap_or_else(current_capslock);
+        self.handle_drag_drop(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers,
+            capslock,
+        }));
+    }
 }
 
 /// The files a data object lists (`CF_HDROP`); else, when it describes virtual files, the marker
-/// path of those (see `virtual_drop.rs`); else `None`.
+/// path of those; else, when it lists files but names none, the marker of a drop for the shell
+/// to take (see `virtual_drop.rs`); else `None`.
 pub(crate) unsafe fn dropped_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
-    unsafe { listed_paths(idata_obj) }.or_else(|| {
-        crate::virtual_drop::offers_virtual_files(idata_obj).then(|| {
-            SmallVec::from_elem(PathBuf::from(crate::virtual_drop::VIRTUAL_DROP_ROOT), 1)
-        })
-    })
+    let listed = unsafe { listed_paths(idata_obj) };
+    let marker = |root: &str| SmallVec::from_elem(PathBuf::from(root), 1);
+    match listed {
+        Some(paths) if !paths.is_empty() => Some(paths),
+        listed => {
+            if crate::virtual_drop::offers_virtual_files(idata_obj) {
+                Some(marker(crate::virtual_drop::VIRTUAL_DROP_ROOT))
+            } else {
+                listed.map(|_| marker(crate::virtual_drop::SHELL_DROP_ROOT))
+            }
+        }
+    }
 }
 
 /// The files a data object lists (`CF_HDROP`), or `None` if it lists none.
@@ -1337,7 +1440,19 @@ unsafe fn listed_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>
         if idata_obj.QueryGetData(&config as _) != S_OK {
             return None;
         }
-        let mut idata = idata_obj.GetData(&config as _).log_err()?;
+        // Arke: some sources (WeChat) say they have CF_HDROP while the drag passes over but only
+        // hand it over on the drop (#482); that refusal isn't an error.
+        let mut idata = match idata_obj.GetData(&config as _) {
+            Ok(idata) => idata,
+            Err(err) if err.code() == windows::Win32::Foundation::DV_E_FORMATETC => {
+                log::debug!("drop source holds CF_HDROP back until the drop: {err}");
+                return None;
+            }
+            Err(err) => {
+                log::error!("reading the dropped files: {err}");
+                return None;
+            }
+        };
         if idata.u.hGlobal.is_invalid() {
             return None;
         }
@@ -1358,7 +1473,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     fn DragEnter(
         &self,
         pdataobj: windows::core::Ref<IDataObject>,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
+        grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
@@ -1366,7 +1481,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             let idata_obj = pdataobj.ok()?;
             let cursor_position = POINT { x: pt.x, y: pt.y };
             if let Some(paths) = dropped_paths(idata_obj) {
-                *pdweffect = DROPEFFECT_COPY;
+                // Arke: what the source allows comes in; the effect a drop here would have goes
+                // back, as the app answers with the keys held (`drop_effect.rs`, #609).
+                let allowed = *pdweffect;
                 *self.1.borrow_mut() = paths.clone();
                 let mut cursor_position = cursor_position;
                 ScreenToClient(self.0.hwnd, &mut cursor_position)
@@ -1381,7 +1498,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     ),
                     paths: ExternalPaths(paths),
                 });
-                self.handle_drag_drop(input);
+                self.2.set(None);
+                self.report_keys(grfkeystate);
+                *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
             } else {
                 *pdweffect = DROPEFFECT_NONE;
                 crate::virtual_drop::log_formats(idata_obj);
@@ -1396,17 +1515,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
     fn DragOver(
         &self,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
+        grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let mut cursor_position = POINT { x: pt.x, y: pt.y };
+        let screen_position = POINT { x: pt.x, y: pt.y };
+        let mut cursor_position = screen_position;
         unsafe {
-            *pdweffect = DROPEFFECT_COPY;
-            self.0
-                .drop_target_helper
-                .DragOver(&cursor_position, *pdweffect)
-                .log_err();
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -1419,7 +1534,17 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 scale_factor,
             ),
         });
-        self.handle_drag_drop(input);
+        // Arke: the keys first, then the move, whose handlers say what a drop would do
+        // (`drop_effect.rs`, #609); the cursor shows that.
+        self.report_keys(grfkeystate);
+        unsafe {
+            let allowed = *pdweffect;
+            *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
+            self.0
+                .drop_target_helper
+                .DragOver(&screen_position, *pdweffect)
+                .log_err();
+        }
 
         Ok(())
     }
@@ -1430,6 +1555,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         }
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
+        self.2.set(None);
+        crate::drop_effect::drag_ended();
 
         Ok(())
     }
@@ -1437,13 +1564,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     fn Drop(
         &self,
         pdataobj: windows::core::Ref<IDataObject>,
-        _grfkeystate: MODIFIERKEYS_FLAGS,
+        grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let idata_obj = pdataobj.ok()?;
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
+        // Arke: what the source allows, for the app to keep to (`drop_effect.rs`).
+        // SAFETY: OLE passes a valid pointer.
+        let allowed = unsafe { *pdweffect };
         unsafe {
+            // Arke: always reported as a copy, whatever Arke does: Arke moves the files itself,
+            // and a source told "moved" may delete them.
             *pdweffect = DROPEFFECT_COPY;
             self.0
                 .drop_target_helper
@@ -1475,13 +1607,21 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             }));
         }
         crate::virtual_drop::log_drop(idata_obj, &self.1.borrow());
+        // Arke: the keys held as the button was released decide what the drop does (#609).
+        self.report_keys(grfkeystate);
+        self.2.set(None);
         let input = PlatformInput::FileDrop(FileDropEvent::Submit { position });
-        if crate::virtual_drop::is_virtual_drop(&self.1.borrow()) {
-            // Virtual files: the drop handler takes the data object to read them from.
-            crate::virtual_drop::offered_while(idata_obj, || self.handle_drag_drop(input));
-        } else {
-            self.handle_drag_drop(input);
-        }
+        crate::drop_effect::dropping(allowed, || {
+            let paths = self.1.borrow().clone();
+            if crate::virtual_drop::is_virtual_drop(&paths)
+                || crate::virtual_drop::is_shell_drop(&paths)
+            {
+                // Virtual files, or a drop for the shell: the drop handler takes the data object.
+                crate::virtual_drop::offered_while(idata_obj, || self.handle_drag_drop(input));
+            } else {
+                self.handle_drag_drop(input);
+            }
+        });
 
         Ok(())
     }
@@ -1684,6 +1824,21 @@ pub fn set_copydata_handler(
     let _ = COPYDATA_HANDLER.set(Box::new(handler));
 }
 
+/// Runs as one of this process's windows is destroyed, with its HWND.
+type DestroyHandler = Box<dyn Fn(isize) + Send + Sync>;
+
+static DESTROY_HANDLER: std::sync::OnceLock<DestroyHandler> = std::sync::OnceLock::new();
+
+/// Arke: `handler` runs with the HWND of each of this process's windows as it is destroyed
+/// (`WM_DESTROY`), while the window still exists: what the app set on a window that Windows
+/// keeps until it is taken off again (the taskbar's relaunch properties) is taken off there.
+///
+/// Like [`set_copydata_handler`]'s, the handler runs inside the window procedure, on the UI
+/// thread: it must not touch GPUI's app or entities. Only the first handler set is kept.
+pub fn set_destroy_handler(handler: impl Fn(isize) + Send + Sync + 'static) {
+    let _ = DESTROY_HANDLER.set(Box::new(handler));
+}
+
 /// Arke: a `WM_COPYDATA` for [`set_copydata_handler`]; `None` leaves the message to the default
 /// handling.
 unsafe fn answer_copydata(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -1762,6 +1917,14 @@ unsafe extern "system" fn window_procedure(
         && let Some(answer) = unsafe { answer_copydata(hwnd, wparam, lparam) }
     {
         return answer;
+    }
+
+    // Arke: the app's cleanup for a window going away (see `set_destroy_handler`). It never
+    // touches the window state either; the message then goes on as usual.
+    if msg == WM_DESTROY
+        && let Some(handler) = DESTROY_HANDLER.get()
+    {
+        handler(hwnd.0 as isize);
     }
 
     let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsWindowInner>;
@@ -1882,7 +2045,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone(), RefCell::default());
+    let handler = WindowsDragDropHandler(window.clone(), RefCell::default(), Cell::new(None));
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.

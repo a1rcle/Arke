@@ -351,7 +351,7 @@ fn choice_row(
             claim,
             gpui::StatefulInteractiveElement::aria_active_descendant,
         )
-        .when(ring, |d| d.shadow(crate::keynav::ring()))
+        .when(ring, |d| d.shadow(crate::theme::focus_ring()))
         .flex()
         .flex_none()
         .items_center()

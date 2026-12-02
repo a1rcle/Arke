@@ -231,6 +231,20 @@ fn state_label<T: Copy>(
     }
 }
 
+/// What a condition token in the search box says (`search_tokens.rs`): the preset's name
+/// ("Images", "This week"), or the term as typed.
+pub(super) fn condition_label(term: &str) -> String {
+    state_label(&iq::type_state(term), type_label)
+        .or_else(|| state_label(&iq::size_state(term), size_label))
+        .or_else(|| {
+            state_label(
+                &iq::date_state(term, crate::platform::sys::clock()),
+                date_label,
+            )
+        })
+        .unwrap_or_else(|| term.to_owned())
+}
+
 /// One row of a filter menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MenuChoice {
@@ -284,7 +298,7 @@ impl Explorer {
 
     /// Focus stays in the panel when it has it (keyboard use); `focus_box` moves it to the box
     /// with the caret at `caret` (default: the end), for terms that need typing.
-    fn write_query(
+    pub(super) fn write_query(
         &mut self,
         text: String,
         caret: Option<usize>,
@@ -292,13 +306,18 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The conditions become the box's tokens, the rest its text (`search_tokens.rs`); a caret
+        // keeps its distance from the end, where `content:"…"` is.
+        let (terms, rest) = iq::take_conditions(&text, false);
+        let caret = caret.map(|at| rest.len().saturating_sub(text.len().saturating_sub(at)));
+        self.filter_terms = terms;
         // Ctrl+Z in the box takes the filter back out.
         self.filter_input.update(cx, |input, cx| {
-            input.replace_text(text.clone(), cx);
-            let at = caret.unwrap_or(text.len());
+            input.replace_text(rest.clone(), cx);
+            let at = caret.unwrap_or(rest.len());
             input.select_range(at..at, cx);
         });
-        self.query = text;
+        self.query = iq::join_conditions(&self.filter_terms, &rest);
         self.panel.strip_open = true;
         self.on_query_changed(cx);
         let focus = self.filter_input.read(cx).focus_handle(cx);
@@ -514,31 +533,22 @@ impl Explorer {
             .unwrap_or_else(|| any_label(facet).into_owned());
         let remove = value.as_ref().map(|v| {
             let label = t!("filter.remove_named", name = format!("{name}: {v}")).into_owned();
-            div()
-                .id(match facet {
+            crate::components::IconButton::new(
+                match facet {
                     Facet::Type => "filter-type-clear",
                     Facet::Size => "filter-size-clear",
                     Facet::Date | Facet::Content => "filter-date-clear",
-                })
-                .a11y_button(label)
-                .size(theme::s_24())
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(theme::r_4())
-                .hover(|s| s.bg(theme::wash_strong()))
-                .child(
-                    svg()
-                        .path(Icon::Close.path())
-                        .size(theme::icon_sm())
-                        .text_color(theme::text_muted()),
-                )
-                .tooltip(crate::workspace::tooltip(t!("filter.remove")))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.set_facet(facet, None, window, cx);
-                }))
+                },
+                Icon::Close,
+                label,
+            )
+            .size(crate::components::IconButtonSize::Small)
+            .into_div()
+            .tooltip(crate::workspace::tooltip(t!("filter.remove")))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.set_facet(facet, None, window, cx);
+            }))
         });
         div()
             .id(facet_id(facet))
@@ -555,7 +565,8 @@ impl Explorer {
             .flex_none()
             .h(theme::h_ctl_md())
             .pl(theme::s_12())
-            .pr(if set { theme::s_2() } else { theme::s_8() })
+            // The ×'s center sits 14 px from the edge.
+            .pr(if set { theme::s_4() } else { theme::s_8() })
             .flex()
             .items_center()
             .gap(theme::s_6())

@@ -162,7 +162,9 @@ impl Explorer {
             .gap(theme::s_2())
             .cursor_pointer()
             .when(in_switcher, |d| {
-                d.w(theme::s_20()).h(segment_h()).rounded(theme::r_4())
+                d.w(theme::s_20())
+                    .h(segment_h())
+                    .rounded(crate::components::segment_radius())
             })
             .when(!in_switcher, |d| {
                 d.h(theme::h_ctl_sm())
@@ -265,12 +267,8 @@ impl Explorer {
         let choices = self.view_choices();
         let mark =
             |choice: Choice| self.flyout_mark(choices.iter().position(|c| *c == choice), window);
-        let layouts = div()
-            .flex()
-            .gap(theme::s_2())
-            .p(theme::s_2())
-            .rounded(theme::r_8())
-            .bg(theme::segment_track())
+        let layouts = crate::components::Segmented::new()
+            .into_div()
             .child(layout_tile(
                 "vo-details",
                 (ViewMode::Details, mode),
@@ -375,7 +373,7 @@ impl Explorer {
                         gpui::StatefulInteractiveElement::aria_active_descendant,
                     )
                     .when(ring, |d| {
-                        d.rounded(theme::r_4()).shadow(crate::keynav::ring())
+                        d.rounded(theme::r_4()).shadow(crate::theme::focus_ring())
                     })
                     .flex()
                     .items_center()
@@ -442,19 +440,10 @@ fn layout_tile(
         .items_center()
         .justify_center()
         .gap(theme::s_4())
-        .rounded(theme::r_4())
         .cursor_pointer()
         .text_size(theme::fs_12())
-        .when(active, |d| {
-            d.bg(theme::segment_thumb())
-                .shadow(theme::elev_thumb())
-                .text_color(theme::text())
-        })
-        .when(!active, |d| {
-            d.text_color(theme::text_muted())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .when(ring, |d| d.shadow(crate::keynav::ring()))
+        .map(|d| crate::components::segment(d, active, theme::text_muted()))
+        .when(ring, |d| d.shadow(crate::theme::focus_ring()))
         .on_click(on_click)
         .child(
             svg()
@@ -493,19 +482,10 @@ fn density_block(density: Density, marks: [Mark; 3]) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme::r_4())
             .cursor_pointer()
             .text_size(theme::fs_12())
-            .when(active, |d| {
-                d.bg(theme::segment_thumb())
-                    .shadow(theme::elev_thumb())
-                    .text_color(theme::text())
-            })
-            .when(!active, |d| {
-                d.text_color(theme::text_muted())
-                    .hover(|s| s.bg(theme::wash()))
-            })
-            .when(ring, |d| d.shadow(crate::keynav::ring()))
+            .map(|d| crate::components::segment(d, active, theme::text_muted()))
+            .when(ring, |d| d.shadow(crate::theme::focus_ring()))
             .child(div().truncate().child(label))
             .on_click(move |_, _, cx| set(cx, |st| st.density = value))
     };
@@ -520,13 +500,9 @@ fn density_block(density: Density, marks: [Mark; 3]) -> AnyElement {
                 .child(t!("view.density").into_owned()),
         )
         .child(
-            div()
+            crate::components::Segmented::new()
+                .into_div()
                 .mx(theme::s_8())
-                .flex()
-                .gap(theme::s_2())
-                .p(theme::s_2())
-                .rounded(theme::r_8())
-                .bg(theme::segment_track())
                 .child(option(Density::Compact, t!("density.compact")))
                 .child(option(Density::Standard, t!("density.standard")))
                 .child(option(Density::Comfortable, t!("density.comfortable"))),
@@ -572,7 +548,7 @@ fn toggle_row(switch: ViewSwitch, settings: &Settings, (claim, ring): Mark) -> A
         .px(theme::s_8())
         .py(theme::s_4())
         .rounded(theme::r_4())
-        .when(ring, |d| d.shadow(crate::keynav::ring()))
+        .when(ring, |d| d.shadow(crate::theme::focus_ring()))
         .when(a11y, |d| {
             d.child(crate::a11y::described_scope(
                 gpui::SharedString::from(label.to_string()),
@@ -593,13 +569,7 @@ fn toggle_row(switch: ViewSwitch, settings: &Settings, (claim, ring): Mark) -> A
                         .child(desc.into_owned())
                 })),
         )
-        .children(shortcut.map(|keys| {
-            div()
-                .flex_none()
-                .text_size(theme::fs_12())
-                .text_color(theme::text_subtle())
-                .child(keys)
-        }))
+        .children(shortcut.map(crate::components::Keycap::new))
         .child(div().flex_none().child(crate::workspace::flyout_switch(
             id,
             on,

@@ -27,6 +27,7 @@ fn restores_last_session_tabs(cx: &mut TestAppContext) {
                 pinned: true,
                 synced: false,
                 home: false,
+                page: None,
             },
             SessionTab {
                 panes: vec![PathBuf::from(r"C:\t\one"), PathBuf::from(r"C:\t\two")],
@@ -35,6 +36,7 @@ fn restores_last_session_tabs(cx: &mut TestAppContext) {
                 pinned: false,
                 synced: true,
                 home: false,
+                page: None,
             },
         ],
         active: 1,
@@ -108,6 +110,7 @@ fn restores_home_from_the_last_session(cx: &mut TestAppContext) {
             pinned: false,
             synced: false,
             home: true,
+            page: None,
         }],
         active: 0,
     };

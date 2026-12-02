@@ -53,18 +53,17 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::WindowsProgramming::{DRIVE_REMOTE, DRIVE_REMOVABLE};
 use windows::Win32::UI::Shell::Common::STRRET;
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, CMF_NORMAL, FOLDERID_SendTo, IEnumIDList, ILFindLastID, ILFree, IShellFolder,
-    KF_FLAG_DEFAULT, SHBindToParent, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHFILEINFOW,
-    SHGDN_FORPARSING, SHGDN_NORMAL, SHGDNF, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_SMALLICON,
-    SHGetDesktopFolder, SHGetFileInfoW, SHGetKnownFolderPath, SHParseDisplayName, StrCmpLogicalW,
-    StrRetToStrW,
+    BHID_DataObject, CMF_NORMAL, FOLDERID_SendTo, IEnumIDList, IShellFolder, KF_FLAG_DEFAULT,
+    SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHFILEINFOW, SHGDN_FORPARSING, SHGDN_NORMAL, SHGDNF,
+    SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_SMALLICON, SHGetDesktopFolder, SHGetFileInfoW,
+    SHGetKnownFolderPath, StrCmpLogicalW, StrRetToStrW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuStringW, MF_BYPOSITION};
 
@@ -770,41 +769,26 @@ fn file_icon(path: &Path) -> Option<arke_core::thumbs::Thumbnail> {
 /// move); a program's shortcut gets the files as arguments, the "Compressed folder" target zips
 /// them (in the background: the menu host lingers after a command).
 fn drop_on(target: &Path, items: &IShellItemArray, owner: HWND) -> windows::core::Result<()> {
-    let name = wide(target.as_os_str());
-    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     // SAFETY: plain COM call on this STA thread.
     let data: IDataObject = unsafe { items.BindToHandler(None, &BHID_DataObject) }?;
-    // SAFETY: name is NUL-terminated; the PIDL is freed below.
-    unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &raw mut pidl, 0, None) }?;
-    let result = (|| {
-        // SAFETY: pidl is a valid absolute PIDL until it is freed below.
-        let folder: IShellFolder = unsafe { SHBindToParent(pidl, None) }?;
-        // SAFETY: as above; `child` points into it.
-        let child = [unsafe { ILFindLastID(pidl) }.cast_const()];
-        // SAFETY: plain COM call; child is valid for the call.
-        let target: IDropTarget = unsafe { folder.GetUIObjectOf(owner, &child, None) }?;
-        let keys = MODIFIERKEYS_FLAGS(MK_LBUTTON.0);
-        let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        // SAFETY: plain COM call; effect is a valid in/out pointer.
-        unsafe { target.DragEnter(&data, keys, POINTL::default(), &raw mut effect) }?;
-        if effect == DROPEFFECT_NONE {
-            // Ignored: the target refused the drop, which is what is reported either way.
-            // SAFETY: plain COM call, ending the DragEnter above.
-            let _ = unsafe { target.DragLeave() };
-            return Err(E_FAIL.into());
-        }
-        let mut effect = if effect.0 & DROPEFFECT_COPY.0 == 0 {
-            effect
-        } else {
-            DROPEFFECT_COPY
-        };
-        // SAFETY: plain COM call; effect is a valid in/out pointer.
-        unsafe { target.Drop(&data, keys, POINTL::default(), &raw mut effect) }
-    })();
-    // SAFETY: allocated by SHParseDisplayName and freed once, here; `child` is gone with the
-    // closure.
-    unsafe { ILFree(Some(pidl.cast_const())) };
-    result
+    let target = crate::windows::shell_drop::drop_target_of(target, owner)?;
+    let keys = MODIFIERKEYS_FLAGS(MK_LBUTTON.0);
+    let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    // SAFETY: plain COM call; effect is a valid in/out pointer.
+    unsafe { target.DragEnter(&data, keys, POINTL::default(), &raw mut effect) }?;
+    if effect == DROPEFFECT_NONE {
+        // Ignored: the target refused the drop, which is what is reported either way.
+        // SAFETY: plain COM call, ending the DragEnter above.
+        let _ = unsafe { target.DragLeave() };
+        return Err(E_FAIL.into());
+    }
+    let mut effect = if effect.0 & DROPEFFECT_COPY.0 == 0 {
+        effect
+    } else {
+        DROPEFFECT_COPY
+    };
+    // SAFETY: plain COM call; effect is a valid in/out pointer.
+    unsafe { target.Drop(&data, keys, POINTL::default(), &raw mut effect) }
 }
 
 /// The one-item menu's object: what runs the command when the item is invoked.

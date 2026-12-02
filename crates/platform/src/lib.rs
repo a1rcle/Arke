@@ -19,8 +19,10 @@
         reason = "a failing test should stop right there"
     )
 )]
+pub mod disc;
 pub mod error;
 pub mod everything;
+pub mod hotkey;
 pub mod http;
 pub mod menu_handler;
 pub mod paths;

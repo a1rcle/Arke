@@ -373,14 +373,7 @@ impl LocationPalette {
                 .flex()
                 .items_center()
                 .gap(theme::s_6())
-                .child(
-                    div()
-                        .px(theme::s_4())
-                        .rounded(theme::r_4())
-                        .border_1()
-                        .border_color(theme::line_strong())
-                        .child(key),
-                )
+                .child(crate::components::Keycap::new(key))
                 .child(text)
         };
         div()
@@ -403,7 +396,7 @@ impl LocationPalette {
                 .to_string(),
             ))
             .when(!commands, |d| {
-                d.child(hint("Shift Enter", t!("palette.hint_split").to_string()))
+                d.child(hint("Shift+Enter", t!("palette.hint_split").to_string()))
             })
             .child(hint("Esc", t!("palette.hint_close").to_string()))
             // File search is in the search box at the top right.

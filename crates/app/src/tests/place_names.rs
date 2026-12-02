@@ -362,6 +362,45 @@ fn a_drive_menu_has_drive_things(cx: &mut TestAppContext) {
     assert!(!folder.contains(&format), "{folder:?}");
 }
 
+/// An optical drive (a disc or a mounted image) has no Format or Disk Cleanup, as in File
+/// Explorer.
+#[gpui::test]
+fn a_disc_menu_has_no_format_or_disk_cleanup(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\a", 1);
+    fs.insert_dir(r"E:\", Vec::new());
+    let shell = Arc::new(FakeShell::default());
+    shell.extra_places.lock().push(Place {
+        label: "DVD Drive (E:)".into(),
+        path: PathBuf::from(r"E:\"),
+        kind: PlaceKind::Drive {
+            remote: false,
+            space: None,
+        },
+    });
+    shell.blank_discs.lock().push(PathBuf::from(r"E:\"));
+    let (ws, cx) = setup_workspace_with(cx, fs, shell, r"C:\a");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", |v| {
+        loaded(r"C:\a")(v) && v.places.len() > 1
+    });
+    let disc = ws.update(cx, |ws, cx| {
+        ws.place_menu_labels_for_test(Path::new(r"E:\"), cx)
+    });
+    assert!(
+        disc.contains(&t!("menu.properties").to_string()),
+        "{disc:?}"
+    );
+    assert!(
+        !disc.contains(&t!("menu.format_drive").to_string()),
+        "{disc:?}"
+    );
+    assert!(
+        !disc.contains(&t!("menu.disk_cleanup").to_string()),
+        "{disc:?}"
+    );
+}
+
 /// A mapped drive and a network place: the same rows as any folder, in the same order, with
 /// their own (rename, disconnect, search, forget) in between, and lines between the groups.
 #[gpui::test]
@@ -469,4 +508,35 @@ fn a_mapped_drive_moves_under_this_pc_while_network_is_hidden(cx: &mut TestAppCo
 
     change(cx, |st| st.set_hidden(SidebarSection::Network, false));
     assert!(row(cx).top() > cx.debug_bounds("network-header").unwrap().top());
+}
+
+/// Hiding the sidebar's Network section takes Home's "Network locations" block with it (#584): the
+/// recent share goes, and the mapped drive stays in reach among the drives, as the sidebar keeps it
+/// under This PC. Showing the section again brings the block back.
+#[gpui::test]
+fn home_follows_hidden_network(cx: &mut TestAppContext) {
+    use crate::settings::SidebarSection;
+    let (ws, cx) = window(cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_home_for_test(false, window, cx);
+    });
+    refresh(cx);
+    let share_drawn =
+        |cx: &mut VisualTestContext| cx.debug_bounds(r"home-card \\nas\docs").is_some();
+    let drive = r"home-card docs (\\nas) (Z:)";
+    assert!(share_drawn(cx), "the recent share is listed");
+    let under_network = cx.debug_bounds(drive).expect("the mapped drive is listed");
+
+    change(cx, |st| st.set_hidden(SidebarSection::Network, true));
+    refresh(cx);
+    assert!(!share_drawn(cx), "hidden in the sidebar: no share on Home");
+    let among_drives = cx.debug_bounds(drive).expect("the mapped drive stays");
+    assert!(
+        among_drives.top() < under_network.top(),
+        "now among the drives, above where the network block was"
+    );
+
+    change(cx, |st| st.set_hidden(SidebarSection::Network, false));
+    refresh(cx);
+    assert!(share_drawn(cx), "shown again: the share is back");
 }

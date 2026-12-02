@@ -22,7 +22,7 @@ use rust_i18n::t;
 
 use super::{DraggedTab, Workspace};
 use crate::assets::Icon;
-use crate::explorer::{DraggedFiles, drop_external_into};
+use crate::explorer::DraggedFiles;
 use crate::settings::{PinSlot, SettingsStore};
 use crate::theme;
 
@@ -39,15 +39,16 @@ struct PinDrop {
     over_tiles: bool,
     /// The item the cursor is over and which side of it gets the insertion mark.
     mark: Option<Mark>,
-    /// Whether the paths dragged in from Explorer hold a folder, checked in the background.
+    /// Which of the paths dragged in from Explorer are folders, checked in the background.
     external: Option<ExternalCheck>,
 }
 
-/// The background check of a drag from Explorer: whether any of `paths` is a folder. `folders` is
+/// The background check of a drag from Explorer: which of `paths` are folders. `folders` is
 /// `None` until the answer arrives. It belongs to the drag it was started for: [`clear`] drops it.
+/// A drop decides from it at once ([`Workspace::drop_external_to_pin`]).
 struct ExternalCheck {
     paths: Vec<PathBuf>,
-    folders: Option<bool>,
+    folders: Option<Vec<PathBuf>>,
 }
 
 /// How many of the paths dragged in from Explorer the hover check looks at. A longer drag isn't
@@ -213,7 +214,14 @@ impl PinDrag for super::sidebar::DraggedPin {
 
 impl PinDrag for ExternalPaths {
     fn edges(&self, _: &Workspace, cx: &App) -> Option<bool> {
-        if crate::platform::sys::is_virtual_drop(self.paths()) {
+        if crate::platform::sys::is_virtual_drop(self.paths())
+            || crate::platform::sys::is_shell_drop(self.paths())
+        {
+            return None;
+        }
+        // What a program extracted to the temp folder for the drag (7-Zip and others) is deleted
+        // once the drop returns: never a favorite (#13). The whole item takes it into its folder.
+        if crate::explorer::in_temp_folder(self.paths().iter().take(CHECK_CAP)) {
             return None;
         }
         // Once checked, files are not added: the whole item takes them into its folder. Until
@@ -222,22 +230,28 @@ impl PinDrag for ExternalPaths {
             .try_global::<PinDrop>()
             .and_then(|s| s.external.as_ref())
             .is_some_and(|c| {
-                c.folders == Some(false) && self.paths().iter().take(CHECK_CAP).eq(c.paths.iter())
+                c.folders.as_ref().is_some_and(Vec::is_empty)
+                    && self.paths().iter().take(CHECK_CAP).eq(c.paths.iter())
             });
         (!none_are_folders).then_some(true)
     }
 
     fn to_check(&self) -> Option<&[PathBuf]> {
         let paths = self.paths();
-        (paths.len() <= CHECK_CAP && !crate::platform::sys::is_virtual_drop(paths)).then_some(paths)
+        (paths.len() <= CHECK_CAP
+            && !crate::platform::sys::is_virtual_drop(paths)
+            && !crate::platform::sys::is_shell_drop(paths))
+        .then_some(paths)
     }
 }
 
-/// Whether any of `paths` is a folder (a drive root counts). Reads metadata: off the UI thread.
-fn any_folder(fs: &dyn arke_core::Fs, paths: &[PathBuf]) -> bool {
+/// The folders among `paths` (a drive root counts), in order. Reads metadata: off the UI thread.
+fn folders_among(fs: &dyn arke_core::Fs, paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
-        .any(|p| p.parent().is_none() || fs.stat(p).is_ok_and(|e| e.is_dir_like()))
+        .filter(|p| p.parent().is_none() || fs.stat(p).is_ok_and(|e| e.is_dir_like()))
+        .cloned()
+        .collect()
 }
 
 impl Workspace {
@@ -270,10 +284,10 @@ impl Workspace {
             folders: None,
         });
         let fs = Arc::clone(&self.services.fs);
-        let (tx, rx) = flume::bounded::<bool>(1);
+        let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
         let checked = paths.clone();
         crate::explorer::spawn_thread("pin-hover-check", move || {
-            let _ = tx.send(any_folder(&*fs, &checked));
+            let _ = tx.send(folders_among(&*fs, &checked));
         });
         cx.spawn(async move |this, cx| {
             if let Ok(folders) = rx.recv_async().await {
@@ -281,9 +295,10 @@ impl Workspace {
                     // Not the drag it was for any more: ended, or another one began.
                     let state = cx.default_global::<PinDrop>();
                     if let Some(check) = state.external.as_mut().filter(|c| c.paths == paths) {
+                        let none = folders.is_empty();
                         check.folders = Some(folders);
                         // Nothing to add: the mark and slot shown so far go at once.
-                        if !folders {
+                        if none {
                             state.slot = None;
                             state.mark = None;
                             state.over_tiles = false;
@@ -400,51 +415,59 @@ impl Workspace {
     }
 
     /// Paths from Explorer dropped on a pin area at the cursor: the folders among them are added
-    /// there once checked in the background. If none is a folder and `into` (the folder of the
-    /// item the cursor is over) is given, they are dropped into it as on the middle of the item
-    /// ([`drop_external_into`]).
+    /// there. Decided now, while the drop is under way (#13): the keys and the effects the source
+    /// allows only hold until it returns, and a program that extracted the files to the temp
+    /// folder deletes them then. `false` (nothing done) when they aren't added: the cursor isn't
+    /// where they would be, they are in the temp folder (never favorites), or the hover check
+    /// found no folder among them. Over an item (`over_folder`), its own drop then takes them into
+    /// its folder at once, as on its middle.
     pub(super) fn drop_external_to_pin(
         &mut self,
         paths: &ExternalPaths,
-        into: Option<PathBuf>,
-        window: &mut Window,
+        over_folder: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(slot) = current(window, cx) else {
             return false;
         };
-        // Files extracted to the temp folder for this drop are gone once it returns (see
-        // `hold_temp_drop`): they go in now, not after the check.
-        let temp = std::env::temp_dir();
-        if into.is_some() && paths.paths().iter().any(|p| p.starts_with(&temp)) {
+        let dropped = paths.paths();
+        if crate::explorer::in_temp_folder(dropped) {
             return false;
         }
-        clear(cx);
-        let dropped = paths.clone();
-        let paths = paths.paths().to_vec();
-        let fs = Arc::clone(&self.services.fs);
-        let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
-        crate::explorer::spawn_thread("pin-check", move || {
-            let folders = paths
-                .into_iter()
-                .filter(|p| any_folder(&*fs, std::slice::from_ref(p)))
-                .collect();
-            let _ = tx.send(folders);
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(folders) = rx.recv_async().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| match into {
-                Some(dest) if folders.is_empty() => {
-                    let target = this.active_view().clone();
-                    drop_external_into(&dropped, dest, &target, window, cx);
-                }
-                _ => this.pin_paths(&folders, slot, cx),
-            });
-        })
-        .detach();
-        true
+        // What the hover check found for these very paths, if it has answered.
+        let checked = cx
+            .try_global::<PinDrop>()
+            .and_then(|s| s.external.as_ref())
+            .filter(|c| c.paths.as_slice() == dropped)
+            .and_then(|c| c.folders.clone());
+        match checked {
+            Some(folders) if folders.is_empty() => false,
+            Some(folders) => {
+                self.pin_paths(&folders, slot, cx);
+                true
+            }
+            // Not answered yet, or too many to check: an item takes them into its folder.
+            None if over_folder => false,
+            // The heading or the "Add to favorites" slot only adds: the folders among them go in
+            // once known. Nothing is done with the files, so the source returning doesn't matter.
+            None => {
+                clear(cx);
+                let paths = dropped.to_vec();
+                let fs = Arc::clone(&self.services.fs);
+                let (tx, rx) = flume::bounded::<Vec<PathBuf>>(1);
+                crate::explorer::spawn_thread("pin-check", move || {
+                    let _ = tx.send(folders_among(&*fs, &paths));
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(folders) = rx.recv_async().await {
+                        let _ = this.update(cx, |this, cx| this.pin_paths(&folders, slot, cx));
+                    }
+                })
+                .detach();
+                true
+            }
+        }
     }
 
     /// The dragged tab dropped on a pin area at the cursor: its folder is added there.
@@ -608,7 +631,7 @@ impl PinDrops for gpui::Stateful<gpui::Div> {
             this.drop_files_to_pin(dragged, window, cx);
         }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-            this.drop_external_to_pin(paths, None, window, cx);
+            this.drop_external_to_pin(paths, false, window, cx);
         }))
         .on_drop(cx.listener(|this, _: &DraggedTab, window, cx| {
             this.drop_tab_to_pin_area(window, cx);

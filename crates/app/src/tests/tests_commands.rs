@@ -93,6 +93,15 @@ fn the_list_agrees_with_the_keys_bound_by_default(cx: &mut TestAppContext) {
         let mut ids = BTreeSet::new();
         for command in COMMANDS {
             assert!(ids.insert(command.id), "{} is listed twice", command.id);
+            // Registered with the system, not bound in the key map (`global_hotkey.rs`).
+            if command.global {
+                assert!(
+                    command.default_keys().is_empty(),
+                    "{} has a key",
+                    command.id
+                );
+                continue;
+            }
             let bound: BTreeSet<String> = map
                 .bindings_for_action(&*command.action())
                 .map(|b| b.keystrokes()[0].unparse(gpui::OperatingSystem::Windows))
@@ -312,6 +321,86 @@ fn escape_stops_recording_and_changes_nothing(cx: &mut TestAppContext) {
     assert!(
         ws.update(cx, |ws, _| ws.shortcuts_search_for_test())
             .is_some()
+    );
+}
+
+/// How many keys are bound to Go up (Backspace in the list is not one that can be changed).
+fn go_up_keys(cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| {
+        let map = cx.key_bindings();
+        map.borrow()
+            .bindings_for_action(&crate::explorer::GoUp)
+            .filter(|b| b.keystrokes()[0].unparse(gpui::OperatingSystem::Windows) != "backspace")
+            .count()
+    })
+}
+
+/// #604: Backspace while recording clears the command's key; Reset and Reset all bring it back.
+#[gpui::test]
+fn backspace_clears_a_key_and_reset_brings_it_back(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    // The default key, once for each page it works on.
+    let default = go_up_keys(cx);
+    assert!(default > 0);
+    open_shortcuts(&ws, cx, "up one");
+    click(cx, "shortcut-key-go_up");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(recording(&ws, cx), None);
+    assert_eq!(
+        shortcuts(cx),
+        Overrides::from([("go_up".to_owned(), Vec::new())])
+    );
+    assert_eq!(go_up_keys(cx), 0);
+
+    // The command shows no key ("Not set" in the row, nothing in the palette).
+    let shown = cx.update(|_, cx| {
+        let overrides = SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .shortcuts
+            .clone();
+        crate::commands::shown_key(crate::commands::find("go_up").unwrap(), &overrides)
+    });
+    assert_eq!(shown, None);
+
+    // The old key no longer goes up.
+    cx.simulate_keystrokes("alt-up");
+    cx.run_until_parked();
+    assert_eq!(current(&ws, cx), PathBuf::from(r"C:\a\sub"));
+
+    // Reset gives the default back.
+    click(cx, "shortcut-reset-go_up");
+    assert!(shortcuts(cx).is_empty());
+    assert_eq!(go_up_keys(cx), default);
+
+    // Clear again, then Reset all.
+    click(cx, "shortcut-key-go_up");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(go_up_keys(cx), 0);
+    click(cx, "shortcuts-reset-all");
+    assert!(shortcuts(cx).is_empty());
+    assert_eq!(go_up_keys(cx), default);
+}
+
+/// #604: only a lone Backspace clears; with a modifier it is an ordinary key to record or ignore.
+#[gpui::test]
+fn backspace_with_a_modifier_does_not_clear(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    open_shortcuts(&ws, cx, "up one");
+    click(cx, "shortcut-key-go_up");
+    // Shift+Backspace cannot be a shortcut, so it is ignored and recording goes on.
+    cx.simulate_keystrokes("shift-backspace");
+    assert_eq!(recording(&ws, cx), Some(("go_up", false)));
+    assert!(shortcuts(cx).is_empty());
+    // Ctrl+Backspace can be one: it records like any other key.
+    cx.simulate_keystrokes("ctrl-backspace");
+    cx.run_until_parked();
+    assert_eq!(recording(&ws, cx), None);
+    assert_eq!(
+        shortcuts(cx),
+        Overrides::from([("go_up".to_owned(), vec!["ctrl-backspace".to_owned()])])
     );
 }
 
@@ -546,4 +635,109 @@ fn ctrl_n_opens_a_new_window_on_the_folder_and_without_one_on_a_page(cx: &mut Te
     cx.dispatch_action(crate::workspace::NewWindow);
     cx.run_until_parked();
     assert_eq!(crate::instance::take_new_windows(), [None]);
+}
+
+/// A window on `C:\a\sub` whose fake shell the test can read back.
+fn start_with_shell(
+    cx: &mut TestAppContext,
+) -> (Entity<Workspace>, Arc<FakeShell>, &mut VisualTestContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![dir("sub")]);
+    fs.insert_many(r"C:\a\sub", 1);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\a\sub");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\a\sub"));
+    (ws, shell, cx)
+}
+
+/// #632: Open in Terminal and Duplicate tab are commands with no key by default, so the palette
+/// finds them, and Settings > Keyboard shortcuts lists them for a key of the user's choice.
+#[gpui::test]
+fn open_in_terminal_and_duplicate_tab_are_commands_without_a_key(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    for id in ["open_terminal", "duplicate_tab"] {
+        let command = COMMANDS
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("{id} should be a command"));
+        assert!(command.default_keys().is_empty(), "{id} has a default key");
+        assert!(!command.changes_files, "{id}");
+    }
+    // Ctrl+D stays Delete: neither command took it.
+    assert!(
+        COMMANDS
+            .iter()
+            .all(|c| !c.default_keys().contains(&"ctrl-d") || c.id == "delete")
+    );
+
+    for (query, id) in [
+        ("terminal", "open_terminal"),
+        ("duplicate", "duplicate_tab"),
+    ] {
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.run_until_parked();
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        let key = format!("cmd.{id}");
+        let label = t!(&key).into_owned();
+        assert_eq!(
+            labels(&ws, cx).first(),
+            Some(&label),
+            "{query} in the palette"
+        );
+        let shown = palette(&ws, cx).update(cx, |p, _| p.row_shortcuts());
+        assert_eq!(shown.first(), Some(&None), "{id} shows no key");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn open_in_terminal_is_in_the_shortcuts_list(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    open_shortcuts(&ws, cx, "terminal");
+    assert!(cx.debug_bounds("shortcut-key-open_terminal").is_some());
+}
+
+#[gpui::test]
+fn duplicate_tab_is_in_the_shortcuts_list(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    open_shortcuts(&ws, cx, "duplicate");
+    assert!(cx.debug_bounds("shortcut-key-duplicate_tab").is_some());
+}
+
+#[gpui::test]
+fn the_terminal_command_opens_a_terminal_in_the_current_folder(cx: &mut TestAppContext) {
+    let (ws, shell, cx) = start_with_shell(cx);
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.simulate_input("open in terminal");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    wait_shell("terminal", || !shell.terminals.lock().is_empty());
+    assert_eq!(*shell.terminals.lock(), [PathBuf::from(r"C:\a\sub")]);
+    // A terminal is not a tab.
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 1);
+}
+
+#[gpui::test]
+fn the_duplicate_tab_command_opens_this_folder_beside_the_tab(cx: &mut TestAppContext) {
+    let (ws, cx) = start(cx);
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.simulate_input("duplicate tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 2);
+    // The new tab lists its folder on a background thread: wait for it before reading its path.
+    let tab = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(
+        cx,
+        &tab,
+        "the new tab lists the folder",
+        loaded(r"C:\a\sub"),
+    );
+    assert_eq!(current(&ws, cx), PathBuf::from(r"C:\a\sub"));
 }

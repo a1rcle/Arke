@@ -1256,3 +1256,12 @@ fn sources_that_finish_later_are_read_on_the_worker() {
         [(windows::Win32::Foundation::E_ABORT, 0)]
     );
 }
+
+/// Virtual files that aren't shell items (a Remote Desktop copy, an Outlook attachment) are
+/// pasted from the clipboard's own data object; only shell items give one of their own.
+#[test]
+fn only_shell_items_give_a_data_object_of_their_own() {
+    let _com = ComThread::init();
+    let source = FakeSource::new(vec![FakeItem::memory("a.txt", b"a")]);
+    assert!(super::from_shell_items(&source.data()).is_none());
+}

@@ -30,6 +30,19 @@ impl SessionSave {
 }
 
 impl Workspace {
+    /// The Settings or Recycle Bin page tab `ix` shows, which it comes back as (#598).
+    pub(super) fn tab_page(&self, ix: usize) -> Option<crate::settings::SessionPage> {
+        use crate::settings::SessionPage;
+        let here = |owner: &super::pages::Owner| self.tab_of(owner) == Some(ix);
+        if self.pages.settings.as_ref().is_some_and(|p| here(&p.owner)) {
+            Some(SessionPage::Settings)
+        } else if self.pages.recycle.as_ref().is_some_and(|p| here(&p.owner)) {
+            Some(SessionPage::Recycle)
+        } else {
+            None
+        }
+    }
+
     /// Snapshot of this window's tabs for the last session. Panes without a path are skipped.
     pub(crate) fn session_snapshot(&self, cx: &App) -> crate::settings::Session {
         let shown = self.saved.shown();
@@ -53,6 +66,7 @@ impl Workspace {
                 pinned: tab.pinned,
                 synced: tab.synced && panes.len() > 1,
                 home: self.tab_has_home(ix),
+                page: self.tab_page(ix),
                 panes,
             });
         }
@@ -106,6 +120,7 @@ impl Workspace {
                 tab.pinned,
                 tab.synced && panes > 1,
                 self.tab_has_home(ix),
+                self.tab_page(ix),
             );
             let have = (
                 saved_tab.active_pane,
@@ -113,6 +128,7 @@ impl Workspace {
                 saved_tab.pinned,
                 saved_tab.synced,
                 saved_tab.home,
+                saved_tab.page,
             );
             if saved_tab.panes.len() != panes || have != want {
                 return false;

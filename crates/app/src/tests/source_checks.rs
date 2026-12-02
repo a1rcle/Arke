@@ -215,22 +215,7 @@ fn code_stays_in_its_layer() {
     ];
     // "Open in Terminal" starts the user's PowerShell; that is the feature, not a helper.
     const STARTS_POWERSHELL: &str = "app/platform/windows.rs";
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut sources = Vec::new();
-    for group in ["crates", "tools"] {
-        for entry in std::fs::read_dir(workspace.join(group)).unwrap() {
-            let dir = entry.unwrap().path();
-            let src = dir.join("src");
-            if src.is_dir() {
-                let krate = dir.file_name().unwrap().to_string_lossy().into_owned();
-                sources.extend(
-                    rust_sources(&src)
-                        .into_iter()
-                        .map(|(name, path)| (format!("{krate}/{name}"), path)),
-                );
-            }
-        }
-    }
+    let sources = workspace_sources();
     let mut problems = Vec::new();
     for (name, path) in &sources {
         // This file spells out the patterns it looks for.
@@ -280,6 +265,57 @@ fn code_stays_in_its_layer() {
         }
     }
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// Arke's code isn't written for one third party: no source, tests included, names a particular
+/// sync client or office suite, let alone checks for one by name (a sync provider's name, a
+/// ProgID). What a fix does for one program it does for every program that behaves the same way
+/// (#319). The names are spelled in pieces so that this file doesn't name them either.
+#[test]
+fn no_code_is_written_for_one_third_party() {
+    // A word that starts with the one (`C:\Name`, `Name.Docx.6`, `NameCloudProvider`), the other
+    // anywhere.
+    let (prefix, anywhere) = (["w", "ps"].concat(), ["king", "soft"].concat());
+    let mut problems = Vec::new();
+    for (name, path) in workspace_sources() {
+        let source = std::fs::read_to_string(&path).unwrap();
+        for (no, line) in source.lines().enumerate() {
+            let lower = line.to_lowercase();
+            let named = lower.contains(anywhere.as_str())
+                || lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.starts_with(prefix.as_str()));
+            if named {
+                problems.push(format!(
+                    "{name}:{} names one third party: {}",
+                    no + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// Every crate's and tool's Rust source (`crates/*/src`, `tools/*/src`), named `crate/path`.
+fn workspace_sources() -> Vec<(String, PathBuf)> {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut sources = Vec::new();
+    for group in ["crates", "tools"] {
+        for entry in std::fs::read_dir(workspace.join(group)).unwrap() {
+            let dir = entry.unwrap().path();
+            let src = dir.join("src");
+            if src.is_dir() {
+                let krate = dir.file_name().unwrap().to_string_lossy().into_owned();
+                sources.extend(
+                    rust_sources(&src)
+                        .into_iter()
+                        .map(|(name, path)| (format!("{krate}/{name}"), path)),
+                );
+            }
+        }
+    }
+    sources
 }
 
 /// Whether `code` names the `windows` or `windows_core` crate (`windows::Win32::...`,

@@ -60,6 +60,9 @@ Opening and navigating:
 | Alt+Left, Alt+Right | Back, forward |
 | F5 or Ctrl+R | Refresh |
 | Space | Quick look (preview) of the selected item; press it again or Esc to close |
+| K | In Quick Look on a video: play or pause |
+| Left, Right | In Quick Look on a video: back or forward 5 seconds (on a PDF or slides: turn pages) |
+| F | In Quick Look on a video: full screen and back (so does a double-click on the picture); Esc leaves full screen first, a second Esc closes Quick Look |
 | Shift+F10 or the Menu key | Open the context menu for the selection |
 
 Changing files:
@@ -67,7 +70,7 @@ Changing files:
 | Keys | Action |
 | --- | --- |
 | F2 | Rename (with several items selected, rename them all; Tab and Shift+Tab move between names) |
-| Delete | Move to the Recycle Bin |
+| Delete, Ctrl+D | Move to the Recycle Bin |
 | Shift+Delete | Delete permanently |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste |
 | Ctrl+Shift+C | Copy the path |
@@ -78,6 +81,17 @@ Changing files:
 | Ctrl+H | Show or hide hidden items |
 
 In confirmation dialogs, Enter confirms and Esc cancels.
+
+When a copy or move meets names that are already taken, Arke lists them in one dialog:
+
+| Keys | Action |
+| --- | --- |
+| Up · Down · Home · End | Move between the items |
+| Left · Right | The item's previous · next choice (Keep both, Replace, Skip) |
+| 1 · 2 · 3 | Keep both · Replace · Skip for the item |
+| Ctrl+1 · Ctrl+2 · Ctrl+3 | Keep both · Replace · Skip for every item (Replace only where it is offered) |
+| Enter | Go on with the choices shown |
+| Esc | Cancel: nothing is copied or moved |
 
 ## Views
 
@@ -143,6 +157,9 @@ keyboard starts on its first button, which a screen reader announces.
 | Enter | Go to the path (or to the highlighted suggestion) |
 | Esc | Close the suggestions or leave the path bar |
 
+The Home page has the path bar too: Ctrl+L there (or a click on the bar) gives an empty box, Enter
+opens the path in the same tab, and Esc goes back to Home.
+
 ## Search and filter
 
 | Keys | Action |
@@ -150,15 +167,19 @@ keyboard starts on its first button, which a screen reader announces.
 | Ctrl+F | Filter or search this folder |
 | Ctrl+Shift+F | Search this folder and its subfolders |
 | Ctrl+K | Search this PC |
+| (none by default) | Bring Arke forward from any program, with the cursor in Search this PC: set it in Settings › Keyboard shortcuts (needs Ctrl, Alt or Win in the key) |
 | Alt+S | Switch search mode |
 | Down | From the box, move into the results |
+| Backspace | At the start of the box, remove the last filter token (type, size, date) |
+| Space | After a filter typed in the box (`ext:pdf`, `size:>1mb`...), make it a token |
+| Esc | In the box, clear the text and its filter tokens |
 | Tab, Shift+Tab | From the box into the search panel (scope and filters); inside it, row by row; back to the box |
 | Up, Down, Left, Right, Home, End | Move inside the panel; the scopes are a radio group, Left and Right choose one |
 | Enter or Space | Use the row under the cursor |
 | Delete or Backspace | Remove the filter under the cursor |
 | Esc | Close an open menu, then the panel |
 
-The search syntax is described in the [README](../README.md#search-syntax).
+The search box shows the filters as tokens before the text and the scope on its right; a box too narrow for every token shows one counting them. The search syntax is described in the [README](../README.md#search-syntax).
 
 ## Go to folder and the command palette
 
@@ -212,12 +233,14 @@ Sections that expand and dropdowns open with Enter, or with the screen reader's 
 
 | Keys | Action |
 | --- | --- |
+| Ctrl+F | Filter the Recycle Bin by name or original location; on Home, search this PC |
+| Down, Enter | From the page's search box, into the list (Recycle Bin) |
 | Up, Down | Move through the items (Recycle Bin) |
-| Ctrl+A | Select all (Recycle Bin) |
+| Ctrl+A | Select all the items shown (Recycle Bin) |
 | Enter | Confirm the highlighted choice |
 | Delete | Delete the selected items permanently (Recycle Bin) |
 | F5 | Reload (Recycle Bin) |
-| Esc | Close the page or dialog (also the Properties window and the network connection dialog) |
+| Esc | Close the dialog, clear the selection, then the Recycle Bin's filter, then close the page (also the Properties window and the network connection dialog) |
 
 ## Text boxes
 

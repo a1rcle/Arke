@@ -26,12 +26,13 @@
 pub(crate) mod context_menu;
 pub(crate) mod dialog_jump;
 pub(crate) mod everything;
+pub(crate) mod hotkey;
 pub(crate) mod http;
 pub(crate) mod sys;
 pub(crate) mod takeover;
 pub(crate) mod tray;
 // The neutral parts, from the arke-platform crate.
-pub(crate) use arke_platform::{error, menu_handler, paths, types};
+pub(crate) use arke_platform::{disc, error, menu_handler, paths, types};
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -51,3 +52,13 @@ pub(crate) use windows::virtual_drop::VirtualDrop;
 pub(crate) use ::windows::Win32::System::Com::IDataObject as DropData;
 
 pub(crate) use arke_platform::{DriveEvent, spawn_thread};
+
+/// What a drop of files dragged in from another program does to them, which its cursor shows
+/// ([`sys::show_drop_effect`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropEffect {
+    Copy,
+    Move,
+    /// Shortcuts to them are made.
+    Link,
+}

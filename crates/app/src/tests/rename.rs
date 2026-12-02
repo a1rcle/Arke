@@ -454,3 +454,46 @@ fn click_to_rename_not_in_search_results(cx: &mut TestAppContext) {
     assert_eq!(renaming(&view, cx), None);
     assert!(view.update(cx, |v, _| v.search.mode));
 }
+
+/// A name longer than any folder can hold (256 characters pasted into the box, #645) is cut to
+/// the 255 that fit as it goes in, as in File Explorer's rename box, so the rename goes ahead.
+/// In a folder whose path is past `MAX_PATH`, the rename and an open are handed the whole path,
+/// nothing of it cut: the file opens with its extension.
+#[gpui::test]
+fn a_name_past_the_limit_is_cut_to_fit_and_long_paths_stay_whole(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let deep = format!(r"C:\deep\{}\{}", "x".repeat(200), "y".repeat(100));
+    assert!(arke_core::path::over_max_path(Path::new(&deep)));
+    fs.insert_dir(
+        Path::new(&deep),
+        vec![dir("New folder"), file("abcdefg.docx", 1)],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), &deep);
+    wait_until(cx, &view, "load", loaded(&deep));
+
+    cx.simulate_keystrokes("home f2");
+    cx.simulate_input(&"a".repeat(arke_core::path::NAME_MAX + 1));
+    let longest = "a".repeat(arke_core::path::NAME_MAX);
+    view.update(cx, |v, cx| {
+        let renaming = v.renaming.as_ref().expect("renaming");
+        assert_eq!(renaming.input.read(cx).text(), longest);
+        assert_eq!(renaming.problem, None, "nothing left to fix");
+    });
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "committed", |v| v.renaming.is_none());
+    wait_shell_in(cx, "the rename ran", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(&deep).join("New folder"),
+            new_name: longest,
+        }]
+    );
+
+    let doc = PathBuf::from(&deep).join("abcdefg.docx");
+    cx.simulate_keystrokes("end enter");
+    wait_shell_in(cx, "opened by its whole path", || {
+        shell.opened.lock().contains(&doc)
+    });
+}

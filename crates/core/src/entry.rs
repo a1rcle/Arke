@@ -264,7 +264,7 @@ impl Entry {
     }
 
     /// Has the System attribute.
-    pub(crate) const fn is_system(&self) -> bool {
+    pub const fn is_system(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_SYSTEM != 0
     }
 

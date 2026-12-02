@@ -237,6 +237,12 @@ impl Explorer {
         self.list_bounds.get()
     }
 
+    /// Tests: a marquee selection has started (pressed on empty space).
+    #[cfg(test)]
+    pub(crate) const fn marquee_started_for_test(&self) -> bool {
+        self.marquee.is_some()
+    }
+
     /// Tests: current list scroll offset.
     #[cfg(test)]
     pub(crate) fn list_scroll_for_test(&self) -> Point<Pixels> {

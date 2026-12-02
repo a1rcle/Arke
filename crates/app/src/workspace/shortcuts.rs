@@ -1,12 +1,12 @@
 //! Settings > Keyboard shortcuts: every command with its keys. Click a key to record a new one,
-//! Esc cancels. A key another command has is shown with a choice to swap the two.
+//! Esc cancels, Backspace clears. A key another command has is shown with a choice to swap the two.
 //!
 //! Only changes are stored (`Settings::shortcuts`); `commands.rs` rebinds the keys when they
 //! change, so a new shortcut works at once.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Focusable, Keystroke, SharedString, Subscription,
-    Window, div, prelude::*,
+    AnyElement, App, ClickEvent, Context, Entity, Keystroke, SharedString, Subscription, Window,
+    div, prelude::*,
 };
 use rust_i18n::t;
 
@@ -14,6 +14,7 @@ use super::Workspace;
 use crate::a11y::A11yExt as _;
 use crate::commands::{self, COMMANDS, Command, Overrides};
 use crate::keynav::KeyStop as _;
+use crate::platform::hotkey::HotkeyError;
 use crate::settings::SettingsStore;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -78,7 +79,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A key pressed while recording: Esc gives up, a key that cannot be a shortcut is ignored,
+    /// A key pressed while recording: Esc gives up, Backspace clears, a key that cannot be a shortcut is ignored,
     /// one that is free is taken, one that another command has waits for a choice.
     fn shortcut_pressed(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
         let Some(recording) = self
@@ -93,7 +94,16 @@ impl Workspace {
             self.stop_recording(cx);
             return;
         }
-        if !commands::assignable(key) {
+        // A lone Backspace takes the command's key away, like Windows' own hotkey boxes (#604).
+        if key.key == "backspace" && !key.modifiers.modified() {
+            let id = recording.id;
+            self.stop_recording(cx);
+            SettingsStore::global(cx).update(cx, |store, cx| {
+                store.update(|s| commands::clear(&mut s.shortcuts, id), cx);
+            });
+            return;
+        }
+        if !commands::find(recording.id).is_some_and(|c| commands::assignable_to(c, key)) {
             return;
         }
         let Some(chord) = commands::chord_of(key) else {
@@ -142,23 +152,11 @@ fn button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
-    div()
-        .id(id)
+    crate::components::Button::new(id, label.clone())
+        .into_div()
         .debug_selector(move || selector)
-        .a11y_button(label.clone())
+        .a11y_button(label)
         .key_stop()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::line_strong())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .hover(|s| s.bg(theme::wash()))
-        .child(label)
         .on_click(on_click)
 }
 
@@ -185,23 +183,9 @@ pub(super) fn section(
             .collect()
     };
 
-    let focused = page.search.focus_handle(cx).is_focused(window);
-    let field = div()
+    let field = crate::components::field(&page.search, window, cx)
         .flex_1()
-        .min_w_0()
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
-        .child(page.search.clone());
+        .min_w_0();
     let reset_all = (!overrides.is_empty()).then(|| {
         let selector = "shortcuts-reset-all".to_owned();
         button(
@@ -245,7 +229,7 @@ pub(super) fn section(
                     .flex()
                     .items_center()
                     .text_color(theme::text_subtle())
-                    .child(t!("palette.no_match").to_string()),
+                    .child(t!("shortcuts.no_match").to_string()),
             )
         })
         .children(rows)
@@ -282,15 +266,26 @@ fn command_row(
             .into_owned()
         });
 
-    let chip = |text: String| {
-        div()
-            .px(theme::s_6())
-            .rounded(theme::r_4())
-            .border_1()
-            .border_color(theme::line_strong())
-            .text_size(theme::fs_12())
-            .child(text)
-    };
+    // A command that works in every program says so, and why its key didn't register.
+    let note = note.or_else(|| {
+        command.global.then(|| {
+            let failed = keys
+                .first()
+                .and_then(|k| crate::global_hotkey::failure(k, cx));
+            match (failed, keys.first()) {
+                (Some(HotkeyError::Taken), Some(key)) => {
+                    t!("shortcuts.global_taken", key = commands::display(key)).into_owned()
+                }
+                (Some(_), Some(key)) => {
+                    t!("shortcuts.global_failed", key = commands::display(key)).into_owned()
+                }
+                _ => t!("shortcuts.global").into_owned(),
+            }
+        })
+    });
+
+    // Keys as filled labels, the button around them a ghost: no outlines at rest, only while
+    // waiting for new keys.
     let key_button = div()
         .id(("shortcut-key", ix))
         .debug_selector(move || format!("shortcut-key-{id}"))
@@ -324,17 +319,20 @@ fn command_row(
                 .bg(theme::signal_wash())
         })
         .when(mine.is_none(), |d| {
-            d.border_color(theme::line()).hover(|s| s.bg(theme::wash()))
+            d.border_color(theme::clear()).hover(|s| s.bg(theme::wash()))
         })
         .when(mine.is_some(), |d| {
             d.child(t!("shortcuts.press").to_string())
         })
         .when(mine.is_none(), |d| {
             if keys.is_empty() {
-                d.text_color(theme::text_subtle())
+                d.text_color(theme::text_muted())
                     .child(t!("shortcuts.none").to_string())
             } else {
-                d.children(keys.iter().map(|k| chip(commands::display(k))))
+                d.children(
+                    keys.iter()
+                        .map(|k| crate::components::Keycap::new(commands::display(k))),
+                )
             }
         })
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {

@@ -1,0 +1,101 @@
+Arke's changes to src/platform/test/window.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/platform/test/window.rs b/src/platform/test/window.rs
+index 32b23043361c72412a35d1cbbf50175dc61f528e..67948e6a60ac90f7849e5939bce1fc5440c4cb30 100644
+--- a/src/platform/test/window.rs
++++ b/src/platform/test/window.rs
+@@ -1,10 +1,11 @@
+ use crate::{
+-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
+-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
+-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
+-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
+-    WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
++    A11yCallbacks, AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult,
++    DisplayId, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform,
++    PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler,
++    PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay,
++    TestPlatform, TextInputConfiguration, TextInputStateChange, WindowAppearance,
++    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets, WindowParams,
++    WindowVisibility,
+ };
+ use gpui_util::ResultExt as _;
+ #[cfg(any(test, feature = "test-support"))]
+@@ -65,6 +66,8 @@ pub(crate) struct TestWindowState {
+     decorations: Decorations,
+     external_drag_files: Vec<(PathBuf, bool)>,
+     start_external_drag_result: bool,
++    window_moves: usize,
++    a11y: Option<A11yCallbacks>,
+ }
+ 
+ #[derive(Clone)]
+@@ -147,8 +150,35 @@ impl TestWindow {
+             decorations: Decorations::default(),
+             external_drag_files: Vec::new(),
+             start_external_drag_result: false,
++            window_moves: 0,
++            a11y: None,
+         })))
+     }
++
++    /// Simulates an assistive technology, such as a screen reader, connecting to this window.
++    /// From the next frame on, the window builds its accessibility tree.
++    pub fn simulate_a11y_activation(&self) {
++        let lock = self.0.lock();
++        if let Some(a11y) = lock.a11y.as_ref() {
++            (a11y.activation)();
++        }
++    }
++
++    /// Simulates the assistive technology disconnecting.
++    pub fn simulate_a11y_deactivation(&self) {
++        let lock = self.0.lock();
++        if let Some(a11y) = lock.a11y.as_ref() {
++            (a11y.deactivation)();
++        }
++    }
++
++    /// Simulates the assistive technology asking for an action, such as a click.
++    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
++        let lock = self.0.lock();
++        if let Some(a11y) = lock.a11y.as_ref() {
++            (a11y.action)(request);
++        }
++    }
+     pub fn simulate_close(&self) {
+         let callback = self.0.lock().close_callback.take();
+         if let Some(callback) = callback {
+@@ -373,6 +403,11 @@ impl TestWindow {
+         self.0.lock().external_drag_files.clone()
+     }
+ 
++    /// How many times the window asked the platform to start moving it ([`Window::start_window_move`]).
++    pub fn window_moves(&self) -> usize {
++        self.0.lock().window_moves
++    }
++
+     pub fn set_start_external_drag_result(&self, result: bool) {
+         self.0.lock().start_external_drag_result = result;
+     }
+@@ -463,6 +498,10 @@ impl PlatformWindow for TestWindow {
+         self.0.lock().text_input_configurations.push(configuration);
+     }
+ 
++    fn a11y_init(&self, callbacks: A11yCallbacks) {
++        self.0.lock().a11y = Some(callbacks);
++    }
++
+     fn text_input_state_changed(&self, change: TextInputStateChange) {
+         self.0.lock().text_input_state_changes.push(change);
+     }
+@@ -713,7 +752,7 @@ impl PlatformWindow for TestWindow {
+     }
+ 
+     fn start_window_move(&self) {
+-        unimplemented!()
++        self.0.lock().window_moves += 1;
+     }
+ 
+     fn can_start_external_drag(&self) -> bool {

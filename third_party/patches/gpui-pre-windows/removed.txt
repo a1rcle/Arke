@@ -1,0 +1,2 @@
+# Paths of the package that Arke's copy leaves out (folders end with /).
+# Written by cargo xtask gpui-patches export.

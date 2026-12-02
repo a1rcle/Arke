@@ -306,3 +306,59 @@ fn reduced_motion_leaves_no_ghosts(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-2");
     assert!(!view.update(cx, |v, _| v.view_cue.live_at(std::time::Instant::now())));
 }
+
+/// #612: a refresh shows once its listing lands. With animations on the list fades back in from
+/// blank, as File Explorer's flashes; opening another folder or the folder changing by itself
+/// shows nothing.
+#[gpui::test]
+fn a_refresh_fades_the_list_in_when_it_lands(cx: &mut TestAppContext) {
+    let _motion = Motion::on();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\f", vec![dir("sub"), file("a.txt", 1)]);
+    fs.insert_dir(r"C:\f\sub", vec![file("b.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\f");
+    wait_until(cx, &view, "load", loaded(r"C:\f"));
+    let flash = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.refresh_flash_for_test());
+    assert_eq!(flash(cx), (0, false), "opening a folder shows no refresh");
+
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, &view, "the refresh lands", |v| {
+        v.refresh_flash_for_test().0 == 1
+    });
+    assert!(
+        !view.update(cx, |v, _| v.refresh_tinted()),
+        "animations on: the list fades, the button isn't tinted"
+    );
+
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"C:\f\sub"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "sub", loaded(r"C:\f\sub"));
+    assert_eq!(flash(cx).0, 1, "another folder opening is no refresh");
+}
+
+/// #612 with animations off: nothing moves; the refresh button's icon takes the accent color for
+/// a moment instead, then goes back.
+#[gpui::test]
+fn a_refresh_without_animations_tints_the_button_for_a_moment(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\t");
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    assert!(!view.update(cx, |v, _| v.refresh_tinted()));
+
+    cx.simulate_keystrokes("f5");
+    wait_until(cx, &view, "the refresh lands", |v| {
+        v.refresh_flash_for_test().0 == 1
+    });
+    assert!(view.update(cx, |v, _| v.refresh_tinted()), "tinted");
+    assert!(
+        !view.update(cx, |v, _| v.refresh_flash_for_test().1),
+        "no fade with animations off"
+    );
+
+    cx.executor()
+        .advance_clock(crate::explorer::REFRESH_TINT + Duration::from_millis(10));
+    cx.run_until_parked();
+    assert!(!view.update(cx, |v, _| v.refresh_tinted()), "and back");
+}

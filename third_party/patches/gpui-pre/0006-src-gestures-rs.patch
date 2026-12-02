@@ -1,0 +1,75 @@
+Arke's changes to src/gestures.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/gestures.rs b/src/gestures.rs
+index 665da3dd0e51ba3edef60e1ec0e22f5645c4fafc..ff8360afecd1f0631fbdce746d452a035919e324 100644
+--- a/src/gestures.rs
++++ b/src/gestures.rs
+@@ -21,6 +21,32 @@ use crate::{
+ 
+ const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+ 
++#[cfg(any(test, feature = "test-support"))]
++thread_local! {
++    static TEST_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
++}
++
++/// Tests: gestures read their own clock, which stands still until moved here. Touch times, the
++/// release velocity and the glide of a flick then depend on how far a test moved it, not on how
++/// long a busy machine took to run it. It starts from the real time at the first call and
++/// applies to the calling thread (a test's) only.
++#[cfg(any(test, feature = "test-support"))]
++pub fn advance_gesture_clock(by: Duration) {
++    TEST_CLOCK.with(|clock| {
++        let now = clock.get().unwrap_or_else(Instant::now);
++        clock.set(Some(now + by));
++    });
++}
++
++/// The time gesture recognition runs on: the real time, or the test clock once a test moved it.
++fn now() -> Instant {
++    #[cfg(any(test, feature = "test-support"))]
++    if let Some(now) = TEST_CLOCK.with(std::cell::Cell::get) {
++        return now;
++    }
++    Instant::now()
++}
++
+ fn dominant_axis(delta: Point<Pixels>) -> Axis {
+     if delta.x.abs() <= delta.y.abs() {
+         Axis::Vertical
+@@ -53,7 +79,7 @@ impl OngoingScroll {
+     /// Gestures are delimited by their touch phase when available, with a timeout
+     /// fallback for platforms that only emit [`TouchPhase::Moved`].
+     pub fn filter(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase) {
+-        self.filter_at(delta, touch_phase, Instant::now())
++        self.filter_at(delta, touch_phase, now())
+     }
+ 
+     fn filter_at(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase, now: Instant) {
+@@ -627,7 +653,7 @@ impl TouchGestureRecognizer {
+         &mut self,
+         event: &TouchEvent,
+     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+-        self.handle_event_at(event, Instant::now())
++        self.handle_event_at(event, now())
+     }
+ 
+     fn handle_event_at(
+@@ -950,7 +976,7 @@ impl TouchGestureRecognizer {
+         else {
+             return None;
+         };
+-        Some((touch.id, deadline.saturating_duration_since(Instant::now())))
++        Some((touch.id, deadline.saturating_duration_since(now())))
+     }
+ 
+     pub(crate) fn offer_long_press(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
+@@ -1031,7 +1057,7 @@ impl TouchGestureRecognizer {
+     /// to dispatch, or `None` when no momentum is in progress. The final step
+     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
+     pub(crate) fn tick_momentum(&mut self) -> Option<RecognizedTouchGesture> {
+-        self.tick_momentum_at(Instant::now())
++        self.tick_momentum_at(now())
+     }
+ 
+     fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {

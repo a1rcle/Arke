@@ -186,7 +186,8 @@ fn read_records(records: Records, raw: &[u8], root: &Path) -> (Read, Records) {
 
 /// Opens `path` for watching.
 fn open_dir(path: &Path) -> io::Result<Handle> {
-    let name = wide(path);
+    // The `\\?\` form: a folder deeper than 260 characters can be watched too (#645).
+    let name = wide(crate::path::verbatim(path));
     // SAFETY: `name` is NUL-terminated and outlives the call.
     let dir = unsafe {
         CreateFileW(
@@ -1598,6 +1599,37 @@ mod tests {
         watcher.close();
         assert!(started.elapsed() < Duration::from_secs(1), "close waited");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder deeper than 260 characters is watched too, and its changes keep the plain path
+    /// the folder was opened with (#645).
+    #[test]
+    fn a_folder_past_260_characters_is_watched() {
+        let base = std::env::temp_dir().join(format!("arke-winfs-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("a".repeat(200)).join("b".repeat(100));
+        assert!(dir.as_os_str().len() > 260);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen: Arc<Mutex<Vec<Change>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let on_change: ChangeCallback = Box::new(move |event| {
+            if let ChangeEvent::Changed(changes) = event {
+                sink.lock().extend(changes);
+            }
+        });
+        let watcher = DirWatcher::start(&dir, false, Sink::Changes(Arc::new(on_change))).unwrap();
+        let file = dir.join("new.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let named = |c: &Change| match c {
+            Change::Present(p, _) | Change::Unknown(p) | Change::Removed(p) => p == &file,
+        };
+        while !seen.lock().iter().any(named) {
+            assert!(std::time::Instant::now() < deadline, "{:?}", seen.lock());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        watcher.close();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// All watches share the same thread: local folders one, folders on file servers another.

@@ -212,3 +212,66 @@ fn home_follows_hidden_favorites(cx: &mut TestAppContext) {
     refresh(cx);
     assert!(card_drawn(cx), "collapsed is not hidden: the card stays");
 }
+
+/// Home's cards drag with the sidebar tiles' reorder (`arke_ui::reorder`): the card taken leaves
+/// its cell empty, the card it passes slides over into its new cell, and let go, it glides from
+/// under the pointer into its own.
+#[gpui::test]
+fn home_cards_reorder_like_the_tiles(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    crate::motion::force_for_test(true);
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\w", vec![dir("a"), dir("b")]);
+    fs.insert_dir(p("a"), Vec::new());
+    fs.insert_dir(p("b"), Vec::new());
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\w");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\w"));
+    change(cx, |st| st.favorites = Some(vec![p("a"), p("b")]));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_home_for_test(false, window, cx);
+    });
+    refresh(cx);
+    let a = cx.debug_bounds("home-favorite a").expect("card a");
+    let b = cx.debug_bounds("home-favorite b").expect("card b");
+    let card = |ws: &Entity<Workspace>, cx: &mut VisualTestContext, name: &str| {
+        ws.update(cx, |ws, cx| ws.home_card_drag_for_test(&p(name), cx))
+            .expect("Home is open")
+    };
+
+    cx.simulate_mouse_down(a.center(), MouseButton::Left, Modifiers::none());
+    for nudge in [6., 8.] {
+        cx.simulate_mouse_move(
+            a.center() + point(px(nudge), px(4.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        refresh(cx);
+    }
+    cx.update(|_, cx| assert!(cx.has_active_drag()));
+    assert!(card(&ws, cx, "a").0, "its cell is left empty");
+
+    cx.simulate_mouse_move(b.center(), Some(MouseButton::Left), Modifiers::none());
+    refresh(cx);
+    let order: Vec<PathBuf> = listed(&ws, cx).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(order, [p("b"), p("a")]);
+    assert!(
+        card(&ws, cx, "b").1.is_some(),
+        "b slides over into the cell a left"
+    );
+
+    let at = b.center() + point(px(12.), px(6.));
+    cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(!cx.has_active_drag()));
+    let (lifted, glide) = card(&ws, cx, "a");
+    assert!(!lifted, "put back once let go");
+    assert!(
+        glide.is_some(),
+        "it glides into its cell from under the pointer"
+    );
+    crate::motion::force_for_test(false);
+}

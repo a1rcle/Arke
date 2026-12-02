@@ -174,7 +174,8 @@ fn settings_dir() -> Option<PathBuf> {
 /// Whether this process may change how the shell opens folders (the registration, the Win+E
 /// hook); live checks and test runs turn it off through the environment.
 pub(crate) fn shell_allowed() -> bool {
-    allowed_here(|name| std::env::var_os(name).is_some())
+    // A portable copy leaves the registry alone, even to undo (#345).
+    !crate::paths::is_portable() && allowed_here(|name| std::env::var_os(name).is_some())
 }
 
 /// Live checks (`ARKE_TAKEOVER_TEST_ROOT`) and `ARKE_NO_FOLDER_HANDLER` never touch the shell
@@ -220,6 +221,10 @@ pub(crate) fn follow_setting(store: &Entity<SettingsStore>, handler: Handler, cx
 /// resident or not (a standalone Arke started through the folder verb keeps it repaired too). Only
 /// the resident Arke answers COM, so only it decides whether the verbs use it.
 pub(crate) fn follow_registration(store: &Entity<SettingsStore>, resident: bool, cx: &mut App) {
+    if crate::paths::is_portable() {
+        log::info!("portable: no folder handler registration");
+        return;
+    }
     let Some(handler) = Handler::real() else {
         return;
     };

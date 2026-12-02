@@ -39,6 +39,8 @@ pub struct EverythingItem {
     pub modified: Option<SystemTime>,
     /// Whether the Windows `FILE_ATTRIBUTE_HIDDEN` attribute is set.
     pub hidden: bool,
+    /// Raw Win32 file attributes (`0` when unavailable).
+    pub attributes: u32,
 }
 
 /// Output of an Everything query.

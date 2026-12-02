@@ -6,28 +6,41 @@
 //! Cancel in a toast, listed in the operation center, items that fail named in an error toast while
 //! the rest go. Name conflicts on restore are left to Windows. Listing, restore and delete run in
 //! the background.
+//!
+//! A big bin (tens of thousands of items) is listed a batch at a time (#660): the first items show
+//! as soon as they are read, and the rest are sorted in as they come, a few times a second. Only
+//! Restore all and Empty wait for the whole list, since they act on all of it. A listing that
+//! fails or dies ends the loading with what went wrong, never leaving "Loading" up.
+//!
+//! The search box in the page's title row filters the list by name and by original location
+//! (#559), through the interface every page's box goes through (`page_filter.rs`). Restore all and
+//! Empty still act on the whole bin, as their confirmations say.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnimationExt, AnyElement, App, ClickEvent, Context, EventEmitter, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy, SharedString,
-    Subscription, UniformListScrollHandle, Window, actions, anchored, deferred, div, point,
-    prelude::*, px, svg, uniform_list,
+    AnimationExt, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, actions, anchored, deferred, div,
+    point, prelude::*, px, svg, uniform_list,
 };
 use rust_i18n::t;
 
 use arke_core::filetype::{FileKind, kind_for_extension};
+use arke_core::filter::FieldMatch;
 use arke_core::format::{format_count, format_size};
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::{Explorer, kind_icon, spawn_thread};
 use crate::op_center::OpCenter;
+use crate::page_filter::{FilterItems, FilterPage, FilterTarget, ItemFilter, SearchBox};
 use crate::scrollbar::ScrollbarDrag;
 use crate::shell::WindowRef;
 use crate::shell::{OpOutcome, OpProgress, RecycledItem, Shell, ShellError};
@@ -137,8 +150,13 @@ pub(crate) struct RecycleBin {
     focus: FocusHandle,
     owner: Option<WindowRef>,
     items: Vec<RecycledItem>,
-    /// First load done (don't say "empty" before that)
+    /// A listing has finished (don't say "empty" before that)
     loaded: bool,
+    /// `items` is a whole listing, not the first part of one still coming in or cut short.
+    complete: bool,
+    /// The listing running now, if any.
+    listing: Option<Listing>,
+    /// Why the bin couldn't be listed, shown in place of the list while it has no items.
     error: Option<SharedString>,
     selected: BTreeSet<usize>,
     /// Last clicked row: anchor for Shift ranges and arrow keys
@@ -150,13 +168,21 @@ pub(crate) struct RecycleBin {
     /// The open context menu: where it was opened, and the window it is drawn in (`popup.rs`).
     menu: Option<(Point<Pixels>, crate::popup::Single)>,
     notice: Option<SharedString>,
-    /// Why the last restore or permanent delete failed (some items or all), until closed
+    /// Why the last restore or permanent delete failed (some items or all), or why a listing
+    /// stopped partway, until closed
     failure: Option<SharedString>,
-    /// Listing request counter; older results are dropped
+    /// Listing request counter; what an older listing still sends is dropped
     serial: u32,
+    /// The search box in the page's title row, and the filter it drives (#559).
+    search: Entity<SearchBox>,
+    filter: ItemFilter,
+    /// The rows the filter shows: indexes into `items`, ascending. `None` shows every item.
+    shown: Option<Arc<[usize]>>,
+    /// Changes with `items` (a new listing or order), so the filter matches the new list.
+    revision: u64,
     /// Redraws the progress toast as the operation center polls the job, and follows a restore or
-    /// permanent delete starting and ending (also one started by an earlier page)
-    _subscriptions: [Subscription; 2],
+    /// permanent delete starting and ending (also one started by an earlier page); the search box.
+    _subscriptions: [Subscription; 3],
 }
 
 /// The restore or permanent delete running now, with its progress. Kept by the operation rather
@@ -167,7 +193,90 @@ struct Running(Option<(Job, Arc<OpProgress>)>);
 
 impl gpui::Global for Running {}
 
+/// A listing of the bin running in the background.
+struct Listing {
+    serial: u32,
+    /// Tells the listing thread to stop reading (a newer listing replaced it, or the page closed).
+    stop: Arc<AtomicBool>,
+    /// `None`: the items go into the list as they come, since it showed none. Otherwise they are
+    /// gathered here and replace the list once all are in, so a reload never shows half a list.
+    pending: Option<Vec<RecycledItem>>,
+}
+
+/// What the listing thread sends the page.
+enum Listed {
+    Items(Vec<RecycledItem>),
+    /// The listing ended: whole, or with why not.
+    Done(Result<(), String>),
+}
+
+/// The batches a listing sends the page are at least this far apart (but the first), so a big
+/// bin is sorted into the list a few times a second rather than for every few items read.
+const BATCH_EVERY: Duration = Duration::from_millis(150);
+
+/// Gathers what the listing thread reads into the batches it sends: the first at once, then at
+/// most one per [`BATCH_EVERY`], and what is left at the end.
+#[derive(Default)]
+struct Batcher {
+    held: Vec<RecycledItem>,
+    /// When the last batch went.
+    sent: Option<Instant>,
+}
+
+impl Batcher {
+    /// Adds what was just read; returns the batch to send now, if one is due.
+    fn add(&mut self, items: Vec<RecycledItem>, now: Instant) -> Option<Vec<RecycledItem>> {
+        self.held.extend(items);
+        let due = self
+            .sent
+            .is_none_or(|at| now.saturating_duration_since(at) >= BATCH_EVERY);
+        if !due || self.held.is_empty() {
+            return None;
+        }
+        self.sent = Some(now);
+        Some(std::mem::take(&mut self.held))
+    }
+
+    /// What is left to send once the listing ended.
+    fn rest(self) -> Option<Vec<RecycledItem>> {
+        (!self.held.is_empty()).then_some(self.held)
+    }
+}
+
+/// What the listing sent since the page last looked: the items, and its end if that came too. A
+/// listing thread that went away without saying how it ended (it died) ended with an empty
+/// error.
+fn gather(
+    first: Result<Listed, flume::RecvError>,
+    rx: &flume::Receiver<Listed>,
+) -> (Vec<RecycledItem>, Option<Result<(), String>>) {
+    let mut items = Vec::new();
+    let mut next = first.ok();
+    loop {
+        match next {
+            Some(Listed::Items(more)) if items.is_empty() => items = more,
+            Some(Listed::Items(more)) => items.extend(more),
+            Some(Listed::Done(result)) => return (items, Some(result)),
+            None => return (items, Some(Err(String::new()))),
+        }
+        next = match rx.try_recv() {
+            Ok(listed) => Some(listed),
+            Err(flume::TryRecvError::Empty) => return (items, None),
+            Err(flume::TryRecvError::Disconnected) => None,
+        };
+    }
+}
+
 impl EventEmitter<RecycleEvent> for RecycleBin {}
+
+impl Drop for RecycleBin {
+    /// A listing still running stops reading once the page is gone.
+    fn drop(&mut self) {
+        if let Some(listing) = &self.listing {
+            listing.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 impl Focusable for RecycleBin {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -191,12 +300,17 @@ impl RecycleBin {
             }
             cx.notify();
         });
+        let page = cx.weak_entity();
+        let search = cx.new(|cx| SearchBox::new(page, window, cx));
+        let searched = cx.subscribe_in(&search, window, ItemFilter::on_box_event::<Self>);
         let mut this = Self {
             shell,
             focus,
             owner: Explorer::owner_from(window),
             items: Vec::new(),
             loaded: false,
+            complete: false,
+            listing: None,
             error: None,
             selected: BTreeSet::new(),
             cursor: None,
@@ -209,7 +323,11 @@ impl RecycleBin {
             notice: None,
             failure: None,
             serial: 0,
-            _subscriptions: [ops, running],
+            search,
+            filter: ItemFilter::default(),
+            shown: None,
+            revision: 0,
+            _subscriptions: [ops, running, searched],
         };
         this.reload(cx);
         this
@@ -228,41 +346,146 @@ impl RecycleBin {
         }
     }
 
-    /// Reload the listing in the background. Selection is kept by item.
+    /// Lists the bin again unless a listing is running already (window activation: another
+    /// program may have changed the bin). The running one is recent enough; starting over on every
+    /// activation kept a big bin from ever being shown (#660).
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.listing.is_none() {
+            self.reload(cx);
+        }
+    }
+
+    /// Lists the bin in the background, in place of a listing still running (F5, after a restore
+    /// or permanent delete). The items come a batch at a time: into the list at once while it
+    /// shows none, otherwise gathered and swapped in whole. Selection is kept by item.
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.listing.take() {
+            old.stop.store(true, Ordering::Relaxed);
+        }
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
+        let stop = Arc::new(AtomicBool::new(false));
+        let into_view = self.items.is_empty();
+        if into_view {
+            self.complete = false;
+        }
+        self.listing = Some(Listing {
+            serial,
+            stop: Arc::clone(&stop),
+            pending: (!into_view).then(Vec::new),
+        });
         let shell = Arc::clone(&self.shell);
-        let (tx, rx) = flume::bounded(1);
+        let (tx, rx) = flume::unbounded();
         spawn_thread("recycle-list", move || {
-            let _ = tx.send(shell.recycle_bin());
+            let mut batcher = Batcher::default();
+            let result = shell.recycle_bin(&mut |items| {
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match batcher.add(items, Instant::now()) {
+                    // A page that is gone stops the reading.
+                    Some(batch) => tx.send(Listed::Items(batch)).is_ok(),
+                    None => true,
+                }
+            });
+            if let Some(rest) = batcher.rest() {
+                let _ = tx.send(Listed::Items(rest));
+            }
+            let _ = tx.send(Listed::Done(result.map_err(|e| e.to_string())));
         });
         cx.spawn(async move |this, cx| {
-            // Shown in the page as is; no reply (thread gone) is an error without text.
-            let result = match rx.recv_async().await {
-                Ok(result) => result.map_err(|e| e.to_string()),
-                Err(_) => Err(String::new()),
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
-                    return;
+            loop {
+                let first = rx.recv_async().await;
+                let (items, done) = gather(first, &rx);
+                let more = this
+                    .update(cx, |this, cx| this.listed(serial, items, done, cx))
+                    .unwrap_or(false);
+                if !more {
+                    break;
                 }
-                this.loaded = true;
-                match result {
-                    Ok(items) => {
-                        this.error = None;
-                        this.replace_items(items);
-                    }
-                    Err(why) => this.error = Some(why.into()),
-                }
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
 
-    /// Swap in new items sorted by the current order, keeping selections that still exist.
-    fn replace_items(&mut self, items: Vec<RecycledItem>) {
+    /// Takes what listing `serial` sent: `items`, and how it ended if it did. Returns whether
+    /// more is to come.
+    fn listed(
+        &mut self,
+        serial: u32,
+        items: Vec<RecycledItem>,
+        done: Option<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(listing) = self.listing.as_mut().filter(|l| l.serial == serial) else {
+            // Replaced by a newer listing: what this one sends is dropped.
+            return false;
+        };
+        let into_view = match &mut listing.pending {
+            Some(pending) => {
+                pending.extend(items);
+                None
+            }
+            None => Some(items),
+        };
+        if let Some(items) = into_view.filter(|items| !items.is_empty()) {
+            // Items to show: an earlier listing's error no longer stands in for them.
+            self.error = None;
+            self.relist(|all| all.extend(items), cx);
+        }
+        let Some(result) = done else {
+            cx.notify();
+            return true;
+        };
+        let pending = self.listing.take().and_then(|listing| listing.pending);
+        self.loaded = true;
+        match result {
+            Ok(()) => {
+                self.error = None;
+                if let Some(items) = pending {
+                    self.relist(|all| *all = items, cx);
+                }
+                self.complete = true;
+            }
+            Err(why) => {
+                // No reply (the thread died) is an error without text.
+                let why: SharedString = if why.is_empty() {
+                    t!("ops.crashed").into_owned().into()
+                } else {
+                    why.into()
+                };
+                // What was listed stays, with the error in a toast; with nothing to show, the
+                // error shows in its place.
+                if self.items.is_empty() {
+                    self.error = Some(why);
+                } else {
+                    self.failure = Some(why);
+                }
+            }
+        }
+        cx.notify();
+        false
+    }
+
+    /// The page shows "Loading": the first listing hasn't ended, and has shown nothing yet. A
+    /// listing after that (window activation) keeps "empty" or the error up until it has more to
+    /// show, rather than flashing "Loading".
+    fn shows_loading(&self) -> bool {
+        self.items.is_empty() && self.error.is_none() && !self.loaded
+    }
+
+    /// Restore all and Empty are offered: nothing else runs, and the list is the whole bin (they
+    /// act on all of it, as their confirmations say).
+    fn whole_bin_offered(&self, cx: &App) -> bool {
+        Self::busy(cx).is_none() && self.complete && !self.items.is_empty()
+    }
+
+    /// Changes the items with `change`, then sorts them by the current order, keeping selections
+    /// that still exist. While filtered, the rows shown follow their items into the new list until
+    /// the filter has matched it (at once for a short list), so a row never stands for another
+    /// item. A batch added to a sorted list costs about one pass over it (the sort finds the
+    /// sorted part as a run).
+    fn relist(&mut self, change: impl FnOnce(&mut Vec<RecycledItem>), cx: &mut Context<Self>) {
         let chosen: BTreeSet<String> = self
             .selected
             .iter()
@@ -271,8 +494,14 @@ impl RecycleBin {
         let cursor = self
             .cursor
             .and_then(|ix| self.items.get(ix).map(|item| item.now.clone()));
-        self.items = items;
+        let shown: Option<std::collections::HashSet<String>> = self.shown.as_ref().map(|rows| {
+            rows.iter()
+                .filter_map(|&ix| self.items.get(ix).map(|item| item.now.clone()))
+                .collect()
+        });
+        change(&mut self.items);
         self.sort_items();
+        self.revision = self.revision.wrapping_add(1);
         self.selected = self
             .items
             .iter()
@@ -281,6 +510,46 @@ impl RecycleBin {
             .map(|(ix, _)| ix)
             .collect();
         self.cursor = cursor.and_then(|now| self.items.iter().position(|item| item.now == now));
+        self.shown = shown.map(|shown| {
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| shown.contains(&item.now))
+                .map(|(ix, _)| ix)
+                .collect()
+        });
+        if self.filter.is_active() {
+            ItemFilter::refilter(self, cx);
+        }
+    }
+
+    /// Rows in the list: every item, or the ones the filter shows.
+    fn row_count(&self) -> usize {
+        match &self.shown {
+            Some(rows) => rows.len(),
+            None => self.items.len(),
+        }
+    }
+
+    /// The item shown at `row`.
+    fn item_at(&self, row: usize) -> Option<usize> {
+        match &self.shown {
+            Some(rows) => rows.get(row).copied(),
+            None => (row < self.items.len()).then_some(row),
+        }
+    }
+
+    /// The row item `ix` is shown at (`None`: filtered out).
+    fn row_of(&self, ix: usize) -> Option<usize> {
+        match &self.shown {
+            Some(rows) => rows.binary_search(&ix).ok(),
+            None => (ix < self.items.len()).then_some(ix),
+        }
+    }
+
+    /// The items shown, in order.
+    fn shown_items(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.row_count()).filter_map(|row| self.item_at(row))
     }
 
     fn sort_items(&mut self) {
@@ -307,20 +576,22 @@ impl RecycleBin {
         };
         self.sort = (column, ascending);
         // Keep the same items selected after re-sorting.
-        let items = self.items.clone();
-        self.replace_items(items);
+        self.relist(|_| {}, cx);
         cx.notify();
     }
 
     fn click_row(&mut self, ix: usize, event: &ClickEvent, cx: &mut Context<Self>) {
         let m = event.modifiers();
         if m.shift {
-            let from = self.cursor.unwrap_or(ix);
-            let (lo, hi) = (from.min(ix), from.max(ix));
+            // Over the rows shown: items filtered out between the two stay out.
+            let to = self.row_of(ix).unwrap_or(0);
+            let from = self.cursor.and_then(|c| self.row_of(c)).unwrap_or(to);
+            let (lo, hi) = (from.min(to), from.max(to));
             if !m.control {
                 self.selected.clear();
             }
-            self.selected.extend(lo..=hi);
+            let range: Vec<usize> = (lo..=hi).filter_map(|row| self.item_at(row)).collect();
+            self.selected.extend(range);
         } else if m.control {
             if !self.selected.remove(&ix) {
                 self.selected.insert(ix);
@@ -356,33 +627,40 @@ impl RecycleBin {
     }
 
     fn move_cursor(&mut self, down: bool, cx: &mut Context<Self>) {
-        if self.items.is_empty() || self.ask.is_some() {
+        let rows = self.row_count();
+        if rows == 0 || self.ask.is_some() {
             return;
         }
-        let last = self.items.len() - 1;
-        let next = match (self.cursor, down) {
+        let last = rows - 1;
+        let next = match (self.cursor.and_then(|ix| self.row_of(ix)), down) {
             (None, _) => 0,
-            (Some(ix), true) => (ix + 1).min(last),
-            (Some(ix), false) => ix.saturating_sub(1),
+            (Some(row), true) => (row + 1).min(last),
+            (Some(row), false) => row.saturating_sub(1),
         };
-        self.cursor = Some(next);
-        self.selected = BTreeSet::from([next]);
+        let Some(ix) = self.item_at(next) else {
+            return;
+        };
+        self.cursor = Some(ix);
+        self.selected = BTreeSet::from([ix]);
         self.scroll.scroll_to_item(next, ScrollStrategy::Top);
         cx.notify();
     }
 
+    /// Ctrl+A: every item shown.
     fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selected = (0..self.items.len()).collect();
+        self.selected = self.shown_items().collect();
         cx.notify();
     }
 
-    /// Esc unwinds one level at a time (dialog -> menu -> selection -> leave the page).
+    /// Esc unwinds one level at a time (dialog -> menu -> selection -> filter -> leave the page).
     fn close(&mut self, cx: &mut Context<Self>) {
         if self.ask.take().is_some() || self.menu.take().is_some() {
             cx.notify();
         } else if !self.selected.is_empty() {
             self.selected.clear();
             cx.notify();
+        } else if self.filter.is_active() {
+            self.search.update(cx, SearchBox::clear);
         } else {
             cx.emit(RecycleEvent::Close);
         }
@@ -515,6 +793,29 @@ impl RecycleBin {
         self.items.iter().map(|item| item.name.clone()).collect()
     }
 
+    /// Tests: the names in the rows shown (the filter's, or every item).
+    #[cfg(test)]
+    pub(crate) fn shown_for_test(&self) -> Vec<String> {
+        self.shown_items()
+            .map(|ix| self.items[ix].name.clone())
+            .collect()
+    }
+
+    /// Tests: the names selected, in list order.
+    #[cfg(test)]
+    pub(crate) fn selected_for_test(&self) -> Vec<String> {
+        self.selected
+            .iter()
+            .map(|&ix| self.items[ix].name.clone())
+            .collect()
+    }
+
+    /// Tests: whether the list has the keyboard.
+    #[cfg(test)]
+    pub(crate) fn list_focused_for_test(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
     #[cfg(test)]
     pub(crate) fn select_for_test(&mut self, names: &[&str]) {
         self.selected = self
@@ -554,6 +855,31 @@ impl RecycleBin {
         Self::progress(cx).is_some()
     }
 
+    /// Tests: whether a listing runs, the page shows "Loading", the error shown in place of the
+    /// list, and whether Restore all and Empty are offered.
+    #[cfg(test)]
+    pub(crate) fn listing_for_test(&self) -> bool {
+        self.listing.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loading_for_test(&self) -> bool {
+        self.shows_loading()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_for_test(&self) -> Option<String> {
+        self.error
+            .as_ref()
+            .filter(|_| self.items.is_empty())
+            .map(ToString::to_string)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn whole_bin_for_test(&self, cx: &App) -> bool {
+        self.whole_bin_offered(cx)
+    }
+
     #[cfg(test)]
     pub(crate) fn answer_for_test(&mut self, yes: bool, cx: &mut Context<Self>) {
         if yes {
@@ -567,9 +893,9 @@ impl RecycleBin {
 impl Render for RecycleBin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let wide = window.viewport_size().width >= from_column_from();
-        let body = if let Some(error) = self.error.clone() {
+        let body = if let Some(error) = self.error.clone().filter(|_| self.items.is_empty()) {
             message(Icon::Trash, error, None)
-        } else if !self.loaded {
+        } else if self.shows_loading() {
             message(Icon::Trash, t!("recycle.loading").into_owned().into(), None)
         } else if self.items.is_empty() {
             message(
@@ -577,10 +903,12 @@ impl Render for RecycleBin {
                 t!("recycle.empty").into_owned().into(),
                 Some(t!("recycle.empty_hint").into_owned().into()),
             )
+        } else if self.row_count() == 0 {
+            message(Icon::Search, t!("list.no_match").into_owned().into(), None)
         } else {
             let list = uniform_list(
                 "recycle-rows",
-                self.items.len(),
+                self.row_count(),
                 cx.processor(move |this, range: Range<usize>, _, cx| {
                     this.render_rows(range, wide, cx)
                 }),
@@ -603,7 +931,7 @@ impl Render for RecycleBin {
         };
         div()
             .id("recycle-bin")
-            .a11y_list(|| t!("recycle.title").into_owned(), self.items.len())
+            .a11y_list(|| t!("recycle.title").into_owned(), self.row_count())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &RecycleClose, _, cx| this.close(cx)))
@@ -618,7 +946,7 @@ impl Render for RecycleBin {
             .flex()
             .flex_col()
             .child(self.render_commands(cx))
-            .when(self.loaded && !self.items.is_empty(), |d| {
+            .when(!self.items.is_empty(), |d| {
                 d.child(self.render_header(wide, cx))
             })
             .child(body)
@@ -631,7 +959,8 @@ impl Render for RecycleBin {
 impl RecycleBin {
     /// Command bar status: what's running or just finished, otherwise item count and size.
     fn status(&self, cx: &App) -> SharedString {
-        let total: u64 = self.items.iter().map(|item| item.size).sum();
+        // While filtered: the items shown.
+        let total: u64 = self.shown_items().map(|ix| self.items[ix].size).sum();
         let chosen: u64 = self
             .selected
             .iter()
@@ -642,18 +971,22 @@ impl RecycleBin {
             (Some(Job::Restore), _) => t!("recycle.restoring").into_owned().into(),
             (Some(Job::Purge), _) => t!("recycle.purging").into_owned().into(),
             (None, Some(notice)) => notice.clone(),
-            (None, None) if !self.loaded || self.items.is_empty() => SharedString::default(),
-            (None, None) if self.selected.is_empty() => tn!(
-                "recycle.summary",
-                self.items.len(),
-                size = format_size(total)
-            )
-            .into_owned()
-            .into(),
-            (None, None) => t!(
+            (None, None) if self.items.is_empty() => SharedString::default(),
+            (None, None) if !self.selected.is_empty() => t!(
                 "recycle.selected",
                 count = format_count(self.selected.len()),
                 size = format_size(chosen)
+            )
+            .into_owned()
+            .into(),
+            // The first items of a big bin show while the rest is read.
+            (None, None) if self.listing.as_ref().is_some_and(|l| l.pending.is_none()) => {
+                tn!("recycle.listing", self.items.len()).into_owned().into()
+            }
+            (None, None) => tn!(
+                "recycle.summary",
+                self.row_count(),
+                size = format_size(total)
             )
             .into_owned()
             .into(),
@@ -706,7 +1039,7 @@ impl RecycleBin {
         let status = self.status(cx);
         let idle = Self::busy(cx).is_none();
         let some = idle && !self.selected.is_empty();
-        let any = idle && !self.items.is_empty();
+        let any = self.whole_bin_offered(cx);
         div()
             .flex_none()
             .h(theme::h_ctx())
@@ -880,7 +1213,8 @@ impl RecycleBin {
     ) -> Vec<AnyElement> {
         let full_dates = crate::prefs::full_dates();
         range
-            .filter_map(|ix| {
+            .filter_map(|row| {
+                let ix = self.item_at(row)?;
                 let item = self.items.get(ix)?;
                 let selected = self.selected.contains(&ix);
                 let kind = if item.is_dir {
@@ -910,7 +1244,7 @@ impl RecycleBin {
                 let label = || item_a11y_label(item, &deleted, &size);
                 let row = div()
                     .id(("recycle-row", ix))
-                    .a11y_item(ix, selected, self.cursor == Some(ix), label)
+                    .a11y_item(row, selected, self.cursor == Some(ix), label)
                     .relative()
                     .w_full()
                     .h(theme::h_row())
@@ -1157,6 +1491,88 @@ impl RecycleBin {
     }
 }
 
+/// The search box on the Recycle Bin filters it, by name and by original location.
+impl FilterPage for RecycleBin {
+    fn filter_target(&self) -> Option<FilterTarget> {
+        Some(FilterTarget::Items)
+    }
+
+    fn search_scope(&self) -> (Icon, SharedString) {
+        (Icon::Trash, t!("recycle.title").into_owned().into())
+    }
+
+    fn search_placeholder(&self) -> SharedString {
+        t!("recycle.search_placeholder").into_owned().into()
+    }
+
+    fn search_box(&self) -> Option<Entity<SearchBox>> {
+        Some(self.search.clone())
+    }
+}
+
+impl FilterItems for RecycleBin {
+    /// The name fuzzily, as a folder's names; the original location by the words typed.
+    const FIELDS: &'static [FieldMatch] = &[FieldMatch::Fuzzy, FieldMatch::Words];
+
+    fn item_filter(&mut self) -> &mut ItemFilter {
+        &mut self.filter
+    }
+
+    fn filter_revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn filter_rows(&self) -> Vec<Box<[String]>> {
+        self.items
+            .iter()
+            .map(|item| vec![item.name.clone(), item.from.display().to_string()].into_boxed_slice())
+            .collect()
+    }
+
+    /// Items filtered out leave the selection and the cursor, as in a folder, so Restore and
+    /// Delete only ever act on rows that show.
+    fn show_filtered(
+        &mut self,
+        shown: Option<Arc<[usize]>>,
+        new_query: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rows) = &shown {
+            self.selected.retain(|ix| rows.binary_search(ix).is_ok());
+            if self
+                .cursor
+                .is_some_and(|ix| rows.binary_search(&ix).is_err())
+            {
+                self.cursor = None;
+            }
+        }
+        self.shown = shown;
+        if new_query {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Enter: on to the list, like Down (there is nothing to open here).
+    fn filter_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_to_list(true, window, cx);
+    }
+
+    fn filter_to_list(&mut self, select_first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if select_first
+            && self.cursor.is_none()
+            && let Some(first) = self.item_at(0)
+        {
+            self.cursor = Some(first);
+            self.selected = BTreeSet::from([first]);
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+}
+
 /// Screen reader name of a row: name, original location, date deleted and size.
 fn item_a11y_label(item: &RecycledItem, deleted: &str, size: &str) -> String {
     let from = item.from.display().to_string();
@@ -1193,7 +1609,8 @@ fn message(icon: Icon, title: SharedString, hint: Option<SharedString>) -> AnyEl
         .into_any_element()
 }
 
-/// Command bar button: icon plus label, dimmed when disabled.
+/// Command bar button: icon plus label, dimmed when disabled. The same look as the actions in a
+/// folder's context bar: quiet, and red only under the pointer when it deletes.
 fn command(
     id: &'static str,
     icon: Icon,
@@ -1201,33 +1618,16 @@ fn command(
     enabled: bool,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let color = match (enabled, danger) {
-        (false, _) => theme::text_disabled(),
-        (true, true) => theme::danger(),
-        (true, false) => theme::text(),
-    };
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::Button, || label.to_string())
-        .a11y_disabled(!enabled)
-        .flex_none()
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .gap(theme::s_6())
-        .rounded(theme::r_8())
-        .text_color(color)
-        .when(enabled, |d| {
-            d.cursor_pointer().hover(|s| s.bg(theme::wash_strong()))
+    use crate::components::{Button, ButtonVariant};
+    Button::new(id, label.to_string())
+        .icon(icon)
+        .variant(if danger {
+            ButtonVariant::QuietDanger
+        } else {
+            ButtonVariant::Quiet
         })
-        .child(
-            svg()
-                .path(icon.path())
-                .size(theme::icon())
-                .text_color(color),
-        )
-        .child(label.to_string())
+        .disabled(!enabled)
+        .into_div()
 }
 
 fn menu_row(
@@ -1272,25 +1672,88 @@ fn dialog_button(
     primary: bool,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .a11y_button(label.clone())
-        .h(theme::h_ctl())
-        .px(theme::s_16())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .when(primary && danger, |d| {
-            d.bg(theme::danger()).text_color(theme::on_signal())
-        })
-        .when(primary && !danger, |d| {
-            d.bg(theme::signal()).text_color(theme::on_signal())
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .child(label)
+    use crate::components::{Button, ButtonSize, ButtonVariant};
+    let variant = match (primary, danger) {
+        (true, true) => ButtonVariant::Danger,
+        (true, false) => ButtonVariant::Primary,
+        (false, _) => ButtonVariant::Standard,
+    };
+    Button::new(id, label)
+        .variant(variant)
+        .size(ButtonSize::Regular)
+        .into_div()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str) -> RecycledItem {
+        RecycledItem {
+            now: format!(r"C:\$Recycle.Bin\S-1\$R{name}"),
+            name: name.to_owned(),
+            from: PathBuf::from(r"C:\o"),
+            deleted: None,
+            size: 1,
+            is_dir: false,
+        }
+    }
+
+    /// #660: the first batch goes at once, so the page shows it; then a few a second, and what
+    /// is left at the end.
+    #[test]
+    fn batches_go_at_once_then_a_few_times_a_second() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let sent = |batch: Option<Vec<RecycledItem>>| batch.map(|b| b.len());
+        let every = BATCH_EVERY.as_millis() as u64;
+        let mut batcher = Batcher::default();
+        assert_eq!(
+            sent(batcher.add(vec![item("a")], start)),
+            Some(1),
+            "at once"
+        );
+        assert_eq!(sent(batcher.add(vec![item("b")], at(10))), None);
+        assert_eq!(sent(batcher.add(vec![item("c")], at(20))), None);
+        assert_eq!(sent(batcher.add(vec![item("d")], at(every))), Some(3));
+        assert_eq!(
+            sent(batcher.add(Vec::new(), at(3 * every))),
+            None,
+            "nothing held"
+        );
+        assert_eq!(
+            sent(batcher.add(vec![item("e")], at(3 * every + 1))),
+            Some(1)
+        );
+        assert_eq!(sent(batcher.add(vec![item("f")], at(3 * every + 2))), None);
+        assert_eq!(sent(batcher.rest()), Some(1), "the rest at the end");
+        assert!(Batcher::default().rest().is_none());
+    }
+
+    /// #660: what the listing sent is taken together, and a listing thread that went away
+    /// without saying how it ended ends the listing (with an error), never leaving it running.
+    #[test]
+    fn a_listing_ends_even_when_its_thread_dies() {
+        let (tx, rx) = flume::unbounded();
+        assert!(tx.send(Listed::Items(vec![item("a")])).is_ok());
+        assert!(tx.send(Listed::Items(vec![item("b")])).is_ok());
+        let (items, done) = gather(rx.recv(), &rx);
+        assert_eq!(items, [item("a"), item("b")]);
+        assert_eq!(done, None, "more to come");
+
+        assert!(tx.send(Listed::Items(vec![item("c")])).is_ok());
+        assert!(tx.send(Listed::Done(Ok(()))).is_ok());
+        let (items, done) = gather(rx.recv(), &rx);
+        assert_eq!(items, [item("c")]);
+        assert_eq!(done, Some(Ok(())));
+
+        assert!(tx.send(Listed::Items(vec![item("d")])).is_ok());
+        drop(tx);
+        let (items, done) = gather(rx.recv(), &rx);
+        assert_eq!(items, [item("d")]);
+        assert_eq!(done, Some(Err(String::new())), "died after sending");
+        let (items, done) = gather(rx.recv(), &rx);
+        assert!(items.is_empty());
+        assert_eq!(done, Some(Err(String::new())), "died before sending");
+    }
 }

@@ -476,3 +476,68 @@ fn the_previous_picture_leaves_the_gpu_atlas(cx: &mut TestAppContext) {
         "the picture before is gone from the atlas"
     );
 }
+
+/// A video lists its frame size, length and bitrate (#574) under its frame, read off the UI
+/// thread and once per file. A song's cover art is its picture, but the cover's size is not the
+/// song's: no dimensions for it, and none of the details a song the system knows nothing about
+/// lacks.
+#[gpui::test]
+fn videos_and_songs_list_their_media_details(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\media574",
+        vec![file("silent.mp3", 100), file("trip.mp4", 100)],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\media574");
+    wait_until(cx, &view, "load", loaded(r"C:\media574"));
+    open_pane(&view, cx, (1200., 900.));
+    let label = |key: &str| t!(key).to_string();
+
+    cx.simulate_keystrokes("down");
+    wait_until(cx, &view, "the song's cover", |v| image_size(v).is_some());
+    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    assert!(
+        rows.iter().all(|(l, _)| *l != label("preview.dimensions")
+            && *l != label("preview.duration")
+            && *l != label("preview.bitrate")),
+        "{rows:?}"
+    );
+
+    cx.simulate_keystrokes("down");
+    let duration = label("preview.duration");
+    wait_until(cx, &view, "the video's details", |v| {
+        v.preview_info_for_test()
+            .iter()
+            .any(|(l, _)| *l == duration)
+    });
+    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let value = |key: &str| {
+        rows.iter()
+            .find(|(l, _)| *l == label(key))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(value("preview.dimensions").as_deref(), Some("1920 × 1080"));
+    assert_eq!(value("preview.duration").as_deref(), Some("3:07"));
+    assert_eq!(value("preview.bitrate").as_deref(), Some("4,500 kbps"));
+
+    // Back to the song and to the video again: its details come from the cache.
+    cx.simulate_keystrokes("up");
+    wait_until(cx, &view, "the song again", |v| {
+        v.preview_info_for_test()
+            .iter()
+            .all(|(l, _)| *l != duration)
+    });
+    cx.simulate_keystrokes("down");
+    wait_until(cx, &view, "the video's details again", |v| {
+        v.preview_info_for_test()
+            .iter()
+            .any(|(l, _)| *l == duration)
+    });
+    let reads = shell.detail_reads.lock().clone();
+    assert_eq!(
+        reads.iter().filter(|p| p.ends_with("trip.mp4")).count(),
+        1,
+        "{reads:?}"
+    );
+}

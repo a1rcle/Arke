@@ -16,18 +16,44 @@ fn open_columns(
     cx: &mut TestAppContext,
     current: Vec<Entry>,
 ) -> (Entity<Explorer>, &mut VisualTestContext) {
+    open_columns_with(cx, current, true)
+}
+
+/// [`open_columns`] with the preview switched `preview` on or off (the one setting behind the
+/// Preview button, which also controls the column view's last column).
+fn open_columns_with(
+    cx: &mut TestAppContext,
+    current: Vec<Entry>,
+    preview: bool,
+) -> (Entity<Explorer>, &mut VisualTestContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\m", vec![dir("one"), dir(LONG), file("b.txt", 1)]);
+    let inner = current.iter().any(|e| &*e.name == "inner");
     fs.insert_dir(r"C:\m\one", current);
+    if inner {
+        fs.insert_dir(r"C:\m\one\inner", vec![]);
+    }
     let (ws, cx) = setup_workspace(cx, fs, r"C:\m\one");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\m\one"));
     cx.simulate_resize(gpui::size(px(1800.), px(800.)));
+    set_preview(cx, preview);
     cx.dispatch_action(crate::explorer::ViewColumns);
     wait_until(cx, &view, "parent column", |v| {
         v.parent_column_names().len() == 3
     });
     (view, cx)
+}
+
+fn set_preview(cx: &mut VisualTestContext, on: bool) {
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.preview_pane = on, cx));
+    });
+    cx.run_until_parked();
+}
+
+fn preview_setting(cx: &mut VisualTestContext) -> bool {
+    cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.preview_pane)
 }
 
 fn saved(cx: &mut VisualTestContext) -> ColumnViewWidths {
@@ -764,3 +790,64 @@ fn the_parent_column_follows_hidden_items_and_the_sort(cx: &mut TestAppContext) 
 
 /// `FILE_ATTRIBUTE_HIDDEN`.
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+/// #649: the Preview button also controls the column view's last column. Off leaves the parent
+/// and the current folder, and the list takes the room; on brings the preview back, and there
+/// is only ever the one.
+#[gpui::test]
+fn the_preview_toggle_controls_the_column_views_last_column(cx: &mut TestAppContext) {
+    let (view, cx) = open_columns(cx, vec![dir("inner"), file("x.txt", 1)]);
+    assert!(view.update(cx, |v, _| v.fit_for_test().0), "preview column");
+    assert!(cx.debug_bounds("preview-pane").is_some());
+    assert!(cx.debug_bounds("parent-column").is_some());
+    let narrow = view.update(cx, |v, _| v.list_bounds_for_test()).size.width;
+
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.preview_pane = false, cx));
+    });
+    cx.run_until_parked();
+    assert!(!preview_setting(cx));
+    assert!(!view.update(cx, |v, _| v.fit_for_test().0), "no preview");
+    assert!(cx.debug_bounds("preview-pane").is_none());
+    assert!(cx.debug_bounds("parent-column").is_some(), "parent stays");
+    let wide = view.update(cx, |v, _| v.list_bounds_for_test()).size.width;
+    assert!(
+        wide > narrow,
+        "the current column takes the room: {wide:?} vs {narrow:?}"
+    );
+
+    set_preview(cx, true);
+    assert!(preview_setting(cx));
+    assert!(view.update(cx, |v, _| v.fit_for_test().0));
+    assert!(cx.debug_bounds("preview-pane").is_some());
+}
+
+/// #649: with the preview off, the column view opens with two columns, and Right still enters a
+/// folder (Left goes back up).
+#[gpui::test]
+fn the_column_view_works_with_two_columns(cx: &mut TestAppContext) {
+    let (view, cx) = open_columns_with(cx, vec![dir("inner"), file("x.txt", 1)], false);
+    assert!(!view.update(cx, |v, _| v.fit_for_test().0));
+    assert!(cx.debug_bounds("preview-pane").is_none());
+    view.update(cx, |v, cx| v.select_index(0, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("right");
+    wait_until(cx, &view, "enter the folder", loaded(r"C:\m\one\inner"));
+    cx.simulate_keystrokes("left");
+    wait_until(cx, &view, "back up", loaded(r"C:\m\one"));
+}
+
+/// #649: the toggle's state is the setting, so it persists and the Preview button (which draws
+/// from the same setting) shows it in the column view as anywhere else.
+#[gpui::test]
+fn the_preview_button_shows_the_setting_in_column_view(cx: &mut TestAppContext) {
+    let (view, cx) = open_columns_with(cx, vec![file("x.txt", 1)], false);
+    assert!(!preview_setting(cx));
+    assert!(!view.update(cx, |v, _| v.display.preview_pane));
+    set_preview(cx, true);
+    assert!(view.update(cx, |v, _| v.display.preview_pane));
+    assert!(cx.debug_bounds("preview-pane").is_some());
+    set_preview(cx, false);
+    assert!(!view.update(cx, |v, _| v.display.preview_pane));
+    assert!(cx.debug_bounds("preview-pane").is_none());
+}

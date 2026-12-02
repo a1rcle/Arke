@@ -139,8 +139,23 @@ impl Workspaces {
         Ok(to)
     }
 
-    pub(crate) fn remove(&mut self, name: &str) {
-        self.list.retain(|w| !same_name(&w.name, name));
+    /// Takes the workspace called `name` (any case) out of the list: where it was and what it
+    /// held, so Undo can put it back ([`Self::restore`]).
+    pub(crate) fn take(&mut self, name: &str) -> Option<(usize, SavedWorkspace)> {
+        let ix = self.list.iter().position(|w| same_name(&w.name, name))?;
+        Some((ix, self.list.remove(ix)))
+    }
+
+    /// Puts back a workspace [`Self::take`] took out, at `ix` (the end if the list got shorter).
+    /// Not when one of its name was saved meanwhile: that one is newer and stays. Returns whether
+    /// it went back.
+    pub(crate) fn restore(&mut self, ix: usize, saved: SavedWorkspace) -> bool {
+        if self.get(&saved.name).is_some() {
+            return false;
+        }
+        let ix = ix.min(self.list.len());
+        self.list.insert(ix, saved);
+        true
     }
 
     /// A name for a new workspace that isn't taken: `base`, then `base (2)`, `base (3)`, ...
@@ -349,6 +364,7 @@ mod tests {
             pinned: false,
             synced: false,
             home: false,
+            page: None,
         }
     }
 
@@ -393,8 +409,35 @@ mod tests {
         assert_eq!(w.rename("a", "Archive"), Ok("Archive".into()));
         assert!(w.get("A").is_none());
         assert_eq!(w.get("archive").unwrap().tabs, vec![tab(&[r"C:\a"])]);
-        w.remove("ARCHIVE");
+        assert!(w.take("ARCHIVE").is_some());
         assert_eq!(w.list().len(), 1);
+    }
+
+    #[test]
+    fn a_taken_workspace_goes_back_where_it_was_unless_its_name_was_reused() {
+        let mut w = Workspaces::default();
+        for name in ["A", "B", "C"] {
+            w.save(name, vec![tab(&[r"C:\a"])], 0).unwrap();
+        }
+        assert!(w.take("x").is_none());
+        let (ix, b) = w.take("b").unwrap();
+        assert_eq!(ix, 1);
+        assert_eq!(b.name, "B");
+        assert!(w.restore(ix, b));
+        let names: Vec<&str> = w.list().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C"], "back in its place");
+
+        // Saved again under its name meanwhile: the newer one stays.
+        let (ix, b) = w.take("B").unwrap();
+        w.save("b", vec![tab(&[r"C:\new"])], 0).unwrap();
+        assert!(!w.restore(ix, b));
+        assert_eq!(w.get("B").unwrap().tabs, vec![tab(&[r"C:\new"])]);
+        assert_eq!(w.list().len(), 3);
+
+        // The list got shorter meanwhile: it goes at the end.
+        let (_, c) = w.take("C").unwrap();
+        assert!(w.restore(10, c));
+        assert_eq!(w.list().last().map(|s| s.name.as_str()), Some("C"));
     }
 
     #[test]

@@ -14,15 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Focusable, SharedString, Window, div, prelude::*,
-    svg,
+    AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, div, prelude::*, svg,
 };
 use rust_i18n::t;
 
 use super::Workspace;
-use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::keynav::KeyStop as _;
 use crate::settings::{BackupError, Settings, SettingsStore};
 use crate::shell::{KnownFolder, PlaceKind};
 use crate::text_input::{InputEvent, TextInput};
@@ -267,23 +264,9 @@ pub(super) fn backup_body(
     window: &Window,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let focused = input.focus_handle(cx).is_focused(window);
-    let field = div()
+    let field = crate::components::field(input, window, cx)
         .flex_1()
-        .min_w_0()
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
-        .child(input.clone());
+        .min_w_0();
     div()
         .flex()
         .flex_col()
@@ -364,28 +347,14 @@ fn button(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::Button, || label.to_string())
+    use crate::components::{Button, ButtonVariant};
+    Button::new(id, label)
+        .variant(if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Standard
+        })
         .key_stop()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .when(primary, |d| {
-            d.bg(theme::signal())
-                .text_color(theme::on_signal())
-                .hover(|s| s.opacity(0.9))
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .child(label.into_owned())
         .on_click(on_click)
         .into_any_element()
 }

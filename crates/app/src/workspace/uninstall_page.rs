@@ -51,23 +51,12 @@ fn danger_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
     let label = SharedString::from(label.into_owned());
-    div()
-        .id(id)
+    crate::components::Button::new(id, label.clone())
+        .variant(crate::components::ButtonVariant::DangerOutline)
+        .into_div()
         .debug_selector(move || id.to_owned())
-        .a11y_button(label.clone())
+        .a11y_button(label)
         .key_stop()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::danger())
-        .text_color(theme::danger())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .hover(|s| s.bg(theme::danger_surface()))
-        .child(label)
         .on_click(on_click)
         .into_any_element()
 }
@@ -92,29 +81,19 @@ fn dialog_button(
     label: Cow<'static, str>,
     primary: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    use crate::components::{Button, ButtonSize, ButtonVariant};
     let label = SharedString::from(label.into_owned());
-    div()
-        .id(id)
+    Button::new(id, label.clone())
+        .variant(if primary {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Standard
+        })
+        .size(ButtonSize::Regular)
+        .into_div()
         .debug_selector(move || id.to_owned())
-        .a11y_button(label.clone())
+        .a11y_button(label)
         .key_stop()
-        .h(theme::h_ctl())
-        .px(theme::s_16())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .when(primary, |d| {
-            d.bg(theme::danger())
-                .text_color(theme::on_signal())
-                .hover(|s| s.opacity(0.9))
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .child(label)
 }
 
 impl Workspace {

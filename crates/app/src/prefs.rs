@@ -50,10 +50,13 @@ pub(crate) enum Col {
     Attributes,
     /// Where a symlink or junction points.
     LinkTarget,
+    /// The folder a search hit is in. Only search results have it: it isn't toggled or moved,
+    /// but it is sized like the others.
+    Location,
 }
 
 impl Col {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Name,
         Self::Modified,
         Self::Created,
@@ -62,6 +65,7 @@ impl Col {
         Self::Extension,
         Self::Attributes,
         Self::LinkTarget,
+        Self::Location,
     ];
 
     /// The columns after Name in their default order. Size comes last, where it has always been;
@@ -91,6 +95,7 @@ impl Col {
             Self::Extension => "extension",
             Self::Attributes => "attributes",
             Self::LinkTarget => "link_target",
+            Self::Location => "location",
         }
     }
 
@@ -110,6 +115,7 @@ impl Col {
             Self::Extension => t!("col.extension"),
             Self::Attributes => t!("col.attributes"),
             Self::LinkTarget => t!("col.link_target"),
+            Self::Location => t!("col.location"),
         }
     }
 
@@ -125,7 +131,7 @@ impl Col {
             Self::Size => S::Size,
             Self::Extension => S::Extension,
             Self::Attributes => S::Attributes,
-            Self::LinkTarget => return None,
+            Self::LinkTarget | Self::Location => return None,
         })
     }
 
@@ -140,6 +146,7 @@ impl Col {
             Self::Extension => SHOW_EXTENSION.load(Ordering::Relaxed),
             Self::Attributes => SHOW_ATTRIBUTES.load(Ordering::Relaxed),
             Self::LinkTarget => SHOW_LINK_TARGET.load(Ordering::Relaxed),
+            Self::Location => false,
         }
     }
 
@@ -154,13 +161,14 @@ impl Col {
             Self::Extension => settings.show_extension,
             Self::Attributes => settings.show_attributes,
             Self::LinkTarget => settings.show_link_target,
+            Self::Location => false,
         }
     }
 
     /// The setting behind [`Self::shown`]; `None` for Name, which can't be hidden.
     pub(crate) const fn setting(self, settings: &mut Settings) -> Option<&mut bool> {
         Some(match self {
-            Self::Name => return None,
+            Self::Name | Self::Location => return None,
             Self::Modified => &mut settings.show_modified,
             Self::Created => &mut settings.show_created,
             Self::Type => &mut settings.show_type,
@@ -182,6 +190,7 @@ impl Col {
             Self::Extension => theme::col_extension(),
             Self::Attributes => theme::col_attributes(),
             Self::LinkTarget => theme::col_link_target(),
+            Self::Location => theme::col_location(),
         }
     }
 
@@ -189,6 +198,7 @@ impl Col {
     pub(crate) fn clamp(self, width: Pixels) -> Pixels {
         let (min, max) = match self {
             Self::Name => (160., 1600.),
+            Self::Location => (56., 800.),
             _ => (56., 480.),
         };
         width.clamp(px(min), px(max))
@@ -328,7 +338,7 @@ pub(crate) fn order() -> [Col; Col::MOVABLE.len()] {
 pub(crate) fn parse_order(keys: &[String]) -> [Col; Col::MOVABLE.len()] {
     let mut order: Vec<Col> = Vec::with_capacity(Col::MOVABLE.len());
     for col in keys.iter().filter_map(|k| Col::from_key(k)) {
-        if col != Col::Name && !order.contains(&col) {
+        if Col::MOVABLE.contains(&col) && !order.contains(&col) {
             order.push(col);
         }
     }

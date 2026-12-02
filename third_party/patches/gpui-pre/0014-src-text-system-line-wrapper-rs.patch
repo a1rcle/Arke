@@ -1,0 +1,193 @@
+Arke's changes to src/text_system/line_wrapper.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/text_system/line_wrapper.rs b/src/text_system/line_wrapper.rs
+index 1ee93d924d0bf9c0ffceb77914238727c23b091f..43db1947e08d497ade0b55bae54538d02ff9a598 100644
+--- a/src/text_system/line_wrapper.rs
++++ b/src/text_system/line_wrapper.rs
+@@ -377,20 +377,23 @@ impl LineWrapper {
+         if let Some(truncate_ix) =
+             self.should_truncate_line(&line, truncate_width, truncation_affix, truncate_from)
+         {
+-            let result = match truncate_from {
+-                TruncateFrom::Start => SharedString::from(format!(
+-                    "{truncation_affix}{}",
+-                    &line[line.ceil_char_boundary(truncate_ix + 1)..]
+-                )),
+-                TruncateFrom::End => SharedString::from(format!(
+-                    "{}{truncation_affix}",
+-                    line[..truncate_ix]
+-                        .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+-                )),
++            let (result, affix) = match truncate_from {
++                TruncateFrom::Start => {
++                    let (removed, kept) = line.split_at(line.ceil_char_boundary(truncate_ix + 1));
++                    let affix = directional_affix(kept, removed, truncation_affix, truncate_from);
++                    (SharedString::from(format!("{affix}{kept}")), affix)
++                }
++                TruncateFrom::End => {
++                    let kept = line[..truncate_ix]
++                        .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
++                    let removed = &line[kept.len()..];
++                    let affix = directional_affix(kept, removed, truncation_affix, truncate_from);
++                    (SharedString::from(format!("{kept}{affix}")), affix)
++                }
+                 TruncateFrom::Middle => unreachable!("Middle truncation is handled above"),
+             };
+             let mut runs = runs.to_vec();
+-            update_runs_after_truncation(&result, truncation_affix, &mut runs, truncate_from);
++            update_runs_after_truncation(&result, &affix, &mut runs, truncate_from);
+             (result, Cow::Owned(runs))
+         } else {
+             (line, Cow::Borrowed(runs))
+@@ -453,14 +456,13 @@ impl LineWrapper {
+                     // below. Truncate here.
+                     let truncated = text[..truncate_ix]
+                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+-                    let result = SharedString::from(format!("{truncated}{truncation_affix}"));
++                    // What follows the newline is another paragraph, so the affix ends
++                    // this one.
++                    let affix =
++                        directional_affix(truncated, "", truncation_affix, TruncateFrom::End);
++                    let result = SharedString::from(format!("{truncated}{affix}"));
+                     let mut runs = runs.to_vec();
+-                    update_runs_after_truncation(
+-                        &result,
+-                        truncation_affix,
+-                        &mut runs,
+-                        TruncateFrom::End,
+-                    );
++                    update_runs_after_truncation(&result, &affix, &mut runs, TruncateFrom::End);
+                     return (result, Cow::Owned(runs));
+                 }
+ 
+@@ -522,14 +524,12 @@ impl LineWrapper {
+                 if width > wrap_width {
+                     let truncated = text[..truncate_ix]
+                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+-                    let result = SharedString::from(format!("{truncated}{truncation_affix}"));
++                    let removed = &text[truncated.len()..];
++                    let affix =
++                        directional_affix(truncated, removed, truncation_affix, TruncateFrom::End);
++                    let result = SharedString::from(format!("{truncated}{affix}"));
+                     let mut runs = runs.to_vec();
+-                    update_runs_after_truncation(
+-                        &result,
+-                        truncation_affix,
+-                        &mut runs,
+-                        TruncateFrom::End,
+-                    );
++                    update_runs_after_truncation(&result, &affix, &mut runs, TruncateFrom::End);
+                     return (result, Cow::Owned(runs));
+                 }
+             }
+@@ -583,6 +583,66 @@ fn width_for_char(
+     }
+ }
+ 
++/// U+200F RIGHT-TO-LEFT MARK: a strong right-to-left character with no width.
++const RIGHT_TO_LEFT_MARK: char = '\u{200F}';
++
++/// `Some(true)` for a letter of a right-to-left script, `Some(false)` for a letter of any
++/// other script, `None` for what has no strong direction (spaces, punctuation, digits,
++/// symbols). Letters in the blocks Unicode gives right-to-left scripts (Hebrew, Arabic,
++/// Syriac, Thaana, N'Ko, Samaritan, Mandaic, their presentation forms and the
++/// supplementary right-to-left ranges) count as right to left: close to the bidi classes
++/// R and AL, without a table.
++fn letter_is_right_to_left(c: char) -> Option<bool> {
++    if c.is_ascii() {
++        return c.is_ascii_alphabetic().then_some(false);
++    }
++    c.is_alphabetic().then(|| {
++        matches!(
++            u32::from(c),
++            0x0590..=0x08FF
++                | 0xFB1D..=0xFDFF
++                | 0xFE70..=0xFEFF
++                | 0x10800..=0x10FFF
++                | 0x1E800..=0x1EFFF
++        )
++    })
++}
++
++/// The truncation affix to put where the `kept` text meets the `removed` text.
++///
++/// A neutral affix such as `…` takes the direction of the text on both sides of it, and
++/// the end of a line counts as left to right, so after right-to-left text the affix went
++/// to the right: next to the text's first word instead of at its reading end, where the
++/// removed text was. When the affix follows a right-to-left letter (precedes one, when
++/// truncating from the start) and the removed text has no left-to-right letter next to
++/// it, a right-to-left mark on its far side makes it right to left too. Otherwise, and
++/// for left-to-right text, the affix is unchanged. Arke (#277).
++fn directional_affix<'a>(
++    kept: &str,
++    removed: &str,
++    truncation_affix: &'a str,
++    truncate_from: TruncateFrom,
++) -> Cow<'a, str> {
++    if truncation_affix.is_empty() {
++        return Cow::Borrowed(truncation_affix);
++    }
++    match truncate_from {
++        TruncateFrom::End
++            if kept.chars().rev().find_map(letter_is_right_to_left) == Some(true)
++                && removed.chars().find_map(letter_is_right_to_left) != Some(false) =>
++        {
++            Cow::Owned(format!("{truncation_affix}{RIGHT_TO_LEFT_MARK}"))
++        }
++        TruncateFrom::Start
++            if kept.chars().find_map(letter_is_right_to_left) == Some(true)
++                && removed.chars().rev().find_map(letter_is_right_to_left) != Some(false) =>
++        {
++            Cow::Owned(format!("{RIGHT_TO_LEFT_MARK}{truncation_affix}"))
++        }
++        _ => Cow::Borrowed(truncation_affix),
++    }
++}
++
+ fn update_runs_after_truncation(
+     result: &str,
+     ellipsis: &str,
+@@ -1360,6 +1420,43 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn the_affix_takes_the_direction_of_the_text_it_cuts() {
++        let rtl_end = "…\u{200F}";
++        let rtl_start = "\u{200F}…";
++        for (kept, removed, from, expected) in [
++            // Left-to-right text keeps the affix as it is.
++            ("abc", "def", TruncateFrom::End, "…"),
++            ("def", "abc", TruncateFrom::Start, "…"),
++            // Right-to-left text cut in a word (Arabic, then Hebrew).
++            ("ملف طو", "يل جدا", TruncateFrom::End, rtl_end),
++            ("שלום עו", "לם", TruncateFrom::End, rtl_end),
++            ("لم", "ملف طوي", TruncateFrom::Start, rtl_start),
++            // Digits and punctuation have no direction of their own.
++            ("ملف 12", "34", TruncateFrom::End, rtl_end),
++            ("ملف", ".txt", TruncateFrom::End, "…"),
++            ("ملف", "", TruncateFrom::End, rtl_end),
++            // Right-to-left text followed by left-to-right text in a left-to-right line:
++            // the affix stands where that text was, on the right.
++            ("Report تقرير", " final", TruncateFrom::End, "…"),
++            ("abc", "ملف", TruncateFrom::End, "…"),
++        ] {
++            assert_eq!(
++                directional_affix(kept, removed, "…", from),
++                expected,
++                "{kept:?} | {removed:?}"
++            );
++        }
++        assert_eq!(directional_affix("ملف", "طويل", "", TruncateFrom::End), "");
++        assert_eq!(directional_affix("ملف", "طويل", "…", TruncateFrom::Middle), "…");
++
++        // The runs cover the mark, so the text's styles reach its end.
++        let result = format!("ملف{rtl_end}");
++        let mut runs = generate_test_runs(&["ملف طويل".len()]);
++        update_runs_after_truncation(&result, rtl_end, &mut runs, TruncateFrom::End);
++        assert_eq!(runs[0].len, result.len());
++    }
++
+     #[test]
+     fn test_update_run_after_truncation_end() {
+         fn perform_test(result: &str, run_lens: &[usize], result_run_lens: &[usize]) {

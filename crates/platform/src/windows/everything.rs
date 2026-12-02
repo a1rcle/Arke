@@ -598,11 +598,16 @@ unsafe fn read_result_item(
         }
     });
 
-    let hidden = api.get_result_attributes.is_some_and(|get_attr| {
+    let attributes = api.get_result_attributes.map_or(0, |get_attr| {
         // SAFETY: Caller holds `QUERY_LOCK` and `index` is in bounds.
         let attrs = unsafe { get_attr(index) };
-        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_HIDDEN) != 0
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            0
+        } else {
+            attrs
+        }
     });
+    let hidden = (attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
 
     Some(EverythingItem {
         path: PathBuf::from(full),
@@ -610,6 +615,7 @@ unsafe fn read_result_item(
         size,
         modified,
         hidden,
+        attributes,
     })
 }
 

@@ -9,7 +9,8 @@
 //!   hover is the hit area's own (the same element and hitbox that take the press): it sets a
 //!   text color under the pointer, which the line reads while it is painted, and GPUI draws the
 //!   hit area again when the pointer enters or leaves it;
-//! - a press starts the drag (a double-click resets instead) and goes no further;
+//! - a press starts the drag (a double-click resets instead) and goes no further: it is heard in
+//!   the capture phase, so what is painted over the hit area never hears it;
 //! - moves report the pointer, and the cursor stays the resize cursor all over the window;
 //! - the release ends it wherever the pointer is. The handle being dragged listens for it in the
 //!   capture phase, so an element under the pointer that keeps the release to itself (it stops
@@ -184,7 +185,13 @@ impl Splitter {
             // The hover signal the line reads (see `line_color`): no text is drawn in here.
             .text_color(gpui::transparent_black())
             .when(!dragging, |d| d.hover(|s| s.text_color(HOVERED)))
-            .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+            // Heard in the capture phase, before any element under the pointer: a list laid out
+            // after the divider (the split view's right pane, reaching into its hit area) is
+            // painted over it and would hear the press first, and start a marquee (#567).
+            .capture_any_mouse_down(move |e, window, cx| {
+                if e.button != MouseButton::Left {
+                    return;
+                }
                 cx.stop_propagation();
                 let double = crate::press::is_double_click(e.click_count);
                 log::debug!(

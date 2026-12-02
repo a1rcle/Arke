@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f0f24e5b2c380aaf51f19d32569ca53cc3427a19dcf4ed3f16e1dd82bcc15b9f # shrinks to parts = RowParts { switcher: 45.223175, view: 45.223175, sort: 0.0, toggles: 0.0, more: 20.0, info: Selection(SelectionParts { buttons: [16.0], labels: 0.0, more: 30.012568, gap: 0.0 }) }, share = 762.0455, room = 828.7511

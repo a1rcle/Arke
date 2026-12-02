@@ -919,7 +919,16 @@ pub(crate) struct ContextMenu {
     /// Scroll position of each level: a level taller than the window scrolls (#114).
     scrolls: RefCell<Vec<gpui::ScrollHandle>>,
     hover_task: Option<Task<()>>,
+    /// The pointer has left the spot the menu opened at. Until then a row under it is not
+    /// hovered: a menu that opens over the pointer (one too tall to flip, or one that grows as
+    /// the Windows menu comes in) is told of a hover that nobody made, and "More options" opened
+    /// by itself (#601).
+    pointer_moved: bool,
 }
+
+/// How far (physical pixels) the pointer may drift from where a menu opened and still count as
+/// resting there.
+const SPAWN_SLACK: i32 = 2;
 
 /// A pane's context menu through its life: made on a right press, shown on the release, and
 /// fading out once dismissed.
@@ -1002,6 +1011,7 @@ impl ContextMenu {
             geometry: Rc::default(),
             scrolls: RefCell::default(),
             hover_task: None,
+            pointer_moved: false,
         }
     }
 
@@ -1392,6 +1402,13 @@ impl ContextMenu {
             .rows
             .get(&(level * LEVEL_STRIDE + ix))
             .copied()
+    }
+
+    /// Test helper: the menu opened where the pointer rests now (physical screen pixels).
+    #[cfg(test)]
+    pub(crate) fn opened_at_for_test(&mut self, at: (i32, i32)) {
+        self.at = at;
+        self.pointer_moved = false;
     }
 
     /// Test helper: whether `level` opened to the left of the level before it.
@@ -2516,6 +2533,19 @@ impl Explorer {
         }
     }
 
+    /// The pointer is at `screen` (physical pixels) over a row. `true` once it has moved from the
+    /// spot the menu opened at, which hovering a row needs (`ContextMenu::pointer_moved`).
+    fn pointer_has_moved(&mut self, screen: (i32, i32)) -> bool {
+        let Some(menu) = self.context_menu.open.as_mut() else {
+            return false;
+        };
+        if !menu.pointer_moved {
+            menu.pointer_moved = (screen.0 - menu.at.0).abs() > SPAWN_SLACK
+                || (screen.1 - menu.at.1).abs() > SPAWN_SLACK;
+        }
+        menu.pointer_moved
+    }
+
     /// Hovering row `ix` at `level`: after a short delay, open its submenu (or close another one).
     fn hover_row(&mut self, level: usize, ix: usize, submenu: bool, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.open.as_mut() else {
@@ -3011,7 +3041,7 @@ impl Explorer {
         use crate::prefs::Col;
         let mut entries: Vec<MenuEntry> = Col::ALL
             .into_iter()
-            .filter(|&col| col != Col::Name)
+            .filter(|col| Col::MOVABLE.contains(col))
             .map(|col| {
                 MenuEntry::Item(MenuItem {
                     checked: col.shown(),
@@ -3111,7 +3141,7 @@ impl Explorer {
     }
 
     /// Opens a terminal in the selected folder, or the current one if nothing is selected.
-    fn open_terminal(&self, targets: &[(PathBuf, bool)]) {
+    pub(crate) fn open_terminal(&self, targets: &[(PathBuf, bool)]) {
         let dir = match targets.first() {
             Some((p, true)) => p.clone(),
             Some((_, false)) => return,
@@ -4313,11 +4343,23 @@ impl Explorer {
                         },
                     ))
             })
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
+            .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                if *hovered
+                    && this.pointer_has_moved(crate::popup::to_screen(window, window.mouse_position()))
+                {
                     this.hover_row(level, ix, submenu && enabled, cx);
                 }
             }))
+            // A pointer resting on the row the menu opened under hovers it once it moves.
+            .when(!menu.pointer_moved, |d| {
+                d.on_mouse_move(cx.listener(
+                    move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                        if this.pointer_has_moved(crate::popup::to_screen(window, event.position)) {
+                            this.hover_row(level, ix, submenu && enabled, cx);
+                        }
+                    },
+                ))
+            })
             .children(mark)
             .child(
                 div()

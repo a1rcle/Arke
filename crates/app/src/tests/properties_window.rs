@@ -561,6 +561,18 @@ fn escape_closes_the_window(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty(), "the window is gone");
 }
 
+/// Ctrl+W closes the window too, like Esc (#566).
+#[gpui::test]
+fn ctrl_w_closes_the_window(cx: &mut TestAppContext) {
+    let fs = file_fs();
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = props(cx, &fs, &shell, &[(r"C:\p\a.txt", false)]);
+    ready(cx, &view);
+    cx.simulate_keystrokes("ctrl-w");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "the window is gone");
+}
+
 /// A window cancels a count that is still running when it closes.
 #[gpui::test]
 fn closing_the_window_stops_the_count(cx: &mut TestAppContext) {

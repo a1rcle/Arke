@@ -149,3 +149,41 @@ fn home_hides_recent_files_when_windows_does(cx: &mut TestAppContext) {
     );
     assert_eq!(*shell.recent_limit.lock(), None, "the list wasn't read");
 }
+
+/// Ctrl+F opens the search box where the setting says (#513); the default is this folder, and
+/// Ctrl+F in the box goes back to this folder.
+#[gpui::test]
+fn ctrl_f_opens_the_search_box_in_the_default_scope(cx: &mut TestAppContext) {
+    use crate::explorer::scope::Scope;
+    assert_eq!(Settings::default().search_default, Scope::Here);
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    let scope = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.scope());
+
+    cx.dispatch_action(FocusFilter);
+    cx.run_until_parked();
+    assert_eq!(scope(cx), Scope::Here, "the default is this folder");
+
+    for wanted in [Scope::Subfolders, Scope::Computer] {
+        cx.update(|_, cx| {
+            SettingsStore::global(cx).update(cx, |s, cx| {
+                s.update(|st| st.search_default = wanted, cx);
+            });
+        });
+        // Out of the box (back to the list), then Ctrl+F.
+        view.update_in(cx, |v, window, cx| {
+            v.set_scope(Scope::Here, cx);
+            v.focus_list_for_test(window, cx);
+        });
+        cx.dispatch_action(FocusFilter);
+        cx.run_until_parked();
+        assert_eq!(scope(cx), wanted);
+        // In the box already: back to this folder.
+        cx.dispatch_action(FocusFilter);
+        cx.run_until_parked();
+        assert_eq!(scope(cx), Scope::Here);
+    }
+}

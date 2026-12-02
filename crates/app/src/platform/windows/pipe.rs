@@ -40,7 +40,13 @@ fn pipe_name() -> Vec<u16> {
     let _ = unsafe { ProcessIdToSessionId(pid, &raw mut session) };
     let user = std::env::var("USERNAME").unwrap_or_default();
     let profile = if cfg!(debug_assertions) { "-dbg" } else { "" };
-    let name = format!(r"\\.\pipe\arke{profile}.{session}.{user}");
+    // A portable copy is an Arke of its own (#345): it neither takes nor hands over the folders
+    // another copy is asked to open.
+    let portable = crate::platform::paths::portable_dir().map_or_else(String::new, |dir| {
+        let key = dir.to_string_lossy().to_lowercase();
+        format!("-p{:016x}", arke_core::hash::fnv1a(key.as_bytes()))
+    });
+    let name = format!(r"\\.\pipe\arke{profile}{portable}.{session}.{user}");
     arke_core::wide(name)
 }
 

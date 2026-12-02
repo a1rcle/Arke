@@ -45,10 +45,10 @@ pub(crate) use arke_platform::windows::{
     webdav_transport, windows_front_to_back, windows_version,
 };
 pub(crate) use arke_platform::windows::{
-    cloud, devnotify, dragimage, e_hook, eject, elevation, everything, external_pipe, fast_copy,
-    fast_recycle, fileops, folder_visit, http, icons, jumplist, menu, menu_parts, net,
-    openinfolder, packaged, pdf, picker, process, quick_access, recycle, redirection_guard,
-    registry, takeover, text, tray, viewsite, virtual_drop,
+    app_id, cloud, devnotify, dragimage, e_hook, eject, elevation, everything, external_pipe,
+    fast_copy, fast_recycle, fileops, folder_visit, hotkey, http, icons, jumplist, long_path, menu,
+    menu_parts, net, openinfolder, optical, packaged, pdf, picker, process, quick_access, recycle,
+    redirection_guard, registry, shell_drop, takeover, text, tray, viewsite, virtual_drop,
 };
 #[cfg(test)]
 pub(crate) use arke_platform::windows::{long_tempdir, set_file_times};
@@ -203,9 +203,101 @@ fn set_shortcut(path: &std::path::Path, on: bool, args: &str) -> Result<(), Shel
         // SAFETY: as above, with dir.
         let _ = unsafe { link.SetWorkingDirectory(PCWSTR(dir.as_ptr())) };
     }
+    // Pinned from the Start menu, it shares the taskbar button of Arke's windows (#589). Logged:
+    // without it, the shortcut still starts Arke.
+    if let Err(err) = app_id::set_for_link(&link, taskbar_identity().0) {
+        log::info!("{} has no AppUserModelID: {err}", path.display());
+    }
     let file: IPersistFile = link.cast()?;
     // SAFETY: a plain call on a valid object; path_w is NUL-terminated and outlives the call.
     Ok(unsafe { file.Save(PCWSTR(path_w.as_ptr()), true) }?)
+}
+
+/// Arke's AppUserModelID (`platform/src/windows/app_id.rs`: the installer's for the copy it put
+/// here, else one from where the exe is) and the exe. Read once.
+fn taskbar_identity() -> (&'static str, &'static Path) {
+    static IDENTITY: std::sync::OnceLock<(String, PathBuf)> = std::sync::OnceLock::new();
+    let (id, exe) = IDENTITY.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        (
+            app_id::for_exe(&exe, crate::update::installed_by_setup()),
+            exe,
+        )
+    });
+    (id.as_str(), exe.as_path())
+}
+
+/// Gives the user's pinned shortcuts to this exe Arke's AppUserModelID (#589,
+/// `platform/src/windows/app_id.rs`): the taskbar's pins, the shortcuts Windows made for pins, and
+/// Arke's Start menu shortcut. Follows `%APPDATA%`, so a test profile stays in its temp folder.
+/// Background thread.
+fn update_pinned_shortcuts() -> Result<usize, ShellError> {
+    let appdata = appdata()?;
+    let [taskbar, implicit] = app_id::pin_folders(&appdata);
+    let mut shortcuts = app_id::shortcuts_in(&taskbar, false);
+    shortcuts.extend(app_id::shortcuts_in(&implicit, true));
+    let start_menu = start_menu_shortcut(&appdata);
+    if start_menu.is_file() {
+        shortcuts.push(start_menu);
+    }
+    let (id, exe) = taskbar_identity();
+    let done = app_id::update_shortcuts(&shortcuts, exe, id, &only_process_flags)?;
+    app_id::announce(&done.updated);
+    log::info!(
+        "taskbar pins: {} of {} shortcuts given {id}, {} could not be",
+        done.updated.len(),
+        shortcuts.len(),
+        done.failed
+    );
+    Ok(done.updated.len())
+}
+
+/// Whether a pinned shortcut's arguments `args` are only flags of one of Arke's own processes,
+/// which a pin of a window took along before #589: `--background` (it started Arke with no
+/// window), the flags of a copy started again or after an update, COM's start. Never a folder.
+fn only_process_flags(args: &str) -> bool {
+    let mut words = args
+        .split_whitespace()
+        .map(|w| w.trim_matches('"'))
+        .peekable();
+    let mut any = false;
+    while let Some(word) = words.next() {
+        if word == crate::update::AFTER_UPDATE_ARG {
+            // The old process's pid.
+            words.next_if(|pid| pid.parse::<u32>().is_ok());
+        } else if word != "--background"
+            && word != crate::platform::sys::RELAUNCHED_ARG
+            && !crate::platform::takeover::is_server_start_arg(word)
+        {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+/// Arke's AppUserModelID ([`taskbar_identity`]), for the uninstaller's jump list step.
+pub(crate) fn taskbar_app_id() -> &'static str {
+    taskbar_identity().0
+}
+
+/// Arke's identity on the taskbar for this process (#589): its windows and jump list go by Arke's
+/// AppUserModelID, and each window takes its taskbar properties off as it is destroyed. Before the
+/// first window and the jump list.
+pub(crate) fn take_taskbar_identity() {
+    app_id::set_for_process(taskbar_identity().0);
+    gpui_windows::set_destroy_handler(app_id::forget_window);
+}
+
+/// Marks `window` as Arke's on the taskbar, so that pinned it starts a plain `arke.exe` (#589),
+/// whatever the process that opened it was started with (`--background`). UI thread, as the window
+/// opens. Not in tests, whose windows aren't the system's.
+pub(crate) fn label_app_window(window: WindowRef) {
+    if cfg!(test) {
+        return;
+    }
+    let (id, exe) = taskbar_identity();
+    app_id::label_window(window, id, exe);
 }
 
 /// Whether the mouse message being handled was made by Windows from a finger or a pen (it marks
@@ -227,6 +319,38 @@ pub(crate) fn pointer_is_touch_or_pen() -> bool {
 /// over as a marker path.
 pub(crate) fn is_virtual_drop(paths: &[PathBuf]) -> bool {
     gpui_windows::is_virtual_drop(paths)
+}
+
+/// Whether dropped paths stand for a drop for the shell (`shell_drop.rs`): a source that lists
+/// files but names none (#553). GPUI hands such a drop over as a marker path.
+pub(crate) fn is_shell_drop(paths: &[PathBuf]) -> bool {
+    gpui_windows::is_shell_drop(paths)
+}
+
+/// Hands the drop being handled to `dest`'s drop target in the shell, in the menu host, with the
+/// keys held as it was dropped; returns once that drop target has taken it or turned it down.
+/// `None` when the drop carries no data object (nothing to do). UI thread, while the drop is
+/// handled: the source waits for the drop to return before it looks at the outcome.
+pub(crate) fn drop_for_shell(
+    dest: &Path,
+    modifiers: gpui::Modifiers,
+) -> Option<Result<(), ShellError>> {
+    use crate::platform::DropEffect;
+    use arke_platform::windows::shell_drop;
+    let data = gpui_windows::take_dropped_data_object()?;
+    let marshaled = match shell_drop::marshal(&data) {
+        Ok(marshaled) => marshaled,
+        Err(error) => return Some(Err(error.into())),
+    };
+    let keys = shell_drop::held_keys(modifiers.control, modifiers.shift, modifiers.alt);
+    let allowed = shell_drop::allowed_effects(
+        drop_allows(DropEffect::Copy),
+        drop_allows(DropEffect::Move),
+        drop_allows(DropEffect::Link),
+    );
+    Some(crate::shell_host::drop_on_folder(
+        dest, marshaled, keys, allowed,
+    ))
 }
 
 /// The virtual files of the drop being handled, read from its source now; `None` when the drop
@@ -251,6 +375,47 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn inject_drop(data: windows::Win32::System::Com::IDataObject) {
     INJECTED_DROP.with(|d| *d.borrow_mut() = Some(data));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`show_drop_effect`] was last told on this thread: `None` before any call.
+    #[expect(clippy::option_option, reason = "not told yet, or told that a drop does nothing")]
+    static SHOWN_DROP_EFFECT: std::cell::Cell<Option<Option<crate::platform::DropEffect>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What tests' drags last showed on the cursor (`Some(None)`: that a drop does nothing), and
+/// forgets it.
+#[cfg(test)]
+#[expect(
+    clippy::option_option,
+    reason = "not told yet, or told that a drop does nothing"
+)]
+pub(crate) fn take_shown_drop_effect() -> Option<Option<crate::platform::DropEffect>> {
+    SHOWN_DROP_EFFECT.with(std::cell::Cell::take)
+}
+
+fn gpui_drop_effect(effect: crate::platform::DropEffect) -> gpui_windows::DropEffect {
+    match effect {
+        crate::platform::DropEffect::Copy => gpui_windows::DropEffect::Copy,
+        crate::platform::DropEffect::Move => gpui_windows::DropEffect::Move,
+        crate::platform::DropEffect::Link => gpui_windows::DropEffect::Link,
+    }
+}
+
+/// Shows what dropping the files dragged in from another program where the cursor is would do
+/// (`None`: nothing), while the drag move is handled (#609).
+pub(crate) fn show_drop_effect(effect: Option<crate::platform::DropEffect>) {
+    #[cfg(test)]
+    SHOWN_DROP_EFFECT.with(|shown| shown.set(Some(effect)));
+    gpui_windows::set_drop_effect(effect.map(gpui_drop_effect));
+}
+
+/// Whether the source of the drag from another program under way allows `effect`; true when no
+/// such drag is under way.
+pub(crate) fn drop_allows(effect: crate::platform::DropEffect) -> bool {
+    gpui_windows::drop_allows(gpui_drop_effect(effect))
 }
 
 /// Sets this thread up to read another program's dropped data and write out its files
@@ -364,6 +529,42 @@ fn media_space(root: &[u16]) -> Option<(u64, u64)> {
         let _ = unsafe { SetThreadErrorMode(previous, None) };
     }
     space
+}
+
+/// How long the drive list waits for an optical drive to say whether it holds a disc. A drive
+/// that spins up slowly just shows no free space instead of holding up the list (#647).
+const OPTICAL_SPACE_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Free and total bytes of the disc in an optical drive; `None` for an empty drive, a disc that
+/// answers nothing, or a drive that takes longer than [`OPTICAL_SPACE_WAIT`] (the query then
+/// finishes by itself on its thread). Never shows the "insert a disk" prompt.
+fn optical_space(root: &[u16]) -> Option<(u64, u64)> {
+    let root = root.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::platform::spawn_thread("optical-space", move || {
+        let _ = tx.send(media_space(&root));
+    });
+    rx.recv_timeout(OPTICAL_SPACE_WAIT).ok().flatten()
+}
+
+/// How a drive's free space is read for its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpaceRead {
+    /// Plain query: a fixed disk answers at once.
+    Direct,
+    /// Guarded query with a time limit: an optical drive may be empty or slow.
+    Optical,
+    /// Not asked here (network, floppy, other), or already read as removable media.
+    Skip,
+}
+
+/// Which way a drive of `drive_type` has its space read.
+const fn space_read(drive_type: u32) -> SpaceRead {
+    match drive_type {
+        DRIVE_FIXED => SpaceRead::Direct,
+        DRIVE_CDROM => SpaceRead::Optical,
+        _ => SpaceRead::Skip,
+    }
 }
 
 /// The user profile folder is labelled with its own name (the account name, as in Explorer's
@@ -525,10 +726,12 @@ impl Shell for WinShell {
                 DRIVE_CDROM => (t!("drive.cdrom").into_owned(), false),
                 _ => (t!("drive.other").into_owned(), false),
             };
-            let space = (drive_type == DRIVE_FIXED)
-                .then(|| disk_space(&root_w))
-                .flatten()
-                .or(removable_space);
+            let space = match space_read(drive_type) {
+                SpaceRead::Direct => disk_space(&root_w),
+                SpaceRead::Optical => optical_space(&root_w),
+                SpaceRead::Skip => None,
+            }
+            .or(removable_space);
             places.push(Place {
                 label: format!("{label} ({letter}:)"),
                 path: PathBuf::from(root),
@@ -549,8 +752,11 @@ impl Shell for WinShell {
             !arke_core::fs::is_ui_thread(),
             "open must not run on the UI thread"
         );
-        let file = wide(path.as_os_str());
-        let dir = path.parent().map(|p| wide(p.as_os_str()));
+        // Past `MAX_PATH` ShellExecuteEx cuts the path, and `…\abcdefg.zip` was opened as `…\ab`
+        // (#645): it gets a form short enough that keeps the file's own name.
+        let shown = long_path::shell_form(path);
+        let file = wide(shown.as_os_str());
+        let dir = shown.parent().map(|p| wide(p.as_os_str()));
         // SAFETY: initializes STA on this dedicated background thread; ShellExecuteEx needs COM.
         let com =
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
@@ -702,34 +908,47 @@ impl Shell for WinShell {
             !arke_core::fs::is_ui_thread(),
             "file_op must not run on the UI thread"
         );
-        // Copy or cross-drive move: total the size in the background (for speed) without blocking.
-        let sources = match op {
-            FileOp::Copy { sources, .. } => Some(sources.clone()),
-            FileOp::Move { sources, dest } => {
-                let drive = |p: &Path| {
-                    p.components()
-                        .next()
-                        .map(|c| c.as_os_str().to_ascii_lowercase())
-                };
-                sources
-                    .iter()
-                    .any(|s| drive(s) != drive(dest))
-                    .then(|| sources.clone())
-            }
-            _ => None,
-        };
-        if let Some(sources) = sources {
-            let progress = Arc::clone(progress);
-            crate::platform::spawn_thread("op-size", move || {
-                if let Some(total) = total_size(&sources) {
-                    progress
-                        .bytes_total
-                        .store(total, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
-        }
+        count_size(op, progress);
         let (result, undo) = fileops::perform_tracked(op, owner, progress);
         (result.map_err(ShellError::from), undo)
+    }
+
+    fn file_op_settled(
+        &self,
+        op: &crate::shell::SettledOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<crate::shell::OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<crate::shell::Undo>) {
+        debug_assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op must not run on the UI thread"
+        );
+        count_size(&op.op, progress);
+        let (result, undo) = fileops::perform_settled(op, owner, progress);
+        (result.map_err(ShellError::from), undo)
+    }
+
+    fn can_elevate(&self, paths: &[PathBuf]) -> bool {
+        // An Arke already running as administrator (UAC off, the built-in Administrator) has
+        // nothing more to ask for.
+        static UNELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *UNELEVATED.get_or_init(|| !elevation::is_elevated())
+            && !paths
+                .iter()
+                .any(|p| arke_core::remote::is_remote(p) || is_network_path(p))
+    }
+
+    fn file_op_elevated(
+        &self,
+        op: &crate::shell::SettledOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<crate::shell::OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        debug_assert!(
+            !arke_core::fs::is_ui_thread(),
+            "file_op_elevated must not run on the UI thread"
+        );
+        fileops::perform_elevated(op, owner, progress).map_err(ShellError::from)
     }
 
     fn drag_out(
@@ -797,9 +1016,12 @@ impl Shell for WinShell {
         fileops::undo_tracked(undo, owner, progress).map_err(ShellError::from)
     }
 
-    fn recycle_bin(&self) -> Result<Vec<crate::shell::RecycledItem>, ShellError> {
+    fn recycle_bin(
+        &self,
+        found: &mut dyn FnMut(Vec<crate::shell::RecycledItem>) -> bool,
+    ) -> Result<(), ShellError> {
         debug_assert!(!arke_core::fs::is_ui_thread());
-        crate::platform::windows::recycle::list().map_err(ShellError::from)
+        crate::platform::windows::recycle::list_each(found).map_err(ShellError::from)
     }
 
     fn recycle_restore(
@@ -918,6 +1140,31 @@ impl Shell for WinShell {
         debug_assert!(!arke_core::fs::is_ui_thread());
         crate::thumb_host::video_thumbnail(path, max_side)
             .map_err(|e| ShellError::Host(e.to_string()))
+    }
+
+    fn media_details(
+        &self,
+        path: &Path,
+    ) -> Result<Option<arke_core::media_info::MediaDetails>, ShellError> {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::thumb_host::media_details(path).map_err(|e| ShellError::Host(e.to_string()))
+    }
+
+    fn open_video(&self, path: &Path, max: (u32, u32)) -> Option<crate::video_host::VideoSession> {
+        // An unknown adapter (no window has rendered yet) makes the host report an error, and
+        // Quick Look shows the poster frame.
+        let adapter = gpui_windows::adapter_luid().unwrap_or(0);
+        Some(crate::video_host::open(path, adapter, max))
+    }
+
+    fn icon_resource(
+        &self,
+        path: &Path,
+        index: i32,
+        px: u32,
+    ) -> Option<arke_core::thumbs::Thumbnail> {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::platform::windows::icons::resource_icon(path, index, px)
     }
 
     fn shell_menu(
@@ -1064,6 +1311,8 @@ impl Shell for WinShell {
             let Some((target, is_dir)) = self.shortcut_target(&link) else {
                 continue;
             };
+            // A file opened by its long-path form is recorded that way: show its usual form.
+            let target = arke_core::path::unverbatim(&target);
             if is_dir || out.iter().any(|r| r.path == target) {
                 continue;
             }
@@ -1074,6 +1323,17 @@ impl Shell for WinShell {
 
     fn is_ejectable(&self, root: &Path) -> bool {
         crate::platform::windows::eject::is_ejectable(root)
+    }
+
+    fn is_optical(&self, root: &Path) -> bool {
+        let root_w = wide(root);
+        // SAFETY: root_w is NUL-terminated. GetDriveTypeW reads local mount info only.
+        unsafe { GetDriveTypeW(PCWSTR(root_w.as_ptr())) == DRIVE_CDROM }
+    }
+
+    fn disc_media(&self, root: &Path) -> crate::shell::DiscMedia {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::platform::windows::optical::media(root)
     }
 
     fn format_drive(&self, root: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
@@ -1112,7 +1372,10 @@ impl Shell for WinShell {
             !arke_core::fs::is_ui_thread(),
             "eject_drive must not run on the UI thread"
         );
-        Ok(crate::platform::windows::eject::eject_drive(root)?)
+        Ok(crate::platform::windows::eject::eject_drive(
+            root,
+            &crate::shell_host::eject_with_verb,
+        )?)
     }
 
     fn choose_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
@@ -1500,6 +1763,15 @@ impl Shell for WinShell {
         set_start_menu(on)
     }
 
+    fn taskbar_app_id(&self) -> Option<String> {
+        Some(taskbar_identity().0.to_owned())
+    }
+
+    fn update_pinned_shortcuts(&self) -> Result<usize, ShellError> {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        update_pinned_shortcuts()
+    }
+
     fn net_connect(&self, request: &crate::shell::NetConnect) -> Result<(), ShellError> {
         debug_assert!(!arke_core::fs::is_ui_thread());
         Ok(crate::platform::windows::net::connect(request)?)
@@ -1557,8 +1829,20 @@ impl Shell for WinShell {
         crate::platform::windows::cloud::verify(dir, plain)
     }
 
+    fn cloud_pending_items(
+        &self,
+        dir: &Path,
+        items: &[(std::sync::Arc<str>, bool)],
+    ) -> Vec<std::sync::Arc<str>> {
+        crate::platform::windows::cloud::pending_items(dir, items)
+    }
+
     fn folder_visit(&self, slot: u64, visit: Option<crate::shell::FolderVisit>) {
         crate::platform::windows::folder_visit::visit(slot, visit);
+    }
+
+    fn folder_revisit(&self, slot: u64) {
+        crate::platform::windows::folder_visit::revisit(slot);
     }
 
     fn decode_ansi(&self, bytes: &[u8]) -> String {
@@ -1781,13 +2065,22 @@ pub(crate) fn move_window(
     }
 }
 
-/// Returns whether the window ended up in front.
+/// How long `raise` waits for a minimized window to be restored before it tries to activate it.
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long `raise` keeps trying to take the foreground, and how far apart. Windows can apply the
+/// switch a moment after the call returns, or refuse it at first: right after a restore, and while
+/// the Start menu or another shell flyout that asked for the folder is still closing. Until it is
+/// gone it holds the foreground, and its thread can't be attached to, so an open from it ("Documents"
+/// in the Start menu) only flashed Arke's taskbar button (#573). Once it has closed, the foreground
+/// is a window Arke can attach to, or none, and the switch is allowed.
+const RAISE_FOR: std::time::Duration = std::time::Duration::from_millis(800);
+const RAISE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// Returns whether the window ended up in front. Runs on the `to-front` thread.
 fn raise(hwnd: isize, also: Option<u32>) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE,
-        SetForegroundWindow, ShowWindowAsync,
+        GetForegroundWindow, IsIconic, SW_RESTORE, ShowWindowAsync,
     };
     let target = HWND(hwnd as *mut _);
     // SAFETY: a plain Win32 call on Arke's own window.
@@ -1795,12 +2088,64 @@ fn raise(hwnd: isize, also: Option<u32>) -> bool {
         // Ignored: whether the window came to the front is read back at the end.
         // SAFETY: as above.
         let _ = unsafe { ShowWindowAsync(target, SW_RESTORE) };
+        // The restore is carried out by the window's own thread, a moment later. Activating the
+        // window before that leaves it minimized behind the foreground program with a flashing
+        // taskbar button, which is what Win+E on a minimized Arke did at times (#573).
+        let waited = std::time::Instant::now();
+        // SAFETY: as above.
+        while unsafe { IsIconic(target) }.as_bool() && waited.elapsed() < RESTORE_WAIT {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
+    let started = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        // SAFETY: no arguments.
+        if unsafe { GetForegroundWindow() } == target || take_foreground(target, also) {
+            if tries > 1 {
+                log::info!(
+                    "window to front: took {tries} tries over {} ms",
+                    started.elapsed().as_millis()
+                );
+            }
+            return true;
+        }
+        if started.elapsed() >= RAISE_FOR {
+            // SAFETY: no arguments.
+            let front = unsafe { GetForegroundWindow() };
+            log::info!(
+                "window to front: refused {tries} times over {} ms; in front: {}",
+                started.elapsed().as_millis(),
+                window_class(front)
+            );
+            return false;
+        }
+        std::thread::sleep(RAISE_RETRY_AFTER);
+    }
+}
+
+/// A window's class name, for the log ("none" without a window).
+fn window_class(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    if hwnd.0.is_null() {
+        return "none".to_owned();
+    }
+    let mut name = [0u16; 128];
+    // SAFETY: name is a writable buffer of the length passed; a window closed since gives 0.
+    let len = unsafe { GetClassNameW(hwnd, &mut name) };
+    String::from_utf16_lossy(&name[..usize::try_from(len).unwrap_or(0).min(name.len())])
+}
+
+/// One try at making `target` the foreground window, sharing input state with the thread that holds
+/// the foreground (and `also`) while `SetForegroundWindow` runs. True when it is in front after.
+fn take_foreground(target: windows::Win32::Foundation::HWND, also: Option<u32>) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
     // SAFETY: no arguments.
     let front = unsafe { GetForegroundWindow() };
-    if front == target {
-        return true;
-    }
     // SAFETY: no arguments.
     let me = unsafe { GetCurrentThreadId() };
     let mut threads: Vec<u32> = Vec::new();
@@ -1854,6 +2199,24 @@ fn format_drive_result(code: u32) -> Result<(), ShellError> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn optical_drives_have_their_space_read_with_a_limit() {
+        assert_eq!(space_read(DRIVE_CDROM), SpaceRead::Optical);
+        assert_eq!(space_read(DRIVE_FIXED), SpaceRead::Direct);
+        // Network drives, removable media (read earlier) and unknown types are not asked again.
+        assert_eq!(space_read(DRIVE_REMOTE), SpaceRead::Skip);
+        assert_eq!(space_read(DRIVE_REMOVABLE), SpaceRead::Skip);
+        assert_eq!(space_read(0), SpaceRead::Skip);
+    }
+
+    #[test]
+    fn a_missing_optical_drive_does_not_hold_the_list_up() {
+        // A drive that doesn't exist answers "not ready" or "not found" at once.
+        let started = std::time::Instant::now();
+        assert_eq!(optical_space(&wide(r"Q:\")), None);
+        assert!(started.elapsed() < OPTICAL_SPACE_WAIT + Duration::from_millis(500));
+    }
 
     #[test]
     fn shortcuts_are_not_recorded_as_recent() {
@@ -1967,7 +2330,8 @@ fn open_as(
     use windows::Win32::UI::Shell::{SEE_MASK_CLASSNAME, SEE_MASK_FLAG_NO_UI};
     let verb = wide("openas");
     let class = wide("Unknown");
-    let file = wide(path.as_os_str());
+    // Past `MAX_PATH`, by a form short enough (#645).
+    let file = wide(long_path::shell_form(path).as_os_str());
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         // CLASSNAME: use the Unknown class's verb whatever app the file type has.
@@ -1991,7 +2355,8 @@ fn open_with_dialog(
     owner: Option<windows::Win32::Foundation::HWND>,
 ) -> windows::core::Result<()> {
     use windows::Win32::UI::Shell::{OAIF_EXEC, OPENASINFO, SHOpenWithDialog};
-    let file = wide(path.as_os_str());
+    // Past `MAX_PATH`, by a form short enough (#645).
+    let file = wide(long_path::shell_form(path).as_os_str());
     let info = OPENASINFO {
         pcszFile: PCWSTR(file.as_ptr()),
         pcszClass: PCWSTR::null(),
@@ -2096,6 +2461,36 @@ mod command_tests {
     }
 }
 
+/// For a copy or a move to another drive: totals the size in the background (for the speed)
+/// without holding the operation up.
+fn count_size(op: &FileOp, progress: &Arc<crate::shell::OpProgress>) {
+    let sources = match op {
+        FileOp::Copy { sources, .. } => Some(sources.clone()),
+        FileOp::Move { sources, dest } => {
+            let drive = |p: &Path| {
+                p.components()
+                    .next()
+                    .map(|c| c.as_os_str().to_ascii_lowercase())
+            };
+            sources
+                .iter()
+                .any(|s| drive(s) != drive(dest))
+                .then(|| sources.clone())
+        }
+        _ => None,
+    };
+    if let Some(sources) = sources {
+        let progress = Arc::clone(progress);
+        crate::platform::spawn_thread("op-size", move || {
+            if let Some(total) = total_size(&sources) {
+                progress
+                    .bytes_total
+                    .store(total, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+}
+
 /// Total size of these files and folders (recursive, symlinks not followed). Gives up with `None`
 /// past 300k entries or 5 seconds; speed then uses completed files. Call from a background thread.
 fn total_size(sources: &[PathBuf]) -> Option<u64> {
@@ -2126,7 +2521,7 @@ fn total_size(sources: &[PathBuf]) -> Option<u64> {
 /// opens a new window. Call from a background thread.
 pub(crate) fn update_jump_list(pinned: &[PathBuf], recent: &[PathBuf]) -> Result<(), ShellError> {
     let labels = jumplist::Labels {
-        pinned: &t!("jumplist.pinned"),
+        favorites: &t!("sidebar.favorites"),
         recent: &t!("jumplist.recent"),
         new_window: &t!("tray.open"),
         new_window_args: crate::instance::NEW_WINDOW_ARG,
@@ -2321,6 +2716,34 @@ fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
         .filter(|l| !l.is_empty() && !l.contains(['\\', '/', ':']))
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod pin_flag_tests {
+    use super::only_process_flags;
+
+    #[test]
+    fn only_the_flags_of_arkes_own_processes_go() {
+        for flags in [
+            "--background",
+            " --background ",
+            "--relaunched --background",
+            "--after-update 1234",
+            "--after-update 0 --background",
+            "-Embedding",
+        ] {
+            assert!(only_process_flags(flags), "{flags}");
+        }
+        for kept in [
+            "",
+            r#""C:\Work""#,
+            r"--background C:\Work",
+            "--new-window",
+            "--search notes",
+        ] {
+            assert!(!only_process_flags(kept), "{kept}");
+        }
+    }
 }
 
 #[cfg(test)]

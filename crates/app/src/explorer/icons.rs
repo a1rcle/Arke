@@ -393,6 +393,12 @@ impl Explorer {
     pub(crate) fn thumbnail_px(&self) -> u32 {
         arke_core::thumbs::source_size(f32::from(self.tile().image), self.measured.ui_scale)
     }
+
+    /// Physical size of an icon drawn `logical` pixels wide on this view's display, for icons
+    /// other views draw beside it (a favorite's custom icon in the sidebar).
+    pub(crate) fn icon_px_for(&self, logical: gpui::Pixels) -> u32 {
+        crate::media::icon_source_px(f32::from(logical), self.measured.ui_scale)
+    }
 }
 
 #[cfg(test)]

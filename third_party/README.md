@@ -61,21 +61,49 @@ When gpui-pre is upgraded:
 4. `cargo xtask gpui-patches check`, then update the versions in the headings below and drop
    the entries of changes upstream has.
 
-## gpui-pre-windows 0.3.11
+## gpui-pre-windows 0.3.14
 
 Zed's Windows platform crate (Apache-2.0), unchanged except for:
 
 - `Cargo.toml` `image` features: only `bmp`, `gif`, `jpeg`, `png`, `rayon`, `tiff` and `webp`,
   as in gpui-pre below.
+- Right-to-left text (`src/direct_write.rs` `DrawGlyphRun`, `StringIndexConverter`,
+  `glyph_utf16_start_indices`): zed-industries/zed#67281 (which supersedes #57237), still open
+  upstream. DirectWrite has already reordered and shaped the run; upstream dropped its
+  `bidiLevel` and `baselineOriginX`, so Arabic, Hebrew and Persian came out reversed. A
+  right-to-left run is now laid out leftwards from its baseline origin, glyphs are sorted left
+  to right, the run width ignores glyph offsets, and UTF-16 positions map to UTF-8 through a
+  table (none for ASCII) because such runs report their clusters in descending order. Since
+  0.3.14 the PR's tab hunk is in too: a tab's invisible glyph sits where the layout's hit test
+  puts it (`metrics.left`) instead of at the end of the line so far, and the width is the
+  furthest right edge. Its tests come along: the pure ones (`test_cluster_map`,
+  `test_cluster_map_handles_rtl_clusters` and
+  `test_string_index_converter_handles_descending_utf16_indices`) and
+  `rtl_runs_are_laid_out_in_visual_order` (DirectWrite with Segoe UI); as in the PR, the Hebrew
+  strings leave `tabs_preserve_native_advances_and_cursor`. Drop this once upstream has it; see
+  `LineLayout::split_at` under gpui-pre for the other half, and the wrapped right-to-left text
+  there for `wrapped_rtl_names_fill_their_lines_and_end_with_the_ellipsis`. (#277)
 - `src/platform.rs` `Platform::drag_threshold`: reports `SM_CXDRAG` and `SM_CYDRAG` (at 96 DPI, so
   logical pixels) for the drag threshold of gpui-pre (see there). Usually 4 px; GPUI's own was 2 px,
   twice as sensitive as File Explorer.
-- `src/directx_renderer.rs`: the two path intermediate textures (one of them 4x MSAA) are made on
-  the first frame that draws a path, and dropped when the window is resized or on the next frame
-  without paths, instead of being kept for every window at all times. Together they take 20 of the
-  28 bytes per window pixel. On GPUs that share system memory (integrated graphics), that memory
-  counts as the process's private bytes: about 70 MB for a maximized window on a 2880x1800 screen.
-  Arke itself draws no paths (the progress ring is SVG layers). (#95)
+- `src/directx_renderer.rs` `DirectXResources::depth_stencil_texture`, `ensure_depth_buffer`,
+  `is_opaque_rectangle`, `render`, `pre_draw`: a window's depth buffer is made on the first frame
+  that has an opaque rectangle, and dropped when the window is resized or on the next frame
+  without one, instead of being kept for every window at all times. The depth buffer
+  (`D32_FLOAT`, 4 bytes per window pixel) came with 0.3.14: opaque rectangles (solid, fully
+  opaque, square corners, no border) are drawn first, front to back, writing depth, and every
+  later pass skips the pixels they cover. That pass is the only one that writes depth, so a frame
+  without such a quad skips it and binds no depth buffer, which turns the depth test off and
+  changes nothing; `is_opaque_rectangle` is the shader's test of the same name (a quad it missed
+  would not be drawn, `opaque_rectangles_match_the_shader`). `RUST_LOG=gpui_windows=debug` logs
+  each time the buffer is made or dropped. Per window pixel: the swap chain's 3 buffers take 12
+  bytes. 0.3.11 added 20 for the path intermediate textures (one of them 4x MSAA), which Arke
+  made only while paths were drawn; 0.3.14 draws paths in tiles without them (that half of this
+  patch is gone), and adds the 4 of the depth buffer. So a window now takes 12 bytes per pixel
+  on frames without opaque rectangles and 16 with them (upstream: 16 always). A window that
+  draws an opaque rectangle costs 4 bytes per pixel more than with 0.3.11 and Arke's patch, about
+  21 MB for a maximized window on a 2880x1800 screen. On GPUs that share system memory
+  (integrated graphics), that memory counts as the process's private bytes. (#95)
 - Idle vsync (`src/frame_gate.rs`, new; `src/platform.rs` `begin_vsync_thread`; `src/window.rs`
   `frame_waker`, `schedule_frame` and `draw`; `src/events.rs` `draw_window`, `report_visibility`,
   and the resize failure path). Upstream, the `VSyncProvider` thread invalidates every window on
@@ -102,6 +130,10 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   contact now wakes the window, and the window keeps drawing while the gesture runs or glides
   on (`RUNNING`, `INERTIA`). Before, a two-finger scroll over a window that hadn't been clicked
   read one update and stopped until a click woke the window. (#258)
+- `src/window.rs` `PlatformWindow::start_window_move` (upstream's Windows window leaves the
+  default, which does nothing): posts `WM_NCLBUTTONDOWN` with `HTCAPTION` at the cursor after
+  `ReleaseCapture`, so the system's move loop takes over as if the title bar had been pressed.
+  Arke uses it when the search box is dragged.
 - `src/window.rs` `impl Drop for WindowsWindow`: a window closed from its title bar has already
   been destroyed by Windows when GPUI drops it, so hiding it, revoking its drop target and
   destroying it again each failed and logged an "invalid window handle" error (four per closed
@@ -119,6 +151,27 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   is dispatched the app takes the data object with `take_dropped_data_object` to read the files
   (Arke's `platform/windows/virtual_drop.rs`). `CF_HDROP` still wins when a source offers both. A drag offering
   neither logs its formats, so a report says what the source offered.
+- `src/virtual_drop.rs` and `src/window.rs` `dropped_paths` and `Drop`: a source whose `CF_HDROP`
+  names no files (Bandizip's "fast drag and drop", which extracts straight into the folder its
+  shell drag-and-drop handler is told about) lists the marker `SHELL_DROP_ROOT`, and its data
+  object is taken the same way, for Arke to hand to the folder's drop target in the shell (#553;
+  Arke's `platform/windows/shell_drop.rs`). Upstream entered such a drag with no paths, so the
+  drop did nothing.
+- `src/drop_effect.rs` (new) and `src/window.rs` `WindowsDragDropHandler` (`report_keys`,
+  `DragEnter`, `DragOver`, `DragLeave`, `Drop`): drags from other programs follow the keys held
+  and say what a drop would do. Upstream ignored the key state OLE passes and always answered
+  copy; the window's modifiers stayed as they were before the drag, since the source has the
+  keyboard while it drags, so Shift held while dragging from the desktop still copied (#609).
+  When the drag's keys change, a `ModifiersChanged` event goes to GPUI before the
+  `FileDropEvent`, so `Window::modifiers` is right while the drag and the drop are handled. The
+  app answers what the drop would do with `set_drop_effect` while it handles the drag move, and
+  that effect, if the source allows it (else the first it allows of copy, move and link), goes
+  back to OLE and the cursor; nothing said is a copy, as before. `drop_allows` tells the app what
+  the source allows while its drag is dispatched. The drop itself still reports a copy to the
+  source, since Arke moves the files itself and a source told "moved" may delete them.
+- `src/window.rs` `listed_paths`: a source that answers `QueryGetData` for `CF_HDROP` but refuses
+  `GetData` with `DV_E_FORMATETC` while the drag passes over (WeChat hands it over only on the drop)
+  is logged at debug level, not as an error (#482).
 - `src/events.rs` `WM_MOUSEACTIVATE` (`mouse_activate_answer`, `handle_mouse_activate_msg`,
   `handle_mouse_down_msg`, `handle_mouse_up_msg`) and `src/window.rs` `activate_on_release`: a left
   press in the client area of an inactive window answers `MA_NOACTIVATE`, and the window is
@@ -164,6 +217,11 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   before the message returns `TRUE`. This runs before the window state is looked at, and the
   handler must not touch GPUI (Arke answers from a snapshot, see `crates/app/src/api.rs` and
   `docs/integration.md`). Other `WM_COPYDATA` messages get the default handling. (#193)
+- `src/window.rs` `set_destroy_handler`, `window_procedure`; `src/gpui_windows.rs` export: the
+  app can set a handler that runs with each window's HWND on `WM_DESTROY`, before GPUI handles the
+  message, without looking at the window state (the same rules as the `WM_COPYDATA` handler).
+  Arke takes the taskbar's AppUserModel properties off its windows there, as Windows requires
+  before a window is gone (`crates/platform/src/windows/app_id.rs`). (#589)
 - `src/direct_write.rs` `get_name`: a font with no name in the UI locale or in en-us (a Chinese
   font named only in zh-TW, on a zh-CN system) takes its first name instead of failing, so it is
   no longer left out of the font list with a "No localised string" error per font. (#343)
@@ -199,8 +257,11 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   instead. These windows ask DWM for a dark frame in either theme, or the border is drawn white.
   None of it runs on Windows 11 except the root visual the scene now hangs off. Arke's own
   change to it: anchored popups (menus) are left out, since they have no frame and are never
-  active. Re-apply on every GPUI upgrade until upstream has it, then take upstream's version.
-  (#420)
+  active. The composition target keeps upstream's `CreateTargetForHwnd(hwnd, false)` (0.3.14,
+  zed#66368, so child windows such as a WebView2 show above the scene; the PR was written
+  against `true`): it only orders the tree against child windows, which Arke's windows don't
+  have, and the border visual is in the same tree as the scene. Re-apply on every GPUI upgrade
+  until upstream has it, then take upstream's version. (#420)
 - DirectX devices made ahead on another thread (`src/directx_devices.rs` `PendingDevices`;
   `src/platform.rs` `new`, `pending_devices`, `attach_pending`, `connect_initially`,
   `finish_attach`, `attach_gpu`, `detach_gpu`, `is_windowed`, `run` and `open_window`). Upstream
@@ -211,22 +272,26 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   adapter loop from 0, same flags), hands them over, then makes the renderer's shaders while
   holding the device's shader cache. `run` no longer waits for them: the platform counts as
   windowed, and the first `open_window` (or the end of the launch callback, if it opened none)
-  takes them and does the rest of `attach_gpu` (DirectWrite's GPU state, vsync) as before. So the
-  work overlaps DirectWrite, the platform window and the app's launch callback, and the first
-  window waits only for what isn't ready yet. If the app starts headless after all, the devices
-  are dropped unused; if the thread can't start or panics, they are made on the UI thread. A
+  takes them and does the rest of `attach_gpu` (vsync) as before. Since 0.3.14 DirectWrite keeps
+  no GPU state (color glyph layers are combined on the CPU), so it is no longer told about the
+  devices, here or after a device lost. So the work overlaps DirectWrite, the platform window
+  and the app's launch callback, and the first window waits only for what isn't ready yet. If
+  the app starts headless after all, the devices are dropped unused; if the thread can't start or
+  panics, they are made on the UI thread. A
   failure still panics with "failed to initialize DirectX", now at the first window instead of
   before the launch callback. Device lost is handled as before. The log says how long the devices
   took and how long the UI thread waited for them.
 - Shaders shared per device (`src/directx_renderer.rs` `PipelineShader`, `PipelineShaders`,
-  `ShaderCache`, `PipelineState::new`, `DirectXRenderPipelines::new`, `DirectXRenderer::new`,
-  `handle_device_lost_impl`; `src/directx_devices.rs` `DirectXDevices::shaders`). Upstream every
-  window's renderer made the eight pipelines' sixteen shaders and their blend states again, so
-  each menu level (an `AnchoredPopup` window) did too, and debug builds compiled them from
-  source each time. They are made once per device and shared; each window only makes its
-  instance buffers. New devices after a device lost start with an empty cache, which the first
-  window recovering onto them fills. `RUST_LOG=gpui_windows=debug` logs each window renderer's
-  creation time.
+  `ShaderCache`, `PipelineState::new`, `OpaqueQuadPipeline::new`, `DirectXRenderPipelines::new`,
+  `DirectXRenderer::new`, `handle_device_lost_impl`; `src/directx_devices.rs`
+  `DirectXDevices::shaders`). Upstream every window's renderer made the eight pipelines' sixteen
+  shaders (0.3.14: shadow, quad, opaque quad, path tile, underline and the three sprite kinds)
+  and their blend and depth-stencil states again, so each menu level (an `AnchoredPopup` window)
+  did too, and debug builds compiled them from source each time. They are made once per device
+  and shared; each window only makes its instance buffers (and the path curve and paint
+  buffers). New devices after a device lost start with an empty cache, which the first window
+  recovering onto them fills. `RUST_LOG=gpui_windows=debug` logs each window renderer's creation
+  time.
 
   Both worth offering upstream.
 - Text locale (`src/direct_write.rs` `DirectWriteState::layout_locale`, `set_locale`,
@@ -240,10 +305,105 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   locale. The user locale is kept without the buffer's trailing NULs, so it compares equal to the
   same name passed in. Worth offering upstream with the gpui-pre half.
 
-## gpui-pre 0.3.11
+- Touch screens (`src/touch.rs`, new; `src/events.rs` `handle_pointer_msg`,
+  `handle_pointer_capture_changed_msg`, `touch_event` and the `WM_POINTER*` arms of `handle_msg`;
+  `src/window.rs` `WindowsWindowState::touches`): contacts of `PT_TOUCH` pointers are reported as
+  `PlatformInput::Touch` and not passed to `DefWindowProc`, so Windows makes no mouse messages for
+  them. Upstream left them to `DefWindowProc`, which turns a finger into the mouse: a drag on the
+  file list drew a marquee or dragged files instead of scrolling (#378). GPUI's own recognizer
+  then turns taps into clicks and drags into scroll events (`ScrollSource::Touch`) that glide on
+  after a flick, and offers long presses, which Arke claims (`crates/app/src/touch_hold.rs`). Pen
+  and touchpad pointers, the mouse, and touches on the title bar or other non-client parts
+  (`WM_NCPOINTER*`) are unchanged. Windows reuses pointer ids, so each contact gets a new
+  `TouchId`, and updates of a finger held still are left out. A contact that starts while GPUI
+  can't take input (an event handler runs a message loop) is left to `DefWindowProc` as before;
+  one already reported that ends meanwhile is reported as cancelled before the next touch event,
+  since the recognizer follows one touch at a time and would ignore the others while it waits.
+  Touching an anchored popup doesn't activate it (`WM_POINTERACTIVATE`, as `WM_MOUSEACTIVATE`).
+- Shared textures (`src/directx_renderer.rs` `draw_surfaces`, `SharedTextures`, `SharedRing`,
+  `SharedFrame`, `open_shared_ring`, `SHARED_TEXTURE_WAIT_MS`, the `surface_sprites` pipeline and
+  `render`'s `begin_frame`/`end_frame`; `src/directx_devices.rs` `ADAPTER_LUID`, `adapter_luid`;
+  `src/gpui_windows.rs` export): draws gpui-pre's `SurfaceSource::SharedTexture` (see there), the
+  Windows side of the `surface` element, which upstream leaves empty on Windows
+  (`draw_surfaces` did nothing). A ring is opened on this window's device with
+  `ID3D11Device1::OpenSharedResource1` the first frame that draws it (a shader resource view and
+  the keyed mutex per texture) and dropped after the first frame that doesn't, so a window
+  without one does nothing extra; a device lost drops them all. Each frame is drawn with the
+  polychrome sprite shaders as a sprite covering the whole texture (the shader divides the tile
+  by the texture's size), from an instance buffer of its own, with a sampler that clamps at the
+  edges; the texture's keyed mutex is held (key 0) around the draw, and a texture the producer
+  holds past 8 ms is left out of that frame. `AcquireSync` reports a timeout as a success code,
+  so it is called through the vtable and its code compared. Which texture of the ring to draw is
+  read when the scene is presented (`SharedTexture::current_index`), so a new frame needs only
+  gpui-pre's `Window::request_present`. `adapter_luid` says which adapter the devices were made
+  on, so the producer (Arke's video host) makes its textures there. Arke plays Quick Look's
+  videos with it (#37).
+- `src/window.rs` `toggle_fullscreen` and `WindowsWindowState::fullscreen_placement`: going
+  fullscreen saves the window's whole placement (`GetWindowPlacement`: maximized or not, and the
+  restored bounds) and leaving puts it back (`SetWindowPlacement`) after upstream's own restore
+  of the style and rectangle. Upstream only put the rectangle back, so a maximized window came
+  back maximized in size but with its restored bounds as the maximized ones. Quick Look's video
+  fullscreen (#37).
+- `src/window.rs` `set_background_appearance`: `WindowBackgroundAppearance::AcrylicBackdrop` (see
+  gpui-pre below) sets `DWMWA_SYSTEMBACKDROP_TYPE` to `DWMSBT_TRANSIENTWINDOW` (3), through the
+  same `dwm_set_window_composition_attribute` as Mica and Mica Alt, so it needs the same Windows 11
+  build (22621) and does nothing before it. Arke's "Acrylic" background material.
+- GPU memory after the last window (`src/platform.rs` `schedule_idle_gpu_release`,
+  `release_idle_gpu`, `IDLE_GPU_TIMER_ID`, `IDLE_GPU_DELAY_MS`,
+  `WindowsPlatformState::idle_gpu_release`, the `WM_TIMER` arm of `handle_msg`,
+  `handle_gpui_events` and `open_window`;
+  `src/directx_devices.rs` `DirectXDevices::release_idle_memory`). Direct3D 11 destroys released
+  objects only when the immediate context is flushed, and with no window left nothing draws, so
+  upstream kept the closed windows' swap chain buffers, atlas textures and instance buffers, plus
+  the driver's internal buffers, until the next window drew (Arke stays running in the tray). Two
+  seconds after the last window closes (counted from the last close; a window opened meanwhile
+  cancels it before it is made), the platform window's timer calls `ClearState` and `Flush` on
+  the shared immediate context and `IDXGIDevice3::Trim`. The device, the shaders and vsync stay:
+  making the device again costs 0.2–0.6 s. `ClearState` is safe with no window: a new window's
+  renderer sets its rasterizer state when it is made and binds everything else every frame. The
+  log says how long it took (`GPU memory released`). Test:
+  `releasing_idle_memory_keeps_the_device`. Worth offering upstream. (#658)
+
+## gpui-pre 0.3.14
 
 Zed's GPUI (Apache-2.0), unchanged except for:
 
+- `src/text_system/line_layout.rs` `LineLayout::split_at` (and a test in `line.rs`): from
+  zed-industries/zed#67281, with the right-to-left glyph runs in gpui-pre-windows. It assumed
+  glyph byte indices ascend, but a right-to-left run is in visual order, so splitting such a
+  line could overflow; it now tests each glyph's index. (#277)
+- Wrapped right-to-left text (`src/text_system/line_layout.rs`
+  `LineLayout::is_visually_reordered`, `wrap_reordered`, and
+  `LineLayoutCache::layout_wrapped_line`): zed-industries/zed#67197, still
+  open upstream. With the glyph runs above in visual order, `compute_wrap_boundaries` cut a
+  right-to-left paragraph where its glyphs crossed the wrap width from the left, so a two-line
+  name in the icons view had its end on the first line, fragments on the second and text out
+  of its tile. A line whose glyphs shaping reordered is now broken in reading order (the same
+  break opportunities, measured from the glyph advances), each line keeps the visual order its
+  glyphs have in the whole line, and the lines are laid end to end so `paint_line` draws them
+  unchanged; it doesn't shape again. Left-to-right text keeps the old path. Chosen over
+  zed-industries/zed#67098, which does the same for every wrapped line (left-to-right too, with
+  a sort and a new layout each time) and conflicts with upstream; #67197 applies on top of
+  #67281 as is. Arke's additions: a line that fits is left alone before its glyphs are looked
+  at, so text that doesn't wrap costs nothing more, and the whitespace a wrapped line ends with
+  takes no room, since the fitting doesn't count it (otherwise a centered first line could
+  overflow its tile by a space); the PR's tests, which come along, expect that. Hit testing of
+  wrapped right-to-left rows (`index_for_position`, `position_for_index`) is unchanged, as in
+  the PR; #67098 also covers it. Drop this once upstream has a fix. (#277)
+- `src/text_system/line_wrapper.rs` `directional_affix` (used by `truncate_line` and
+  `truncate_wrapped_line`): the truncation affix gets a right-to-left mark (U+200F, no width)
+  on its far side when it cuts right-to-left text, so the `…` of a long Arabic, Hebrew or
+  Persian name sits at the name's reading end (its left) instead of next to its first word
+  (a neutral character at the end of a left-to-right line goes right). Only when the letter
+  it follows (precedes, truncating from the start) is right to left and the removed text has
+  no left-to-right letter next to it; left-to-right text gets the affix unchanged, and the
+  check only runs on text that is being truncated. Right-to-left letters are found by their
+  Unicode blocks (`letter_is_right_to_left`), close to the bidi classes R and AL. Tests:
+  `the_affix_takes_the_direction_of_the_text_it_cuts`, and gpui-pre-windows
+  `wrapped_rtl_names_fill_their_lines_and_end_with_the_ellipsis` (DirectWrite with Segoe UI: a
+  long Arabic and a long Hebrew name in a medium icon's tile fill both lines, stay inside it,
+  start on the first line and end with the ellipsis at the left). Worth offering upstream.
+  (#277)
 - `Cargo.toml` `image` features: only `bmp`, `gif`, `jpeg`, `png`, `rayon`, `tiff` and `webp`.
   Upstream also enables `dds`, `exr`, `ff`, `hdr`, `ico`, `pnm`, `qoi` and `tga`, which compiled
   decoders (`exr` and `qoi` with their own crates) that Arke never reaches: its thumbnails,
@@ -289,6 +449,25 @@ Zed's GPUI (Apache-2.0), unchanged except for:
   line wrappers' char width caches are emptied (the pool's entries stay, since handles out of it
   put their cache back under the same key). Arke calls it with `win::text_locale` when the UI
   language is applied (`crates/app/src/lib.rs` `apply_language`).
+- `src/elements/surface.rs` `SurfaceSource::SharedTexture`, `SharedTexture` and `surface` (now
+  also on Windows), `src/scene.rs` `PaintSurface::texture` and `src/window.rs`
+  `Window::paint_shared_texture` (all Windows only): the `surface` element draws a frame of a
+  ring of Direct3D 11 textures another process shares through NT handles (BGRA, keyed mutex),
+  fitted like an image (`ObjectFit::Contain` letterboxes it). Upstream's surface takes only a
+  CoreVideo buffer (macOS). The ring has an id of its own, so textures opened for one ring are
+  never used for a later one that reuses a handle value. Which texture holds the frame is an
+  atomic (`SharedTexture::current`) read when the scene is presented, not when it is painted, and
+  `Window::request_present` (new) presents the last drawn scene again on the next frame without
+  rendering any view (`needs_present`, as after a draw, and the platform's frame source woken as
+  for a next-frame callback): a video's new frame costs a present, not a render of the window's
+  views. gpui-pre-windows draws it (see there). Arke plays Quick Look's videos with it (#37).
+- `src/app.rs` `App::hide_cursor_until_mouse_moves`: the platform's own call (GPUI uses it while
+  typing), for the app. Quick Look's video in fullscreen hides the pointer with its controls
+  (#37).
+- `src/platform.rs` `WindowBackgroundAppearance::AcrylicBackdrop`: a third Windows 11 backdrop
+  beside `MicaBackdrop` and `MicaAltBackdrop`, applied by gpui-pre-windows (see there). Other
+  platforms compare against `Blurred` only, so they treat it like any other non-blurred
+  appearance.
 
 The test platform, which only builds with the `test-support` feature:
 
@@ -299,8 +478,16 @@ The test platform, which only builds with the `test-support` feature:
   `simulate_window_a11y_action`, and `VisualTestContext::simulate_a11y_activation` and
   `simulate_a11y_action`, which run until parked.
 
+- `src/platform/test/window.rs` and `src/app/test_context.rs`: `start_window_move` counts instead
+  of panicking, and `TestWindow::window_moves`, `TestAppContext::window_moves` and
+  `VisualTestContext::window_moves` read the count.
+
 With them, tests read what a screen reader is given through `Window::debug_a11y_tree_json`
 (`crates/app/src/tests/a11y_tree.rs`, #322).
+
+- `src/gestures.rs` `advance_gesture_clock` (test support only) and `now`: the touch recognizer
+  reads its own clock, which a test can hold still and move by hand, so a flick's release velocity
+  and glide don't depend on how busy the machine is. Without a test moving it, it is the real time.
 
 The `examples`, `tests` and `benches` folders and their
 `Cargo.toml` entries are left out. Offered upstream; drop this copy once a gpui-pre has it.

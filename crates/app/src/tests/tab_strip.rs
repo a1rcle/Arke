@@ -276,3 +276,44 @@ fn scroll_buttons_show_when_the_tabs_overflow(cx: &mut TestAppContext) {
         "three tabs fit again: no buttons"
     );
 }
+
+/// A tab on the strip shows its folder's full path on hover, as a tab in the sidebar does; the
+/// tabs keep their width and the strip its scroll buttons.
+#[gpui::test]
+fn a_tab_on_the_strip_shows_its_path_on_hover(cx: &mut TestAppContext) {
+    let (ws, cx) = strip_with_tabs(cx, 14, 14, 1200.);
+    let tab = bounds(cx, "tab-1");
+    assert!(
+        tab.size.width >= theme::scaled_px(160.) - px(0.5),
+        "{tab:?}"
+    );
+    assert!(cx.debug_bounds("strip-scroll-right").is_some());
+    assert_eq!(
+        ws.update(cx, |ws, cx| ws.tab_tip(1, cx)),
+        Some(folder(1)),
+        "the full path"
+    );
+    // Over the title, clear of the close button at the tab's end.
+    let at = Point {
+        x: tab.left() + px(24.),
+        y: tab.center().y,
+    };
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(800));
+    settle(cx);
+    assert!(
+        cx.debug_bounds("tooltip-card").is_some(),
+        "the path, on hover"
+    );
+    let away = Point {
+        x: px(1100.),
+        y: px(650.),
+    };
+    cx.simulate_mouse_move(away, None, Modifiers::none());
+    settle(cx);
+    assert!(
+        cx.debug_bounds("tooltip-card").is_none(),
+        "gone with the pointer"
+    );
+}

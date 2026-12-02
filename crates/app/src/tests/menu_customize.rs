@@ -204,6 +204,48 @@ fn menu_entries_reorder_by_drag_in_settings(cx: &mut TestAppContext) {
     assert!(above(cx, "menu-preview", "open", "more_options"));
 }
 
+/// Settings › Context menu drags with the favorites' reorder (`arke_ui::reorder`): the order
+/// changes and is saved while the row is still held, the row's own place stays empty meanwhile,
+/// and once let go it is drawn in its new place.
+#[gpui::test]
+fn menu_rows_reorder_live_with_the_shared_drag(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(size(px(1400.), px(3000.)));
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        ws.settings_category_for_test(&t!("settings.context_menu"), cx);
+    });
+    refresh(cx);
+    let (from, to) = (drawn(cx, "menu-row properties"), drawn(cx, "menu-row open"));
+    cx.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        from.center() + point(px(8.), px(-2.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    refresh(cx);
+    cx.simulate_mouse_move(to.center(), Some(MouseButton::Left), Modifiers::none());
+    refresh(cx);
+    // Held: already in its new place in the stored order.
+    assert_eq!(settings(cx).menu_order, first("properties"));
+    let open = drawn(cx, "menu-row open");
+    assert!(
+        open.top() > to.top(),
+        "Open made room below: {open:?} {to:?}"
+    );
+    cx.simulate_mouse_up(to.center(), MouseButton::Left, Modifiers::none());
+    refresh(cx);
+    assert_eq!(settings(cx).menu_order, first("properties"));
+    let properties = drawn(cx, "menu-row properties");
+    assert!(
+        properties.top() < drawn(cx, "menu-row open").top(),
+        "drawn at the top once let go: {properties:?}"
+    );
+}
+
 /// The menus follow the order set in Settings: an entry moved to the top comes first in a
 /// folder's and a file's menu, joining Open's group. Unknown keys are ignored and entries
 /// turned off stay off (#263).

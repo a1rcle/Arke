@@ -389,3 +389,156 @@ fn the_recycle_bin_tab_keeps_nothing_of_a_removed_drive(cx: &mut TestAppContext)
         assert!(!v.history.can_go_forward());
     });
 }
+
+/// Opens the Recycle Bin page over `C:\o` with `shell`'s fake bin, without waiting for a listing.
+fn open_bin_page<'a>(
+    cx: &'a mut TestAppContext,
+    shell: &Arc<FakeShell>,
+) -> (
+    Entity<crate::recycle_bin::RecycleBin>,
+    &'a mut VisualTestContext,
+) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(shell), r"C:\o");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| ws.open_recycle_for_test(window, cx));
+    });
+    let page = ws
+        .update(cx, |ws, _| ws.recycle_for_test())
+        .expect("page should be open");
+    (page, cx)
+}
+
+/// #660: a bin of 20,000 items, big folders among them, read slowly. The first items show as
+/// soon as they are read, without waiting for the rest; Restore all and Empty wait for the whole
+/// bin; window activation meanwhile doesn't start the listing over (it used to, so a slow bin
+/// never showed); and the listing ends with every item, newest first, and no "Loading" left.
+#[gpui::test]
+fn a_big_bin_shows_its_first_items_while_the_rest_is_read(cx: &mut TestAppContext) {
+    const TOTAL: usize = 20_000;
+    const CHUNK: usize = 500;
+    const FOLDER: u64 = 5 << 30;
+    let shell = Arc::new(FakeShell::default());
+    let (gate_tx, gate) = flume::unbounded();
+    *shell.recycle_gate.lock() = Some(gate);
+    shell.recycle_chunk.store(CHUNK, Ordering::Relaxed);
+    *shell.recycled.lock() = (0..TOTAL)
+        .map(|ix| {
+            let folder = ix % 10 == 0;
+            crate::shell::RecycledItem {
+                now: format!(r"C:\$Recycle.Bin\S-1\$R{ix:06}"),
+                name: if folder {
+                    format!("folder {ix}")
+                } else {
+                    format!("file {ix}.txt")
+                },
+                from: PathBuf::from(r"C:\o"),
+                deleted: Some(std::time::UNIX_EPOCH + Duration::from_secs(ix as u64)),
+                size: if folder { FOLDER } else { 1 },
+                is_dir: folder,
+            }
+        })
+        .collect();
+    let (page, cx) = open_bin_page(cx, &shell);
+
+    // The first batch shows while the rest waits on the slow bin.
+    wait_page(cx, &page, "the first batch", |p, _| {
+        p.items_for_test().len() == CHUNK
+    });
+    page.update(cx, |p, cx| {
+        assert!(!p.loading_for_test(), "the items show, not Loading");
+        assert!(p.listing_for_test(), "the rest is still read");
+        assert!(!p.whole_bin_for_test(cx), "Restore all and Empty wait");
+        assert_eq!(
+            p.status_for_test(cx),
+            tn!("recycle.listing", CHUNK).into_owned()
+        );
+    });
+
+    // Window activation goes on with the listing running, rather than starting over.
+    for _ in 0..3 {
+        page.update(cx, crate::recycle_bin::RecycleBin::refresh);
+        cx.run_until_parked();
+    }
+    assert_eq!(shell.recycle_listings.load(Ordering::Relaxed), 1);
+
+    for _ in 1..TOTAL / CHUNK {
+        gate_tx.send(()).unwrap();
+    }
+    wait_page(cx, &page, "the whole bin", |p, _| !p.listing_for_test());
+    page.update(cx, |p, cx| {
+        let names = p.items_for_test();
+        assert_eq!(names.len(), TOTAL);
+        assert_eq!(names[0], "file 19999.txt", "newest first");
+        assert_eq!(names[TOTAL - 1], "folder 0");
+        assert!(!p.loading_for_test());
+        assert!(p.whole_bin_for_test(cx));
+        let folders = (TOTAL / 10) as u64;
+        let size = folders * FOLDER + (TOTAL as u64 - folders);
+        assert_eq!(
+            p.status_for_test(cx),
+            tn!(
+                "recycle.summary",
+                TOTAL,
+                size = arke_core::format::format_size(size)
+            )
+            .into_owned()
+        );
+    });
+    assert_eq!(shell.recycle_listings.load(Ordering::Relaxed), 1);
+}
+
+/// #660: a bin that can't be listed says why instead of staying on "Loading": with nothing read,
+/// the reason shows in place of the list; with a part read, those items show and the reason is in
+/// a toast, and Restore all and Empty wait for a whole listing.
+#[gpui::test]
+fn a_bin_that_cant_be_listed_says_why_instead_of_loading(cx: &mut TestAppContext) {
+    let shell = Arc::new(FakeShell::default());
+    *shell.recycle_error.lock() = Some("The bin can't be read".to_owned());
+    let (page, cx) = open_bin_page(cx, &shell);
+    wait_page(cx, &page, "the listing ends", |p, _| !p.listing_for_test());
+    page.update(cx, |p, _| {
+        assert!(!p.loading_for_test(), "no Loading left");
+        assert_eq!(p.error_for_test().as_deref(), Some("The bin can't be read"));
+    });
+
+    // Part of it read.
+    let item = |name: &str, secs: u64| crate::shell::RecycledItem {
+        now: format!(r"C:\$Recycle.Bin\S-1\$R{name}"),
+        name: name.to_owned(),
+        from: PathBuf::from(r"C:\o"),
+        deleted: Some(std::time::UNIX_EPOCH + Duration::from_secs(secs)),
+        size: 1,
+        is_dir: false,
+    };
+    *shell.recycled.lock() = vec![item("a.txt", 100), item("b.txt", 200)];
+    page.update(cx, crate::recycle_bin::RecycleBin::reload);
+    wait_page(cx, &page, "partly listed", |p, _| !p.listing_for_test());
+    page.update(cx, |p, cx| {
+        assert_eq!(p.items_for_test(), ["b.txt", "a.txt"]);
+        assert!(!p.loading_for_test());
+        assert_eq!(p.error_for_test(), None, "the items show");
+        assert_eq!(
+            p.failure_for_test().as_deref(),
+            Some("The bin can't be read")
+        );
+        assert!(!p.whole_bin_for_test(cx), "only part of the bin is listed");
+    });
+
+    // Readable again: the whole bin.
+    *shell.recycle_error.lock() = None;
+    page.update(cx, crate::recycle_bin::RecycleBin::reload);
+    wait_page(
+        cx,
+        &page,
+        "listed whole",
+        crate::recycle_bin::RecycleBin::whole_bin_for_test,
+    );
+    assert_eq!(
+        page.update(cx, |p, _| p.items_for_test()),
+        ["b.txt", "a.txt"]
+    );
+}

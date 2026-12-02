@@ -40,6 +40,14 @@
 //!    (`COPY_FILE_NO_BUFFERING`).
 //! 3. Each folder gets its source's modified time back: adding its contents changed it.
 //!
+//! Items in a WSL distro (`\\wsl$\...`, `\\wsl.localhost\...`) going to a local drive are copied
+//! here whether fast copy is on or not (#594), to a solid-state drive or not: the engine can't
+//! copy them. A Linux symlink, socket or FIFO leaves it a 0-byte file it then retries under a new
+//! name ("a - Copy (2)", and so on) without end, and a name with a trailing dot or space reads as
+//! missing to it, so that file is left out without a word. Here the names are kept (`\\?\`
+//! paths), and the Linux special files, which Windows can't read, are reported as failed while
+//! everything else is copied.
+//!
 //! A copy with an end on the network (a UNC path or a mapped drive) asks for SMB compression
 //! (`COPY_FILE_REQUEST_COMPRESSED_TRAFFIC`) on Windows 11 22H2 and later only; older builds never
 //! get the flag. The checks above keep network paths out for now, so this only matters if they are
@@ -112,6 +120,15 @@ const ATTR_KEPT: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x2000;
 /// `IO_REPARSE_TAG_CLOUD`; `IO_REPARSE_TAG_CLOUD_1` to `_F` differ in the bits of the mask.
 const TAG_CLOUD: u32 = 0x9000_001A;
 const TAG_CLOUD_MASK: u32 = 0x0000_F000;
+/// What WSL shows a Linux symlink, socket, FIFO, character and block device as
+/// (`IO_REPARSE_TAG_LX_SYMLINK`, `_AF_UNIX`, `_LX_FIFO`, `_LX_CHR`, `_LX_BLK`).
+const TAGS_LINUX: [u32; 5] = [
+    0xA000_001D,
+    0x8000_0023,
+    0x8000_0024,
+    0x8000_0025,
+    0x8000_0026,
+];
 /// `GetVolumeInformationW` file system flags (WinNT.h).
 const FILE_SUPPORTS_ENCRYPTION: u32 = 0x0002_0000;
 const FILE_NAMED_STREAMS: u32 = 0x0004_0000;
@@ -139,28 +156,74 @@ pub(crate) struct Copied {
 /// Copies what it can of `sources` into the folder `dest` (see the module docs); the rest is
 /// returned for the engine. Background thread.
 pub(crate) fn copy(sources: &[PathBuf], dest: &Path, progress: &OpProgress) -> Copied {
-    copy_with(sources, dest, progress, true)
+    copy_with(sources, dest, progress, true, enabled())
+}
+
+/// Whether this copy is Arke's to try, with fast copy `on` or off: any copy with it on, and with
+/// it off one with items from WSL, which the engine can't copy (see the module docs).
+pub(crate) fn takes(sources: &[PathBuf], on: bool) -> bool {
+    on || sources.iter().any(|source| from_wsl(source))
+}
+
+/// Whether `path` is in a WSL distro: `\\wsl$\...` or `\\wsl.localhost\...`, `\\?\UNC\` or not.
+/// Path text only.
+pub(crate) fn from_wsl(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => {
+            server.eq_ignore_ascii_case("wsl$") || server.eq_ignore_ascii_case("wsl.localhost")
+        }
+        _ => false,
+    }
 }
 
 /// [`copy`]; `ssd_only: false` takes drives with a seek penalty too (tests, which may run on any
-/// disk).
-fn copy_with(sources: &[PathBuf], dest: &Path, progress: &OpProgress, ssd_only: bool) -> Copied {
+/// disk). `local`: items on local drives are taken too (fast copy is on); items from WSL always
+/// are.
+fn copy_with(
+    sources: &[PathBuf],
+    dest: &Path,
+    progress: &OpProgress,
+    ssd_only: bool,
+    local: bool,
+) -> Copied {
     let mut out = Copied::default();
     let everything = || sources.iter().cloned().enumerate().collect::<Vec<_>>();
     if progress.cancel.load(Ordering::Relaxed) {
         out.cancelled = true;
         return out;
     }
+    let wsl = sources.iter().any(|source| from_wsl(source));
+    if !local && !wsl {
+        out.rest = everything();
+        return out;
+    }
     let mut volumes = Volumes {
         ssd_only,
         known: HashMap::new(),
     };
-    let Some(target) = Target::find(dest, &mut volumes) else {
+    // From WSL the destination may be any local drive: the engine can't copy those items at
+    // all, so a hard disk is no reason to leave them to it.
+    let target = if wsl && ssd_only {
+        Target::find(
+            dest,
+            &mut Volumes {
+                ssd_only: false,
+                known: HashMap::new(),
+            },
+        )
+    } else {
+        Target::find(dest, &mut volumes)
+    };
+    let Some(target) = target else {
         out.rest = everything();
         return out;
     };
     let mut admit = Admit {
         volumes,
+        local,
         parents: HashMap::new(),
         names: HashSet::new(),
     };
@@ -174,7 +237,10 @@ fn copy_with(sources: &[PathBuf], dest: &Path, progress: &OpProgress, ssd_only: 
             return out;
         }
         let walked = match admit.item(source, &target) {
-            Some((real, entry)) => plan.add(index, real, dest, &target, entry, &progress.cancel),
+            Some((real, entry)) => {
+                let wsl = from_wsl(source);
+                plan.add(index, real, dest, &target, entry, wsl, &progress.cancel)
+            }
             None => Walk::Engine,
         };
         match walked {
@@ -186,7 +252,7 @@ fn copy_with(sources: &[PathBuf], dest: &Path, progress: &OpProgress, ssd_only: 
             }
         }
     }
-    if plan.items.is_empty() {
+    if plan.items.is_empty() && plan.linux.is_empty() {
         return out;
     }
     if plan.space() > target.free {
@@ -201,6 +267,7 @@ fn copy_with(sources: &[PathBuf], dest: &Path, progress: &OpProgress, ssd_only: 
     }
     let started = std::time::Instant::now();
     let mut failed = plan.run(progress, threads());
+    failed.extend(plan.linux.iter().map(|path| linux_special_failure(path)));
     log::info!(
         "fast copy: {} items, {} files, {} folders in {:?}; {} failed, {} left to Windows",
         plan.items.len(),
@@ -328,6 +395,8 @@ impl Target {
 /// Decides, item by item, which sources are copied here.
 struct Admit {
     volumes: Volumes,
+    /// Items on local drives may be copied here (fast copy is on); items from WSL always may.
+    local: bool,
     /// Source folders seen, with their real path when items in them may be copied here. Most
     /// copies take many items from one folder.
     parents: HashMap<PathBuf, Option<PathBuf>>,
@@ -338,6 +407,10 @@ struct Admit {
 impl Admit {
     /// `source` with links in its path resolved, and its entry, when it may be copied here.
     fn item(&mut self, source: &Path, target: &Target) -> Option<(PathBuf, Entry)> {
+        let wsl = from_wsl(source);
+        if !wsl && !self.local {
+            return None;
+        }
         let name = source.file_name()?;
         // A second item of the same name would land on the first one's copy: Windows asks.
         if !self.names.insert(name.to_string_lossy().to_lowercase()) {
@@ -361,17 +434,26 @@ impl Admit {
             return None;
         }
         let encryption_kept = target.encrypts || !entry.encrypted();
-        (!entry.is_link() && encryption_kept).then_some((real, entry))
+        // A Linux special file is taken to be reported (see `Plan::add`): the engine never
+        // finishes one.
+        let kind_kept = !entry.is_link() || (wsl && entry.is_linux_special());
+        (kind_kept && encryption_kept).then_some((real, entry))
     }
 
     fn real_folder(&mut self, folder: &Path) -> Option<PathBuf> {
         if let Some(known) = self.parents.get(folder) {
             return known.clone();
         }
-        let real = local_letter(folder)
-            .then(|| real_path(folder))
-            .flatten()
-            .filter(|real| self.volumes.usable(real).is_some());
+        // A WSL folder as given, `\\?\UNC\`: Windows can't follow a Linux symlink, so a path it
+        // can list has none to resolve.
+        let real = if from_wsl(folder) {
+            Some(arke_core::path::verbatim(folder))
+        } else {
+            local_letter(folder)
+                .then(|| real_path(folder))
+                .flatten()
+                .filter(|real| self.volumes.usable(real).is_some())
+        };
         self.parents.insert(folder.to_path_buf(), real.clone());
         real
     }
@@ -595,6 +677,11 @@ impl Entry {
     const fn is_link(&self) -> bool {
         self.attributes & ATTR_REPARSE_POINT != 0 && self.tag & !TAG_CLOUD_MASK != TAG_CLOUD
     }
+
+    /// A Linux symlink, socket, FIFO or device as WSL shows it: nothing Windows can read.
+    fn is_linux_special(&self) -> bool {
+        self.attributes & ATTR_REPARSE_POINT != 0 && TAGS_LINUX.contains(&self.tag)
+    }
 }
 
 /// Gives each entry `FindFirstFileExW` finds for `pattern` to `each`.
@@ -708,6 +795,9 @@ struct Plan {
     bytes: u64,
     /// Ask for SMB compression on each file (see [`wants_compression`]).
     compress: bool,
+    /// Linux special files of items from WSL (`\\?\`), reported as failed instead of copied
+    /// ([`Entry::is_linux_special`]).
+    linux: Vec<PathBuf>,
 }
 
 /// How listing an item ended.
@@ -720,7 +810,8 @@ enum Walk {
 
 impl Plan {
     /// Adds the item at `real` (links resolved) with everything in it, unless something in it
-    /// leaves it to the engine.
+    /// leaves it to the engine. `wsl`: the item is in a WSL distro, where Linux special files are
+    /// noted to be reported instead.
     fn add(
         &mut self,
         index: usize,
@@ -728,13 +819,19 @@ impl Plan {
         dest: &Path,
         target: &Target,
         entry: Entry,
+        wsl: bool,
         cancel: &AtomicBool,
     ) -> Walk {
-        let (items, folders, files, bytes) = (
+        if wsl && entry.is_linux_special() {
+            self.linux.push(real);
+            return Walk::Taken;
+        }
+        let (items, folders, files, bytes, linux) = (
             self.items.len(),
             self.folders.len(),
             self.files.len(),
             self.bytes,
+            self.linux.len(),
         );
         let copy = target.real.join(&entry.name);
         self.items.push(Item {
@@ -755,7 +852,7 @@ impl Plan {
                 written: entry.written,
                 item: items,
             });
-            self.walk(folders, target.encrypts, cancel)
+            self.walk(folders, target.encrypts, wsl, cancel)
         } else {
             self.files.push(File {
                 folder: None,
@@ -771,12 +868,14 @@ impl Plan {
             self.folders.truncate(folders);
             self.files.truncate(files);
             self.bytes = bytes;
+            self.linux.truncate(linux);
         }
         walked
     }
 
-    /// Lists the tree under the folder `root`, adding its folders and files.
-    fn walk(&mut self, root: usize, encrypts: bool, cancel: &AtomicBool) -> Walk {
+    /// Lists the tree under the folder `root`, adding its folders and files (and, `wsl`, its
+    /// Linux special files to [`Self::linux`]).
+    fn walk(&mut self, root: usize, encrypts: bool, wsl: bool, cancel: &AtomicBool) -> Walk {
         let mut pending = vec![root];
         while let Some(at) = pending.pop() {
             if cancel.load(Ordering::Relaxed) {
@@ -795,6 +894,10 @@ impl Plan {
                 return Walk::Engine;
             };
             for entry in entries {
+                if wsl && entry.is_linux_special() {
+                    self.linux.push(src.join(&entry.name));
+                    continue;
+                }
                 if entry.is_link() || (entry.encrypted() && !encrypts) {
                     return Walk::Engine;
                 }
@@ -1036,6 +1139,18 @@ impl State<'_> {
     }
 }
 
+/// The failure of a Linux symlink, socket, FIFO or device in WSL at `path` (`\\?\`): Windows can't
+/// read one ([`Entry::is_linux_special`]).
+fn linux_special_failure(path: &Path) -> ItemFailure {
+    use windows::Win32::Foundation::ERROR_NOT_SUPPORTED;
+    let error = windows::core::Error::from(ERROR_NOT_SUPPORTED.to_hresult());
+    ItemFailure::new(
+        arke_core::path::unverbatim(path),
+        arke_core::failure::FailReason::Other,
+        crate::windows::fileops::message(&error),
+    )
+}
+
 /// Runs `work` on each of `items`, on up to `threads` threads (this one included), each taking
 /// the next item when it is done with one.
 fn parallel<T: Sync>(items: &[T], threads: usize, work: impl Fn(&T) + Sync) {
@@ -1183,13 +1298,13 @@ const fn build_takes_compression(major: u32, build: u32) -> bool {
 }
 
 /// A copy between `dest` and `sources` asks for SMB compression when the Windows build takes the
-/// flag and any end is on the network. The build is checked first, so older Windows does no more
-/// than read a cached flag.
+/// flag and any end is on the network (WSL is not: it isn't SMB). The build is checked first, so
+/// older Windows does no more than read a cached flag.
 fn wants_compression(dest: &Path, sources: &[PathBuf]) -> bool {
     os_takes_compression()
         && std::iter::once(dest)
             .chain(sources.iter().map(PathBuf::as_path))
-            .any(|path| is_network_path(path, drive_type_of))
+            .any(|path| is_network_path(path, drive_type_of) && !from_wsl(path))
 }
 
 /// The flags for one file: `base`, plus the compression request when asked for and the build
@@ -1362,7 +1477,7 @@ mod tests {
     /// Copies with the fast path, on whatever disk %TEMP% is on.
     fn fast(sources: &[PathBuf], dest: &Path) -> (Copied, OpProgress) {
         let progress = OpProgress::default();
-        let copied = copy_with(sources, dest, &progress, false);
+        let copied = copy_with(sources, dest, &progress, false, true);
         (copied, progress)
     }
 
@@ -1410,6 +1525,130 @@ mod tests {
             COPY_FILE_NO_BUFFERING.0 | 0x1000_0000,
             "other flags stay"
         );
+    }
+
+    #[test]
+    fn wsl_paths_are_told_by_their_server() {
+        for wsl in [
+            r"\\wsl$\Ubuntu\home\me\a.txt",
+            r"\\wsl.localhost\Ubuntu-24.04\home",
+            r"\\WSL.LOCALHOST\Ubuntu\a",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\me",
+            r"\\?\UNC\wsl$\Ubuntu\a",
+        ] {
+            assert!(from_wsl(Path::new(wsl)), "{wsl}");
+        }
+        for other in [
+            r"\\server\share\a.txt",
+            r"\\?\UNC\nas\wsl.localhost\a",
+            r"C:\wsl.localhost\a",
+            r"\\?\C:\a",
+            "wsl.localhost",
+        ] {
+            assert!(!from_wsl(Path::new(other)), "{other}");
+        }
+        let wsl = [
+            PathBuf::from(r"C:\a.txt"),
+            PathBuf::from(r"\\wsl$\Ubuntu\b"),
+        ];
+        let local = [PathBuf::from(r"C:\a.txt")];
+        assert!(
+            takes(&wsl, false),
+            "WSL is copied here with fast copy off too"
+        );
+        assert!(!takes(&local, false));
+        assert!(takes(&local, true));
+    }
+
+    fn entry(name: &str, attributes: u32, tag: u32) -> Entry {
+        Entry {
+            name: name.into(),
+            attributes,
+            tag,
+            size: 1,
+            written: 0,
+        }
+    }
+
+    #[test]
+    fn linux_special_files_are_told_by_their_tag() {
+        for tag in TAGS_LINUX {
+            let special = entry("x", ATTR_REPARSE_POINT, tag);
+            assert!(special.is_linux_special(), "{tag:#x}");
+            assert!(
+                special.is_link(),
+                "{tag:#x} is left to the engine outside WSL"
+            );
+        }
+        let symlink = entry("x", ATTR_REPARSE_POINT, 0xA000_000C);
+        assert!(!symlink.is_linux_special(), "a Windows symlink");
+        assert!(!entry("x", 0x80, 0).is_linux_special(), "a plain file");
+        assert!(
+            !entry("x", 0x80, 0xA000_001D).is_linux_special(),
+            "a tag means nothing without the reparse point attribute"
+        );
+    }
+
+    #[test]
+    fn a_linux_special_file_from_wsl_is_reported_not_copied() {
+        let target = Target {
+            real: PathBuf::from(r"\\?\C:\dest"),
+            encrypts: true,
+            free: u64::MAX,
+        };
+        let never = AtomicBool::new(false);
+        let mut plan = Plan::default();
+        let link = PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\home\me\link");
+        let walked = plan.add(
+            0,
+            link.clone(),
+            Path::new(r"C:\dest"),
+            &target,
+            entry("link", ATTR_REPARSE_POINT, 0xA000_001D),
+            true,
+            &never,
+        );
+        assert!(matches!(walked, Walk::Taken));
+        assert!(
+            plan.items.is_empty() && plan.files.is_empty(),
+            "nothing to copy"
+        );
+        assert_eq!(plan.linux, std::slice::from_ref(&link));
+        let failure = linux_special_failure(&link);
+        assert_eq!(
+            failure.path,
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\link"),
+            "reported as the user sees it"
+        );
+        assert_eq!(failure.reason, arke_core::failure::FailReason::Other);
+        let file = plan.add(
+            1,
+            PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\home\me\a.txt"),
+            Path::new(r"C:\dest"),
+            &target,
+            entry("a.txt", 0x80, 0),
+            true,
+            &never,
+        );
+        assert!(matches!(file, Walk::Taken));
+        assert_eq!(plan.files.len(), 1, "a plain file from WSL is copied");
+    }
+
+    #[test]
+    fn with_fast_copy_off_local_items_go_to_the_engine() {
+        let sb = Scratch::new("off");
+        let file = sb.file("a.txt", b"a");
+        let progress = OpProgress::default();
+        let copied = copy_with(
+            std::slice::from_ref(&file),
+            &sb.dst(""),
+            &progress,
+            false,
+            false,
+        );
+        assert_eq!(copied.rest, [(0, file)]);
+        assert!(copied.made.is_empty() && copied.failed.is_empty());
+        assert!(!sb.dst("a.txt").exists());
     }
 
     #[test]
@@ -1542,7 +1781,13 @@ mod tests {
         let source = sb.file(r"tree\a.txt", b"a");
         let progress = OpProgress::default();
         progress.cancel.store(true, Ordering::Relaxed);
-        let copied = copy_with(&[sb.src("tree"), source], &sb.dst(""), &progress, false);
+        let copied = copy_with(
+            &[sb.src("tree"), source],
+            &sb.dst(""),
+            &progress,
+            false,
+            true,
+        );
         assert!(copied.cancelled);
         assert!(copied.made.is_empty() && copied.rest.is_empty());
         assert_eq!(fs::read_dir(sb.dst("")).unwrap().count(), 0);

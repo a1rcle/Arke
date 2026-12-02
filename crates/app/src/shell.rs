@@ -18,13 +18,17 @@ pub(crate) use menu_handler::{
 // What platform calls fail with (`platform/error.rs`); [`ShellError`] has the text for it.
 pub(crate) use crate::platform::error::{EjectError, NetError, PlatformError};
 
+// What a drive's disc is (`platform/disc.rs`).
+pub(crate) use crate::platform::disc::DiscMedia;
+
 // The data the platform layer works with (`platform/types.rs`).
 #[cfg(test)]
 pub(crate) use crate::platform::types::Holder;
 pub(crate) use crate::platform::types::{
     Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, FileDetails, FileOp,
-    FolderVisit, ItemFailure, NetConnect, OpOutcome, OpProgress, OsError, PdfRender, PickRequest,
-    PutBack, RecycledItem, ShellMenu, ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
+    FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome, OpProgress, OsError,
+    PdfRender, PickRequest, Placed, PutBack, RecycledItem, Seen, SettledOp, ShellMenu,
+    ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
 };
 
 /// The system window GPUI draws `window` in, where the platform has one.
@@ -55,6 +59,7 @@ pub(crate) fn eject_error_text(error: &EjectError) -> String {
         EjectError::NotFound => t!("eject.not_found").into_owned(),
         EjectError::Busy => t!("eject.busy").into_owned(),
         EjectError::BusyBy { name } => t!("eject.busy_by", name = name).into_owned(),
+        EjectError::Shell(reason) => reason.clone(),
     }
 }
 
@@ -209,6 +214,8 @@ pub(crate) fn failure_text(failure: &ItemFailure) -> String {
         FailReason::BadNameInside => t!("fail.bad_name_inside", name = name),
         FailReason::DiskFull => t!("fail.disk_full", name = name),
         FailReason::Offline => t!("fail.offline", name = name),
+        FailReason::NameTaken => t!("fail.name_taken", name = name),
+        FailReason::PropertiesLost => t!("fail.properties_lost", name = name),
         FailReason::DriveGone => {
             t!("error.path", path = name, error = t!("fail.drive_gone"))
         }
@@ -219,24 +226,25 @@ pub(crate) fn failure_text(failure: &ItemFailure) -> String {
     .into_owned()
 }
 
-/// The failure report: one item's reason, or "3 items failed: …" with the first few, then what
-/// to do about it.
+/// The failure report: one item's reason, or a summary of several (see [`failures_summary`]),
+/// then what to do about it.
 pub(crate) fn items_failed(failed: &[ItemFailure]) -> String {
-    const SHOWN: usize = 3;
+    items_failed_in(failed, &[])
+}
+
+/// [`items_failed`] for an operation on `roots` (the items the user picked): a failure inside a
+/// picked folder is reported under that folder's name, not the name of the file deep inside it.
+pub(crate) fn items_failed_in(failed: &[ItemFailure], roots: &[PathBuf]) -> String {
     let mut text = match failed {
-        [one] => failure_text(one),
-        many => {
-            let mut list = many
-                .iter()
-                .take(SHOWN)
-                .map(failure_text)
-                .collect::<Vec<_>>()
-                .join(&t!("fail.list_separator"));
-            if many.len() > SHOWN {
-                list.push('…');
-            }
-            tn!("fail.many", many.len(), list = list).into_owned()
+        [one]
+            if !is_internal_name(&one.name())
+                && !roots.iter().any(|r| {
+                    r != &one.path && arke_core::path::is_same_or_inside(&one.path, r)
+                }) =>
+        {
+            failure_text(one)
         }
+        many => failures_summary_text(&failures_summary(many, roots)),
     };
     let any = |reasons: &[FailReason]| failed.iter().any(|f| reasons.contains(&f.reason));
     let hint = if any(&[FailReason::InUse]) {
@@ -256,6 +264,165 @@ pub(crate) fn items_failed(failed: &[ItemFailure]) -> String {
         text.push_str(&hint);
     }
     text
+}
+
+/// Every failed item of a summarized failure, one line each ("a.txt is in use by Word"), and
+/// whether the full list is open: the toast and the operation center show a summary and offer
+/// this list behind it (#575).
+#[derive(Clone, Debug)]
+pub(crate) struct FailureList {
+    pub(crate) lines: Arc<[String]>,
+    pub(crate) open: bool,
+}
+
+/// The full list behind the summary of `error`: `None` unless more than one item failed (one
+/// failure is told whole already).
+pub(crate) fn failure_list(error: &ShellError) -> Option<FailureList> {
+    let (ShellError::Items { failed } | ShellError::Stopped { failed, .. }) = error else {
+        return None;
+    };
+    (failed.len() > 1).then(|| FailureList {
+        lines: failed.iter().map(failure_text).collect(),
+        open: false,
+    })
+}
+
+/// Most names a failure summary lists before "and N more".
+const SUMMARY_NAMES: usize = 3;
+
+/// What a batch of failures comes down to, for one readable line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FailureSummary {
+    /// How many items failed (every one, including those whose names aren't shown).
+    pub(crate) count: usize,
+    /// The reason most of them share (the first one to appear on a tie).
+    pub(crate) reason: FailReason,
+    /// The system's text for the first failure with that reason.
+    pub(crate) detail: String,
+    /// Names the user knows, at most [`SUMMARY_NAMES`], without repeats.
+    pub(crate) names: Vec<String>,
+    /// Known names left out of `names`.
+    pub(crate) more: usize,
+}
+
+/// Whether `name` is one the user never gave the item: a Recycle Bin storage name (`$R...`,
+/// `$I...`), a temporary file, or a hash (a long run of hex digits, as caches name their files).
+/// These say nothing to the user, so reports leave them out; the log has them.
+pub(crate) fn is_internal_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'$' && matches!(bytes[1], b'R' | b'I' | b'r' | b'i') {
+        return true;
+    }
+    if name.starts_with("~$")
+        || name.ends_with('~')
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tmp"))
+    {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    stem.len() >= 12
+        && stem
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() || c == b'-' || c == b'_')
+        && stem.bytes().any(|c| c.is_ascii_digit())
+        && stem.bytes().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Counts `failed`, finds their most common reason and picks the names worth showing. A failure
+/// inside one of `roots` counts under that root's name.
+pub(crate) fn failures_summary(failed: &[ItemFailure], roots: &[PathBuf]) -> FailureSummary {
+    let mut reasons: Vec<(FailReason, usize)> = Vec::new();
+    for f in failed {
+        match reasons.iter_mut().find(|(r, _)| *r == f.reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((f.reason, 1)),
+        }
+    }
+    // The first of the most common: `max_by_key` would take the last on a tie.
+    let reason = reasons
+        .iter()
+        .fold(None::<(FailReason, usize)>, |best, &(r, n)| match best {
+            Some((_, m)) if m >= n => best,
+            _ => Some((r, n)),
+        })
+        .map_or(FailReason::Other, |(r, _)| r);
+    let detail = failed
+        .iter()
+        .find(|f| f.reason == reason && !f.detail.is_empty())
+        .map_or_else(String::new, |f| f.detail.clone());
+    let mut known: Vec<String> = Vec::new();
+    for f in failed {
+        let name = roots
+            .iter()
+            .find(|r| arke_core::path::is_same_or_inside(&f.path, r))
+            .map_or_else(
+                || f.name(),
+                |r| {
+                    r.file_name().map_or_else(
+                        || r.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    )
+                },
+            );
+        if !name.is_empty() && !is_internal_name(&name) && !known.contains(&name) {
+            known.push(name);
+        }
+    }
+    let more = known.len().saturating_sub(SUMMARY_NAMES);
+    known.truncate(SUMMARY_NAMES);
+    FailureSummary {
+        count: failed.len(),
+        reason,
+        detail,
+        names: known,
+        more,
+    }
+}
+
+/// "3 items failed: no permission (a.txt, b.txt and 1 more)".
+fn failures_summary_text(summary: &FailureSummary) -> String {
+    let why = match summary.reason {
+        FailReason::InUse => t!("fail.why_in_use").into_owned(),
+        FailReason::AccessDenied => t!("fail.why_denied").into_owned(),
+        FailReason::ReadOnly => t!("fail.why_read_only").into_owned(),
+        FailReason::PathTooLong => t!("fail.why_too_long").into_owned(),
+        FailReason::NoRecycleBin | FailReason::TooBigForBin => t!("fail.why_no_bin").into_owned(),
+        FailReason::BadName | FailReason::BadNameInside => t!("fail.why_bad_name").into_owned(),
+        FailReason::DiskFull => t!("fail.why_disk_full").into_owned(),
+        FailReason::Offline => t!("fail.why_offline").into_owned(),
+        FailReason::NameTaken => t!("fail.why_name_taken").into_owned(),
+        FailReason::PropertiesLost => t!("fail.why_properties_lost").into_owned(),
+        FailReason::Gone => t!("fail.why_gone").into_owned(),
+        FailReason::DriveGone => t!("fail.drive_gone").into_owned(),
+        FailReason::Other if summary.detail.is_empty() => t!("fail.why_other").into_owned(),
+        FailReason::Other => summary.detail.trim_end_matches('.').to_owned(),
+    };
+    let list = if summary.names.is_empty() {
+        why
+    } else {
+        let mut names = summary.names.join(&t!("ops.list_separator"));
+        if summary.more > 0 {
+            names.push_str(&t!("fail.more_items", count = summary.more));
+        }
+        t!("fail.why_names", why = why, names = names).into_owned()
+    };
+    tn!("fail.many", summary.count, list = list).into_owned()
+}
+
+/// Adds `sentence` after `text`, a failure report: after the gap between sentences, or only a
+/// space where `text` already ends with a sentence of its own (a hint like "Close it there, then
+/// try again.").
+pub(crate) fn add_sentence(text: &mut String, sentence: &str) {
+    let ended = text.ends_with(['.', '!', '?', '\u{3002}', '\u{ff01}', '\u{ff1f}']);
+    let gap = if ended {
+        t!("confirm.gap")
+    } else {
+        t!("fail.sentence_gap")
+    };
+    text.push_str(&gap);
+    text.push_str(sentence);
 }
 
 /// "Stopped before the end. “x” was only partly deleted; … 1 item failed: …".
@@ -316,6 +483,9 @@ impl From<PlatformError> for ShellError {
             PlatformError::Encode(e) => Self::Encode(e),
             PlatformError::VirtualNone => {
                 std::io::Error::other(t!("ops.virtual_none").into_owned()).into()
+            }
+            PlatformError::DropRefused => {
+                std::io::Error::other(t!("ops.drop_refused").into_owned()).into()
             }
             PlatformError::VirtualFailed { name, error } => {
                 let error = Self::from(*error);
@@ -576,7 +746,9 @@ pub(crate) trait Shell: Send + Sync + 'static {
         (self.file_op(op, owner), None)
     }
     /// Like `file_op_undoable` without the Windows progress window: progress goes to `progress` for Arke to draw,
-    /// and setting `progress.cancel` stops it. Windows still shows confirmation and conflict dialogs. Background thread.
+    /// and setting `progress.cancel` stops it. A copy or move goes under its items' own names: one whose name is
+    /// taken is refused, never replaced, and Windows shows no conflict dialog (`SettledOp::unchecked`). Background
+    /// thread.
     fn file_op_tracked(
         &self,
         op: &FileOp,
@@ -585,6 +757,38 @@ pub(crate) trait Shell: Send + Sync + 'static {
     ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
         let _ = progress;
         self.file_op_undoable(op, owner)
+    }
+    /// Runs a copy or move whose name conflicts Arke has settled with the user (`explorer/conflicts.rs`): every
+    /// item lands where `op` says, nothing asks, and a target taken by anything the user didn't choose to replace
+    /// is refused and reported (`FailReason::NameTaken`), never written over. Otherwise as `file_op_tracked`.
+    /// Background thread.
+    fn file_op_settled(
+        &self,
+        op: &SettledOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>);
+    /// Whether an operation on `paths` that was refused for lack of permission could go through
+    /// as administrator (#586): Arke doesn't run as administrator already, and they are all on
+    /// this computer (a network share or server has permissions of its own, and programs run as
+    /// administrator don't see mapped drives). Reads no file, so it is fine on the UI thread.
+    fn can_elevate(&self, paths: &[PathBuf]) -> bool {
+        let _ = paths;
+        false
+    }
+    /// Runs `op` as administrator: the system asks for permission (UAC), and that is the only
+    /// window. Progress goes to `progress`, and setting `progress.cancel` stops it before the next
+    /// item. Arke has settled every name conflict (`op` says where each item lands); an item whose
+    /// name is taken after that stops the operation rather than replacing anything. Nothing is
+    /// returned to undo: putting items back would need the permission again. Background thread.
+    fn file_op_elevated(
+        &self,
+        op: &SettledOp,
+        owner: Option<WindowRef>,
+        progress: &std::sync::Arc<OpProgress>,
+    ) -> Result<OpOutcome, ShellError> {
+        let _ = (op, owner, progress);
+        Err(ShellError::Unsupported)
     }
     /// Drags files into another program via Windows drag and drop; returns on drop or cancel with how it ended.
     /// Call on the UI thread while the left button is down (the drag loop needs a thread with a window). No file system access.
@@ -640,9 +844,14 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = progress;
         self.undo(undo, owner)
     }
-    /// Recycle Bin contents across all drives. Read only. Background thread.
-    fn recycle_bin(&self) -> Result<Vec<RecycledItem>, ShellError> {
-        Ok(Vec::new())
+    /// Recycle Bin contents across all drives, handed to `found` a few items at a time as they are
+    /// read (#660); `found` returns `false` to stop there. Read only. Background thread.
+    fn recycle_bin(
+        &self,
+        found: &mut dyn FnMut(Vec<RecycledItem>) -> bool,
+    ) -> Result<(), ShellError> {
+        let _ = found;
+        Ok(())
     }
     /// Restores Recycle Bin items to their original location, recreating missing folders.
     /// Windows asks if a file with the same name already exists. Background thread.
@@ -752,6 +961,40 @@ pub(crate) trait Shell: Send + Sync + 'static {
     ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
         let _ = (path, max_side);
         Ok(None)
+    }
+
+    /// A video's or audio file's details (frame size, length, bitrate), from the system's
+    /// property handlers in a separate process, like [`Shell::video_thumbnail`]. Background
+    /// thread. `Ok(None)`: nothing known. `Err`: the process can't start.
+    fn media_details(
+        &self,
+        path: &Path,
+    ) -> Result<Option<arke_core::media_info::MediaDetails>, ShellError> {
+        let _ = path;
+        Ok(None)
+    }
+
+    /// Plays a video in Quick Look (#37), in a separate process (`video_host.rs`): the session's
+    /// reports say when it is ready, where each new frame is and whether it plays; dropping the
+    /// session closes it. Never waits (the process starts on a thread of its own), so the UI
+    /// thread may call it. `max` is the largest frame worth making, in device pixels. `None`:
+    /// videos can't be played here, and Quick Look shows the poster frame.
+    fn open_video(&self, path: &Path, max: (u32, u32)) -> Option<crate::video_host::VideoSession> {
+        let _ = (path, max);
+        None
+    }
+
+    /// The icon at `index` in an icon file or a program's resources (a folder's custom icon from
+    /// its `desktop.ini`; a negative index is a resource id), `px` pixels wide: the frame made for
+    /// that size, else the nearest larger one shrunk. Reads the file as data. Background thread.
+    fn icon_resource(
+        &self,
+        path: &Path,
+        index: i32,
+        px: u32,
+    ) -> Option<arke_core::thumbs::Thumbnail> {
+        let _ = (path, index, px);
+        None
     }
 
     /// "More options": reads the Windows context menu entries (including third-party shell extensions) for Arke to draw.
@@ -877,6 +1120,19 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = root;
         false
     }
+    /// Whether the drive at `root` is an optical drive (CD, DVD, a mounted disc image): no disc
+    /// access, fast enough to call while opening a menu.
+    fn is_optical(&self, root: &Path) -> bool {
+        let _ = root;
+        false
+    }
+    /// Whether the drive at `root` is an optical drive holding a blank disc (or no disc, or a
+    /// readable one): a few cheap system calls, asked before opening a drive so a blank disc isn't
+    /// listed for many seconds (#470). Background thread.
+    fn disc_media(&self, root: &Path) -> DiscMedia {
+        let _ = root;
+        DiscMedia::NotOptical
+    }
     /// Windows' Format dialog for the drive at `root`, owned by `owner`. Background thread (the
     /// dialog is modal).
     fn format_drive(&self, root: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
@@ -964,6 +1220,17 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = on;
         Ok(())
     }
+    /// The ID Arke's windows go by on the taskbar (Windows: the AppUserModelID), `None` where
+    /// there is none.
+    fn taskbar_app_id(&self) -> Option<String> {
+        None
+    }
+    /// Gives Arke's pinned shortcuts [`Self::taskbar_app_id`] (Windows: those made before Arke
+    /// had it, #589), so they share the taskbar button of its windows; how many changed.
+    /// Background thread.
+    fn update_pinned_shortcuts(&self) -> Result<usize, ShellError> {
+        Ok(0)
+    }
     /// Windows "Map network drive" dialog. Returns `true` if a drive was mapped, `false` on cancel. Background thread.
     fn map_drive_dialog(&self, owner: Option<WindowRef>) -> Result<bool, ShellError> {
         let _ = owner;
@@ -1022,6 +1289,15 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = dir;
         (plain, Vec::new())
     }
+    /// Of `items` in `dir` (inside a sync root; the flag is whether the item is a folder), the
+    /// ones the shell shows with sync arrows because they are uploading or hold something
+    /// uploading: a folder's own Cloud Files state says in sync meanwhile, and a file the sync
+    /// client hasn't taken over has none (#619). One property read per item; one that can't be
+    /// read is left out. Background thread.
+    fn cloud_pending_items(&self, dir: &Path, items: &[(Arc<str>, bool)]) -> Vec<Arc<str>> {
+        let _ = (dir, items);
+        Vec::new()
+    }
     /// Tells the shell that the pane `slot` shows `visit.dir`, a folder inside a cloud sync root,
     /// the way File Explorer announces every folder it opens: some sync clients only fill a folder
     /// with its online-only items once a shell window shows it (#319, `platform/src/windows/folder_visit.rs`). The
@@ -1030,6 +1306,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// announcement runs on its own thread), so it may be called on the UI thread.
     fn folder_visit(&self, slot: u64, visit: Option<FolderVisit>) {
         let _ = (slot, visit);
+    }
+    /// F5 on the folder the pane `slot` announced with [`Self::folder_visit`]: the shell is told
+    /// of the visit again, on the same announcement, so a sync client that fills a folder when a
+    /// shell window navigates to it hears of it again. Nothing when the pane announces nothing.
+    /// Returns at once.
+    fn folder_revisit(&self, slot: u64) {
+        let _ = slot;
     }
 }
 

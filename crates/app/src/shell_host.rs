@@ -107,6 +107,23 @@ enum HostRequest {
         session: u64,
         index: u32,
     },
+    /// A drop for the shell (#553): the drop's data object, marshaled, dropped on `folder`'s drop
+    /// target (`platform/src/windows/shell_drop.rs`). The host retires after it, as after a
+    /// command: the folder's drag-and-drop handlers may go on working in it.
+    DropOn {
+        id: u64,
+        folder: PathBuf,
+        data: Vec<u8>,
+        keys: u32,
+        allowed: u32,
+    },
+    /// Ejecting an optical drive with the shell's `eject` verb on its root (a mounted image can't
+    /// be released from a standard user's process otherwise). The host retires after it, as
+    /// after a command.
+    Eject {
+        id: u64,
+        root: PathBuf,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -121,6 +138,10 @@ enum Reply {
     },
     /// A submenu filled as it is opened.
     Submenu(Vec<ShellMenuEntry>),
+    /// A drop for the shell was taken.
+    Dropped,
+    /// The drive was ejected.
+    Ejected,
 }
 
 /// One reply on the wire. Errors cross the process boundary as their display text and come
@@ -145,6 +166,14 @@ pub(crate) fn run() {
         true,
         LINGER,
     );
+}
+
+/// The reply to request `id` from what the platform call returned.
+fn host_reply(id: u64, result: Result<Reply, crate::shell::PlatformError>) -> HostReply {
+    HostReply {
+        id,
+        result: result.map_err(|e| ShellError::from(e).to_string()),
+    }
 }
 
 /// Serves requests until input ends, then returns: right away if no command ran here,
@@ -210,6 +239,23 @@ where
                 HostRequest::Release { session } => {
                     crate::platform::context_menu::release(session);
                     continue;
+                }
+                HostRequest::DropOn {
+                    id,
+                    folder,
+                    data,
+                    keys,
+                    allowed,
+                } => {
+                    invoked = true;
+                    let dropped =
+                        crate::platform::sys::drop_marshaled_on_folder(data, folder, keys, allowed);
+                    host_reply(id, dropped.map(|()| Reply::Dropped))
+                }
+                HostRequest::Eject { id, root } => {
+                    invoked = true;
+                    let ejected = crate::platform::sys::eject_with_shell_verb(root);
+                    host_reply(id, ejected.map(|()| Reply::Ejected))
                 }
                 HostRequest::Handlers { .. }
                 | HostRequest::QueryHandler { .. }
@@ -1149,6 +1195,97 @@ pub(crate) fn invoke(
     // Closing stdin retires the host; it exits once its windows are gone.
     drop(host);
     result
+}
+
+/// Drops a drop for the shell on `folder` in the host (`platform/src/windows/shell_drop.rs`):
+/// `data` is the drop's data object, marshaled. That host then retires, as after a command, and
+/// the spare takes its place. Waits for the drop target, at most [`QUERY_TIMEOUT`]: called on the
+/// UI thread while the drop is handled, since the source looks at the outcome once the drop
+/// returns.
+pub(crate) fn drop_on_folder(
+    folder: &std::path::Path,
+    data: Vec<u8>,
+    keys: u32,
+    allowed: u32,
+) -> Result<(), ShellError> {
+    if !isolated() {
+        return crate::platform::sys::drop_marshaled_on_folder(
+            data,
+            folder.to_path_buf(),
+            keys,
+            allowed,
+        )
+        .map_err(ShellError::from);
+    }
+    let (generation, wait) = with_host(|h| {
+        // A handler may show a window of its own; let it come to the front.
+        crate::platform::sys::allow_foreground(h.child.id());
+        let wait = submit(h, |id| HostRequest::DropOn {
+            id,
+            folder: folder.to_path_buf(),
+            data,
+            keys,
+            allowed,
+        })?;
+        Ok((h.generation, wait))
+    })?;
+    let result = match wait.recv_timeout(QUERY_TIMEOUT) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(flume::RecvTimeoutError::Timeout) => Err(ShellError::HostTimeout),
+        Err(flume::RecvTimeoutError::Disconnected) => Err(ShellError::HostGone),
+    };
+    // Closing its stdin retires the host; it exits once its windows are gone. Starting the next
+    // one stays off the UI thread.
+    drop(HOST.lock().take_if(|h| h.generation == generation));
+    let _ = std::thread::Builder::new()
+        .name("shell-host-next".into())
+        .spawn(|| {
+            prewarm();
+            ensure_spare();
+        });
+    result
+}
+
+/// Runs the shell's `eject` verb on optical drive `root` in the host, as File Explorer does for
+/// a mounted image (`platform/src/windows/eject.rs`). `None` when there is no host to run it in
+/// (the caller ejects the device instead); otherwise the outcome, with the reason on failure.
+/// The host then retires, as after a command, and the spare takes its place. Background thread.
+pub(crate) fn eject_with_verb(root: &std::path::Path) -> Option<Result<(), String>> {
+    if !isolated() {
+        return None;
+    }
+    let started = with_host(|h| {
+        // The verb may show a window of its own; let it come to the front.
+        crate::platform::sys::allow_foreground(h.child.id());
+        let wait = submit(h, |id| HostRequest::Eject {
+            id,
+            root: root.to_path_buf(),
+        })?;
+        Ok((h.generation, wait))
+    });
+    let (generation, wait) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            log::warn!("menu host unavailable for eject: {e}");
+            return None;
+        }
+    };
+    let result = match wait.recv_timeout(QUERY_TIMEOUT) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(flume::RecvTimeoutError::Timeout) => Err(ShellError::HostTimeout.to_string()),
+        Err(flume::RecvTimeoutError::Disconnected) => Err(ShellError::HostGone.to_string()),
+    };
+    // Closing its stdin retires the host; it exits once its windows are gone.
+    drop(HOST.lock().take_if(|h| h.generation == generation));
+    let _ = std::thread::Builder::new()
+        .name("shell-host-next".into())
+        .spawn(|| {
+            prewarm();
+            ensure_spare();
+        });
+    Some(result)
 }
 
 /// Releases a menu that was closed without a choice. Non-blocking; safe on the UI thread.

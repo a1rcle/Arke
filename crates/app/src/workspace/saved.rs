@@ -279,6 +279,9 @@ impl Workspace {
                         tabs: this.tabs.iter().map(|t| t.id).collect(),
                     });
                 }
+                PanelEvent::Deleted { ix, saved } => {
+                    this.offer_workspace_undo(*ix, saved.clone(), cx);
+                }
                 PanelEvent::Closed | PanelEvent::Renamed { .. } => {}
             }
             this.focus_active(window, cx);
@@ -286,6 +289,26 @@ impl Workspace {
         });
         self.saved.panel = Some((panel, events));
         cx.notify();
+    }
+
+    /// A saved workspace was deleted in the panel, which closed so the toast is in reach: the
+    /// toast says so and offers Undo for a while, as for a favorite taken off the sidebar. Undo
+    /// puts it back in its place.
+    fn offer_workspace_undo(&self, ix: usize, saved: SavedWorkspace, cx: &mut Context<Self>) {
+        let text = t!("workspaces.deleted", name = saved.name.as_str()).into_owned();
+        self.active_view().update(cx, |view, cx| {
+            view.notice.text = Some(text.clone());
+            view.notice.action = Some(crate::explorer::NoticeAction {
+                text,
+                label: t!("toast.undo").into_owned().into(),
+                run: std::rc::Rc::new(move |cx: &mut App| {
+                    WorkspaceStore::global(cx).update(cx, |store, cx| {
+                        store.update(|w| w.restore(ix, saved.clone()), cx);
+                    });
+                }),
+            });
+            cx.notify();
+        });
     }
 
     /// Opens the saved workspace `name`: its tabs replace the open ones, except pinned tabs,
@@ -516,7 +539,7 @@ impl Workspace {
 }
 
 /// What the panel asks the window to do.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PanelEvent {
     Open(String),
     /// The open tabs were saved under this name (the panel closes).
@@ -526,12 +549,18 @@ pub(crate) enum PanelEvent {
         from: String,
         to: String,
     },
+    /// The workspace that was at `ix` in the list was deleted (the panel closes): the window
+    /// offers to undo it.
+    Deleted {
+        ix: usize,
+        saved: SavedWorkspace,
+    },
     Closed,
 }
 
 /// The Workspaces panel: a name field to save the open tabs, then the saved workspaces, each
 /// opened with a click and renamed or deleted from its row. It saves and edits the list itself;
-/// only opening one goes back to the window.
+/// only opening one, and Undo after deleting one, go back to the window.
 pub(crate) struct WorkspacesPanel {
     /// The open tabs when the panel opened (it is modal, so they can't change meanwhile).
     tabs: Vec<SessionTab>,
@@ -650,8 +679,14 @@ impl WorkspacesPanel {
         cx.notify();
     }
 
+    /// Deletes the workspace `name`. Undo is offered on the toast, not asked first: it can be
+    /// put back as it was.
     fn delete(name: &str, cx: &mut Context<Self>) {
-        WorkspaceStore::global(cx).update(cx, |store, cx| store.update(|w| w.remove(name), cx));
+        let taken =
+            WorkspaceStore::global(cx).update(cx, |store, cx| store.update(|w| w.take(name), cx));
+        if let Some((ix, saved)) = taken {
+            cx.emit(PanelEvent::Deleted { ix, saved });
+        }
     }
 
     #[cfg(test)]
@@ -777,25 +812,11 @@ impl WorkspacesPanel {
     }
 }
 
-/// A text field in the panel (the same look as the network dialog's).
+/// A text field in the panel, growing with its row.
 fn field(input: &Entity<TextInput>, window: &Window, cx: &App) -> impl IntoElement {
-    let focused = input.focus_handle(cx).is_focused(window);
-    div()
+    crate::components::field(input, window, cx)
         .flex_1()
         .min_w_0()
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
-        .child(input.clone())
 }
 
 fn error_text(error: SharedString) -> impl IntoElement {
@@ -883,28 +904,19 @@ impl Render for WorkspacesPanel {
                     .gap(theme::s_8())
                     .child(field(&self.name, window, cx))
                     .child(
-                        div()
-                            .id("workspaces-save")
-                            .a11y_button(if replaces {
-                                t!("workspaces.replace")
-                            } else {
-                                t!("workspaces.save")
-                            })
-                            .h(theme::h_ctl())
-                            .px(theme::s_16())
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .rounded(theme::r_8())
-                            .cursor_pointer()
-                            .bg(theme::signal())
-                            .text_color(theme::on_signal())
-                            .child(if replaces {
+                        // Beside the name box, at its height.
+                        crate::components::Button::new(
+                            "workspaces-save",
+                            if replaces {
                                 t!("workspaces.replace").into_owned()
                             } else {
                                 t!("workspaces.save").into_owned()
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
+                            },
+                        )
+                        .variant(crate::components::ButtonVariant::Primary)
+                        .size(crate::components::ButtonSize::Regular)
+                        .into_div()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
                     ),
             )
             .children(self.error.clone().map(error_text))
@@ -988,5 +1000,12 @@ impl Workspace {
     /// The saved workspace's name shown beside the tabs.
     pub(crate) fn shown_workspace_for_test(&self, cx: &mut App) -> Option<String> {
         self.shown_workspace_name(cx)
+    }
+
+    /// The Workspaces panel's Delete on the row of `name`, while the panel is open.
+    pub(crate) fn delete_saved_workspace_for_test(&self, name: &str, cx: &mut Context<Self>) {
+        if let Some(panel) = self.saved.panel() {
+            panel.update(cx, |_, cx| WorkspacesPanel::delete(name, cx));
+        }
     }
 }

@@ -16,7 +16,7 @@ type HoverHandler = Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
 
 /// A menu row, as the file list's context menu and the sidebar's menus draw them: rounded, inset
 /// from the menu's edges, a wash under the pointer and a stronger one on the row the arrow keys
-/// are on.
+/// are on and while pressed. A disabled row is grey throughout, its mark and shortcut too.
 ///
 /// Screen readers read it as a menu item named `label`, greyed out when disabled, with its check
 /// state and shortcut. Children given with `.child(...)` go after the shortcut (a row's pin
@@ -200,7 +200,7 @@ impl MenuRow {
         } = self;
         let enabled = !disabled;
         let selector = selector.unwrap_or_else(|| id.to_string());
-        let mark_column = marks.then(|| mark(checked, icon, icon_element));
+        let mark_column = marks.then(|| mark(checked, icon, icon_element, enabled));
         let has_detail = detail.is_some();
         let mut el = div()
             .id(id)
@@ -218,14 +218,14 @@ impl MenuRow {
             .items_center()
             .gap(theme::s_8())
             .rounded(theme::r_8())
-            .when(disabled && !danger, |d| {
-                d.text_color(theme::text_disabled())
-            })
-            .when(danger, |d| d.text_color(theme::danger()))
+            // A disabled row is grey even when it would delete: it can't.
+            .when(disabled, |d| d.text_color(theme::text_disabled()))
+            .when(danger && enabled, |d| d.text_color(theme::danger()))
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .when(highlighted, |d| d.bg(theme::wash_strong()))
                     .hover(|s| s.bg(theme::wash()))
+                    .active(|s| s.bg(theme::wash_strong()))
                     .when_some(on_click, |d, handler| {
                         d.on_click(move |event, window, cx| handler(event, window, cx))
                     })
@@ -245,17 +245,18 @@ impl MenuRow {
                         None => d.child(label),
                     }),
             )
-            .children(detail.map(detail_text))
-            .children(shortcut.map(shortcut_text))
+            .children(detail.map(|detail| detail_text(detail, enabled)))
+            .children(shortcut.map(|shortcut| shortcut_text(shortcut, enabled)))
             .children(trailing)
-            .children(submenu.map(submenu_arrow));
+            .children(submenu.map(|left| submenu_arrow(left, enabled)));
         el.style().refine(&refine);
         el
     }
 }
 
 /// The mark column: a check, or the row's icon.
-fn mark(checked: bool, icon: Option<Icon>, icon_element: Option<AnyElement>) -> Div {
+fn mark(checked: bool, icon: Option<Icon>, icon_element: Option<AnyElement>, enabled: bool) -> Div {
+    let glyph = move |icon: Icon| mark_glyph(icon, enabled);
     div()
         .size(theme::icon())
         .flex_none()
@@ -264,47 +265,57 @@ fn mark(checked: bool, icon: Option<Icon>, icon_element: Option<AnyElement>) -> 
         .justify_center()
         .map(|d| {
             if checked {
-                d.child(mark_glyph(Icon::Check))
+                d.child(glyph(Icon::Check))
             } else {
-                d.children(icon_element).children(icon.map(mark_glyph))
+                d.children(icon_element).children(icon.map(glyph))
             }
         })
 }
 
+/// A quieter part of a row (its mark, detail, shortcut and arrow) in `color`, or grey with the
+/// rest of a disabled row.
+fn quieter(color: gpui::Rgba, enabled: bool) -> gpui::Rgba {
+    if enabled {
+        color
+    } else {
+        theme::text_disabled()
+    }
+}
+
 /// An icon in the mark column.
-fn mark_glyph(icon: Icon) -> gpui::Svg {
+fn mark_glyph(icon: Icon, enabled: bool) -> gpui::Svg {
     svg()
         .path(icon.path())
         .size(theme::icon())
-        .text_color(theme::text_muted())
+        .text_color(quieter(theme::text_muted(), enabled))
 }
 
-fn detail_text(detail: SharedString) -> Div {
+fn detail_text(detail: SharedString, enabled: bool) -> Div {
     div()
         .min_w_0()
         .max_w(theme::scaled_px(320.))
         .truncate()
         .text_size(theme::fs_12())
-        .text_color(theme::text_muted())
+        .text_color(quieter(theme::text_muted(), enabled))
         .child(detail)
 }
 
-fn shortcut_text(shortcut: SharedString) -> Div {
+fn shortcut_text(shortcut: SharedString, enabled: bool) -> Div {
     div()
         .flex_none()
         .pl(theme::s_16())
         .text_size(theme::fs_12())
-        .text_color(theme::text_subtle())
+        .text_color(quieter(theme::text_subtle(), enabled))
         .child(shortcut)
 }
 
 /// The arrow of a row that opens a submenu, pointing left when it opens to the left.
-fn submenu_arrow(left: bool) -> gpui::Svg {
+fn submenu_arrow(left: bool, enabled: bool) -> gpui::Svg {
     svg()
         .path(Icon::ChevronRight.path())
         .size(theme::icon())
         .flex_none()
-        .text_color(theme::text_subtle())
+        .text_color(quieter(theme::text_subtle(), enabled))
         .when(left, |s| {
             s.with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))
         })

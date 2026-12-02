@@ -12,8 +12,9 @@ use crate::assets::Icon;
 use crate::keynav::KeyStop;
 use crate::theme;
 
-/// An icon button that is off or on: a wash and the text color while on, a subtle icon while off.
-/// Screen readers read it as a toggle button named `label`, with its state.
+/// An icon button that is off or on: a wash and the text color while on, a subtle icon while off
+/// (a light wash under the pointer, the strong one while pressed). Screen readers read it as a
+/// toggle button named `label`, with its state.
 #[derive(IntoElement)]
 #[must_use]
 pub struct Toggle {
@@ -113,7 +114,11 @@ impl Toggle {
             .when(on, |d| d.bg(theme::wash_strong()))
             .when(enabled, |d| {
                 d.cursor_pointer()
-                    .when(!on, |d| d.hover(|s| s.bg(theme::wash())))
+                    // Pressed, it shows the wash it will keep once on.
+                    .when(!on, |d| {
+                        d.hover(|s| s.bg(theme::wash()))
+                            .active(|s| s.bg(theme::wash_strong()))
+                    })
                     .when_some(handler, |d, handler| {
                         d.on_click(move |_, window, cx| handler(!on, window, cx))
                     })

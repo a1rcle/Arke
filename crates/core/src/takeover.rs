@@ -114,8 +114,16 @@ pub fn route_argument(arg: &str) -> Route {
             filesystem: true,
             stream: false,
         };
-        return classify(parsing, attrs)
-            .map_or_else(|| Route::Explorer(parsing.to_owned()), Route::Arke);
+        // Git Bash and friends pass `E:/notes`; the rest of Arke (and Explorer) want backslashes.
+        // UNC paths are left alone.
+        let drive = !parsing.starts_with(r"\\");
+        let parsing = if drive && parsing.contains('/') {
+            std::borrow::Cow::Owned(parsing.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(parsing)
+        };
+        return classify(&parsing, attrs)
+            .map_or_else(|| Route::Explorer(parsing.to_string()), Route::Arke);
     }
     // `search-ms:...`, `ftp://...`, `ms-settings:`: a scheme, not a relative path.
     let scheme = parsing.split_once(':').is_some_and(|(s, _)| {
@@ -794,6 +802,25 @@ mod tests {
             route_argument(r"C:\Temp\a.zip\inner"),
             explorer(r"C:\Temp\a.zip\inner")
         );
+    }
+
+    #[test]
+    fn forward_slash_drive_paths_are_routed_as_backslash_paths() {
+        let folder = |p: &str| Route::Arke(Target::Folder(PathBuf::from(p)));
+        assert_eq!(route_argument("E:/notes"), folder(r"E:\notes"));
+        assert_eq!(route_argument("E:/a/b c/"), folder(r"E:\a\b c\"));
+        assert_eq!(route_argument(r"E:\a/b"), folder(r"E:\a\b"));
+        assert_eq!(route_argument("E:/"), folder(r"E:\"));
+        // UNC paths keep their shape.
+        assert_eq!(
+            route_argument(r"\server\share\x"),
+            folder(r"\server\share\x")
+        );
+        // Explorer is never handed a forward-slash path.
+        let Route::Explorer(target) = route_argument("E:/a.zip/inner") else {
+            panic!("a path inside an archive goes to Explorer");
+        };
+        assert_eq!(target, r"E:\a.zip\inner");
     }
 
     #[test]

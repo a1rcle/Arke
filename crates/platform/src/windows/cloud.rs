@@ -184,6 +184,53 @@ pub fn verify(dir: &Path, plain: Vec<Arc<str>>) -> (Vec<Arc<str>>, Vec<Arc<str>>
     (not_synced, syncing)
 }
 
+/// `System.StorageProviderState` of a file the sync client is still uploading, which File
+/// Explorer draws with sync arrows. Measured on a real OneDrive while a 100 MB file uploaded (a
+/// finished item reports 2); Windows does not document the values.
+const FILE_UPLOADING: u32 = 4;
+/// The same property of the folder holding such a file, measured on that file's parent folder at
+/// the same time.
+const FOLDER_HOLDING_UPLOAD: u32 = 10;
+
+/// Whether a `System.StorageProviderState` value means the item is still uploading: only the
+/// measured values count, and any other value, or a failed read, changes nothing (#619). A file
+/// only counts as uploading by its own value.
+const fn provider_state_pending(state: u32, folder: bool) -> bool {
+    state == FILE_UPLOADING || (folder && state == FOLDER_HOLDING_UPLOAD)
+}
+
+/// `System.StorageProviderState` of the item at `path`, through the shell's property store. COM
+/// must be initialized on this thread.
+fn provider_state(path: &Path) -> Option<u32> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_StorageProviderState;
+    use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
+
+    let wide = HSTRING::from(path.as_os_str());
+    // SAFETY: `wide` is a NUL-terminated string that outlives the call; COM is initialized here.
+    let item: IShellItem2 =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;
+    // SAFETY: a COM call on an interface just obtained on this thread; the key outlives it.
+    unsafe { item.GetUInt32(&PKEY_StorageProviderState) }.ok()
+}
+
+/// See the app's `Shell::cloud_pending_items`. Only `items` that read as pending are returned;
+/// one that can't be read is left out, so a failed read never changes what is shown.
+pub fn pending_items(dir: &Path, items: &[(Arc<str>, bool)]) -> Vec<Arc<str>> {
+    if items.is_empty() || !available() || !in_sync_root(dir) {
+        return Vec::new();
+    }
+    let Ok(_com) = crate::windows::fileops::Com::init() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|(name, folder)| {
+            provider_state(&dir.join(&**name)).is_some_and(|s| provider_state_pending(s, *folder))
+        })
+        .map(|(name, _)| Arc::clone(name))
+        .collect()
+}
+
 /// Logs this process's placeholder compatibility mode once (0 the application default, 1
 /// placeholders disguised as plain files, 2 exposed), the first time a sync root is scanned: a
 /// disguised placeholder lists without its reparse point attribute (#319).
@@ -233,6 +280,28 @@ mod tests {
             [Arc::<str>::from("a.txt"), Arc::from("gone.txt")]
         );
         assert!(syncing.is_empty());
+    }
+
+    /// The measured pending values (4 uploading, 10 folder holding one) show arrows; synced (2) and
+    /// anything unknown do not.
+    #[test]
+    fn only_the_measured_provider_states_are_pending() {
+        assert!(provider_state_pending(4, false));
+        assert!(provider_state_pending(4, true));
+        assert!(provider_state_pending(10, true));
+        assert!(!provider_state_pending(10, false), "a file isn't a folder");
+        for other in [0, 1, 2, 3, 5, 9, 11, u32::MAX] {
+            assert!(!provider_state_pending(other, false), "{other}");
+            assert!(!provider_state_pending(other, true), "{other}");
+        }
+    }
+
+    /// A plain folder is no sync root: nothing is read, nothing is pending.
+    #[test]
+    fn plain_folders_are_never_pending() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp_dir.path().join("sub")).unwrap();
+        assert!(pending_items(tmp_dir.path(), &[(Arc::from("sub"), true)]).is_empty());
     }
 
     /// A plain temp folder is no sync root and nothing in it is read as syncing.

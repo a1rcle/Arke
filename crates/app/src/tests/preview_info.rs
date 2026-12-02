@@ -254,8 +254,14 @@ fn a_video_previews_a_frame(cx: &mut TestAppContext) {
             .contains(&PathBuf::from(r"C:\clips\trip.mp4"))
     );
     let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    // The size shown is the video's own, from its details, not the frame's (#574).
     let dimensions = t!("preview.dimensions").to_string();
-    assert!(rows.iter().all(|(key, _)| *key != dimensions), "{rows:?}");
+    let shown: Vec<&str> = rows
+        .iter()
+        .filter(|(key, _)| *key == dimensions)
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(shown, ["1920 × 1080"], "{rows:?}");
 }
 
 /// Put a video into the loading state (past the grace period) and keep the real load from
@@ -266,8 +272,8 @@ fn video_loading(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
             .checked_sub(Duration::from_secs(5))
             .expect("an instant in the past");
         v.show_loading_for_test(
-            PathBuf::from(r"C:\clips\trip.mp4"),
-            Entry::new("trip.mp4", EntryKind::File, 4096, None, 0),
+            PathBuf::from(r"C:\clips\slow-trip.mp4"),
+            Entry::new("slow-trip.mp4", EntryKind::File, 4096, None, 0),
             since,
             cx,
         );
@@ -278,9 +284,11 @@ fn video_loading(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
 fn video_folder(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestContext) {
     let dir = r"C:\clips";
     let fs = FakeFs::new();
+    // `slow`: Quick Look's player (the fake host) never gets its first frame, so the loading
+    // placeholder stays, as it does until a real video's first frame comes in.
     fs.insert_dir(
         dir,
-        vec![Entry::new("trip.mp4", EntryKind::File, 4096, None, 0)],
+        vec![Entry::new("slow-trip.mp4", EntryKind::File, 4096, None, 0)],
     );
     let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), dir);
     wait_until(cx, &view, "load", loaded(dir));

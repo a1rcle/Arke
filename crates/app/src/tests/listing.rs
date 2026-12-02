@@ -602,6 +602,12 @@ fn column_view_moves_with_arrows_and_lists_the_parent(cx: &mut TestAppContext) {
     fs.insert_many(r"C:\m\two", 1);
     let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\m\one");
     wait_until(cx, &view, "load", loaded(r"C:\m\one"));
+    // The last column is the preview, shown while the preview is on (#649).
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.preview_pane = true, cx));
+    });
+    cx.run_until_parked();
     cx.dispatch_action(crate::explorer::ViewColumns);
     // The left column lists the parent, sorted like the middle column (folders first,
     // case-insensitive).

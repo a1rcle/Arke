@@ -9,7 +9,6 @@
 
 use rust_i18n::t;
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -29,14 +28,14 @@ use gpui::{
     WindowControlArea, anchored, deferred, div, img, prelude::*, px, svg, uniform_list,
 };
 
-use super::fold::{self, Info, RowLayout, RowParts, SelectionLayout, SelectionParts, Summary};
+use super::fold::{self, Info, RowLayout, RowParts, SelectionLayout, SelectionParts};
 use super::layout;
 use super::ops::DeletePermanently;
 use super::toolbar::ToolbarStop as _;
 use super::{
-    CopyFiles, CutFiles, DeleteFiles, ErrorAction, Escape, Explorer, ExplorerEvent, FocusOtherPane,
-    GoBack, GoForward, GoUp, NewFolder, OpenSelected, PasteFiles, RenameFile, ViewColumns,
-    ViewDetails, ViewMode,
+    CopyFiles, CutFiles, DeleteFiles, ErrorAction, Explorer, ExplorerEvent, FocusOtherPane, GoBack,
+    GoForward, GoUp, NewFolder, OpenSelected, PasteFiles, RenameFile, ViewColumns, ViewDetails,
+    ViewMode,
 };
 use super::{DragPreview, DraggedFiles, drop_external_into, drop_into};
 use crate::a11y::A11yExt as _;
@@ -100,7 +99,8 @@ impl Explorer {
     // ───────────────────────── Top bar (on the frame) ─────────────────────────
 
     /// The search box at `width` (see [`super::top_bar`]). At the width of a button it shows only
-    /// its magnifier until clicked (or Ctrl+F).
+    /// its magnifier until clicked (or Ctrl+F). Its conditions are tokens before the text, counted
+    /// in one when the box is too narrow for them (`search_tokens.rs`).
     pub(super) fn render_filter_box(
         &mut self,
         state: layout::SearchBox,
@@ -114,11 +114,28 @@ impl Explorer {
         // Not in use but holding text: it shows from its start and ends in "…"; the tooltip has
         // all of it.
         let summary = !focused && !collapsed && !self.query.is_empty();
+        // The text after the tokens.
+        let typed = SharedString::from(self.filter_input.read(cx).text().to_owned());
+        let counted = !self.filter_terms.is_empty()
+            && !self.tokens_fit(width, self.search_chrome_width(window), window, cx);
+        let tokens = if collapsed {
+            None
+        } else {
+            self.render_tokens(counted, cx)
+        };
         let filter_box = div()
             .id("filter-box")
             .debug_selector(|| "filter-box".to_owned())
             .key_context("FilterBar")
             .on_action(cx.listener(Self::filter_to_list))
+            // Backspace at the start of the text takes the last token.
+            .capture_action(
+                cx.listener(|this, _: &crate::text_input::Backspace, _, cx| {
+                    if this.backspace_into_tokens(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .w_full()
             .map(|d| Self::search_box_presses(d, collapsed, summary, cx))
             .overflow_hidden()
@@ -138,15 +155,9 @@ impl Explorer {
             .when(!collapsed, |d| d.pl(theme::s_12()).pr(theme::s_4()))
             .rounded(theme::r_8())
             .border_1()
-            .when(focused, |d| {
-                d.bg(theme::surface()).border_color(theme::signal_line())
-            })
-            .when(!focused, |d| {
-                d.bg(theme::wash()).border_color(if active {
-                    theme::line_strong()
-                } else {
-                    theme::clear()
-                })
+            .map(|d| {
+                let (fill, line) = crate::components::search_field(focused, active);
+                d.bg(fill).border_color(line)
             })
             .child(
                 svg()
@@ -159,6 +170,7 @@ impl Explorer {
                         theme::text_subtle()
                     }),
             )
+            .children(tokens)
             // Clip overflowing text so it doesn't draw under the scope chip.
             .when(!collapsed, |d| {
                 d.child(
@@ -171,7 +183,7 @@ impl Explorer {
                                 .truncate()
                                 .text_color(theme::text())
                                 .child(self.search_summary_measure())
-                                .child(SharedString::from(self.query.clone()))
+                                .child(typed)
                         })
                         .when(!summary, |d| d.child(self.filter_input.clone())),
                 )
@@ -204,23 +216,9 @@ impl Explorer {
 
     /// The × in the filter box: clear the text and go back to "this folder".
     fn filter_clear(cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("filter-clear")
-            .a11y_button(t!("a11y.clear_filter"))
-            .size(theme::s_20())
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(theme::r_4())
-            .cursor_pointer()
-            .hover(|s| s.bg(theme::wash_strong()))
-            .child(
-                svg()
-                    .path(Icon::Close.path())
-                    .size(theme::icon_sm())
-                    .text_color(theme::text_muted()),
-            )
+        crate::components::IconButton::new("filter-clear", Icon::Close, t!("a11y.clear_filter"))
+            .size(crate::components::IconButtonSize::Small)
+            .into_div()
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.reset_filter(cx);
                 window.focus(&this.list_focus, cx);
@@ -235,14 +233,11 @@ impl Explorer {
         self.pane.split || self.measured.bar_width < compact_bar()
     }
 
-    /// With nothing selected, the pane row's end before the view buttons: the folder's item count
-    /// (or the search's), then paste and new folder. It gives way to the path bar: the count is
-    /// left out (`count` false) when the row is short of room (#474); it only tells, so it goes
-    /// nowhere else.
+    /// With nothing selected, the pane row's end before the view buttons: paste and new folder.
+    /// The folder's item count is in the status row under the list (#528).
     pub(super) fn render_folder_actions(
         &self,
         compact: bool,
-        count: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -255,17 +250,6 @@ impl Explorer {
             .overflow_hidden()
             .items_center()
             .gap(theme::s_4())
-            .when(count, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "pane-info".to_owned())
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme::fs_12())
-                        .text_color(theme::text_subtle())
-                        .child(self.info_parts(cx).join(" · ")),
-                )
-            })
             .child(self.render_folder_buttons(compact, cx))
             .into_any_element()
     }
@@ -354,17 +338,13 @@ impl Explorer {
 
     /// Details, Icons and Columns, with the view options flyout's chevron at the end.
     fn render_view_switcher(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // The shared segmented control, as the search scope strip: a recessed track with the
+        // current view raised in it.
+        crate::components::Segmented::new()
+            .into_div()
             .debug_selector(|| "view-switcher".to_owned())
-            .flex()
             .flex_none()
             .items_center()
-            .gap(theme::s_2())
-            .p(theme::s_2())
-            .rounded(theme::r_8())
-            // Same segmented style as the search scope strip: a recessed track with the current
-            // view as a raised pill.
-            .bg(theme::segment_track())
             .child(segment(
                 "view-details",
                 Icon::ViewList,
@@ -402,47 +382,26 @@ impl Explorer {
         }
     }
 
-    /// The selection's summary with the total size, and without it.
-    fn selection_summaries(&self) -> (String, String) {
-        let count = self.selection.len();
-        // Split view shows only the count, leaving room for "Copy to/Move to <destination>".
-        let short = if self.pane.split {
-            t!("sel.count_short", count = format_count(count)).into_owned()
-        } else {
-            t!("sel.count", count = format_count(count)).into_owned()
-        };
-        let full = match self.selected_size().filter(|_| !self.pane.split) {
-            Some(size) => format!("{short} · {}", format_size(size)),
-            None => short.clone(),
-        };
-        (full, short)
-    }
-
-    /// The selection in the pane row, drawn as `layout` says (see [`Self::row_layout`]).
+    /// The selection's buttons in the pane row, drawn as `layout` says (see [`Self::row_layout`]).
+    /// How many are selected and their size are in the status row under the list (#528).
     pub(super) fn render_selection_actions(
         &self,
         layout: SelectionLayout,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = self.selection.len();
-        let (full, short) = self.selection_summaries();
         // Split view with both sides on different folders: Copy to/Move to take the room of the
         // regular buttons. Same folder: they'd copy items onto themselves, so they're left out and
         // the regular buttons come back.
         let order = hide_order(self.peer_target().is_some(), count);
         if layout.folded() {
-            return self.render_folded_selection(count, cx);
+            return self.render_folded_selection(cx);
         }
         let shows = |act: Act| {
             order
                 .iter()
                 .position(|a| *a == act)
                 .is_some_and(|ix| layout.shows(ix))
-        };
-        let summary = match layout.summary {
-            Summary::Pill => self.count_pill(count).into_any_element(),
-            Summary::Full => summary_label(full).into_any_element(),
-            Summary::Count => summary_label(short).into_any_element(),
         };
         let peer_actions = self.render_peer_actions(
             layout.labels,
@@ -459,17 +418,10 @@ impl Explorer {
             .items_center()
             .gap(theme::s_4())
             .overflow_hidden()
-            .child(summary)
-            .child(vertical_divider())
             .children(peer_actions);
         Self::add_selection_buttons(row, shows, cx)
             // The buttons that didn't fit, in the selection's menu.
             .when(layout.more(), |d| d.child(more_button("sel-more", cx)))
-            .child(div().flex_1())
-            .child(clear_selection_button(
-                true,
-                cx.listener(|this, _: &ClickEvent, w, cx| this.escape(&Escape, w, cx)),
-            ))
             .into_any_element()
     }
 
@@ -542,31 +494,14 @@ impl Explorer {
     }
 
     /// The widths the selection's layouts are made of (see [`fold`]), from the tokens they are
-    /// drawn with: the summary (`full` with the size, `short` without), the buttons in `order`
-    /// and, in split view (`peer`), what Copy to/Move to's labels add.
+    /// drawn with: the buttons in `order` and, in split view (`peer`), what Copy to/Move to's
+    /// labels add.
     fn selection_parts(
         &self,
-        full: &str,
-        short: &str,
-        count: usize,
         order: &[Act],
         peer: Option<&Path>,
         window: &Window,
     ) -> SelectionParts {
-        // Laid out rounded up to whole pixels, as every text is.
-        let text = |s: &str| {
-            super::top_bar::text_width(s, theme::fs_14(), theme::FW_STRONG, window).ceil()
-        };
-        // Dot, gap, text and the margin after it.
-        let summary = |s: &str| theme::s_6() + theme::s_8() + text(s) + theme::s_4();
-        let full_w = summary(full);
-        let short_w = if short == full {
-            full_w
-        } else {
-            summary(short)
-        };
-        // The pill: padding, the dot, the gap and the count.
-        let pill = theme::s_6() * 2. + theme::s_6() + theme::s_6() + text(&format_count(count));
         let divider = px(1.) + theme::s_4() * 2.;
         let icon_button = theme::s_6() * 2. + theme::icon();
         // Outlined: a 1 px border on each side.
@@ -606,43 +541,30 @@ impl Explorer {
                 .fold(px(0.), |sum, w| sum + w)
             });
         SelectionParts {
-            full: f32::from(full_w),
-            count: f32::from(short_w),
-            pill: f32::from(pill),
             buttons,
             labels: f32::from(labels),
             more: f32::from(theme::h_ctl_sm()),
-            clear: f32::from(theme::s_8() * 2. + theme::icon_sm()),
-            divider: f32::from(divider),
             gap: f32::from(theme::s_4()),
-            tight_gap: f32::from(theme::s_2()),
         }
     }
 
-    /// How the pane row fits next to the path bar (#388, #474, #528): the view switcher gives way
-    /// to the view options button, Sort moves into "⋯", the selection's summary shortens and its
-    /// buttons move into "⋯" one at a time, and the path bar loses levels only once all of that
-    /// is folded (see [`fold`]). The path bar keeps at least
-    /// [`super::top_bar::path_compact_below`] too, below which it shows only the current folder.
-    /// The room is what the path bar, the row's info (item count or selection) and the view tools
-    /// that fold took on the last frame: their sum doesn't change with what they show, so the
-    /// choice settles at once. With nothing selected the info stays as wide as it was drawn.
-    /// Before the row was laid out, the pane's width decides between everything and everything
-    /// folded.
-    pub(super) fn row_layout(&self, selecting: bool, window: &Window, cx: &App) -> RowLayout {
+    /// How the pane row fits next to the path bar's share of it (#388, #474, #528): the view
+    /// switcher gives way to the view options button, Sort moves into "⋯", the selection's
+    /// buttons move into "⋯" one at a time (see [`fold`]). The share comes from the pane's width
+    /// alone ([`Self::path_bar_share`]), so the folder shown, deep or not, changes nothing here;
+    /// the path bar collapses levels in whatever box it gets. The room is what the path bar, the
+    /// row's info (the folder's buttons or the selection's) and the view tools that fold took on
+    /// the last frame: their sum doesn't change with what they show, so the choice settles at
+    /// once. With nothing selected the info stays as wide as it was drawn. Before the row was
+    /// laid out, the pane's width decides between everything and everything folded.
+    pub(super) fn row_layout(&self, selecting: bool, window: &Window) -> RowLayout {
         let info = if selecting {
             let count = self.selection.len();
-            let (full, short) = self.selection_summaries();
             let peer = self.peer_target();
             let order = hide_order(peer.is_some(), count);
-            Info::Selection(self.selection_parts(&full, &short, count, order, peer, window))
+            Info::Selection(self.selection_parts(order, peer, window))
         } else {
-            let text = self.info_parts(cx).join(" · ");
-            let text =
-                super::top_bar::text_width(&text, theme::fs_12(), gpui::FontWeight::NORMAL, window);
             Info::Folder {
-                // Laid out rounded up to whole pixels, and the gap after it.
-                count: f32::from(text.ceil() + theme::s_4()),
                 rest: f32::from(self.row_slots.rest.get()),
             }
         };
@@ -685,25 +607,38 @@ impl Explorer {
             return fold::row_layout(room, 0., &parts);
         }
         let (info, tools) = (self.row_slots.info.get(), self.row_slots.tools.get());
-        let need = self
-            .path_full_width(window)
-            .max(super::top_bar::path_compact_below());
-        let [path, info, tools, need] = [path, info, tools, need].map(f32::from);
+        let [path, info, tools] = [path, info, tools].map(f32::from);
         let room = path + info + tools;
-        let layout = fold::row_layout(room, need, &parts);
+        let share = self.path_bar_share();
+        let layout = fold::row_layout(room, share, &parts);
         // Once per change: the row draws on every hover.
-        let seen = (path, info, tools, need, layout);
+        let seen = (path, info, tools, share, layout);
         if log::log_enabled!(target: "arke::fold", log::Level::Debug)
             && self.row_slots.logged.replace(Some(seen)) != Some(seen)
         {
             let (info_width, tools_width) = parts.widths(&layout);
             log::debug!(
                 target: "arke::fold",
-                "room {room} = path slot {path} + info {info} + tools {tools}; path needs {need}, \
-                 info {info_width} and tools {tools_width} wide: {layout:?}",
+                "room {room} = path slot {path} + info {info} + tools {tools}; path bar's share \
+                 {share}, info {info_width} and tools {tools_width} wide: {layout:?}",
             );
         }
         layout
+    }
+
+    /// The width the path bar keeps in this pane's row, whatever folder it shows (#528): see
+    /// [`fold::path_bar_width`], from the pane's width with the preview pane it spans.
+    pub(super) fn path_bar_share(&self) -> f32 {
+        fold::path_bar_width(
+            f32::from(self.measured.bar_width),
+            f32::from(theme::scaled_px(1.)),
+        )
+    }
+
+    /// Tests: the width the path bar keeps in this pane's row.
+    #[cfg(test)]
+    pub(crate) fn path_bar_share_for_test(&self) -> Pixels {
+        px(self.path_bar_share())
     }
 
     /// Tests: "⋯" pressed, wherever it is.
@@ -726,7 +661,7 @@ impl Explorer {
         )
     }
 
-    /// Records the width of the pane row's info (the item count or the selection's actions) for
+    /// Records the width of the pane row's info (the folder's or the selection's buttons) for
     /// [`Self::row_layout`], drawing once more when it changed, as the path bar's slot does
     /// (they change together, so this adds no frame of its own).
     fn info_probe(&self) -> impl IntoElement + use<> {
@@ -754,10 +689,9 @@ impl Explorer {
         self.row_fold.menu_from_more = false;
     }
 
-    /// The selection in a narrow pane: "● 3" (the tooltip has the whole summary) and "⋯", which
-    /// opens the selection's context menu under it: open, cut, copy, rename, delete, copy or
-    /// move to the other side are all there.
-    fn render_folded_selection(&self, count: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// The selection in a narrow pane: "⋯" alone, which opens the selection's context menu under
+    /// it: open, cut, copy, rename, delete, copy or move to the other side are all there.
+    fn render_folded_selection(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .debug_selector(|| "selection-actions".to_owned())
             .relative()
@@ -765,40 +699,8 @@ impl Explorer {
             .flex()
             .flex_none()
             .items_center()
-            .gap(theme::s_2())
-            .child(self.count_pill(count))
             .child(more_button("sel-more", cx))
             .into_any_element()
-    }
-
-    /// "● 3", the selection's summary when the pane row is short of room: its tooltip has the
-    /// whole summary.
-    fn count_pill(&self, count: usize) -> impl IntoElement + use<> {
-        let mut summary = t!("sel.count", count = format_count(count)).into_owned();
-        if let Some(size) = self.selected_size() {
-            let _ = write!(summary, " · {}", format_size(size));
-        }
-        div()
-            .id("sel-count")
-            .debug_selector(|| "sel-count".to_owned())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(theme::s_6())
-            .h(theme::h_ctl_sm())
-            .px(theme::s_6())
-            // The size the window's text has anyway, which `selection_parts` measures the count
-            // at.
-            .text_size(theme::fs_14())
-            .font_weight(theme::FW_STRONG)
-            .child(
-                div()
-                    .size(theme::s_6())
-                    .rounded(theme::R_FULL)
-                    .bg(theme::signal()),
-            )
-            .child(format_count(count))
-            .tooltip_below(summary)
     }
 
     /// The other pane's folder, when copying or moving there makes sense: split view with the other
@@ -875,7 +777,8 @@ impl Explorer {
         self.selection_totals()?.size
     }
 
-    /// Info on the left of the context bar (replaces the old status bar).
+    /// What the status row under the list says about the folder or the search: the item
+    /// count and the like (`explorer/status_chip.rs`).
     pub(crate) fn info_parts(&self, cx: &App) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
         if self.search.global {
@@ -1102,9 +1005,10 @@ impl Explorer {
                 }
             }))
             // Drop: folders, and files inside an expanded folder (into that folder).
-            .when_some(drop_dir, move |d, (dir, _)| {
+            .when_some(drop_dir, move |d, (dir, own)| {
                 let external = dir.clone();
                 let check = dir.clone();
+                let pin_over = dir.clone();
                 d.can_drop(move |value, _, cx| {
                     let ok = super::accepts_drop(value, &check, cx);
                     if let Some(drop_ok) = &drop_ok {
@@ -1117,6 +1021,21 @@ impl Explorer {
                     move |e: &gpui::DragMoveEvent<DraggedFiles>, _, cx| {
                         super::report_drop_target(&dir, e, cx);
                     }
+                })
+                .on_drag_move({
+                    let dir = dir.clone();
+                    move |e: &gpui::DragMoveEvent<ExternalPaths>, window, cx| {
+                        super::report_external_target(&dir, e, window, cx);
+                    }
+                })
+                // A favorite dragged out of the sidebar and let go on a folder stays a favorite
+                // (#16): the folder reports itself so the sidebar can tell.
+                .when(own, move |d| {
+                    d.on_drag_move(
+                        move |e: &gpui::DragMoveEvent<crate::workspace::DraggedPin>, _, cx| {
+                            super::report_drop_target(&pin_over, e, cx);
+                        },
+                    )
                 })
                 .on_drop(move |dragged: &DraggedFiles, window, cx| {
                     drop_into(dragged, dir.clone(), window, cx);
@@ -1133,8 +1052,8 @@ impl Explorer {
             )
             .on_mouse_down(
                 MouseButton::Middle,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.on_row_middle_down(ix, cx);
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.on_row_middle_down(ix, event.modifiers.control, cx);
                 }),
             )
             .on_mouse_down(
@@ -1313,6 +1232,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> Vec<Option<Arc<RenderImage>>> {
         self.folder_sizes_shown(entries, range.clone(), cx);
+        self.cloud_items_shown(entries, range.clone(), cx);
         let Some(dir) = self.current_path().map(Path::to_path_buf) else {
             return Vec::new();
         };
@@ -1454,6 +1374,11 @@ impl Explorer {
                             .filter(|(name, _)| *name == entry.name)
                             .map(|(_, rename)| rename.clone());
                         let image = images.get(k).cloned().flatten();
+                        // A video's frame wears a play mark, so it isn't taken for a photo (#481).
+                        let play = image
+                            .as_deref()
+                            .filter(|_| !shares && file_kind(entry) == FileKind::Video)
+                            .and_then(|frame| video_badge(frame, tile.image));
                         let label = self.tile_label(ix, entry, rename_input, cx);
                         // Folder compare badge in the tile's top-right
                         let badge = super::compare::compare_badge(self.compare_mark(&entry.name))
@@ -1493,6 +1418,7 @@ impl Explorer {
                             .when(cut.get(k).copied().unwrap_or(false), |d| d.opacity(0.5))
                             .child(
                                 div()
+                                    .relative()
                                     .size(tile.image)
                                     .flex_none()
                                     .flex()
@@ -1500,7 +1426,8 @@ impl Explorer {
                                     .justify_center()
                                     .child(listed_visual(
                                         shares, entry, image, tile.image, tile.icon,
-                                    )),
+                                    ))
+                                    .children(play),
                             )
                             .child(label)
                             .into_any_element()
@@ -1686,6 +1613,25 @@ impl Explorer {
             .into_any_element()
     }
 
+    /// A blank disc: nothing to list, and Arke doesn't burn (#470). File Explorer does.
+    fn blank_disc_page(cx: &mut Context<Self>) -> AnyElement {
+        Self::empty_state_with(
+            kind_icon(FileKind::Folder, crate::theme::scaled_px(40.)),
+            t!("list.blank_disc").into_owned(),
+            Some(t!("list.blank_disc_hint").into_owned()),
+            Some(
+                div()
+                    .mt(theme::s_8())
+                    .child(outline_button(
+                        "blank-disc-burn",
+                        t!("list.burn_in_explorer"),
+                        cx.listener(|this, _: &ClickEvent, _, _| this.burn_in_file_explorer()),
+                    ))
+                    .into_any_element(),
+            ),
+        )
+    }
+
     /// Location that failed to open: say where and why, with retry, go up and edit path.
     fn render_failed(&self, failed: &super::FailedNav, cx: &mut Context<Self>) -> AnyElement {
         let name = failed.path.file_name().map_or_else(
@@ -1831,15 +1777,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entry = &hit.entry;
-        let parent = Path::new(&*hit.rel)
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty());
-        let location = match (base, parent) {
-            (Some(base), Some(parent)) => base.join(parent).display().to_string(),
-            (Some(base), None) => base.display().to_string(),
-            (None, Some(parent)) => parent.display().to_string(),
-            (None, None) => t!("list.here").into_owned(),
-        };
+        let location = hit_location(base, hit);
         let is_selected = self.hit_selected(ix, hit);
         // As in a folder's rows: no ring when the cursor is the only selected item.
         let is_cursor = cursor == Some(ix) && !(is_selected && self.search_selected_count() <= 1);
@@ -1897,12 +1835,14 @@ impl Explorer {
             )
             .child(Self::location_cell(ix, &hit.rel, location, cx))
             .child(
-                div()
-                    .w(crate::prefs::modified_width())
-                    .flex_none()
-                    .text_size(theme::fs_12())
-                    .text_color(theme::text_muted())
-                    .child(self.date_text(entry.modified, true)),
+                date_cell(
+                    self.date_text(entry.modified, true),
+                    crate::prefs::modified_width(),
+                )
+                .debug_selector({
+                    let rel = Arc::clone(&hit.rel);
+                    move || format!("date:{rel}")
+                }),
             )
             .child(size_cell(entry, super::sizes::FolderSize::Unknown))
             .into_any_element()
@@ -1917,14 +1857,8 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let rel = Arc::clone(rel);
-        div()
+        location_box(crate::prefs::width(crate::prefs::Col::Location))
             .debug_selector(move || format!("location:{rel}"))
-            .w(theme::col_location())
-            .flex_none()
-            // Keep the end of long paths (the folders nearest the file).
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis_start()
             .text_size(theme::fs_12())
             .text_color(theme::text_muted())
             .cursor_pointer()
@@ -1981,6 +1915,9 @@ impl Explorer {
         } else {
             let view_len = self.view().map(|v| v.len());
             match &self.model {
+                _ if self.blank_disc.is_some() && view_len.unwrap_or(0) == 0 => {
+                    Self::blank_disc_page(cx)
+                }
                 _ if self.show_loading => message(t!("info.loading").to_string().into()),
                 Some(_) if view_len == Some(0) && self.content_searching() => {
                     message(t!("list.searching_contents").to_string().into())
@@ -2056,8 +1993,11 @@ impl Explorer {
         } else {
             self.view().map_or(0, |v| v.len())
         };
-        div()
+        // A refresh just landed: the list fades back in from blank (#612), styled in place.
+        self.refresh_flash
+            .list(div(), window)
             .id("file-list")
+            .debug_selector(|| "file-list".to_owned())
             .a11y_list(|| self.list_a11y_label(), count)
             .key_context("FileList")
             .track_focus(&self.list_focus)
@@ -2297,6 +2237,10 @@ impl Explorer {
         )
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each toast and its actions, in order"
+    )]
     fn render_toasts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let mut toasts: Vec<AnyElement> = Vec::new();
         let view = cx.entity_id();
@@ -2356,6 +2300,7 @@ impl Explorer {
                     ErrorAction::Retry(_) | ErrorAction::RetryOp(_) => t!("toast.retry"),
                     ErrorAction::Login(_) => t!("toast.login"),
                     ErrorAction::OpenDefault(_) => t!("toast.open_default"),
+                    ErrorAction::Elevate(_) => t!("elevate.continue"),
                 };
                 let listener: Listener =
                     Box::new(cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -2363,6 +2308,29 @@ impl Explorer {
                     }));
                 (label, listener)
             });
+            // The summary's full list: the names and reasons of every item that failed.
+            let failures = self
+                .error_failures
+                .as_ref()
+                .filter(|(text, _)| text == error)
+                .map(|(_, list)| list);
+            let details: Option<(_, Listener)> = failures.map(|list| {
+                let label = if list.open {
+                    t!("toast.failures_hide")
+                } else {
+                    t!("toast.failures_show", count = list.lines.len())
+                };
+                let listener: Listener = Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some((_, list)) = this.error_failures.as_mut() {
+                        list.open = !list.open;
+                    }
+                    cx.notify();
+                }));
+                (label, listener)
+            });
+            if let Some(list) = failures.filter(|list| list.open) {
+                toasts.push(failure_list_card(&list.lines));
+            }
             // Errors stay until dismissed (or the folder changes), so they can always be closed.
             let close: Listener = Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.error = None;
@@ -2375,8 +2343,9 @@ impl Explorer {
                 error.clone(),
                 Tone::Danger,
                 Progress::None,
-                action
+                details
                     .into_iter()
+                    .chain(action)
                     .chain(std::iter::once((t!("toast.close"), close)))
                     .collect(),
             ));
@@ -2537,6 +2506,27 @@ fn toast(
         0.,
         crate::motion::NUDGE,
     )
+}
+
+/// Every item an error summarized, name and reason each, scrolling when there are many (#575).
+fn failure_list_card(lines: &std::sync::Arc<[String]>) -> AnyElement {
+    div()
+        .id("toast-failures")
+        .debug_selector(|| "toast-failures".to_owned())
+        .max_h(crate::theme::scaled_px(220.))
+        .overflow_y_scroll()
+        .px(theme::s_16())
+        .py(theme::s_8())
+        .flex()
+        .flex_col()
+        .gap(theme::s_4())
+        .rounded(theme::r_12())
+        .bg(theme::overlay())
+        .shadow(theme::elev_float())
+        .text_size(theme::fs_12())
+        .text_color(theme::text_muted())
+        .children(lines.iter().map(|line| div().child(line.clone())))
+        .into_any_element()
 }
 
 fn toast_body(
@@ -2716,17 +2706,6 @@ pub(crate) fn tooltip(
     move |_, cx| cx.new(|_| crate::workspace::Tooltip(text.clone())).into()
 }
 
-fn kbd(text: &'static str) -> impl IntoElement {
-    div()
-        .px(theme::s_4())
-        .rounded(theme::r_4())
-        .border_1()
-        .border_color(theme::line_strong())
-        .text_size(theme::fs_11())
-        .text_color(theme::text_subtle())
-        .child(text)
-}
-
 /// Outlines the pane the search box is searching, while it's typed in. Drawn over the paper; it
 /// takes no clicks.
 /// Split view: the active pane's thin accent edge, drawn over the paper's border (a shadow would
@@ -2768,27 +2747,6 @@ fn peer_name(peer: &Path) -> String {
     )
 }
 
-/// The selection's summary in the pane row: the dot and `text` ("3 selected · 1.2 MB").
-fn summary_label(text: String) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(theme::s_8())
-        .mr(theme::s_4())
-        // The size the window's text has anyway, set here because `selection_parts` measures
-        // the summary at it.
-        .text_size(theme::fs_14())
-        .font_weight(theme::FW_STRONG)
-        .child(
-            div()
-                .size(theme::s_6())
-                .rounded(theme::R_FULL)
-                .bg(theme::signal()),
-        )
-        .child(text)
-}
-
 /// The selection's buttons, as [`hide_order`] lists them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Act {
@@ -2817,24 +2775,10 @@ const fn hide_order(peer: bool, count: usize) -> &'static [Act] {
 /// nothing selected): it opens the selection's context menu under it, or the folder's, which
 /// have them all (see [`Explorer::open_more_menu`]).
 fn more_button(id: &'static str, cx: &mut Context<Explorer>) -> impl IntoElement + use<> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .a11y_button(t!("sel.more"))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(theme::h_ctl_sm())
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::wash()))
-        .child(
-            svg()
-                .path(Icon::More.path())
-                .size(theme::icon())
-                .text_color(theme::text_muted()),
-        )
+    crate::components::IconButton::new(id, Icon::More, t!("sel.more"))
+        .size(crate::components::IconButtonSize::Medium)
+        .quiet()
+        .into_div()
         .tooltip_below(t!("sel.more").to_string())
         // A screen reader's Enter and the keyboard in the pane row: opens where Shift+F10 would
         // (#322).
@@ -2957,7 +2901,7 @@ impl Measured {
     }
 }
 
-/// Path slot, info and tools widths, the path's whole width, and the layout last logged for the
+/// Path slot, info and tools widths, the path bar's share, and the layout last logged for the
 /// pane row.
 type FoldLogged = (f32, f32, f32, f32, RowLayout);
 
@@ -2965,14 +2909,14 @@ type FoldLogged = (f32, f32, f32, f32, RowLayout);
 /// widths of its info, of its view tools and of what never folds, and the layout last logged.
 /// Only this module reads or changes it.
 pub(super) struct RowSlots {
-    /// Width of the item count or selection actions. With the path bar's slot it is the room the
-    /// path bar and the selection share (#388).
+    /// Width of the folder's or the selection's buttons. With the path bar's slot it is the room
+    /// the path bar and the selection share (#388).
     info: super::path_bar::SlotWidth,
     /// Width of the view tools that fold ("⋯", Sort, the view switcher or button): part of the
     /// room the row shares out (#474).
     tools: super::path_bar::SlotWidth,
-    /// Width of what of the folder's info never folds (paste, new folder, the comparison's
-    /// chip): the item count beside it hides when the row is short (#474).
+    /// Width of the folder's buttons, which never fold (paste, new folder, the comparison's
+    /// chip, #474).
     rest: super::path_bar::SlotWidth,
     /// What the row's layout was last logged with (`arke::fold` at debug level, #528).
     logged: Cell<Option<FoldLogged>>,
@@ -3027,6 +2971,33 @@ pub(crate) fn ghost_button_turned(
     tip: impl std::fmt::Display,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    ghost_button_inked(id, icon, turn, None, enabled, tip, on_click)
+}
+
+/// [`ghost_button`] with its icon in the accent color while `signal` (the refresh button just
+/// after a refresh landed, with animations off: #612).
+pub(crate) fn ghost_button_signal(
+    id: &'static str,
+    icon: Icon,
+    signal: bool,
+    enabled: bool,
+    tip: impl std::fmt::Display,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let ink = (signal && enabled).then(theme::signal);
+    ghost_button_inked(id, icon, 0., ink, enabled, tip, on_click)
+}
+
+/// [`ghost_button_turned`], its icon drawn in `ink` instead of the muted text color.
+fn ghost_button_inked(
+    id: &'static str,
+    icon: Icon,
+    turn: f32,
+    ink: Option<gpui::Rgba>,
+    enabled: bool,
+    tip: impl std::fmt::Display,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let tip = SharedString::from(tip.to_string());
     div()
         .id(id)
@@ -3049,10 +3020,10 @@ pub(crate) fn ghost_button_turned(
                 .path(icon.path())
                 .size(theme::icon())
                 .with_transformation(gpui::Transformation::rotate(gpui::radians(turn)))
-                .text_color(if enabled {
-                    theme::text_muted()
-                } else {
-                    theme::text_disabled()
+                .text_color(match ink {
+                    Some(ink) => ink,
+                    None if enabled => theme::text_muted(),
+                    None => theme::text_disabled(),
                 }),
         )
         .a11y_button(tip.clone())
@@ -3069,82 +3040,29 @@ fn action_button(
     compact: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    // Destructive actions look like the others until pointed at: a red icon sitting in the bar
-    // all the time draws the eye to the one button you least want to hit by accident.
+    use crate::components::{Button, ButtonVariant, IconButton, IconButtonSize};
+    // Destructive actions look like the others until pointed at (`ButtonVariant::QuietDanger`).
     let danger = tone == Tone::Danger;
     let label = SharedString::from(label.to_string());
-    div()
-        .id(id)
-        .debug_selector(|| id.to_owned())
-        .a11y_button(label.clone())
-        .group(id)
-        .h(theme::h_ctl_sm())
-        .px(theme::s_8())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(theme::s_6())
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .text_color(theme::text_muted())
-        .hover(|s| {
-            let s = s.bg(theme::wash());
-            if danger {
-                s.text_color(theme::danger())
+    // At half width keep only the icon and move the label to the tooltip.
+    let button = if compact {
+        IconButton::new(id, icon, label.clone())
+            .size(IconButtonSize::Medium)
+            .quiet()
+            .danger(danger)
+            .into_div()
+            .tooltip_below(label)
+    } else {
+        Button::new(id, label)
+            .icon(icon)
+            .variant(if danger {
+                ButtonVariant::QuietDanger
             } else {
-                s.text_color(theme::text())
-            }
-        })
-        .child(
-            svg()
-                .path(icon.path())
-                .size(theme::icon())
-                .text_color(theme::text_muted())
-                .group_hover(id, move |s| {
-                    s.text_color(if danger {
-                        theme::danger()
-                    } else {
-                        theme::text()
-                    })
-                }),
-        )
-        // At half width keep only the icon and move the label to the tooltip.
-        .when(compact, |d| d.px(theme::s_6()).tooltip_below(label.clone()))
-        .when(!compact, |d| d.child(label.clone()))
-        .toolbar_button(id, on_click)
-}
-
-/// "Clear selection Esc"; just × when narrow.
-fn clear_selection_button(
-    compact: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id("sel-clear")
-        .a11y_button(t!("sel.clear"))
-        .h(theme::h_ctl_sm())
-        .px(theme::s_8())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(theme::s_6())
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .text_color(theme::text_muted())
-        .hover(|s| s.bg(theme::wash()).text_color(theme::text()))
-        .child(
-            svg()
-                .path(Icon::Close.path())
-                .size(theme::icon_sm())
-                .text_color(theme::text_subtle()),
-        )
-        .when(!compact, |d| {
-            d.child(t!("sel.clear").to_string()).child(kbd("Esc"))
-        })
-        .tooltip_below(t!("sel.clear").to_string() + " (Esc)")
-        .toolbar_button("sel-clear", on_click)
+                ButtonVariant::Quiet
+            })
+            .into_div()
+    };
+    button.toolbar_button(id, on_click)
 }
 
 /// Outlined button ("Retry", "Up" on the error screen).
@@ -3153,21 +3071,8 @@ fn outline_button(
     label: impl std::fmt::Display,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::Button, || label.to_string())
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::line_strong())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .hover(|s| s.bg(theme::wash()))
-        .child(label.to_string())
+    crate::components::Button::new(id, label.to_string())
+        .into_div()
         .on_click(on_click)
 }
 
@@ -3180,8 +3085,12 @@ fn accept_drops_into(
     let target = cx.entity();
     let external = here.clone();
     let hovered = here.clone();
+    let hovered_external = here.clone();
     d.on_drag_move(move |e: &gpui::DragMoveEvent<DraggedFiles>, _, cx| {
         super::report_drop_target(&hovered, e, cx);
+    })
+    .on_drag_move(move |e: &gpui::DragMoveEvent<ExternalPaths>, window, cx| {
+        super::report_external_target(&hovered_external, e, window, cx);
     })
     .on_drop(move |dragged: &DraggedFiles, window, cx| {
         drop_into(dragged, here.clone(), window, cx);
@@ -3328,12 +3237,8 @@ fn segment(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme::r_4())
         .cursor_pointer()
-        .when(active, |d| {
-            d.bg(theme::segment_thumb()).shadow(theme::elev_thumb())
-        })
-        .when(!active, |d| d.hover(|s| s.bg(theme::wash())))
+        .map(|d| crate::components::segment(d, active, theme::text_subtle()))
         .toolbar_button(id, on_click)
         .child(
             svg()
@@ -3662,6 +3567,50 @@ pub(crate) fn listed_visual(
     entry_visual(entry, image, image_size, icon_size)
 }
 
+/// The play mark on a video's frame in the icons view (#481): a small round badge in the
+/// picture's bottom-right corner, on the overlay surface like the app's other badges. `frame` is
+/// drawn contained in a `side` square, so the mark sits on the picture, not on the space beside
+/// it. `None` for an image drawn as an icon (see `plain_visual`), and on tiles smaller than
+/// large icons.
+fn video_badge(frame: &RenderImage, side: Pixels) -> Option<AnyElement> {
+    let frame_size = frame.size(0);
+    let (w, h) = (frame_size.width.0 as f32, frame_size.height.0 as f32);
+    // Small and medium icons have no room for it beside the picture's own content.
+    if frame_size.width.0 <= 64 || h <= 0. || side < theme::scaled_px(72.) {
+        return None;
+    }
+    let side_px = f32::from(side);
+    // The empty bands beside a contained picture.
+    let (band_x, band_y) = if w >= h {
+        (0., (side_px - side_px * h / w) / 2.)
+    } else {
+        ((side_px - side_px * w / h) / 2., 0.)
+    };
+    let mark = (side * 0.14).max(theme::s_16()).min(theme::s_24());
+    let inset = theme::s_4();
+    Some(
+        div()
+            .debug_selector(|| "video-badge".to_owned())
+            .absolute()
+            .right(px(band_x) + inset)
+            .bottom(px(band_y) + inset)
+            .size(mark)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::R_FULL)
+            .bg(theme::overlay())
+            .shadow(theme::elev_tooltip())
+            .child(
+                svg()
+                    .path(Icon::PlayBadge.path())
+                    .size(mark * 0.6)
+                    .text_color(theme::text()),
+            )
+            .into_any_element(),
+    )
+}
+
 /// Whether `dir` is a server whose items are its shares (see [`listed_visual`]).
 pub(crate) fn lists_shares(dir: Option<&Path>) -> bool {
     dir.and_then(arke_core::net::share_server).is_some()
@@ -3758,6 +3707,31 @@ const GLYPH_ZOOM: f32 = 1.25;
 
 /// Size column: files show their own size; folders use the background result (a dim "…" or the last
 /// value while computing).
+/// The Location column's cell, `width` wide. A path that doesn't fit loses its middle, as in
+/// Explorer: the drive and the first folders stay, and so does the folder the hit is in.
+pub(crate) fn location_box(width: Pixels) -> gpui::Div {
+    div()
+        .w(width)
+        .flex_none()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle()
+}
+
+/// Where a search hit is, as its Location column shows it. `base` is the folder searched when
+/// that isn't the one shown ("Search in this folder").
+pub(super) fn hit_location(base: Option<&Path>, hit: &arke_core::SearchHit) -> String {
+    let parent = Path::new(&*hit.rel)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    match (base, parent) {
+        (Some(base), Some(parent)) => base.join(parent).display().to_string(),
+        (Some(base), None) => base.display().to_string(),
+        (None, Some(parent)) => parent.display().to_string(),
+        (None, None) => t!("list.here").into_owned(),
+    }
+}
+
 pub(super) fn size_cell(entry: &Entry, folder: super::sizes::FolderSize) -> impl IntoElement {
     let (text, subtle) = size_text(entry, folder);
     div()
@@ -3795,6 +3769,7 @@ impl Explorer {
             self.render_context_menu(cx),
             self.render_quick_look(window, cx),
             self.render_confirm(window, cx),
+            self.render_conflicts(window, cx),
         ]
         .into_iter()
         .flatten()
@@ -3855,8 +3830,11 @@ impl Explorer {
         self.poll_pending_create(cx);
         self.poll_pending_rename(window, cx);
         self.poll_too_big_ask(window, cx);
+        self.poll_properties_ask(window, cx);
+        self.poll_conflict_ask(window, cx);
         self.schedule_notice_dismiss(cx);
         self.sync_preview(cx);
+        self.sync_video(window, cx);
         self.sync_parent_column();
         self.sync_link_targets();
         self.sync_folder_sizes(cx);
@@ -3867,6 +3845,10 @@ impl Explorer {
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::a11y::sync(window);
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         // What the lists below ask of the media cache this frame replaces what they asked before.
         let (window_id, view) = (window.window_handle().window_id(), cx.entity_id());
         self.media
@@ -3925,7 +3907,11 @@ impl Render for Explorer {
                                                 && self.search.results.is_none()),
                                         |d| d.child(self.render_header(cx)),
                                     )
-                                    .child(self.render_list_appearing(window, cx)),
+                                    .child(self.render_list_appearing(window, cx))
+                                    // The status row under the list (`status_chip.rs`, #528):
+                                    // the preview pane beside it runs to the paper's bottom,
+                                    // its divider and details with it.
+                                    .children(self.render_status_row(cx)),
                             )
                             .children(self.render_preview_appearing(window, cx)),
                     )
@@ -4036,11 +4022,11 @@ impl Explorer {
             columns_view: self.columns_active(),
             search: self.search.mode,
             // A split tab's preview pane is drawn once for the tab, not by each side.
-            wants_preview: (self.display.preview_pane && !self.pane.split) || self.columns_active(),
+            wants_preview: self.display.preview_pane && (!self.pane.split || self.columns_active()),
             preview_user: crate::prefs::preview_width(),
             parent_w: Self::parent_column_width(),
             current_w: crate::prefs::view_column_width(crate::prefs::ViewColumn::Current),
-            location_w: theme::col_location(),
+            location_w: crate::prefs::width(crate::prefs::Col::Location),
             col_w: crate::prefs::Col::ALL.map(|col| {
                 // Search results always show modified and size.
                 let on = match col {
@@ -4226,10 +4212,12 @@ fn backdrop_layer() -> Option<impl IntoElement> {
 }
 
 /// Date column (modified, created) showing `text`, from [`Explorer::date_text`].
-pub(super) fn date_cell(text: SharedString, width: Pixels) -> impl IntoElement {
+pub(crate) fn date_cell(text: SharedString, width: Pixels) -> gpui::Div {
     div()
         .w(width)
         .flex_none()
+        // A narrow column cuts the text; it never draws over the next one.
+        .truncate()
         .text_size(theme::fs_12())
         .text_color(theme::text_muted())
         .child(text)

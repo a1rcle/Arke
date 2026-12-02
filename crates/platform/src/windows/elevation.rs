@@ -137,7 +137,7 @@ fn shell() -> Shell {
 }
 
 /// Whether this process runs as administrator (its token is elevated).
-pub(crate) fn is_elevated() -> bool {
+pub fn is_elevated() -> bool {
     // SAFETY: GetCurrentProcess returns a pseudo handle that needs no closing.
     let process = unsafe { GetCurrentProcess() };
     process_elevated(process).unwrap_or(false)

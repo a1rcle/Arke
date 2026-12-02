@@ -45,8 +45,9 @@ use windows::Win32::System::Ole::{
     ReleaseStgMedium,
 };
 use windows::Win32::UI::Shell::{
-    FD_ACCESSTIME, FD_ATTRIBUTES, FD_CREATETIME, FD_FILESIZE, FD_WRITESTIME, FILEDESCRIPTORA,
-    FILEDESCRIPTORW, IDataObjectAsyncCapability,
+    BHID_DataObject, FD_ACCESSTIME, FD_ATTRIBUTES, FD_CREATETIME, FD_FILESIZE, FD_WRITESTIME,
+    FILEDESCRIPTORA, FILEDESCRIPTORW, IDataObjectAsyncCapability, IShellItemArray,
+    SHCreateShellItemArrayFromDataObject,
 };
 use windows::core::{AgileReference, HRESULT, Interface as _, PCWSTR, w};
 
@@ -83,7 +84,28 @@ pub fn clipboard_virtual_files() -> Result<Option<VirtualDrop>, PlatformError> {
     }
     // SAFETY: plain call; OLE is initialized on this thread by the caller.
     let data = unsafe { OleGetClipboard() }.map_err(PlatformError::from)?;
+    let data = from_shell_items(&data).unwrap_or(data);
     VirtualDrop::take(&data).map(Some)
+}
+
+/// The data object of the shell items `data` lists (`Shell IDList Array`), made in this process,
+/// when it describes virtual files too; `None` otherwise.
+///
+/// Items copied in a zip folder in File Explorer are on the clipboard as their shell items and
+/// as virtual files, but the clipboard's copy of that data object refuses `FileContents` for an
+/// item (`DV_E_FORMATETC`): only the descriptor comes through, so pasting them wrote nothing.
+/// The data object the items themselves give (`BHID_DataObject`, what a drag out of the zip
+/// hands over) answers like a drop, finishing later included.
+pub fn from_shell_items(data: &IDataObject) -> Option<IDataObject> {
+    // SAFETY: plain call on a live data object; fails when it lists no shell items.
+    let items: IShellItemArray = unsafe { SHCreateShellItemArrayFromDataObject(data) }.ok()?;
+    // SAFETY: plain call on a live item array.
+    let rebuilt: IDataObject = unsafe { items.BindToHandler(None, &BHID_DataObject) }
+        .inspect_err(|e| log::debug!("clipboard: shell items give no data object: {e}"))
+        .ok()?;
+    read_descriptor(&rebuilt)
+        .is_some_and(|described| !described.is_empty())
+        .then_some(rebuilt)
 }
 
 /// One item of the descriptor.

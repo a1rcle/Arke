@@ -660,8 +660,9 @@ fn search_panel_keyboard(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("left left left delete");
     assert!(view.update(cx, |v, _| v.query.is_empty()));
 
-    // Tab to Contents, Space: the box takes focus inside the empty quotes.
-    cx.simulate_keystrokes("tab");
+    // Down to Contents (Tab would leave the panel: it is one stop), Space: the box takes focus
+    // inside the empty quotes.
+    cx.simulate_keystrokes("down");
     assert_eq!(state(cx).1, PanelItem::Contents);
     cx.simulate_keystrokes("space");
     cx.run_until_parked();

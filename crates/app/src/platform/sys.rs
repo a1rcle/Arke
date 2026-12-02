@@ -52,6 +52,10 @@ pub(crate) use super::windows::windows_front_to_back;
 pub(crate) use super::windows::{bring_to_front, move_window, restore_window};
 #[cfg(windows)]
 pub(crate) use gpui_windows::set_copydata_handler as serve_window_requests;
+// Arke's identity on the taskbar: the process takes it before its first window, and each window
+// as it opens, so that a pin starts a plain Arke (#589)
+#[cfg(windows)]
+pub(crate) use super::windows::{label_app_window, take_taskbar_identity};
 
 // Process and system
 // Whether the system is shutting down, and whether the network connection is metered
@@ -82,12 +86,29 @@ pub(crate) use super::windows::fast_copy::set_enabled as set_fast_copy;
 pub(crate) use super::windows::fast_recycle::set_enabled as set_fast_recycle;
 #[cfg(windows)]
 pub(crate) use super::windows::is_virtual_drop;
+// Drops for the shell's drop target (a source naming no files, #553): which they are, and handing
+// the one being handled on
+#[cfg(windows)]
+pub(crate) use super::windows::{drop_for_shell, is_shell_drop};
+// The menu host's side of a drop for the shell: dropping the marshaled data object on the folder
+#[cfg(windows)]
+pub(crate) use super::windows::shell_drop::drop_on_folder as drop_marshaled_on_folder;
+// The menu host's side of ejecting an optical drive: the shell's `eject` verb on the drive
+#[cfg(windows)]
+pub(crate) use super::windows::eject::eject_with_shell_verb;
 // The virtual files of the drop being handled (`None`: nothing to read), and setting a thread up
 // to read and write them, or the clipboard's
 #[cfg(windows)]
 pub(crate) use super::windows::take_virtual_drop;
 #[cfg(windows)]
 pub(crate) use super::windows::{clipboard_thread, drop_thread};
+// Drags from other programs: what a drop where the cursor is would do, shown on the cursor (while
+// a drag move is handled), and whether the drag's source allows an effect (true with no such drag)
+#[cfg(windows)]
+pub(crate) use super::windows::{drop_allows, show_drop_effect};
+// Tests: what the cursor of a drag from another program last showed
+#[cfg(all(windows, test))]
+pub(crate) use super::windows::take_shown_drop_effect;
 // Runs `f` on a thread of its own set up as the system's file operations need (Windows: a
 // single-threaded apartment for the copy engine, #461), and waits for it
 #[cfg(windows)]
@@ -150,6 +171,21 @@ pub(crate) use super::windows::process::{in_helper_job, process_alive};
 pub(crate) use super::windows::icons::video_thumbnail as make_video_thumbnail;
 #[cfg(all(windows, not(test)))]
 pub(crate) use super::windows::pdf::render_page as render_pdf_page;
+// A video's or audio file's details (frame size, length, bitrate) from the system's property
+// handlers, which `thumb_host.rs` also keeps out of Arke's process.
+#[cfg(all(windows, not(test)))]
+pub(crate) use arke_platform::windows::media_info::media_details as read_media_details;
+
+// Video in Quick Look (#37): closing a closed video's texture handles, and the player
+// `video_host.rs` runs in its helper process with the 1 ms timer it plays by (test builds play
+// with a fake player)
+#[cfg(all(windows, not(test)))]
+pub(crate) use arke_platform::windows::video::Player as VideoPlayer;
+#[cfg(windows)]
+pub(crate) use arke_platform::windows::video::{
+    OpenRequest as VideoOpenRequest, Opened as VideoOpened, PlayerEvent as VideoEvent,
+    close_shared_handle, precise_timer as precise_video_timer,
+};
 
 // Arke's own pipe: the resident process listens on it, later launches send it what to open
 #[cfg(windows)]

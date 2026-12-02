@@ -1,9 +1,10 @@
-//! Video thumbnails come from Windows (`IShellItemImageFactory`, the thumbnails File Explorer
-//! shows) and are asked for in a separate process, `arke.exe --thumb-host`.
+//! Video thumbnails and audio files' cover art come from Windows (`IShellItemImageFactory`, the
+//! thumbnails File Explorer shows) and are asked for in a separate process, `arke.exe
+//! --thumb-host`, as are their details (frame size, length, bitrate) from the property system.
 //!
-//! Video decoders crash and hang on damaged or unusual files, whoever made them, so they stay out
-//! of Arke's process twice over: Windows already runs thumbnail providers in its own surrogate
-//! process, and the call that waits on it runs in this host.
+//! Video decoders and media parsers crash and hang on damaged or unusual files, whoever made
+//! them, so they stay out of Arke's process twice over: Windows already runs thumbnail providers
+//! in its own surrogate process, and the call that waits on it runs in this host.
 //!
 //! - A request past [`TIMEOUT`] means the host is stuck on that file: it is killed and the file
 //!   counts as having no thumbnail. The next request starts a new host.
@@ -23,6 +24,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use arke_core::media_info::MediaDetails;
 use arke_core::thumbs::Thumbnail;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -48,11 +50,13 @@ const SPAWN_COOLDOWN: Duration = Duration::from_millis(300);
 /// What a request asks the host to make.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 enum Kind {
-    /// Windows' thumbnail of a video.
+    /// Windows' thumbnail of a video (or an audio file's cover art).
     #[default]
     Video,
     /// First page of a PDF, from the Windows PDF renderer.
     Pdf,
+    /// A video's or audio file's details, from the property system; no picture.
+    Details,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,6 +73,9 @@ struct Reply {
     id: u64,
     /// The compressed picture as hex, `None` when Windows has no thumbnail for the file.
     picture: Option<String>,
+    /// What a [`Kind::Details`] request asked for (`None`: nothing known).
+    #[serde(default)]
+    details: Option<MediaDetails>,
 }
 
 /// Why no answer came about the file itself.
@@ -99,12 +106,19 @@ pub(crate) fn run() {
         });
     let mut out = std::io::stdout().lock();
     while let Ok(request) = rx.recv_timeout(IDLE) {
-        let picture = make(request.kind, &request.path, request.max_side)
-            .and_then(|t| arke_core::thumb_cache::encode(&t))
-            .map(|bytes| arke_core::format::hex(&bytes));
+        let (picture, details) = match request.kind {
+            Kind::Details => (None, details_of(&request.path)),
+            kind => (
+                make(kind, &request.path, request.max_side)
+                    .and_then(|t| arke_core::thumb_cache::encode(&t))
+                    .map(|bytes| arke_core::format::hex(&bytes)),
+                None,
+            ),
+        };
         let reply = Reply {
             id: request.id,
             picture,
+            details,
         };
         let Ok(line) = serde_json::to_string(&reply) else {
             continue;
@@ -122,7 +136,27 @@ fn make(kind: Kind, path: &Path, max_side: u32) -> Option<Thumbnail> {
         Kind::Pdf => crate::platform::sys::render_pdf_page(path, 0, (max_side, max_side))
             .ok()
             .map(|r| r.image),
+        Kind::Details => None,
     }
+}
+
+#[cfg(not(test))]
+fn details_of(path: &Path) -> Option<MediaDetails> {
+    crate::platform::sys::read_media_details(path)
+}
+
+/// In tests: `none*` has no details, `hang*` never answers, anything else is a 1080p clip.
+#[cfg(test)]
+fn details_of(path: &Path) -> Option<MediaDetails> {
+    let name = path
+        .file_name()
+        .map_or_default(|n| n.to_string_lossy().into_owned());
+    if name.starts_with("hang") {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    (!name.starts_with("none")).then(|| MediaDetails::from_raw(1920, 1080, 600_000_000, 5_000_000))
 }
 
 /// In tests the host is the test binary itself, and file names choose what happens: `hang*` never
@@ -216,12 +250,40 @@ pub(crate) fn pdf_thumbnail(path: &Path, max_side: u32) -> Result<Option<Thumbna
     )
 }
 
+/// A video's or audio file's details (frame size, length, bitrate) from the property system, read
+/// in the video host: a parser that hangs or crashes on the file costs only that file. `Ok(None)`
+/// when nothing is known.
+pub(crate) fn media_details(path: &Path) -> Result<Option<MediaDetails>, HostError> {
+    let reply = exchange(
+        &mut STATE.get_or_init(Mutex::default).lock(),
+        Kind::Details,
+        path,
+        0,
+    )?;
+    Ok(reply.and_then(|r| r.details))
+}
+
+/// The picture the host made for one request.
 fn ask(
     state: &mut State,
     kind: Kind,
     path: &Path,
     max_side: u32,
 ) -> Result<Option<Thumbnail>, HostError> {
+    Ok(exchange(state, kind, path, max_side)?
+        .and_then(|reply| reply.picture)
+        .and_then(|hex| arke_core::format::from_hex(&hex))
+        .and_then(|bytes| arke_core::thumb_cache::decode(&bytes)))
+}
+
+/// Sends one request and waits for its reply; `Ok(None)` when the host stalled on it (and was
+/// ended) or crashed on it twice.
+fn exchange(
+    state: &mut State,
+    kind: Kind,
+    path: &Path,
+    max_side: u32,
+) -> Result<Option<Reply>, HostError> {
     for attempt in 0..2 {
         if state.host.is_none() {
             if state.blocked_until.is_some_and(|t| Instant::now() < t) {
@@ -261,12 +323,7 @@ fn ask(
         }
         loop {
             match host.replies.recv_timeout(TIMEOUT) {
-                Ok(reply) if reply.id == id => {
-                    return Ok(reply
-                        .picture
-                        .and_then(|hex| arke_core::format::from_hex(&hex))
-                        .and_then(|bytes| arke_core::thumb_cache::decode(&bytes)));
-                }
+                Ok(reply) if reply.id == id => return Ok(Some(reply)),
                 // A late answer to a request given up on before.
                 Ok(_) => {}
                 Err(flume::RecvTimeoutError::Timeout) => {
@@ -432,6 +489,24 @@ pub(crate) mod tests {
         assert!(pdf("hang.pdf").unwrap().is_none());
         assert!(ask_for("holiday.mkv").unwrap().is_some());
         assert!(pdf("b.pdf").unwrap().is_some(), "a new PDF host starts");
+    }
+
+    /// Details come from the video host, a request of their own between thumbnails; a file with
+    /// none is `Ok(None)`, and one the parser hangs on is given up after the timeout.
+    #[test]
+    fn details_come_from_the_host() {
+        let _serial = SERIAL.lock();
+        let clip = |name: &str| media_details(&PathBuf::from(format!(r"C:\clips\{name}")));
+        let details = clip("trip.mp4").unwrap().expect("details");
+        assert_eq!(details.resolution(), Some((1920, 1080)));
+        assert_eq!(details.duration_ms, Some(60_000));
+        assert!(
+            ask_for("trip.mp4").unwrap().is_some(),
+            "thumbnails still work"
+        );
+        assert!(clip("none.mp3").unwrap().is_none());
+        assert!(clip("hang.mkv").unwrap().is_none());
+        assert!(clip("holiday.mkv").unwrap().is_some(), "a new host answers");
     }
 
     /// A file the decoder crashes on: tried once more in a new host, then it has none; other files

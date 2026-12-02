@@ -19,12 +19,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use arke_core::Fs;
 use arke_core::everything_query::{EverythingQueryOptions, translate_query};
-use arke_core::index::IndexHit;
+use arke_core::index::{IndexHit, ItemSink};
 use arke_core::index_query::{self as iq, NameMatch};
 use arke_core::index_service::{IndexOptions, IndexService, IndexStatus};
 use arke_core::journal::Journal;
@@ -87,17 +88,34 @@ const NET_THREADS: usize = 8;
 static NET_SERVICES: parking_lot::RwLock<Vec<Arc<IndexService>>> =
     parking_lot::RwLock::new(Vec::new());
 
-/// Everything below `dir` from the index of the network location it is in, so a search there
-/// doesn't walk the share; `None` when no network index covers it. Background threads only.
+/// The local drives' index service, for searches on background threads (see [`indexed_tree`]).
+/// Weak: turning global search off drops the service, and with it this.
+static LOCAL_SERVICE: parking_lot::RwLock<Weak<IndexService>> =
+    parking_lot::RwLock::new(Weak::new());
+
+/// Everything below `dir` from the index of the drive or network location it is in, handed to
+/// `found` as found, so a search there doesn't walk all of it (#563); `None` when no current
+/// index covers it. Background threads only.
 pub(crate) fn indexed_tree(
     dir: &std::path::Path,
     show_hidden: bool,
     cancel: &AtomicBool,
+    found: &mut ItemSink<'_>,
 ) -> Option<arke_core::index::IndexedTree> {
-    let services = NET_SERVICES.read().clone();
-    services
-        .iter()
-        .find_map(|service| service.items_under(dir, show_hidden, cancel))
+    let mut services = NET_SERVICES.read().clone();
+    services.extend(LOCAL_SERVICE.read().upgrade());
+    let mut handed = false;
+    for service in services {
+        let tree = service.items_under(dir, show_hidden, cancel, &mut |rel, entry| {
+            handed = true;
+            found(rel, entry)
+        });
+        // Once one handed over items, it was the one covering `dir`, even if it stopped.
+        if tree.is_some() || handed {
+            return tree;
+        }
+    }
+    None
 }
 
 /// Index of one network location.
@@ -140,6 +158,8 @@ pub(crate) struct GlobalSearch {
     /// Cancels an in-flight Everything startup/probe loop when dropped or replaced.
     everything_cancel: Arc<AtomicBool>,
     _settings: Subscription,
+    /// Saves what the index services recorded when Arke quits ([`Self::save_before_quit`]).
+    _quit: Subscription,
     worker: Option<Task<()>>,
 }
 
@@ -191,6 +211,7 @@ impl GlobalSearch {
                 everything_state: EverythingState::Idle,
                 everything_cancel: Arc::new(AtomicBool::new(false)),
                 _settings: sub,
+                _quit: cx.on_app_quit(Self::save_before_quit),
                 worker: None,
             };
             this.sync(cx);
@@ -198,6 +219,32 @@ impl GlobalSearch {
         });
         cx.set_global(GlobalSearchHandle(entity.clone()));
         entity
+    }
+
+    /// Quitting: what the index services recorded since their last checkpoint is saved, so what
+    /// was added while Arke ran is found after it starts again, also without the search service
+    /// (whose journal would replay it). Written on a background thread; nothing to write, no
+    /// write.
+    fn save_before_quit(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        let services: Vec<Arc<IndexService>> = self
+            .service
+            .iter()
+            .chain(self.net.iter().filter_map(|n| n.service.as_ref()))
+            .cloned()
+            .collect();
+        let background = cx.background_executor().clone();
+        async move {
+            if services.is_empty() {
+                return;
+            }
+            background
+                .spawn(async move {
+                    for service in services {
+                        service.save_changes();
+                    }
+                })
+                .await;
+        }
     }
 
     pub(crate) fn global(cx: &App) -> Option<Entity<Self>> {
@@ -288,7 +335,7 @@ impl GlobalSearch {
             self.skip_build_dirs = skip;
             (self.skipped_drives, self.excluded) = scope;
             self.net.clear();
-            self.publish_net();
+            self.publish_services();
             if want != self.enabled {
                 self.enabled = want;
                 if want {
@@ -347,6 +394,7 @@ impl GlobalSearch {
         self.service = None;
         self.worker = None;
         self.status = IndexStatus::default();
+        self.publish_services();
         if want {
             self.start(cx);
         }
@@ -438,16 +486,17 @@ impl GlobalSearch {
                 changed = true;
             }
         }
-        self.publish_net();
+        self.publish_services();
         if changed {
             cx.notify();
         }
     }
 
-    /// Makes the network locations' indexes available to searches below them
-    /// ([`indexed_tree`]).
-    fn publish_net(&self) {
+    /// Makes the local drives' and the network locations' indexes available to searches below
+    /// them ([`indexed_tree`]). Called whenever one of them is started or dropped.
+    fn publish_services(&self) {
         *NET_SERVICES.write() = self.net.iter().filter_map(|n| n.service.clone()).collect();
+        *LOCAL_SERVICE.write() = self.service.as_ref().map_or_default(Arc::downgrade);
     }
 
     /// Start indexing a network location. If not opened yet this session (NAS may be asleep), read
@@ -565,7 +614,7 @@ impl GlobalSearch {
                     this.start_net(root, cx);
                 }
             }
-            this.publish_net();
+            this.publish_services();
             cx.notify();
         });
     }
@@ -599,7 +648,7 @@ impl GlobalSearch {
                         this.start_net(root, cx);
                     }
                 }
-                this.publish_net();
+                this.publish_services();
             });
         })
         .detach();
@@ -612,7 +661,7 @@ impl GlobalSearch {
     }
 
     fn refresh_status(&mut self, cx: &mut Context<Self>) {
-        self.publish_net();
+        self.publish_services();
         for net in &mut self.net {
             let status = net.service.as_ref().map_or_default(|s| s.status());
             if status != net.status {
@@ -831,6 +880,7 @@ impl GlobalSearch {
                     item.size,
                     item.modified,
                     0,
+                    item.attributes,
                 ));
             }
             let exact = arke_core::rank::merge(hits, Vec::new(), &parsed, &signals, limit);
@@ -848,7 +898,9 @@ impl GlobalSearch {
     /// Install or remove the background service (UAC prompt). Restarts indexing afterwards to use
     /// (or stop using) the journal.
     pub(crate) fn set_service(&mut self, install: bool, cx: &mut Context<Self>) {
-        if self.service_busy {
+        // It installs into Program Files and the service list; a portable copy writes nothing
+        // outside its folder (#345).
+        if self.service_busy || crate::paths::is_portable() {
             return;
         }
         // Single binary: the service is `arke.exe --indexd …` (copied to Program Files on install).
@@ -897,6 +949,7 @@ impl GlobalSearch {
                     this.service = None;
                     this.worker = None;
                     this.status = IndexStatus::default();
+                    this.publish_services();
                     this.start(cx);
                 }
                 cx.notify();

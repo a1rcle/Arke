@@ -75,7 +75,6 @@ pub struct WindowsPlatform {
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
-    direct_write_text_system: Option<Arc<DirectWriteTextSystem>>,
     drop_target_helper: Option<IDropTargetHelper>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
@@ -110,6 +109,9 @@ pub(crate) struct WindowsPlatformState {
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     directx_devices: RefCell<Option<DirectXDevices>>,
+    /// Arke: the last window closed and `IDLE_GPU_TIMER_ID` will give back the GPU memory it left
+    /// (see `release_idle_gpu`); cleared when a window opens first.
+    idle_gpu_release: Cell<bool>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -141,6 +143,7 @@ impl WindowsPlatformState {
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             directx_devices: RefCell::new(directx_devices),
+            idle_gpu_release: Cell::new(false),
             low_power_mode_enabled: Cell::new(false),
             menus: RefCell::new(Vec::new()),
         }
@@ -204,20 +207,11 @@ impl WindowsPlatform {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
         // A platform that can become windowed needs the real text system from the start: the app
-        // keeps the one it's created with. It gets DirectX devices when it becomes windowed.
-        let (text_system, direct_write_text_system) = if !headless {
-            let dw_text_system = Arc::new(
-                DirectWriteTextSystem::new(None).context("Error creating DirectWriteTextSystem")?,
-            );
-            (
-                dw_text_system.clone() as Arc<dyn PlatformTextSystem>,
-                Some(dw_text_system),
-            )
+        // keeps the one it's created with.
+        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
+            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
         } else {
-            (
-                Arc::new(gpui::NoopTextSystem::new()) as Arc<dyn PlatformTextSystem>,
-                None,
-            )
+            Arc::new(gpui::NoopTextSystem::new())
         };
 
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
@@ -308,7 +302,6 @@ impl WindowsPlatform {
             background_executor,
             foreground_executor,
             text_system,
-            direct_write_text_system,
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
             disable_direct_composition,
@@ -473,9 +466,6 @@ impl WindowsPlatform {
             None => DirectXDevices::new(),
         }
         .context("Creating DirectX devices")?;
-        if let Some(text_system) = &self.direct_write_text_system {
-            text_system.handle_gpu_lost(&devices)?;
-        }
         *self.inner.state.directx_devices.borrow_mut() = Some(devices);
         self.begin_vsync_thread();
         Ok(())
@@ -493,17 +483,11 @@ impl WindowsPlatform {
             // Arke: with no window left it is asleep; wake it so it can exit.
             self.vsync_wake.notify();
         }
-        if let Some(text_system) = &self.direct_write_text_system {
-            text_system.release_gpu();
-        }
         self.inner.state.directx_devices.borrow_mut().take();
     }
 
     fn begin_vsync_thread(&self) {
         let Some(directx_devices) = self.inner.state.directx_devices.borrow().clone() else {
-            return;
-        };
-        let Some(direct_write_text_system) = &self.direct_write_text_system else {
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
@@ -512,7 +496,6 @@ impl WindowsPlatform {
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
-        let text_system = Arc::downgrade(direct_write_text_system);
         let invalidate_devices = self.invalidate_devices.clone();
         let vsync_wake = self.vsync_wake.clone();
 
@@ -559,7 +542,6 @@ impl WindowsPlatform {
                             platform_window.as_raw(),
                             validation_number,
                             &all_windows,
-                            &text_system,
                         ) {
                             panic!("Device lost: {err}");
                         }
@@ -859,6 +841,12 @@ impl Platform for WindowsPlatform {
         }
         // Arke: the first window waits for the devices made on another thread.
         self.finish_attach();
+        // Arke: a window is coming, so the GPU memory the last one left stays (see
+        // `release_idle_gpu`). Before the window is made: a timer message pumped meanwhile must
+        // not unbind what its renderer sets up.
+        if self.inner.state.idle_gpu_release.replace(false) {
+            unsafe { KillTimer(Some(self.handle), IDLE_GPU_TIMER_ID) }.log_err();
+        }
         // Arke: a popup is owned by the window it is anchored to.
         let popup_owner = match &options.kind {
             WindowKind::AnchoredPopup(popup) => self
@@ -1054,8 +1042,9 @@ impl Platform for WindowsPlatform {
             .log_err();
     }
 
-    fn dismiss_system_notification(&self, tag: &str) {
+    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
         self.system_notifications.borrow_mut().dismiss(tag);
+        Task::ready(())
     }
 
     fn on_system_notification_response(
@@ -1362,7 +1351,9 @@ impl WindowsPlatformInner {
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED
             | WM_GPUI_DISPLAYS_CHANGED
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(msg, wparam, lparam),
+            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
+            // Arke: see `release_idle_gpu`.
+            WM_TIMER if wparam.0 == IDLE_GPU_TIMER_ID => self.release_idle_gpu(handle),
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
             WM_QUERYENDSESSION => Some(1),
@@ -1376,14 +1367,23 @@ impl WindowsPlatformInner {
         }
     }
 
-    fn handle_gpui_events(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_gpui_events(
+        &self,
+        handle: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
         if wparam.0 != self.validation_number {
             log::error!("Wrong validation number while processing message: {message}");
             return None;
         }
         match message {
             WM_GPUI_CLOSE_ONE_WINDOW => {
-                self.close_one_window(HWND(lparam.0 as _));
+                // Arke: with no window left, the GPU memory they used is given back shortly.
+                if self.close_one_window(HWND(lparam.0 as _)) {
+                    self.schedule_idle_gpu_release(handle);
+                }
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
@@ -1433,6 +1433,54 @@ impl WindowsPlatformInner {
         // Windows may terminate the application as soon as we return from this handler, but if we post a WM_QUIT message now,
         // we may get to gracefully shut down the app before we're terminated by the OS.
         unsafe { PostQuitMessage(0) };
+        Some(0)
+    }
+
+    /// Arke: starts (or starts over) the wait before [`Self::release_idle_gpu`], counted from the
+    /// last window closing. Not at once: the closed window's renderer can still be on its way out
+    /// (its `HWND` is destroyed by a task that runs after this message), and a window opened
+    /// again right away (a folder opened from the desktop just after closing Arke) reuses what is
+    /// still there.
+    fn schedule_idle_gpu_release(&self, handle: HWND) {
+        if self.state.directx_devices.borrow().is_none() {
+            return;
+        }
+        self.state.idle_gpu_release.set(true);
+        if unsafe { SetTimer(Some(handle), IDLE_GPU_TIMER_ID, IDLE_GPU_DELAY_MS, None) } == 0 {
+            self.state.idle_gpu_release.set(false);
+            log::debug!(
+                "no timer to release GPU memory: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    /// Arke: no window has been open for [`IDLE_GPU_DELAY_MS`]: frees what the driver still holds
+    /// for the closed ones (their swap chains, atlas textures and buffers, and the driver's own
+    /// buffers), keeping the device, which takes 0.2–0.6 s to make again
+    /// ([`DirectXDevices::release_idle_memory`]). Upstream keeps it all until the next window
+    /// draws: with nothing drawing, Direct3D never flushes the objects released meanwhile.
+    fn release_idle_gpu(&self, handle: HWND) -> Option<isize> {
+        unsafe { KillTimer(Some(handle), IDLE_GPU_TIMER_ID) }.log_err();
+        // A window opened meanwhile, or this message was already queued when it did.
+        if !self.state.idle_gpu_release.replace(false) {
+            return Some(0);
+        }
+        let no_window = self
+            .raw_window_handles
+            .upgrade()
+            .is_some_and(|windows| windows.read().is_empty());
+        if !no_window {
+            return Some(0);
+        }
+        if let Some(devices) = self.state.directx_devices.borrow().as_ref() {
+            let started = std::time::Instant::now();
+            devices.release_idle_memory();
+            log::info!(
+                "no window open: GPU memory released in {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Some(0)
     }
 
@@ -1919,7 +1967,6 @@ fn handle_gpu_device_lost(
     platform_window: HWND,
     validation_number: usize,
     all_windows: &std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
-    text_system: &std::sync::Weak<DirectWriteTextSystem>,
 ) -> Result<()> {
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
     // If we don't wait, the final drawing result will be blank.
@@ -1940,9 +1987,6 @@ fn handle_gpu_device_lost(
         );
     }
 
-    if let Some(text_system) = text_system.upgrade() {
-        text_system.handle_gpu_lost(&directx_devices)?;
-    }
     if let Some(all_windows) = all_windows.upgrade() {
         for window in all_windows.read().iter() {
             unsafe {
@@ -1968,6 +2012,11 @@ fn handle_gpu_device_lost(
     }
     Ok(())
 }
+
+/// Arke: the platform window's timer for `WindowsPlatformInner::release_idle_gpu` (its only one).
+const IDLE_GPU_TIMER_ID: usize = 1;
+/// Arke: how long after the last window closes its GPU memory is given back.
+const IDLE_GPU_DELAY_MS: u32 = 2000;
 
 const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");
 
@@ -2078,6 +2127,7 @@ unsafe fn username_and_password(credential: &CREDENTIALW) -> Result<(String, Vec
 mod tests {
     use std::ffi::{OsStr, OsString};
 
+    use crate::clipboard::read_raw_clipboard_text;
     use crate::{read_from_clipboard, write_to_clipboard};
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
@@ -2179,6 +2229,23 @@ mod tests {
             Some(ClipboardItem::new_string_with_json_metadata(
                 "before after".to_string(),
                 vec![12],
+            )),
+        );
+
+        let item = ClipboardItem::new_string_with_json_metadata("a\nb\nc".to_string(), vec![5]);
+        write_to_clipboard(item.clone());
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc"));
+        assert_eq!(read_from_clipboard(), Some(item));
+
+        let item =
+            ClipboardItem::new_string_with_json_metadata("a\r\nb\nc\rd".to_string(), vec![6]);
+        write_to_clipboard(item);
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("a\r\nb\r\nc\rd"));
+        assert_eq!(
+            read_from_clipboard(),
+            Some(ClipboardItem::new_string_with_json_metadata(
+                "a\nb\nc\rd".to_string(),
+                vec![6],
             )),
         );
     }

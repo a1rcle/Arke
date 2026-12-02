@@ -62,6 +62,9 @@ pub(crate) struct Command {
     /// Changes files (paste, delete, new folder, undo...): never run through the integration API
     /// (`api.rs`), which only lists and runs the others. Mark new commands that change files too.
     pub(crate) changes_files: bool,
+    /// Works in every program, not only in Arke's windows (`global_hotkey.rs`): its keys are
+    /// registered with the system instead of bound in the key map, and it has none by default.
+    pub(crate) global: bool,
     make: fn() -> Box<dyn Action>,
 }
 
@@ -96,6 +99,7 @@ macro_rules! command {
             keys: &[$($key),*],
             also: &[$($also),*],
             changes_files: $files,
+            global: false,
             make: || Box::new($action),
         }
     };
@@ -125,6 +129,18 @@ pub(crate) static COMMANDS: &[Command] = &[
         crate::workspace::OpenPalette
     ),
     command!("new_tab", WORKSPACE, [], crate::workspace::NewTab),
+    command!(
+        "duplicate_tab",
+        WORKSPACE,
+        [],
+        crate::workspace::DuplicateTab
+    ),
+    command!(
+        "open_terminal",
+        WORKSPACE,
+        [],
+        crate::workspace::OpenTerminal
+    ),
     command!(
         "new_window",
         WORKSPACE,
@@ -246,6 +262,18 @@ pub(crate) static COMMANDS: &[Command] = &[
         ["ctrl-k"],
         crate::explorer::FocusComputerSearch
     ),
+    // From any program: no key by default, registered with the system (`global_hotkey.rs`, #293).
+    // Run from the palette it does what Ctrl+K does.
+    Command {
+        id: crate::global_hotkey::COMMAND_ID,
+        name: "cmd.global_search",
+        contexts: &[],
+        keys: &[],
+        also: &[],
+        changes_files: false,
+        global: true,
+        make: || Box::new(crate::explorer::FocusComputerSearch),
+    },
     command!(
         "refresh",
         EXPLORER,
@@ -292,7 +320,8 @@ pub(crate) static COMMANDS: &[Command] = &[
     command!(
         files "delete",
         EXPLORER,
-        ["delete"],
+        // Ctrl+D as in File Explorer.
+        ["delete", "ctrl-d"],
         crate::explorer::ops::DeleteFiles
     ),
     command!(
@@ -415,6 +444,7 @@ const MOVES_FOCUS: &[&str] = &[
     "focus_filter",
     "focus_search",
     "focus_computer_search",
+    "global_search",
     "focus_other_pane",
 ];
 
@@ -500,6 +530,16 @@ pub(crate) fn assignable(key: &Keystroke) -> bool {
     m.control || m.alt || m.platform || function_key || key.key == "delete"
 }
 
+/// [`assignable`], and for a command that works in every program also a key the system can
+/// register for it: with Control, Alt or Win, so it doesn't take a key from every text box.
+pub(crate) fn assignable_to(command: &Command, key: &Keystroke) -> bool {
+    assignable(key)
+        && (!command.global
+            || chord_of(key)
+                .and_then(|c| crate::platform::hotkey::Chord::parse(&c))
+                .is_some_and(|c| c.has_command_modifier()))
+}
+
 /// The command whose keys include `chord`, other than `except`.
 pub(crate) fn holder(chord: &str, except: &str, overrides: &Overrides) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| {
@@ -526,6 +566,14 @@ pub(crate) fn assign(overrides: &mut Overrides, id: &str, chord: &str, swap: boo
         set(overrides, other, keys);
     }
     set(overrides, command, vec![chord.to_owned()]);
+}
+
+/// Takes every key away from `id`: stored as an empty list, which is a change like any other
+/// (a command without keys by default has nothing to store). Resetting brings the defaults back.
+pub(crate) fn clear(overrides: &mut Overrides, id: &str) {
+    if let Some(command) = find(id) {
+        set(overrides, command, Vec::new());
+    }
 }
 
 /// Keeps `keys` for `command` unless they are its defaults.
@@ -663,5 +711,28 @@ mod focus_tests {
         assert!(!moves_focus("refresh"));
         assert!(!moves_focus("copy_as_path"));
         assert!(!moves_focus("toggle_hidden"));
+    }
+}
+
+#[cfg(test)]
+mod global_tests {
+    use super::*;
+
+    fn key(text: &str) -> Keystroke {
+        Keystroke::parse_with_os(text, OS).unwrap()
+    }
+
+    #[test]
+    fn the_global_command_has_no_key_and_needs_a_modifier() {
+        let global = find("global_search").unwrap();
+        assert!(global.global && global.keys.is_empty());
+        assert_eq!(COMMANDS.iter().filter(|c| c.global).count(), 1);
+        // A function key is a fine shortcut in Arke, but not for every program.
+        let refresh = find("refresh").unwrap();
+        assert!(assignable_to(refresh, &key("f9")));
+        assert!(!assignable_to(global, &key("f9")));
+        assert!(!assignable_to(global, &key("shift-delete")));
+        assert!(assignable_to(global, &key("ctrl-alt-f")));
+        assert!(assignable_to(global, &key("win-space")));
     }
 }

@@ -519,6 +519,7 @@ fn footer(step: Step, cx: &mut Context<Workspace>) -> AnyElement {
         .into_any_element()
 }
 
+/// The guide's buttons: Next primary, Back standard, Skip quiet.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Look {
     Primary,
@@ -532,35 +533,18 @@ fn button(
     label: std::borrow::Cow<'static, str>,
     look: Look,
 ) -> gpui::Stateful<gpui::Div> {
+    use crate::components::{Button, ButtonVariant};
     let label = SharedString::from(label.into_owned());
-    div()
-        .id(id)
+    Button::new(id, label.clone())
+        .variant(match look {
+            Look::Primary => ButtonVariant::Primary,
+            Look::Outline => ButtonVariant::Standard,
+            Look::Quiet => ButtonVariant::Quiet,
+        })
+        .into_div()
         .debug_selector(move || id.to_owned())
-        .a11y_button(label.clone())
+        .a11y_button(label)
         .key_stop()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .when(look == Look::Primary, |d| {
-            d.bg(theme::signal())
-                .text_color(theme::on_signal())
-                .hover(|s| s.opacity(0.9))
-        })
-        .when(look == Look::Outline, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .when(look == Look::Quiet, |d| {
-            d.text_color(theme::text_muted())
-                .hover(|s| s.bg(theme::wash()).text_color(theme::text()))
-        })
-        .child(label)
 }
 
 /// Focus and keyboard state of a tile group.
@@ -606,7 +590,7 @@ fn picks<T: Copy + 'static>(options: &[T], pick: impl Fn(T, &mut App) + 'static)
 const SOURCE_TILE: (f32, f32) = (200., 76.);
 /// Theme tiles in the guide (four across).
 const THEME_TILE: (f32, f32) = (96., 60.);
-/// Material and density tiles (three across).
+/// Material (four across) and density (three across) tiles.
 const SMALL_TILE: (f32, f32) = (130., 44.);
 
 fn source_step(window: &Window, cx: &App) -> AnyElement {
@@ -714,10 +698,16 @@ fn look_step(window: &Window, cx: &App) -> AnyElement {
         panel::theme_tiles(s, &theme_focus, theme_held, THEME_TILE),
     ));
     if theme::mica_available() {
-        let options = [Material::Mica, Material::MicaAlt, Material::Solid];
+        let options = [
+            Material::Mica,
+            Material::MicaAlt,
+            Material::Acrylic,
+            Material::Solid,
+        ];
         let labels = [
             t!("material.mica"),
             t!("material.mica_alt"),
+            t!("material.acrylic"),
             t!("material.solid"),
         ];
         body = body.child(section(
@@ -1419,6 +1409,8 @@ fn material_preview(material: Material, (width, height): (f32, f32)) -> gpui::Di
     let frame_alpha = match material {
         Material::Mica => 0.72,
         Material::MicaAlt => 0.84,
+        // The window shows more of what is behind it than with Mica.
+        Material::Acrylic => 0.6,
         Material::Solid => 1.,
     };
     let frame = match material {

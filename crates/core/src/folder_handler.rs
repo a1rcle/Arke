@@ -39,8 +39,8 @@ pub const REG_SZ: u32 = 1;
 const WIN_E_CLSID: &str = "{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 /// Arke's own folder-open COM class: the folder verbs' `DelegateExecute` when it works (#340).
 /// The shell then calls the running Arke over COM, or COM starts `arke.exe -Embedding`, instead of
-/// the caller starting `arke.exe "%1"` itself, which some programs can't (WPS Office blocks every
-/// program it would start).
+/// the caller starting `arke.exe "%1"` itself, which some programs can't (they block every
+/// program they would start).
 pub const ARKE_CLSID: &str = "{8F3B6C21-4E7A-4D2B-9C5E-A1D04F7E3340}";
 /// Verbs of the `Folder` class that open a folder.
 const FOLDER_VERBS: [&str; 2] = ["open", "explore"];

@@ -211,8 +211,10 @@ pub(super) fn panel_heading(
 /// Max "this PC" results (top matches by score).
 const MAX_COMPUTER_HITS: usize = 1_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Scope {
+    #[default]
     Here,
     Subfolders,
     Computer,
@@ -221,7 +223,7 @@ pub(crate) enum Scope {
 impl Scope {
     const ALL: [Self; 3] = [Self::Here, Self::Subfolders, Self::Computer];
 
-    fn label(self) -> Cow<'static, str> {
+    pub(crate) fn label(self) -> Cow<'static, str> {
         match self {
             Self::Here => t!("scope.here"),
             Self::Subfolders => t!("scope.subfolders"),
@@ -229,7 +231,7 @@ impl Scope {
         }
     }
 
-    const fn icon(self) -> Icon {
+    pub(crate) const fn icon(self) -> Icon {
         match self {
             Self::Here => Icon::Folder,
             Self::Subfolders => Icon::Subfolders,
@@ -258,7 +260,13 @@ fn to_results(found: Found, generation: arke_core::service::Gen) -> SearchResult
             };
             Arc::new(SearchHit {
                 rel: Arc::from(hit.path.to_string_lossy().as_ref()),
-                entry: Entry::new(name.as_str(), kind, hit.size, hit.modified, 0),
+                entry: Entry::new(
+                    name.as_str(),
+                    kind,
+                    hit.size,
+                    hit.modified,
+                    hit.attributes(),
+                ),
                 snippet: None,
             })
         })
@@ -308,7 +316,13 @@ fn to_results_under(
                 .unwrap_or_else(|| full.as_ref());
             Arc::new(SearchHit {
                 rel: Arc::from(rel),
-                entry: Entry::new(name.as_str(), kind, hit.size, hit.modified, 0),
+                entry: Entry::new(
+                    name.as_str(),
+                    kind,
+                    hit.size,
+                    hit.modified,
+                    hit.attributes(),
+                ),
                 snippet: None,
             })
         })
@@ -552,15 +566,24 @@ impl Explorer {
             cx.notify();
             return;
         }
+        // The panel is one Tab stop (#322): Tab leaves it for the window's next stop and Shift+Tab
+        // for the box; the arrows move inside (a row at a time, or along it).
+        match mv {
+            Move::NextRow => {
+                cx.emit(ExplorerEvent::StepStop(true));
+                return;
+            }
+            Move::PrevRow => {
+                self.panel_to_box(window, cx);
+                return;
+            }
+            _ => {}
+        }
         let rows = self.panel_rows(cx);
         let at = self.panel_at(&rows);
         let Some(next) = step(&rows, at, mv) else {
-            // Tab past the last row leaves the search for the next stop of the window.
-            if mv == Move::NextRow {
-                cx.emit(ExplorerEvent::StepStop(true));
-            } else {
-                self.panel_to_box(window, cx);
-            }
+            // Up from the first row goes back to the box.
+            self.panel_to_box(window, cx);
             return;
         };
         match (next, mv) {
@@ -653,13 +676,14 @@ impl Explorer {
         let Some(text) = keys.key_char.as_deref().filter(|c| !c.trim().is_empty()) else {
             return;
         };
-        let query = format!("{}{text}", self.query);
-        let end = query.len();
+        // Onto the box's text, after its tokens (`search_tokens.rs`).
+        let typed = format!("{}{text}", self.filter_input.read(cx).text());
+        let end = typed.len();
         self.filter_input.update(cx, |input, cx| {
-            input.replace_text(query.clone(), cx);
+            input.replace_text(typed.clone(), cx);
             input.select_range(end..end, cx);
         });
-        self.query = query;
+        self.query = arke_core::index_query::join_conditions(&self.filter_terms, &typed);
         self.panel.menu = None;
         self.panel.strip_open = false;
         self.on_query_changed(cx);
@@ -969,26 +993,20 @@ impl Explorer {
                     .child(t!("search.everything_hint").to_string()),
             )
             .child(
-                div()
-                    .id("scope-everything-reconnect")
-                    .a11y_button(t!("search.everything_reconnect"))
-                    .mt(theme::s_8())
-                    .h(theme::h_ctl())
-                    .px(theme::s_16())
-                    .flex()
-                    .items_center()
-                    .rounded(theme::r_8())
-                    .cursor_pointer()
-                    .bg(theme::signal())
-                    .text_color(theme::on_signal())
-                    .hover(|s| s.opacity(0.9))
-                    .child(t!("search.everything_reconnect").to_string())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(global) = GlobalSearch::global(cx) {
-                            global.update(cx, GlobalSearch::ensure_everything);
-                        }
-                        this.run_global(cx);
-                    })),
+                crate::components::Button::new(
+                    "scope-everything-reconnect",
+                    t!("search.everything_reconnect").into_owned(),
+                )
+                .variant(crate::components::ButtonVariant::Primary)
+                .size(crate::components::ButtonSize::Regular)
+                .into_div()
+                .mt(theme::s_8())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(global) = GlobalSearch::global(cx) {
+                        global.update(cx, GlobalSearch::ensure_everything);
+                    }
+                    this.run_global(cx);
+                })),
             )
             .into_any_element()
     }
@@ -1023,24 +1041,18 @@ impl Explorer {
                     .child(t!("search.index_enable_tip").to_string()),
             )
             .child(
-                div()
-                    .id("scope-enable-index")
-                    .a11y_button(t!("scope.enable"))
-                    .mt(theme::s_8())
-                    .h(theme::h_ctl())
-                    .px(theme::s_16())
-                    .flex()
-                    .items_center()
-                    .rounded(theme::r_8())
-                    .cursor_pointer()
-                    .bg(theme::signal())
-                    .text_color(theme::on_signal())
-                    .hover(|s| s.opacity(0.9))
-                    .child(t!("scope.enable").to_string())
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        GlobalSearch::enable(cx);
-                        this.run_global(cx);
-                    })),
+                crate::components::Button::new(
+                    "scope-enable-index",
+                    t!("scope.enable").into_owned(),
+                )
+                .variant(crate::components::ButtonVariant::Primary)
+                .size(crate::components::ButtonSize::Regular)
+                .into_div()
+                .mt(theme::s_8())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    GlobalSearch::enable(cx);
+                    this.run_global(cx);
+                })),
             )
             .into_any_element()
     }
@@ -1080,28 +1092,10 @@ impl Explorer {
         for (target, id, label) in targets {
             let target = *target;
             row = row.child(
-                div()
-                    .id(*id)
-                    .a11y_lazy(gpui::Role::Button, || label.to_string())
-                    .h(theme::h_ctl())
-                    .px(theme::s_12())
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_6())
-                    .rounded(theme::r_8())
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .cursor_pointer()
-                    .text_size(theme::fs_14())
-                    .text_color(theme::text())
-                    .hover(|s| s.bg(theme::wash_strong()))
-                    .child(
-                        svg()
-                            .path(target.icon().path())
-                            .size(theme::icon_sm())
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(label.to_string())
+                crate::components::Button::new(*id, label.to_string())
+                    .icon(target.icon())
+                    .size(crate::components::ButtonSize::Regular)
+                    .into_div()
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_scope(target, cx);
                         this.keep_filter_focus(window, cx);
@@ -1123,6 +1117,34 @@ impl Explorer {
             Scope::Computer => None,
         };
         folder.unwrap_or_else(|| scope.label().to_string())
+    }
+
+    /// While search results show in place of the folder (subfolders or this PC, with something
+    /// typed): where they come from, which the tab and the path bar name (#562). The folder
+    /// searched is named as its tab would be.
+    pub(crate) fn search_place(&self) -> Option<String> {
+        if !self.search.mode || self.query.trim().is_empty() {
+            return None;
+        }
+        Some(match self.scope() {
+            Scope::Computer => Scope::Computer.label().into_owned(),
+            Scope::Here | Scope::Subfolders => self
+                .search_in_name()
+                .unwrap_or_else(|| self.folder_title().to_string()),
+        })
+    }
+
+    /// A search Home started: this pane searches `scope` for `text`, with the keyboard in its box
+    /// to go on typing (#559).
+    pub(crate) fn search_from_page(
+        &mut self,
+        scope: Scope,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_scope(scope, cx);
+        self.write_query(text, None, true, window, cx);
     }
 
     /// The name of the folder this pane shows (a drive's full path).
@@ -1167,7 +1189,8 @@ impl Explorer {
     ) -> Option<AnyElement> {
         let scope = self.scope();
         let here = scope == Scope::Here;
-        if here && (!focused || self.query.is_empty()) {
+        // "This folder" shows while the box holds a query, so the box says where it filters.
+        if here && self.query.is_empty() {
             return None;
         }
         Some(
@@ -1239,7 +1262,6 @@ impl Explorer {
             .items_center()
             .justify_center()
             .gap(theme::s_6())
-            .rounded(theme::r_4())
             .border_1()
             .border_color(if at {
                 theme::signal_line()
@@ -1249,17 +1271,9 @@ impl Explorer {
             .cursor_pointer()
             .text_size(theme::fs_12())
             .whitespace_nowrap()
-            // Same segmented style as the view switcher: raised pill on a recessed track.
-            .when(on, |d| {
-                d.bg(theme::segment_thumb())
-                    .shadow(theme::elev_thumb())
-                    .text_color(theme::text())
-                    .font_weight(theme::FW_STRONG)
-            })
-            .when(!on, |d| {
-                d.text_color(theme::text_muted())
-                    .hover(|s| s.bg(theme::wash()).text_color(theme::text()))
-            })
+            // The shared segmented control: a rounded raised segment inset in the track, in the
+            // regular weight as every segmented control's chosen segment.
+            .map(|d| crate::components::segment(d, on, theme::text_muted()))
             .child(
                 svg()
                     .path(scope.icon().path())
@@ -1364,14 +1378,10 @@ impl Explorer {
                     .gap(theme::s_8())
                     .child(panel_heading(t!("scope.section"), None))
                     .child(
-                        div()
+                        crate::components::Segmented::new()
+                            .into_div()
                             .id("scope-group")
                             .a11y(gpui::Role::RadioGroup, t!("scope.section"))
-                            .p(theme::s_2())
-                            .flex()
-                            .gap(theme::s_2())
-                            .rounded(theme::r_8())
-                            .bg(theme::segment_track())
                             .children(segments),
                     )
                     .child(status),
@@ -1385,6 +1395,27 @@ impl Explorer {
             box_width,
             crate::motion::appear(panel, "search-panel-appear", 0., -crate::motion::NUDGE),
         )
+    }
+}
+
+/// The folder list and its search results, as the search box's interface sees them
+/// (`page_filter.rs`): the box filters the folder or searches the scope it names. Their box and
+/// matching are drawn and run in this module and `filters.rs`.
+impl crate::page_filter::FilterPage for Explorer {
+    fn filter_target(&self) -> Option<crate::page_filter::FilterTarget> {
+        Some(crate::page_filter::FilterTarget::Items)
+    }
+
+    fn search_scope(&self) -> (Icon, SharedString) {
+        (self.scope().icon(), self.scope_chip_label().into())
+    }
+
+    fn search_placeholder(&self) -> SharedString {
+        self.filter_placeholder(&rust_i18n::locale(), false).into()
+    }
+
+    fn search_box(&self) -> Option<gpui::Entity<crate::page_filter::SearchBox>> {
+        None
     }
 }
 

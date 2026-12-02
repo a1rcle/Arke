@@ -774,15 +774,14 @@ impl Render for PopupView {
             .text_color(crate::theme::text())
             .ui_font()
             .text_size(crate::theme::fs_14())
-            // A press on the shadow around the panel is outside the menu.
+            // A left press on the shadow around the panel is outside the menu.
             .on_mouse_down(
                 MouseButton::Left,
                 beside(Rc::clone(&self.state), Rc::clone(&self.dismiss)),
             )
-            .on_mouse_down(
-                MouseButton::Right,
-                beside(Rc::clone(&self.state), Rc::clone(&self.dismiss)),
-            )
+            // A right press there keeps the menu open, as File Explorer's does (#600): only a
+            // left press on the shadow closes it.
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .absolute()

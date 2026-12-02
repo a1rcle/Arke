@@ -39,6 +39,13 @@ pub enum FailReason {
     /// The drive the item was on is no longer connected (a USB drive pulled out), so nothing of
     /// it could be found to delete.
     DriveGone,
+    /// Something with the item's name appeared where it was going after Arke checked the names
+    /// there, so it was left alone rather than replaced.
+    NameTaken,
+    /// The destination can't keep some of the item's properties (alternate data streams, extended
+    /// attributes), as on a FAT or exFAT drive, so the copy engine left it out. File Explorer asks
+    /// whether to go on without them; Arke keeps the item back and asks too.
+    PropertiesLost,
     /// Anything else; the system message explains it.
     Other,
 }
@@ -53,6 +60,8 @@ const ERROR_HANDLE_DISK_FULL: u32 = 39;
 const ERROR_BAD_NETPATH: u32 = 53;
 const ERROR_NETNAME_DELETED: u32 = 64;
 const ERROR_BAD_NET_NAME: u32 = 67;
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_DISK_FULL: u32 = 112;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_BUSY: u32 = 170;
@@ -75,6 +84,7 @@ pub const fn from_win32(code: u32) -> FailReason {
         ERROR_WRITE_PROTECT | ERROR_FILE_READ_ONLY => FailReason::ReadOnly,
         ERROR_FILENAME_TOO_LONG | ERROR_BUFFER_OVERFLOW => FailReason::PathTooLong,
         ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL => FailReason::DiskFull,
+        ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS => FailReason::NameTaken,
         ERROR_BAD_NETPATH
         | ERROR_NETNAME_DELETED
         | ERROR_BAD_NET_NAME
@@ -110,6 +120,8 @@ pub const fn from_hresult(hr: i32) -> FailReason {
         0x8027_0025 | 0x8027_0026 => FailReason::Offline,
         // COPYENGINE_E_PATH_NOT_FOUND_SRC
         0x8027_0023 => FailReason::Gone,
+        // COPYENGINE_E_STREAM_LOSS, _EA_LOSS, _PROPERTY_LOSS
+        0x8027_002D..=0x8027_002F => FailReason::PropertiesLost,
         _ => FailReason::Other,
     }
 }
@@ -165,6 +177,8 @@ mod tests {
             (19, FailReason::ReadOnly),
             (112, FailReason::DiskFull),
             (53, FailReason::Offline),
+            (80, FailReason::NameTaken),
+            (183, FailReason::NameTaken),
             (87, FailReason::Other),
         ] {
             assert_eq!(from_win32(code), reason, "code {code}");
@@ -185,6 +199,11 @@ mod tests {
         assert_eq!(hr(0x8027_0036), FailReason::NoRecycleBin);
         assert_eq!(hr(0x8027_0037), FailReason::NoRecycleBin);
         assert_eq!(hr(0x8027_0023), FailReason::Gone);
+        // What the destination can't keep (an exFAT drive): streams, extended attributes,
+        // properties.
+        assert_eq!(hr(0x8027_002D), FailReason::PropertiesLost);
+        assert_eq!(hr(0x8027_002E), FailReason::PropertiesLost);
+        assert_eq!(hr(0x8027_002F), FailReason::PropertiesLost);
         // E_FAIL and unknown copy engine codes.
         assert_eq!(hr(0x8000_4005), FailReason::Other);
         assert_eq!(hr(0x8027_0099), FailReason::Other);

@@ -568,6 +568,55 @@ pub fn set_content_search(input: &str, on: bool) -> String {
     out.join(" ")
 }
 
+/// The conditions in `input` (Type, Size and Date terms, which the search box shows as tokens), in
+/// order, and the text left. `finished_only`: a term still being typed (the last one, with nothing
+/// after it) stays in the text, and the text keeps its own spacing, less the space after each term
+/// taken; otherwise every condition is taken and the text is trimmed. `content:` stays in the
+/// text, where it is typed.
+pub fn take_conditions(input: &str, finished_only: bool) -> (Vec<String>, String) {
+    let found = tokens(input);
+    let open_end = !input.ends_with(char::is_whitespace);
+    let mut terms = Vec::new();
+    let mut rest = String::with_capacity(input.len());
+    let mut from = 0;
+    for (i, &(at, token)) in found.iter().enumerate() {
+        let typing = finished_only && open_end && i + 1 == found.len();
+        let condition = matches!(
+            facet_of(token),
+            Some(Facet::Type | Facet::Size | Facet::Date)
+        );
+        if !condition || typing {
+            continue;
+        }
+        rest.push_str(&input[from..at]);
+        terms.push(token.to_owned());
+        let end = at + token.len();
+        from = input[end..]
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())
+            .map_or(end, |c| end + c.len_utf8());
+    }
+    rest.push_str(&input[from..]);
+    if !finished_only {
+        rest = rest.trim().to_owned();
+    }
+    (terms, rest)
+}
+
+/// The query of conditions `terms` and the text typed with them, as one search box text: the
+/// conditions first, the text as typed.
+pub fn join_conditions(terms: &[String], text: &str) -> String {
+    let mut out = terms.join(" ");
+    if !text.is_empty() {
+        if !out.is_empty() && !text.starts_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(text);
+    }
+    out
+}
+
 /// Input without any `content:` term (for "This PC", which can't search contents).
 pub fn without_content(input: &str) -> String {
     set_facet(input, Facet::Content, None)
@@ -803,6 +852,44 @@ mod tests {
 
     fn local(y: i64, m: i64, d: i64) -> i64 {
         days_from_civil(y, m, d) * DAY - OFFSET
+    }
+
+    /// The search box's tokens: Type, Size and Date terms come out of the text; `content:` and
+    /// plain words stay. While typing, the last term stays until a space ends it.
+    #[test]
+    fn conditions_come_out_of_the_text_and_back() {
+        let owned = |terms: &[&str]| terms.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            take_conditions("report type:image size:>1mb", false),
+            (owned(&["type:image", "size:>1mb"]), "report".to_owned())
+        );
+        assert_eq!(
+            take_conditions(r#"dm:thisweek content:"pay me""#, false),
+            (owned(&["dm:thisweek"]), r#"content:"pay me""#.to_owned())
+        );
+        assert_eq!(
+            take_conditions("ext:jpg mem", true),
+            (owned(&["ext:jpg"]), "mem".to_owned())
+        );
+        assert_eq!(
+            take_conditions("foo ext:jp", true),
+            (Vec::new(), "foo ext:jp".to_owned()),
+            "still being typed"
+        );
+        assert_eq!(
+            take_conditions("*.pdf ", true),
+            (owned(&["*.pdf"]), String::new())
+        );
+        assert_eq!(
+            take_conditions("a foo:bar", true),
+            (Vec::new(), "a foo:bar".to_owned())
+        );
+        assert_eq!(
+            join_conditions(&owned(&["type:image"]), "a"),
+            "type:image a"
+        );
+        assert_eq!(join_conditions(&owned(&["type:image"]), ""), "type:image");
+        assert_eq!(join_conditions(&[], "x "), "x ");
     }
 
     #[test]

@@ -1,0 +1,50 @@
+Arke's changes to src/window.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/window.rs b/src/window.rs
+index 775021f3d0d9834ee8363d7e7a317af0f8535ddc..1eead965ad8d2642419d0c03259db9c414023ad3 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -3081,6 +3081,16 @@ impl Window {
+         self.invalidator.wake_platform();
+     }
+ 
++    /// Arke: presents the last drawn scene again on the next frame, without rendering any view.
++    /// For content the renderer reads when it presents (a [`crate::SharedTexture`]'s current
++    /// frame): a video's new frame costs a present, not a render of the window's views.
++    pub fn request_present(&self) {
++        self.needs_present.set(true);
++        self.platform_window.schedule_frame();
++        // Like next-frame callbacks, this is frame demand without dirtying the window.
++        self.invalidator.wake_platform();
++    }
++
+     /// Schedule a frame to be drawn on the next animation frame.
+     ///
+     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
+@@ -5665,6 +5675,26 @@ impl Window {
+         });
+     }
+ 
++    /// Arke: paint a frame of a texture ring another process shares (see
++    /// [`crate::SharedTexture`]) into the scene for the next frame at the current z-index.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    #[cfg(target_os = "windows")]
++    pub fn paint_shared_texture(&mut self, bounds: Bounds<Pixels>, texture: crate::SharedTexture) {
++        use crate::PaintSurface;
++
++        self.invalidator.debug_assert_paint();
++
++        let bounds = self.snap_bounds(bounds);
++        let content_mask = self.snapped_content_mask();
++        self.next_frame.scene.insert_primitive(PaintSurface {
++            order: 0,
++            bounds,
++            content_mask,
++            texture,
++        });
++    }
++
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         for frame_index in 0..data.frame_count() {

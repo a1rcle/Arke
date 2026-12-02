@@ -20,6 +20,7 @@
 //!                               remove Arke from this PC (see `uninstall.rs`)
 //!   arke --shell-host           (internal) hidden context menu process, see `shell_host.rs`
 //!   arke --thumb-host           (internal) hidden video thumbnail process, see `thumb_host.rs`
+//!   arke --video-host           (internal) hidden process playing Quick Look's videos, see `video_host.rs`
 //!   arke --pick-file            (internal) one file dialog for Settings, see `platform/src/windows/picker.rs`
 //!   arke -Embedding             (internal) COM starts Arke for the folder verbs, see
 //!                               `platform/windows/folder_com.rs`
@@ -45,7 +46,10 @@
 mod plural;
 
 // The design system and widgets live in arke-ui; they keep their paths here (`crate::theme`).
-use arke_ui::{a11y, keynav, motion, popup, scrollbar, slider, splitter, text_input, theme};
+use arke_ui::{
+    a11y, components, keynav, motion, popup, reorder, scrollbar, slider, splitter, text_input,
+    theme,
+};
 
 mod api;
 mod archive_password;
@@ -63,6 +67,7 @@ mod explorer;
 mod external;
 mod folder_views;
 mod frame_probe;
+mod global_hotkey;
 mod global_search;
 mod home;
 mod instance;
@@ -77,6 +82,7 @@ mod net_dialog;
 mod onboarding;
 mod op_center;
 mod op_queue;
+mod page_filter;
 mod palette;
 // Where Arke keeps its files; part of the platform layer (`platform/src/paths.rs`)
 use platform::paths;
@@ -98,12 +104,14 @@ mod shell;
 mod shell_host;
 mod spring;
 mod thumb_host;
+mod touch_hold;
 #[cfg(windows)]
 mod uninstall;
 mod update;
 mod update_quiet;
 mod update_route;
 mod update_sig;
+mod video_host;
 mod whats_new;
 mod workspace;
 
@@ -399,7 +407,7 @@ pub fn run() -> std::process::ExitCode {
     reason = "Startup order (args, handoff to the resident process, window, settings-driven pieces) reads best top to bottom in one place"
 )]
 fn app_main(mut args: Args) {
-    if run_shell_host() || run_thumb_host() {
+    if run_shell_host() || run_thumb_host() || run_video_host() {
         return;
     }
     // Launched by the old version (auto-update): wait for it to exit before taking over residency.
@@ -411,6 +419,9 @@ fn app_main(mut args: Args) {
     }
     let launched_unix_ms = unix_ms_now();
     crashlog::init();
+    // Before any window or the jump list: they go by Arke's AppUserModelID, and a window pinned to
+    // the taskbar starts a plain Arke, not this process's command line (#589).
+    platform::sys::take_taskbar_identity();
     platform::sys::refresh_ui_settings();
     rust_i18n::set_locale(&platform::sys::ui_locale());
     theme::set_mica_available(use_mica());
@@ -635,6 +646,16 @@ fn app_main(mut args: Args) {
             follow_takeover_setting(&store, &services, cx);
             follow_win_e_hook(&store, &services, cx);
         }
+        // The key that brings Arke forward from any program (#293); none is set by default.
+        if bench.is_none() {
+            let services = services.clone();
+            global_hotkey::follow(
+                &store,
+                std::rc::Rc::new(global_hotkey::SystemBackend),
+                move |cx| bring_forward_to_search(cx, &services),
+                cx,
+            );
+        }
         // The shell registration follows the setting in every process that is running, resident
         // or not; only the resident Arke decides whether the folder verbs call it.
         if bench.is_none() {
@@ -643,6 +664,7 @@ fn app_main(mut args: Args) {
         if bench.is_none() {
             follow_jump_list(&store, cx);
             follow_start_menu_setting(&store, &services, cx);
+            follow_pin_identity(&store, &services, cx);
         }
         // Global search: index only when enabled; not during benchmarks.
         if bench.is_none() {
@@ -775,6 +797,11 @@ fn follow_autostart_setting(
     services: &Services,
     cx: &mut App,
 ) {
+    // Portable mode writes nothing to the system (#345).
+    if paths::is_portable() {
+        log::info!("portable: no startup shortcut");
+        return;
+    }
     let shell = Arc::clone(&services.shell);
     let mut applied: Option<bool> = None;
     cx.observe(store, move |store, cx| {
@@ -815,6 +842,11 @@ fn follow_start_menu_setting(
     if update::installed_by_setup() {
         return;
     }
+    // Portable mode writes nothing to the system (#345).
+    if paths::is_portable() {
+        log::info!("portable: no Start menu shortcut");
+        return;
+    }
     let shell = Arc::clone(&services.shell);
     let mut applied: Option<bool> = None;
     let mut apply = move |store: &settings::SettingsStore| {
@@ -842,6 +874,60 @@ fn follow_start_menu_setting(
         .detach();
 }
 
+/// Pins made before Arke had its taskbar ID (#589): once per ID, Arke's pinned shortcuts get it
+/// (`platform/src/windows/app_id.rs`), so they keep sharing the taskbar button of its windows.
+/// The ID they got is remembered in the settings (per machine); another ID (a portable copy moved
+/// elsewhere) does it again. A run that couldn't start (COM) tries again at the next start; a
+/// shortcut that can't be written is logged and not tried again. Background thread.
+fn follow_pin_identity(
+    store: &gpui::Entity<settings::SettingsStore>,
+    services: &Services,
+    cx: &mut App,
+) {
+    let Some(id) = services.shell.taskbar_app_id() else {
+        return;
+    };
+    let shell = Arc::clone(&services.shell);
+    let (tx, rx) = flume::bounded::<String>(1);
+    let mut pending = Some(tx);
+    let mut apply = move |store: &settings::SettingsStore| {
+        if !store.loaded {
+            return;
+        }
+        let Some(tx) = pending.take() else {
+            return;
+        };
+        if store.settings.taskbar_pins_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        let shell = Arc::clone(&shell);
+        let id = id.clone();
+        explorer::spawn_thread("taskbar-pins", move || {
+            match shell.update_pinned_shortcuts() {
+                Ok(_) => {
+                    let _ = tx.send(id);
+                }
+                Err(err) => log::warn!("taskbar pins not given Arke's ID: {err}"),
+            }
+        });
+    };
+    apply(store.read(cx));
+    cx.observe(store, move |store, cx| apply(store.read(cx)))
+        .detach();
+    let store = store.downgrade();
+    cx.spawn(async move |cx| {
+        let Ok(id) = rx.recv_async().await else {
+            return;
+        };
+        cx.update(|cx| {
+            if let Some(store) = store.upgrade() {
+                store.update(cx, |s, cx| s.update(|st| st.taskbar_pins_id = Some(id), cx));
+            }
+        });
+    })
+    .detach();
+}
+
 /// "Open folders in Arke": while the setting is on (and Arke stays in the background), watch for new
 /// File Explorer windows and show their folders here instead (`platform/src/windows/takeover.rs`). Turning the
 /// setting off stops the watcher at once.
@@ -865,7 +951,10 @@ fn follow_takeover_setting(
         if !store.loaded {
             return;
         }
-        let wanted = store.settings.open_folders_in_arke && store.settings.keep_running;
+        // Not in portable mode: it is the folder registration's half (#345).
+        let wanted = store.settings.open_folders_in_arke
+            && store.settings.keep_running
+            && !paths::is_portable();
         platform::tray::set_takeover(wanted);
         let mut watcher = watcher.borrow_mut();
         if wanted && watcher.is_none() {
@@ -1294,6 +1383,23 @@ fn handle_search(cx: &mut App, services: &Services, text: String, received: Inst
     true
 }
 
+/// The global hotkey (#293): the window used last comes forward with the cursor in "Search this
+/// PC" (what is typed there stays); with no window (Arke in the background) a window of its own
+/// opens for it.
+fn bring_forward_to_search(cx: &mut App, services: &Services) {
+    if let Some(host) = last_window(cx) {
+        let shown = host.update(cx, |workspace, window, cx| {
+            bring_to_front(window, None);
+            workspace.focus_computer_search(window, cx);
+        });
+        if shown.is_ok() {
+            cx.activate(true);
+            return;
+        }
+    }
+    handle_search(cx, services, String::new(), Instant::now());
+}
+
 /// Starts a whole computer search for `text` in the window used last.
 fn search_computer(cx: &mut App, text: String) {
     if let Some(host) = last_window(cx) {
@@ -1471,6 +1577,10 @@ fn select_items(cx: &mut App, services: &Services, folder: &Path, items: &[PathB
 /// only the latest request, so quick folder changes don't queue.
 fn follow_jump_list(store: &gpui::Entity<settings::SettingsStore>, cx: &mut App) {
     type Lists = (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>);
+    // The jump list lives in the user's profile; portable mode writes nothing there (#345).
+    if paths::is_portable() {
+        return;
+    }
     let (tx, rx) = flume::unbounded::<Lists>();
     explorer::spawn_thread("jump-list", move || {
         while let Ok(mut lists) = rx.recv() {
@@ -1616,6 +1726,36 @@ fn default_window_size(cx: &App) -> gpui::Size<gpui::Pixels> {
     )
 }
 
+/// The size a later window (not the first) opens at: the remembered window size, at most the
+/// screen's usable area and at least the window minimum (unless the screen is smaller). The
+/// position is not remembered; the window is centered.
+fn remembered_size(
+    place: settings::WindowPlace,
+    usable: gpui::Size<gpui::Pixels>,
+) -> gpui::Size<gpui::Pixels> {
+    let fit = |want: f32, lo: f32, room: gpui::Pixels| px(want.max(lo)).min(room);
+    size(
+        fit(place.width, 720., usable.width),
+        fit(place.height, 480., usable.height),
+    )
+}
+
+/// Bounds for a window opened while another one exists: centered, in the remembered size
+/// ([`remembered_size`]). `None` for the first window, or without a remembered size: the default
+/// size.
+fn later_window_bounds(
+    first_window: bool,
+    remembered: Option<settings::WindowPlace>,
+    cx: &App,
+) -> Option<WindowBounds> {
+    if first_window {
+        return None;
+    }
+    let usable = cx.primary_display()?.visible_bounds().size;
+    let size = remembered_size(remembered?, usable);
+    Some(WindowBounds::Windowed(Bounds::centered(None, size, cx)))
+}
+
 /// Where a saved window opens again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Restored {
@@ -1711,6 +1851,19 @@ fn run_thumb_host() -> bool {
         return false;
     }
     thumb_host::run();
+    true
+}
+
+/// `arke.exe --video-host`: plays Quick Look's videos (see `video_host.rs`). No window, no
+/// residency or settings.
+fn run_video_host() -> bool {
+    if std::env::args_os()
+        .nth(1)
+        .is_none_or(|a| a != video_host::HOST_ARG)
+    {
+        return false;
+    }
+    video_host::run();
     true
 }
 
@@ -2120,6 +2273,10 @@ impl Asked {
 /// with "Last tabs" brings back the last session, also when something was asked for: that opens
 /// as a tab of the window used last in single window mode, else in a window of its own in front of
 /// the session's.
+#[expect(
+    clippy::too_many_lines,
+    reason = "each way a window can open, in order"
+)]
 fn open_explorer_window(
     cx: &mut App,
     services: &Services,
@@ -2132,7 +2289,7 @@ fn open_explorer_window(
     // touch locations that might block. No path given: if settings say "last location/last tabs",
     // open there (switching once settings finish loading).
     let first_window = cx.windows().is_empty();
-    let (last, mut sessions, pinned, place, single_window, loaded) = {
+    let (last, mut sessions, pinned, place, remembered, single_window, loaded) = {
         let store = settings::SettingsStore::global(cx).read(cx);
         let start = update::start_location(store.settings.start_location);
         let last =
@@ -2171,6 +2328,7 @@ fn open_explorer_window(
             sessions,
             pinned,
             place,
+            store.settings.window,
             store.settings.single_window,
             store.loaded,
         )
@@ -2191,7 +2349,9 @@ fn open_explorer_window(
             path,
             default: false,
             session: None,
-            bounds: restored.map(|r| r.bounds),
+            bounds: restored
+                .map(|r| r.bounds)
+                .or_else(|| later_window_bounds(first_window, remembered, cx)),
             display: restored.and_then(|r| r.display),
             focus: true,
         };
@@ -2225,7 +2385,9 @@ fn open_explorer_window(
         path,
         default: start_default,
         session: front.map(|w| w.session),
-        bounds: restored.map(|r| r.bounds),
+        bounds: restored
+            .map(|r| r.bounds)
+            .or_else(|| later_window_bounds(first_window, remembered, cx)),
         display: restored.and_then(|r| r.display),
         focus: true,
     };
@@ -2320,6 +2482,9 @@ fn open_workspace_window(
             ..Default::default()
         },
         move |window, cx| {
+            if let Some(hwnd) = crate::shell::window_ref(window) {
+                platform::sys::label_app_window(hwnd);
+            }
             cx.new(|cx| {
                 let mut workspace = Workspace::new(
                     services,
@@ -2569,6 +2734,34 @@ mod arg_tests {
         assert_eq!(
             place_on_screens(small, &screens, Some(main)).map(|r| r.bounds),
             Some(WindowBounds::Windowed(screen(10., 10., 720., 480.)))
+        );
+    }
+
+    /// Later windows open at the remembered size, never larger than the usable screen and never
+    /// below the window minimum.
+    #[test]
+    fn a_later_window_uses_the_remembered_size() {
+        let usable = size(px(1920.), px(1040.));
+        assert_eq!(
+            remembered_size(place(50., 50., false), usable),
+            size(px(1000.), px(700.))
+        );
+        let huge = settings::WindowPlace {
+            width: 5000.,
+            height: 3000.,
+            ..place(0., 0., true)
+        };
+        assert_eq!(remembered_size(huge, usable), usable);
+        let tiny = settings::WindowPlace {
+            width: 100.,
+            height: 100.,
+            ..place(0., 0., false)
+        };
+        assert_eq!(remembered_size(tiny, usable), size(px(720.), px(480.)));
+        // A screen smaller than the minimum wins over the minimum.
+        assert_eq!(
+            remembered_size(tiny, size(px(640.), px(400.))),
+            size(px(640.), px(400.))
         );
     }
 }

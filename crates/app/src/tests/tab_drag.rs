@@ -668,8 +668,8 @@ fn wait_for_no_mark(cx: &mut VisualTestContext) {
 }
 
 /// Files dragged in from Explorer are not favorites. Dropped on the edge of a tile they are moved
-/// into its folder as on its middle: after the check that follows the drop, or at once when the
-/// hover check has already shown there is no folder among them.
+/// into its folder as on its middle, during the drop: before the hover check has answered, or once
+/// it has shown there is no folder among them.
 #[gpui::test]
 fn files_from_explorer_dropped_on_a_tile_edge_go_into_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -821,4 +821,72 @@ fn folders_from_explorer_dropped_on_a_tile_edge_are_still_added(cx: &mut TestApp
         Some(vec![p(r"C:\a"), p(r"C:\f\two"), p(r"C:\f\one"), p(r"C:\b")])
     );
     assert!(shell.ops().is_empty(), "nothing moved into a folder");
+}
+
+/// What a program extracted to the temp folder for the drag (7-Zip and others delete it once the
+/// drop returns) is never added to the favorites (#13): nothing offers to add it, and let go on
+/// the Favorites heading it is left alone. A folder from elsewhere is still added there.
+#[gpui::test]
+fn folders_from_the_temp_folder_are_not_added(cx: &mut TestAppContext) {
+    let extracted = std::env::temp_dir().join("7zE5D0C");
+    let photos = extracted.join("photos").to_string_lossy().into_owned();
+    let fs = FakeFs::new();
+    fs.insert_dir(extracted.clone(), vec![dir("photos")]);
+    fs.insert_many(extracted.join("photos"), 1);
+    fs.insert_dir(r"C:\f", vec![dir("two")]);
+    for dir in [r"C:\a", r"C:\f\two", r"C:\p"] {
+        fs.insert_many(dir, 1);
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\f");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "f", loaded(r"C:\f"));
+    with_settings(cx, |s| {
+        s.favorites = Some(vec![p(r"C:\a")]);
+        s.pinned = vec![p(r"C:\p")];
+    });
+    let pinned = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.pinned.clone())
+    };
+    let head = cx
+        .debug_bounds("pin-list-label")
+        .expect("the Favorites heading")
+        .center();
+
+    // Given time to be checked: still no mark, and let go there nothing is added.
+    explorer_drag(cx, &[photos.as_str()], head);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        explorer_move(cx, head);
+    }
+    assert!(
+        cx.debug_bounds("pin-insertion-mark").is_none(),
+        "nothing offers to add it"
+    );
+    cx.simulate_event(FileDropEvent::Submit {
+        position: head + point(px(1.), px(0.)),
+    });
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert_eq!(pinned(cx), [p(r"C:\p")]);
+    assert_eq!(favorites(cx), Some(vec![p(r"C:\a")]));
+
+    // A folder from elsewhere goes first in the list.
+    explorer_drag(cx, &[r"C:\f\two"], head);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        explorer_move(cx, head);
+    }
+    assert!(cx.debug_bounds("pin-insertion-mark").is_some());
+    cx.simulate_event(FileDropEvent::Submit {
+        position: head + point(px(1.), px(0.)),
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pinned(cx).len() < 2 {
+        assert!(Instant::now() < deadline, "the folder should be added");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pinned(cx), [p(r"C:\f\two"), p(r"C:\p")]);
 }

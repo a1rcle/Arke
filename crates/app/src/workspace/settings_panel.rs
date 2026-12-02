@@ -324,10 +324,6 @@ pub(super) fn set(cx: &mut App, f: impl FnOnce(&mut Settings)) {
 }
 
 impl Workspace {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the page's whole state is made here, field by field"
-    )]
     pub(super) fn open_settings(
         &mut self,
         _: &OpenSettings,
@@ -341,6 +337,16 @@ impl Workspace {
         }
         // Open in a new tab as Files does, keeping the folder tab.
         self.open_page_tab(window, cx);
+        self.show_settings(window, cx);
+    }
+
+    /// Draws the Settings page over the active tab, which was opened for it (a new tab, or one the
+    /// last session had it in).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the page's whole state is made here, field by field"
+    )]
+    pub(super) fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         LAST_TOGGLE.set(None);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -1035,6 +1041,7 @@ impl Workspace {
         let open = self.settings_open();
         div()
             .id("open-settings")
+            .debug_selector(|| "open-settings".to_owned())
             .a11y(gpui::Role::Link, t!("settings.title"))
             .relative()
             .flex_none()
@@ -1076,6 +1083,13 @@ impl Workspace {
                     this.open_settings(&OpenSettings, window, cx);
                 }
             }))
+            // Middle click opens it in a new tab behind (#599).
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    this.open_page_in_background(super::pages::PageKind::Settings, window, cx);
+                }),
+            )
     }
 
     /// Settings page for the content area, or `None` when closed.
@@ -1157,7 +1171,7 @@ impl Workspace {
                             // Read as focused while the categories have the focus, not while a
                             // control on the page under them does.
                             .when(on && nav_held, gpui::StatefulInteractiveElement::aria_active_descendant)
-                            .when(on && nav_ring, |d| d.shadow(crate::keynav::ring()))
+                            .when(on && nav_ring, |d| d.shadow(crate::theme::focus_ring()))
                             .relative()
                             .h(theme::h_row() + theme::s_4())
                             .px(theme::s_12())
@@ -1397,6 +1411,7 @@ impl Workspace {
                     &[
                         (Material::Mica, t!("material.mica")),
                         (Material::MicaAlt, t!("material.mica_alt")),
+                        (Material::Acrylic, t!("material.acrylic")),
                         (Material::Solid, t!("material.solid")),
                     ],
                     s.material,
@@ -1432,7 +1447,7 @@ impl Workspace {
                 Icon::Theme,
                 t!("settings.tint"),
                 t!("settings.tint_desc"),
-                look_summary(theme::tint_preview(tint_color(s)), tint_label(s.tint)),
+                look_summary(tint_swatch(s), tint_label(s.tint)),
                 page.expanded.contains("tint"),
                 tint_body(s, &page.radios[2], keys(&page.radios[2])),
                 cx,
@@ -1529,14 +1544,26 @@ impl Workspace {
                     st.hide_dotfiles = !st.hide_dotfiles;
                 }),
             ),
-            card(
-                Icon::Check,
-                t!("settings.checkboxes"),
-                Some(t!("settings.checkboxes_desc")),
-                switch("show-checkboxes", s.show_checkboxes, |st| {
-                    st.show_checkboxes = !st.show_checkboxes;
-                }),
-            ),
+            // One card: what the list shows of the selection, the check boxes and the item count
+            // with the selection's summary in the status row under the list (#528).
+            div()
+                .flex()
+                .flex_col()
+                .child(card(
+                    Icon::Check,
+                    t!("settings.checkboxes"),
+                    Some(t!("settings.checkboxes_desc")),
+                    switch("show-checkboxes", s.show_checkboxes, |st| {
+                        st.show_checkboxes = !st.show_checkboxes;
+                    }),
+                ))
+                .child(sub_row(
+                    t!("settings.status_chip"),
+                    switch("status-chip", s.status_chip, |st| {
+                        st.status_chip = !st.status_chip;
+                    }),
+                ))
+                .into_any_element(),
             single_click_card(s),
             card(
                 Icon::FileExt,
@@ -1766,7 +1793,21 @@ impl Workspace {
             folder_views_card(s, cx),
         ];
         search::page(STARTUP);
-        let mut startup = vec![
+        // Portable mode writes nothing outside its folder: what would is off (#345).
+        let portable = crate::paths::is_portable();
+        let mut startup = Vec::new();
+        if portable {
+            startup.push(
+                div()
+                    .px(theme::s_16())
+                    .py(theme::s_8())
+                    .text_size(theme::fs_12())
+                    .text_color(theme::text_subtle())
+                    .child(t!("settings.portable").to_string())
+                    .into_any_element(),
+            );
+        }
+        startup.extend([
             card(
                 Icon::WindowStart,
                 t!("settings.start"),
@@ -1796,29 +1837,35 @@ impl Workspace {
                     }
                 }),
             ),
-            card(
-                Icon::Folder,
-                t!("settings.takeover"),
-                Some(t!("settings.takeover_desc")),
-                switch("takeover", s.open_folders_in_arke, |st| {
-                    st.open_folders_in_arke = !st.open_folders_in_arke;
-                    if st.open_folders_in_arke {
-                        st.keep_running = true;
-                    }
-                }),
+            needs(
+                !portable,
+                card(
+                    Icon::Folder,
+                    t!("settings.takeover"),
+                    Some(t!("settings.takeover_desc")),
+                    switch("takeover", s.open_folders_in_arke, |st| {
+                        st.open_folders_in_arke = !st.open_folders_in_arke;
+                        if st.open_folders_in_arke {
+                            st.keep_running = true;
+                        }
+                    }),
+                ),
             ),
-            card(
-                Icon::Explorer,
-                t!("settings.win_e"),
-                Some(t!("settings.win_e_desc")),
-                switch("win-e", s.win_e_opens_arke, |st| {
-                    st.win_e_opens_arke = !st.win_e_opens_arke;
-                    // Only means something while Arke opens folders.
-                    if st.win_e_opens_arke {
-                        st.open_folders_in_arke = true;
-                        st.keep_running = true;
-                    }
-                }),
+            needs(
+                !portable,
+                card(
+                    Icon::Explorer,
+                    t!("settings.win_e"),
+                    Some(t!("settings.win_e_desc")),
+                    switch("win-e", s.win_e_opens_arke, |st| {
+                        st.win_e_opens_arke = !st.win_e_opens_arke;
+                        // Only means something while Arke opens folders.
+                        if st.win_e_opens_arke {
+                            st.open_folders_in_arke = true;
+                            st.keep_running = true;
+                        }
+                    }),
+                ),
             ),
             card(
                 Icon::External,
@@ -1836,27 +1883,33 @@ impl Workspace {
                     st.single_window = !st.single_window;
                 }),
             ),
-        ];
+        ]);
         // The installer made its own Start menu shortcut; Arke's would only duplicate it.
         if !crate::update::installed_by_setup() {
-            startup.push(card(
-                Icon::WindowStart,
-                t!("settings.start_menu"),
-                Some(t!("settings.start_menu_desc")),
-                switch("start-menu", s.start_menu, |st| {
-                    st.start_menu = !st.start_menu;
-                    st.start_menu_offered = true;
-                }),
+            startup.push(needs(
+                !portable,
+                card(
+                    Icon::WindowStart,
+                    t!("settings.start_menu"),
+                    Some(t!("settings.start_menu_desc")),
+                    switch("start-menu", s.start_menu, |st| {
+                        st.start_menu = !st.start_menu;
+                        st.start_menu_offered = true;
+                    }),
+                ),
             ));
         }
         startup.extend([
-            card(
-                Icon::Bolt,
-                t!("settings.autostart"),
-                Some(t!("settings.autostart_desc")),
-                switch("autostart", s.autostart, |st| {
-                    st.autostart = !st.autostart;
-                }),
+            needs(
+                !portable,
+                card(
+                    Icon::Bolt,
+                    t!("settings.autostart"),
+                    Some(t!("settings.autostart_desc")),
+                    switch("autostart", s.autostart, |st| {
+                        st.autostart = !st.autostart;
+                    }),
+                ),
             ),
             card(
                 Icon::Tray,
@@ -1868,7 +1921,7 @@ impl Workspace {
             ),
         ]);
         search::page(SEARCH);
-        let search = search_page(s, cx);
+        let search = search_page(s, ui, cx);
         search::page(ABOUT);
         let route_focused = page.route_input.focus_handle(cx).is_focused(window);
         let update = super::update_page::update_card(
@@ -1950,8 +2003,11 @@ impl Workspace {
                 cx,
             ),
         ];
-        #[cfg(windows)]
-        about.push(super::uninstall_page::uninstall_card(cx));
+        // A portable copy has nothing to uninstall: deleting its folder removes it (#345).
+        if !portable {
+            #[cfg(windows)]
+            about.push(super::uninstall_page::uninstall_card(cx));
+        }
         // Theme and colors first (material is Windows 11 only); the last five are layout.
         // The groups' headings are noted too.
         search::page(APPEARANCE);
@@ -2221,20 +2277,8 @@ fn preview_card(s: &crate::settings::Settings, input: (&Entity<TextInput>, bool)
 /// A text box for an external program's command line (`external.rs`), as wide as the update
 /// route's.
 fn command_field((input, focused): (&Entity<TextInput>, bool)) -> AnyElement {
-    div()
+    crate::components::field_frame(focused)
         .w(theme::scaled_px(240.))
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
         .child(input.clone())
         .into_any_element()
 }
@@ -2341,8 +2385,8 @@ fn about_link(
         .into_any_element()
 }
 
-/// "Licenses": writes the embedded license texts to `%LOCALAPPDATA%\Arke` as a `.txt`, which every
-/// PC can open (Notepad by default), and opens it. On a background thread.
+/// "Licenses": writes the embedded third-party notices and license texts to `%LOCALAPPDATA%\Arke`
+/// as a `.txt`, which every PC can open (Notepad by default), and opens it. On a background thread.
 fn open_licenses() {
     crate::explorer::spawn_thread("open-licenses", || {
         let Some(dir) = crate::paths::local_dir() else {
@@ -2350,7 +2394,7 @@ fn open_licenses() {
         };
         let path = dir.join("THIRD_PARTY_LICENSES.txt");
         let written = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&path, crate::build_info::THIRD_PARTY_LICENSES));
+            .and_then(|()| std::fs::write(&path, crate::build_info::licenses_text()));
         match written {
             Ok(()) => {
                 let _ = std::process::Command::new("rundll32.exe")
@@ -2702,19 +2746,21 @@ pub(super) fn choice_with<T: Copy + PartialEq + 'static>(
                     std::f32::consts::FRAC_PI_2,
                 ))),
         );
+    // Hand the per-option actions to the keyboard handling: the open list's, and the closed
+    // button's, whose arrow keys pick the neighbouring option as a Windows combo box does (#322).
+    let appliers: std::rc::Rc<[Applier]> = options
+        .iter()
+        .map(|(value, _)| {
+            let value = *value;
+            let pick = pick.clone();
+            std::rc::Rc::new(move |cx: &mut App| pick(value, cx)) as Applier
+        })
+        .collect();
     // Opens the list; `keyboard` when a key or a screen reader opened it (the cursor shows).
     let open_list = {
         let workspace = workspace.clone();
         let scroll = ui.list_scroll.clone();
-        // Hand the per-option actions and the selected index to the keyboard handling.
-        let appliers: Vec<Applier> = options
-            .iter()
-            .map(|(value, _)| {
-                let value = *value;
-                let pick = pick.clone();
-                std::rc::Rc::new(move |cx: &mut App| pick(value, cx)) as _
-            })
-            .collect();
+        let appliers = std::rc::Rc::clone(&appliers);
         std::rc::Rc::new(move |keyboard: bool, cx: &mut App| {
             // A long list opens scrolled to the current choice.
             if long {
@@ -2726,7 +2772,7 @@ pub(super) fn choice_with<T: Copy + PartialEq + 'static>(
                     id,
                     cursor: at,
                     keyboard,
-                    options: appliers.clone(),
+                    options: appliers.to_vec(),
                     popup: crate::popup::Single::new(),
                 }),
                 cx,
@@ -2738,6 +2784,42 @@ pub(super) fn choice_with<T: Copy + PartialEq + 'static>(
             let open_list = std::rc::Rc::clone(&open_list);
             // Opened by Space or Enter: the keyboard cursor shows in the list.
             move |event: &ClickEvent, _, cx| open_list(event.is_keyboard(), cx)
+        })
+        .on_key_down({
+            let open_list = std::rc::Rc::clone(&open_list);
+            let appliers = std::rc::Rc::clone(&appliers);
+            move |event: &gpui::KeyDownEvent, _, cx| {
+                // An open list has its own keys (`DropdownUp` and the others).
+                if open {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let mods = event.keystroke.modifiers;
+                if (mods.alt && key == "down" && !mods.control && !mods.shift && !mods.platform)
+                    || (key == "f4" && !mods.modified())
+                {
+                    cx.stop_propagation();
+                    open_list(true, cx);
+                    return;
+                }
+                if mods.modified() {
+                    return;
+                }
+                let last = appliers.len().saturating_sub(1);
+                let to = match key {
+                    "up" => at.saturating_sub(1),
+                    "down" => (at + 1).min(last),
+                    "home" => 0,
+                    "end" => last,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if to != at
+                    && let Some(apply) = appliers.get(to)
+                {
+                    apply(cx);
+                }
+            }
         })
         .a11y_on_expand({
             let workspace = workspace.clone();
@@ -3441,6 +3523,7 @@ fn tint_label(tint: Tint) -> String {
     match tint {
         Tint::None => t!("tint.none").into_owned(),
         Tint::Accent => t!("tint.accent").into_owned(),
+        Tint::Paper => t!("tint.paper").into_owned(),
         Tint::Color(color) => color_label(color),
     }
 }
@@ -3448,9 +3531,18 @@ fn tint_label(tint: Tint) -> String {
 /// Configured background tint color (`None` is neutral gray).
 fn tint_color(s: &Settings) -> Option<u32> {
     match s.tint {
-        Tint::None => None,
+        Tint::None | Tint::Paper => None,
         Tint::Accent => Some(accent_color(s.accent)),
         Tint::Color(color) => Some(color),
+    }
+}
+
+/// The frame's color the background tint gives, for its summary.
+fn tint_swatch(s: &Settings) -> gpui::Rgba {
+    if s.tint == Tint::Paper {
+        theme::paper_preview(None)
+    } else {
+        theme::tint_preview(tint_color(s))
     }
 }
 
@@ -3519,24 +3611,12 @@ fn accent_body(
         at,
         tiles,
     );
-    let focused = input.focus_handle(cx).is_focused(window);
-    let code = div()
+    // A short code beside the swatches: a field at a small button's height and text size.
+    let code = crate::components::field(input, window, cx)
         .debug_selector(|| "accent-code".to_owned())
         .w(crate::theme::scaled_px(96.))
         .h(theme::h_ctl_sm())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .text_size(theme::fs_12())
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
-        .child(input.clone());
+        .text_size(theme::fs_12());
     div()
         .flex()
         .flex_col()
@@ -3571,6 +3651,12 @@ fn tint_body(s: &Settings, focus: &FocusHandle, held: Held) -> AnyElement {
             t!("tint.accent").into_owned(),
             Tint::Accent,
             surfaces(Some(accent_color(s.accent))),
+        ),
+        // The sidebar and top bar as the file list, for whoever reads best on it (#576).
+        (
+            t!("tint.paper").into_owned(),
+            Tint::Paper,
+            (theme::paper_preview(None), theme::paper_preview(None)),
         ),
     ];
     options.extend(theme::ACCENT_PRESETS.iter().map(|&(name, color)| {
@@ -3724,22 +3810,7 @@ fn background_body(
 ) -> AnyElement {
     let (thumb_w, thumb_h) = BACKDROP_THUMB;
     let input = &page.image_input;
-    let focused = input.focus_handle(cx).is_focused(window);
-    let field = div()
-        .w_full()
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
-        .child(input.clone());
+    let field = crate::components::field(input, window, cx).w_full();
     let thumb = page.backdrop.as_ref();
     let image = thumb.and_then(|t| t.image.clone());
     // Thumbnail, or what stands in for it: nothing chosen, still decoding, or unreadable.
@@ -4045,7 +4116,12 @@ fn column_toggles(s: &Settings) -> AnyElement {
         .flex_wrap()
         .justify_end()
         .gap(theme::s_6())
-        .children(Col::ALL.into_iter().filter(|&c| c != Col::Name).map(chip))
+        .children(
+            Col::ALL
+                .into_iter()
+                .filter(|c| Col::MOVABLE.contains(c))
+                .map(chip),
+        )
         .into_any_element()
 }
 
@@ -4286,23 +4362,9 @@ pub(super) fn text_button(
     label: impl std::fmt::Display,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let label = SharedString::from(label.to_string());
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .a11y_row_button(label.clone())
+    crate::components::Button::new(id, label.to_string())
+        .in_row()
         .key_stop()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::line_strong())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .hover(|s| s.bg(theme::wash()))
-        .child(label)
         .on_click(on_click)
         .into_any_element()
 }
@@ -4432,29 +4494,54 @@ fn everything_card(cx: &App) -> AnyElement {
 
 /// Settings › Search. The whole-PC switch comes first; everything else only matters while it is
 /// on, so it is dimmed and can't be clicked otherwise.
-fn search_page(s: &Settings, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+fn search_page(s: &Settings, ui: &Ui, cx: &mut Context<Workspace>) -> Vec<AnyElement> {
+    use crate::explorer::scope::Scope;
     let on = s.global_search;
     let uses_everything = crate::global_search::GlobalSearch::global(cx)
         .is_some_and(|g| g.read(cx).uses_everything());
     let main = group(
         None,
-        vec![card(
-            Icon::Search,
-            t!("settings.global_search"),
-            Some(t!("settings.global_search_desc")),
-            switch("global-search", on, |st| {
-                st.global_search = !st.global_search;
-            }),
-        )],
+        vec![
+            div()
+                .flex()
+                .flex_col()
+                .child(card(
+                    Icon::Search,
+                    t!("settings.global_search"),
+                    Some(t!("settings.global_search_desc")),
+                    switch("global-search", on, |st| {
+                        st.global_search = !st.global_search;
+                    }),
+                ))
+                // Where Ctrl+F searches (#513).
+                .child(sub_row(
+                    t!("settings.search_default"),
+                    choice(
+                        "search-default",
+                        &[
+                            (Scope::Here, Scope::Here.label()),
+                            (Scope::Subfolders, Scope::Subfolders.label()),
+                            (Scope::Computer, Scope::Computer.label()),
+                        ],
+                        s.search_default,
+                        |st, v| st.search_default = v,
+                        ui,
+                    ),
+                ))
+                .into_any_element(),
+        ],
     );
     let engine_card = if uses_everything {
         everything_card(cx)
     } else {
-        card(
-            Icon::Bolt,
-            t!("settings.service"),
-            Some(service_desc(cx)),
-            service_control(cx),
+        needs(
+            !crate::paths::is_portable(),
+            card(
+                Icon::Bolt,
+                t!("settings.service"),
+                Some(service_desc(cx)),
+                service_control(cx),
+            ),
         )
     };
     let index = group(
@@ -4704,19 +4791,11 @@ fn network_row(
     apply: impl Fn(&mut Settings) + 'static,
 ) -> AnyElement {
     let apply = std::rc::Rc::new(apply);
-    let button = div()
-        .id(id)
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .border_color(theme::line_strong())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .hover(|s| s.bg(theme::wash()))
-        .child(action)
+    // Like every settings button: a Tab stop, named with its row for a screen reader.
+    let button = crate::components::Button::new(id, action)
+        .in_row()
+        .key_stop()
+        .into_div()
         .on_click(move |_: &ClickEvent, _, cx: &mut App| {
             let apply = Rc::clone(&apply);
             set(cx, move |st| apply(st));

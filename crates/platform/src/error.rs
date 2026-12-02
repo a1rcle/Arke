@@ -86,6 +86,9 @@ pub enum PlatformError {
     /// The program files were dropped or copied from handed none of them over.
     #[error("the program the files came from didn't hand them over")]
     VirtualNone,
+    /// A drop the folder's shell drop target turned down (`windows/shell_drop.rs`).
+    #[error("this folder doesn't take what was dropped")]
+    DropRefused,
     /// A dropped or copied file could not be had from the program it came from.
     #[error("couldn't get {name} from the program it came from: {error}")]
     VirtualFailed {
@@ -177,4 +180,7 @@ pub enum EjectError {
         /// What the system reported as holding the drive.
         name: String,
     },
+    /// The shell's own eject verb failed; the reason it gave.
+    #[error("{0}")]
+    Shell(String),
 }

@@ -13,9 +13,10 @@ use windows::Win32::{
             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
+        // Arke: `IDXGIDevice3` for `release_idle_memory`.
         Dxgi::{
             CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            IDXGIAdapter1, IDXGIDevice3, IDXGIFactory6,
         },
     },
 };
@@ -41,6 +42,18 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
         .find_or_last(Result::is_ok)
         .unwrap()
         .context("DirectXRenderer failed to recover from lost device after multiple attempts")
+}
+
+/// Arke: the LUID of the adapter the devices were last made on (0 until then), high part over
+/// low part.
+static ADAPTER_LUID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Arke: the LUID of the graphics adapter windows render with (`LUID::HighPart` in the upper 32
+/// bits), so another process can make textures this one can open (see `gpui::SharedTexture`);
+/// `None` before the devices are made. It changes when they are made again after a device lost.
+pub fn adapter_luid() -> Option<u64> {
+    let luid = ADAPTER_LUID.load(std::sync::atomic::Ordering::Relaxed);
+    (luid != 0).then_some(luid)
 }
 
 #[derive(Clone)]
@@ -72,6 +85,14 @@ impl DirectXDevices {
             }
             _ => unreachable!(),
         }
+        // Arke: which adapter renders, for processes that share textures with this one.
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            let luid = desc.AdapterLuid;
+            ADAPTER_LUID.store(
+                (u64::from(luid.HighPart as u32) << 32) | u64::from(luid.LowPart),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
 
         Ok(Self {
             adapter,
@@ -80,6 +101,27 @@ impl DirectXDevices {
             device_context,
             shaders: Arc::new(ShaderCache::default()),
         })
+    }
+
+    /// Arke: gives back the memory the driver still holds for windows that are gone, keeping the
+    /// device. Only for when no window is open: it unbinds everything from the immediate context,
+    /// and a window's renderer binds what it draws with again (its rasterizer state when it is
+    /// made, the rest every frame).
+    ///
+    /// Direct3D 11 destroys released objects (a closed window's swap chain buffers, atlas textures
+    /// and instance buffers) only once the context is flushed, and with no window nothing draws or
+    /// flushes; `ClearState` also lets go of what the last frame left bound. `Trim` then frees the
+    /// buffers the driver keeps to speed up later work (Microsoft asks apps to call it when they
+    /// go idle). The next frame makes those again as it needs them.
+    pub(crate) fn release_idle_memory(&self) {
+        unsafe {
+            self.device_context.ClearState();
+            self.device_context.Flush();
+        }
+        match self.device.cast::<IDXGIDevice3>() {
+            Ok(dxgi_device) => unsafe { dxgi_device.Trim() },
+            Err(error) => log::debug!("can't trim the DirectX device: {error}"),
+        }
     }
 }
 
@@ -296,6 +338,45 @@ mod tests {
         // Clones (every window's copy) share them.
         let window_copy = devices.clone();
         assert!(Arc::ptr_eq(&devices.shaders, &window_copy.shaders));
+        Ok(())
+    }
+
+    /// Arke: what the last window left behind is given back, and the device goes on working for
+    /// the next window.
+    #[test]
+    fn releasing_idle_memory_keeps_the_device() -> Result<()> {
+        use gpui::{AtlasKey, DevicePixels, ImageId, PlatformAtlas, RenderImageParams, Size};
+        use std::borrow::Cow;
+
+        let devices = DirectXDevices::new()?;
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let mut pixels = || -> Result<Option<(Size<DevicePixels>, Cow<'static, [u8]>)>> {
+            Ok(Some((size, Cow::Owned(vec![0u8; 64 * 64 * 4]))))
+        };
+        // A closed window's atlas.
+        let atlas = crate::DirectXAtlas::new(&devices.device, &devices.device_context);
+        atlas
+            .get_or_insert_with(key.clone(), &mut pixels)?
+            .context("no tile")?;
+        drop(atlas);
+
+        devices.release_idle_memory();
+        // Again, with nothing left to give back.
+        devices.release_idle_memory();
+        unsafe { devices.device.GetDeviceRemovedReason() }?;
+
+        // The next window's atlas on the same device.
+        let atlas = crate::DirectXAtlas::new(&devices.device, &devices.device_context);
+        atlas
+            .get_or_insert_with(key, &mut pixels)?
+            .context("no tile after the release")?;
         Ok(())
     }
 }

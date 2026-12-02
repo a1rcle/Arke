@@ -40,12 +40,23 @@ features = [
     "Networking_Connectivity",
     "Storage",
     "Storage_Streams",
+    # Blank disc check (IOCTL_CDROM_READ_TOC)
+    "Win32_Devices_Cdrom",
     # Ejecting drives (SetupAPI, CM_Request_Device_EjectW)
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Globalization",
+    # Video in Quick Look: the video host's device on Arke's adapter and the textures it shares
+    # (windows/video.rs)
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    # Video in Quick Look: Media Foundation's media engine, and the host's 1 ms timer (timeBeginPeriod)
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
     # A server's share list (NetShareEnum's buffer is freed with NetApiBufferFree)
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
@@ -62,6 +73,8 @@ features = [
     # Always keep on this device / free up space (CfSetPinState)
     "Win32_Storage_CloudFilters",
     "Win32_System_Com",
+    # A drop's data object handed to the menu host (CoMarshalInterface, windows/shell_drop.rs)
+    "Win32_System_Com_Marshal",
     "Win32_System_Com_StructuredStorage",
     # `--bench index` writes its report to the launching terminal
     "Win32_System_Console",

@@ -4,8 +4,8 @@
 //! Sync clients built on the Cloud Files API fill a folder with its online-only items in one of two
 //! ways. With the `CF_POPULATION_POLICY_FULL` policy the cloud filter asks the client when any
 //! program lists the folder, Arke included. With `CF_POPULATION_POLICY_ALWAYS_FULL` the filter
-//! never asks, and some clients (WPS Cloud) only fill a folder once a shell window shows it: they
-//! follow the shell's window list (`IShellWindows`) and each window's navigation events. Arke
+//! never asks, and some clients only fill a folder once a shell window shows it: they follow the
+//! shell's window list (`IShellWindows`) and each window's navigation events. Arke
 //! isn't in that list, so such a folder stayed empty in Arke until it had been opened in File
 //! Explorer once.
 //!
@@ -21,17 +21,23 @@
 //!   `SHOpenFolderAndSelectItems` reaches a window it found in the list to select items, and it
 //!   fails instead of opening File Explorer when the document is missing;
 //! - `DWebBrowserEvents` and `DWebBrowserEvents2` connection points: every listener is told of
-//!   the navigation as soon as it subscribes, once, with File Explorer's whole sequence
-//!   ([`tell_navigation`]).
+//!   the navigation once, with File Explorer's whole sequence ([`tell_navigation`]), as soon as it
+//!   subscribes, but never before `OnNavigate` published the folder. A listener that subscribes
+//!   while `Register` or `OnNavigate` is still running (it heard of the window from the shell, and
+//!   COM dispatches its calls meanwhile) waits until `OnNavigate` returned: told earlier, it would
+//!   ask the shell where the window is while the shell doesn't know yet.
 //!
 //! One registration per pane, the way each File Explorer tab has its own registration under the
 //! window's one `HWND`. It lasts exactly as long as the pane shows that folder: the pane going
 //! elsewhere, closing (its window closing with it) or Arke quitting ([`end_all`]) revokes it.
+//! F5 on the folder ([`revisit`]) keeps it: `OnNavigate` once more on the same cookie, and every
+//! listener is told of the navigation again, as a window navigating to the folder would tell it.
 //!
 //! Nothing here waits on a clock. Each registration lives on its own thread with its own message
 //! loop (the objects aren't agile, so every COM call arrives there as a message), which sleeps
 //! until a message comes:
-//! - a listener subscribed: tell it;
+//! - a listener subscribed: tell it (once the folder is published);
+//! - the pane showed the folder again (F5): publish it again and tell every listener;
 //! - something hints the folder's items changed ([`Trigger`], [`RELIST_ON`]): the explorer lists
 //!   it again and reloads if items came or went, for placeholders that arrive without a watcher
 //!   event. Hints that arrive together make one relist ([`Relist`]). The shell notifications are
@@ -40,7 +46,7 @@
 //!   the navigation was announced and after each later listener was told of it, for a client
 //!   that fills it inside the navigation events;
 //! - the folder's own entry in its parent changed ([`ParentWatch`]): a client that fills the
-//!   folder seconds later (WPS Cloud while its sync process restarts) creates placeholders that
+//!   folder seconds later (while its sync process restarts, say) creates placeholders that
 //!   raise no watcher event inside the folder and no shell notification, but the folder's entry
 //!   (its last write time, its attributes) changes in the parent, which a watcher on the parent
 //!   sees at the very moment the folder is filled;
@@ -132,13 +138,12 @@ const LOCALE_USER_DEFAULT: u32 = 0x400;
 const WM_TELL: u32 = WM_APP + 1;
 /// To the visit's message window: a shell change notification for the folder.
 const WM_SHELL_CHANGE: u32 = WM_APP + 2;
-/// To the visit's message window: `OnNavigate` returned (after the listeners already waiting were
-/// told, since their `WM_TELL` is queued first).
-const WM_NAVIGATED: u32 = WM_APP + 3;
 /// To the visit's message window: hints are pending, list the folder again once for all of them.
-const WM_RELIST: u32 = WM_APP + 4;
+const WM_RELIST: u32 = WM_APP + 3;
 /// To the visit's message window: the folder's own entry in its parent changed ([`ParentWatch`]).
-const WM_PARENT_ENTRY: u32 = WM_APP + 5;
+const WM_PARENT_ENTRY: u32 = WM_APP + 4;
+/// To the visit's message window: the pane shows the folder again (F5, [`revisit`]).
+const WM_RENAVIGATE: u32 = WM_APP + 5;
 
 /// What may hint that the folder's items changed without a watcher event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,19 +156,19 @@ enum Trigger {
     /// A listener asked the window to refresh (`IWebBrowser2::Refresh`, `Refresh2`,
     /// `IShellView::Refresh`).
     ListenerRefresh,
-    /// The navigation was announced (`OnNavigate` returned and the listeners already subscribed
-    /// were told): a client may have filled the folder inside the navigation events, after Arke
-    /// listed it. Once per visit.
+    /// The navigation was announced (`OnNavigate` returned; the relist runs once the listeners
+    /// already subscribed were told): a client may have filled the folder inside the navigation
+    /// events, after Arke listed it. Once per visit.
     Navigated,
-    /// A listener that subscribed later was told of the navigation and its calls returned: it may
-    /// have filled the folder inside them (a client subscribes only once it hears the window was
-    /// registered, after `OnNavigate`). Once per round of telling.
+    /// Listeners were told of the navigation and their calls returned: they may have filled the
+    /// folder inside them (a client may subscribe only once it hears the window was registered).
+    /// Once per round of telling: the first one after `OnNavigate`, a later listener, F5.
     Told,
     /// The folder's own entry in its parent changed (its last write time or attributes), or an
     /// item was created or renamed under its name, or the parent's watcher lost changes
-    /// ([`ParentWatch`]). A client that fills the folder later than the navigation (WPS Cloud,
-    /// seconds later while its sync process restarts) says nothing else: placeholders raise no
-    /// watcher event inside the folder.
+    /// ([`ParentWatch`]). A client that fills the folder later than the navigation (seconds later,
+    /// while its sync process restarts, say) may say nothing else: placeholders raise no watcher
+    /// event inside the folder.
     ParentEntryChanged,
 }
 
@@ -203,8 +208,8 @@ const fn notifies_items(event: u32) -> bool {
 /// What an `SHCNE_UPDATEITEM` names, seen from the visited folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
-    /// The folder itself: a sync client that filled it may say so this way (WPS Cloud, as far
-    /// as known), and File Explorer relists on it.
+    /// The folder itself: a sync client that filled it may say so this way, and File Explorer
+    /// relists on it.
     Folder,
     /// An item in it: sync progress, sent all the time.
     Inside,
@@ -328,7 +333,7 @@ impl ParentWatch {
             parent,
             Box::new(move |event| {
                 if about_folder(&event, &folder) {
-                    post_parent_entry(&posting);
+                    post_to(&posting, WM_PARENT_ENTRY);
                 }
             }),
         );
@@ -345,22 +350,15 @@ impl ParentWatch {
     }
 }
 
-/// Posts [`WM_PARENT_ENTRY`] to the visit's message window, unless the visit ended. On the
-/// watcher's thread, which mustn't wait: PostMessageW doesn't.
-fn post_parent_entry(window: &Mutex<Option<isize>>) {
+/// Posts `msg` to the visit's message window, unless the visit ended. From another thread (the
+/// parent's watcher, the UI thread on F5), which mustn't wait: PostMessageW doesn't.
+fn post_to(window: &Mutex<Option<isize>>, msg: u32) {
     let window = window.lock();
     if let Some(hwnd) = *window {
         // Posting fails only when the window is gone or its queue is full; either way the visit
-        // has more pressing things than this hint, so nothing to do.
+        // has more pressing things than this message, so nothing to do.
         // SAFETY: posts to the visit's own message window, which exists while the value is set.
-        let _ = unsafe {
-            PostMessageW(
-                Some(HWND(hwnd as *mut c_void)),
-                WM_PARENT_ENTRY,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        };
+        let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut c_void)), msg, WPARAM(0), LPARAM(0)) };
     }
     drop(window);
 }
@@ -539,6 +537,8 @@ fn note_selected(selected: &mut Vec<Arc<str>>, name: Option<Arc<str>>, flags: u3
 struct Running {
     /// The visit's thread, once it has a message queue (0 before).
     thread: AtomicU32,
+    /// The visit's message window while it exists, for [`revisit`] ([`post_to`]).
+    window: Mutex<Option<isize>>,
     /// Asked to end (possibly before the thread got going).
     quit: AtomicBool,
     /// Inside a call to a listener (another process, which may hang): [`end_all`] doesn't wait
@@ -596,6 +596,16 @@ pub fn visit(slot: u64, visit: Option<FolderVisit>) {
     }
 }
 
+/// See the app's `Shell::folder_revisit`: the pane `slot` shows its folder again (F5). Its visit,
+/// if one is running, publishes the folder again on the same registration and tells every
+/// listener of the navigation again. Returns at once.
+pub fn revisit(slot: u64) {
+    let running = VISITS.lock().get(&slot).cloned();
+    if let Some(running) = running {
+        post_to(&running.window, WM_RENAVIGATE);
+    }
+}
+
 /// Ends the pane's visit, if one is running.
 fn end(slot: u64) {
     let running = VISITS.lock().remove(&slot);
@@ -629,7 +639,7 @@ pub fn end_all() {
 /// Which of the two browser event interfaces a listener subscribed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Events {
-    /// `DWebBrowserEvents` (what WPS Cloud listens to)
+    /// `DWebBrowserEvents` (some sync clients listen to these only)
     Old,
     /// `DWebBrowserEvents2`
     New,
@@ -665,6 +675,13 @@ struct Sink {
     told: bool,
 }
 
+/// The window's place in the shell's window list, once `OnNavigate` published the folder: kept
+/// for F5, which publishes it again on the same cookie ([`renavigate`]).
+struct Registration {
+    windows: IShellWindows,
+    cookie: i32,
+}
+
 /// What the browser, its view and its connection points share. Only ever used on the visit's
 /// thread (the objects aren't agile).
 struct State {
@@ -682,6 +699,11 @@ struct State {
     type_info: Option<ITypeInfo>,
     sinks: RefCell<Vec<Sink>>,
     next_cookie: Cell<u32>,
+    /// `OnNavigate` published the folder (and isn't running again for F5): listeners are told of
+    /// the navigation only while it is set ([`tell_listeners`]).
+    published: Cell<bool>,
+    /// Set once the folder is published, taken when the registration is revoked.
+    registration: RefCell<Option<Registration>>,
     /// What a "Show in folder" caller selected so far.
     selected: RefCell<Vec<Arc<str>>>,
     changed: Box<dyn Fn()>,
@@ -787,6 +809,8 @@ impl State {
     }
 
     /// Wakes the loop to tell a new listener (not from inside its `Advise` call, which is waiting).
+    /// Before the folder is published the wake-up tells nobody: the listener is told right after
+    /// `OnNavigate` returned, with the others waiting ([`publish`]).
     fn listener_added(&self) {
         // Fails only when the window is gone (the visit is ending) or its queue is full: nothing
         // to do.
@@ -1750,7 +1774,11 @@ fn fire(sink: &IDispatch, id: i32, args: &mut [VARIANT]) -> bool {
 }
 
 /// Tells every listener that hasn't heard yet that the window finished navigating to the folder.
+/// Nobody while the folder isn't published ([`State::published`]): they wait for it.
 fn tell_listeners(state: &State, browser: &IDispatch) {
+    if !state.published.get() {
+        return;
+    }
     // Marked first and called outside the borrow: a listener may subscribe or leave from inside
     // the call (COM dispatches incoming calls while waiting).
     let due: Vec<(Events, IDispatch)> = state
@@ -1792,9 +1820,9 @@ const DISPID_BEFORENAVIGATE2: i32 = 250;
 /// Tells a listener of the navigation the way File Explorer does, with the folder's path as the
 /// URL. `DWebBrowserEvents`: BeforeNavigate, DownloadBegin, NavigateComplete, DownloadComplete.
 /// `DWebBrowserEvents2`: BeforeNavigate2, DownloadBegin, NavigateComplete2, DownloadComplete,
-/// DocumentComplete. Arguments go last to first, as `IDispatch` wants them. WPS Cloud tells a
-/// window the folder it shows was filled (`SHCNE_UPDATEDIR`) only after the whole sequence; with
-/// NavigateComplete alone it filled the folder and said nothing (#319).
+/// DocumentComplete. Arguments go last to first, as `IDispatch` wants them. A sync client may say
+/// the folder a window shows was filled (`SHCNE_UPDATEDIR`) only after the whole sequence; with
+/// NavigateComplete alone one filled the folder and said nothing (#319).
 fn tell_navigation(
     state: &State,
     events: Events,
@@ -1917,7 +1945,7 @@ thread_local! {
     static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
 }
 
-/// The visit's message-only window: listeners to tell, shell change notifications.
+/// The visit's message-only window: listeners to tell, shell change notifications, hints, F5.
 unsafe extern "system" fn visit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // Cloned out, so a nested message (COM dispatches while a listener's call waits) can borrow
     // it again.
@@ -1969,10 +1997,6 @@ unsafe extern "system" fn visit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             LRESULT(0)
         }
-        (WM_NAVIGATED, Some(current)) => {
-            current.state.navigated();
-            LRESULT(0)
-        }
         (WM_RELIST, Some(current)) => {
             current.state.flush_relist();
             LRESULT(0)
@@ -1984,6 +2008,10 @@ unsafe extern "system" fn visit_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                 .borrow_mut()
                 .mark("first parent change");
             current.state.hint(Trigger::ParentEntryChanged);
+            LRESULT(0)
+        }
+        (WM_RENAVIGATE, Some(current)) => {
+            renavigate(&current.state, &current.browser);
             LRESULT(0)
         }
         // SAFETY: forwards to the default procedure with the same arguments.
@@ -2092,6 +2120,8 @@ fn announce(hwnd: HWND, visit: FolderVisit, running: &Arc<Running>) -> windows::
         type_info,
         sinks: RefCell::default(),
         next_cookie: Cell::new(0),
+        published: Cell::new(false),
+        registration: RefCell::default(),
         selected: RefCell::default(),
         changed,
         select,
@@ -2100,7 +2130,10 @@ fn announce(hwnd: HWND, visit: FolderVisit, running: &Arc<Running>) -> windows::
         journal: RefCell::default(),
     });
     state.journal.borrow_mut().start();
+    *running.window.lock() = Some(messages.0 as isize);
     let result = register_and_wait(&state, pidl, &dir);
+    // Before the window is destroyed: an F5 from now on posts nothing.
+    *running.window.lock() = None;
     state.journal.borrow_mut().mark("ended");
     if result.is_ok() {
         log::info!(
@@ -2185,38 +2218,7 @@ fn navigate_and_wait(
     // SAFETY: standard COM activation of the shell's window list.
     let windows: IShellWindows =
         unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }?;
-    // SAFETY: `pidl` is the state's own list, alive as long as `state`.
-    let size = unsafe { ILGetSize(Some(pidl)) };
-    // SAFETY: the list is valid for `size` bytes; the variant owns a copy.
-    let mut location = unsafe { InitVariantFromBuffer(pidl.cast(), size) }?;
-    // SAFETY: valid interface; the list keeps its own reference to the dispatch object.
-    let registered = unsafe { windows.Register(dispatch, state.hwnd.0 as i32, SWC_BROWSER) };
-    let registered = registered.and_then(|cookie| {
-        // SAFETY: valid interface and variant for the call.
-        unsafe { windows.OnNavigate(cookie, &raw const location) }
-            .inspect_err(|_| {
-                // The navigation's error is returned; one left behind by a failed revoke is only
-                // worth a note.
-                // SAFETY: the cookie came from Register above.
-                if let Err(err) = unsafe { windows.Revoke(cookie) } {
-                    log::debug!("folder visit: revoking a failed registration failed: {err}");
-                }
-            })
-            .map(|()| cookie)
-    });
-    // Clearing frees the variant's copy of the list; a failure leaks it, nothing more.
-    // SAFETY: the variant was made by InitVariantFromBuffer above.
-    let _ = unsafe { VariantClear(&raw mut location) };
-    let cookie = registered?;
-    state.journal.borrow_mut().mark("registered");
-    // Queued behind the WM_TELL of the listeners that subscribed meanwhile, so they are told
-    // first: then the folder is listed once more.
-    // SAFETY: posts to this visit's own window.
-    let posted = unsafe { PostMessageW(Some(state.messages), WM_NAVIGATED, WPARAM(0), LPARAM(0)) };
-    // Without it the folder isn't listed once more after the navigation, so say so.
-    if let Err(err) = posted {
-        log::debug!("folder visit: the navigation wasn't queued: {err}");
-    }
+    let cookie = publish(state, &windows, pidl, dispatch)?;
     log::debug!("folder visit registered for {}", state.dir.display());
     let mut msg = MSG::default();
     // SAFETY: msg is a valid out pointer; blocks until a message arrives. 0 is WM_QUIT: the pane
@@ -2228,6 +2230,9 @@ fn navigate_and_wait(
         // SAFETY: msg came from GetMessageW.
         unsafe { DispatchMessageW(&raw const msg) };
     }
+    // Taken first: nothing publishes the folder again from here on.
+    state.published.set(false);
+    drop(state.registration.borrow_mut().take());
     // SAFETY: undoes the registration made above.
     let revoked = unsafe { windows.Revoke(cookie) };
     // A registration left behind points the shell's window list at a window that is gone.
@@ -2235,6 +2240,88 @@ fn navigate_and_wait(
         log::debug!("folder visit: revoking the registration failed: {err}");
     }
     Ok(())
+}
+
+/// Registers the window in the shell's window list `windows` and publishes the folder with
+/// `OnNavigate`; then tells the listeners that subscribed meanwhile (COM dispatches their calls
+/// while `Register` and `OnNavigate` wait, and they waited for this), and queues the relist after
+/// the navigation. Returns the registration's cookie.
+fn publish(
+    state: &State,
+    windows: &IShellWindows,
+    pidl: *const ITEMIDLIST,
+    dispatch: &IDispatch,
+) -> windows::core::Result<i32> {
+    // SAFETY: valid interface; the list keeps its own reference to the dispatch object.
+    let cookie = unsafe { windows.Register(dispatch, state.hwnd.0 as i32, SWC_BROWSER) }?;
+    if let Err(err) = on_navigate(windows, cookie, pidl) {
+        // The navigation's error is returned; one left behind by a failed revoke is only worth a
+        // note.
+        // SAFETY: the cookie came from Register above.
+        if let Err(revoke) = unsafe { windows.Revoke(cookie) } {
+            log::debug!("folder visit: revoking a failed registration failed: {revoke}");
+        }
+        return Err(err);
+    }
+    *state.registration.borrow_mut() = Some(Registration {
+        windows: windows.clone(),
+        cookie,
+    });
+    state.published.set(true);
+    state.journal.borrow_mut().mark("registered");
+    // The folder is listed once more after the navigation. The relist runs from the loop, so
+    // after the listeners below were told, and the hint their calls make joins it.
+    state.navigated();
+    // The shell knows where the window is now, for listeners that ask it from inside an event.
+    tell_listeners(state, dispatch);
+    Ok(cookie)
+}
+
+/// `OnNavigate` for the registration `cookie` in `windows`, to the folder's item id list `pidl`.
+fn on_navigate(
+    windows: &IShellWindows,
+    cookie: i32,
+    pidl: *const ITEMIDLIST,
+) -> windows::core::Result<()> {
+    // SAFETY: `pidl` is the state's own list, alive as long as the state.
+    let size = unsafe { ILGetSize(Some(pidl)) };
+    // SAFETY: the list is valid for `size` bytes; the variant owns a copy.
+    let mut location = unsafe { InitVariantFromBuffer(pidl.cast(), size) }?;
+    // SAFETY: valid interface and variant for the call.
+    let navigated = unsafe { windows.OnNavigate(cookie, &raw const location) };
+    // Clearing frees the variant's copy of the list; a failure leaks it, nothing more.
+    // SAFETY: the variant was made by InitVariantFromBuffer above.
+    let _ = unsafe { VariantClear(&raw mut location) };
+    navigated
+}
+
+/// F5 on the folder: publishes it again on the same registration (no new one) and tells every
+/// listener of the navigation again, once each, the way a window navigating to it would. Nothing
+/// before the folder was first published: [`publish`] tells everyone then. Listeners that
+/// subscribe while `OnNavigate` runs wait for it, as during the first one.
+fn renavigate(state: &State, browser: &IDispatch) {
+    let registration = state
+        .registration
+        .borrow()
+        .as_ref()
+        .map(|r| (r.windows.clone(), r.cookie));
+    let Some((windows, cookie)) = registration else {
+        return;
+    };
+    state.journal.borrow_mut().mark("first refresh");
+    state.published.set(false);
+    match on_navigate(&windows, cookie, state.folder.0.cast_const()) {
+        Ok(()) => state
+            .sinks
+            .borrow_mut()
+            .iter_mut()
+            .for_each(|sink| sink.told = false),
+        // The registration still has the folder from before: only listeners that subscribed
+        // meanwhile are told.
+        Err(err) => log::debug!("folder visit: publishing the folder again failed: {err}"),
+    }
+    state.published.set(true);
+    tell_listeners(state, browser);
 }
 
 #[cfg(test)]
@@ -2345,6 +2432,8 @@ mod tests {
             type_info: None,
             sinks: RefCell::default(),
             next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
             selected: RefCell::default(),
             changed: Box::new(|| {}),
             select: Box::new(move |names| *into.borrow_mut() = names),
@@ -2386,20 +2475,16 @@ mod tests {
     #[test]
     fn only_the_folders_own_update_relists() {
         let update = SHCNE_UPDATEITEM.0;
-        let root = Path::new(r"C:\Users\me\WPS Cloud");
+        let root = Path::new(r"C:\Users\me\Cloud");
         for (item, folder, target) in [
-            (r"C:\Users\me\WPS Cloud", root, Target::Folder),
-            (r"c:\users\ME\wps cloud\", root, Target::Folder),
-            (r"\\?\C:\Users\me\WPS Cloud", root, Target::Folder),
-            (r"C:\Users\me\WPS Cloud\a.docx", root, Target::Inside),
-            (r"C:\Users\me\WPS Cloud\Team", root, Target::Inside),
-            (
-                r"C:\Users\me\WPS Cloud\Team\b.docx",
-                root,
-                Target::Elsewhere,
-            ),
+            (r"C:\Users\me\Cloud", root, Target::Folder),
+            (r"c:\users\ME\cloud\", root, Target::Folder),
+            (r"\\?\C:\Users\me\Cloud", root, Target::Folder),
+            (r"C:\Users\me\Cloud\a.docx", root, Target::Inside),
+            (r"C:\Users\me\Cloud\Team", root, Target::Inside),
+            (r"C:\Users\me\Cloud\Team\b.docx", root, Target::Elsewhere),
             (r"C:\Users\me", root, Target::Elsewhere),
-            (r"C:\Users\me\WPS Cloud 2", root, Target::Elsewhere),
+            (r"C:\Users\me\Cloud 2", root, Target::Elsewhere),
             (r"C:\", Path::new(r"C:\"), Target::Folder),
             (r"C:\a.txt", Path::new(r"C:\"), Target::Inside),
         ] {
@@ -2451,6 +2536,8 @@ mod tests {
             type_info: None,
             sinks: RefCell::default(),
             next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
             selected: RefCell::default(),
             changed: Box::new(move || counted.set(counted.get() + 1)),
             select: Box::new(|_| {}),
@@ -2489,6 +2576,8 @@ mod tests {
             type_info: None,
             sinks: RefCell::default(),
             next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
             selected: RefCell::default(),
             changed: Box::new(move || counted.set(counted.get() + 1)),
             select: Box::new(|_| {}),
@@ -2541,7 +2630,8 @@ mod tests {
     }
 
     /// Each listener is told of the navigation once, with File Explorer's whole sequence and the
-    /// folder's path as the URL, on both event interfaces (WPS Cloud waits for it, #319).
+    /// folder's path as the URL, on both event interfaces (a sync client may wait for all of it,
+    /// #319); nobody before the folder is published.
     #[test]
     fn listeners_get_explorers_navigation_sequence() {
         let state = Rc::new(State {
@@ -2554,6 +2644,8 @@ mod tests {
             type_info: None,
             sinks: RefCell::default(),
             next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
             selected: RefCell::default(),
             changed: Box::new(|| {}),
             select: Box::new(|_| {}),
@@ -2578,6 +2670,16 @@ mod tests {
         }
         .into();
         let browser: IDispatch = view.cast().unwrap();
+        tell_listeners(&state, &browser);
+        assert!(
+            old.borrow().is_empty() && new.borrow().is_empty(),
+            "not published yet"
+        );
+        assert!(
+            state.sinks.borrow().iter().all(|s| !s.told),
+            "still waiting"
+        );
+        state.published.set(true);
         tell_listeners(&state, &browser);
         tell_listeners(&state, &browser);
         let path = Some(r"C:\cloud\docs".to_owned());
@@ -2621,6 +2723,9 @@ mod tests {
     )]
     mod recorder {
         use super::*;
+        use windows::Win32::UI::Shell::{
+            IShellWindows_Impl, ShellWindowFindWindowOptions, ShellWindowTypeConstants,
+        };
 
         /// A listener that notes every event it gets.
         #[implement(IDispatch)]
@@ -2669,8 +2774,148 @@ mod tests {
                 Ok(())
             }
         }
+
+        /// The shell's window list. A listener subscribes to the window from inside `Register`,
+        /// as one that follows the list may when it hears of the window, and both `Register` and
+        /// `OnNavigate` dispatch this thread's messages while they run, as COM's modal loop may
+        /// while an outgoing call waits.
+        #[implement(IShellWindows)]
+        pub(super) struct FakeWindows {
+            pub(super) list: Rc<WindowList>,
+            /// The listener that subscribes during `Register`, and what it got.
+            pub(super) listener: IDispatch,
+            pub(super) seen: Seen,
+        }
+
+        impl IDispatch_Impl for FakeWindows_Impl {
+            fn GetTypeInfoCount(&self) -> windows::core::Result<u32> {
+                Ok(0)
+            }
+            fn GetTypeInfo(&self, _: u32, _: u32) -> windows::core::Result<ITypeInfo> {
+                Err(E_NOTIMPL.into())
+            }
+            fn GetIDsOfNames(
+                &self,
+                _: *const GUID,
+                _: *const PCWSTR,
+                _: u32,
+                _: u32,
+                _: *mut i32,
+            ) -> windows::core::Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+            fn Invoke(
+                &self,
+                _: i32,
+                _: *const GUID,
+                _: u32,
+                _: DISPATCH_FLAGS,
+                _: *const DISPPARAMS,
+                _: *mut VARIANT,
+                _: *mut EXCEPINFO,
+                _: *mut u32,
+            ) -> windows::core::Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+        }
+
+        impl IShellWindows_Impl for FakeWindows_Impl {
+            fn Count(&self) -> windows::core::Result<i32> {
+                Ok(0)
+            }
+            fn Item(&self, _: &VARIANT) -> windows::core::Result<IDispatch> {
+                Err(E_NOTIMPL.into())
+            }
+            fn _NewEnum(&self) -> windows::core::Result<IUnknown> {
+                Err(E_NOTIMPL.into())
+            }
+            fn Register(
+                &self,
+                window: Ref<IDispatch>,
+                _: i32,
+                _: ShellWindowTypeConstants,
+            ) -> windows::core::Result<i32> {
+                self.list.registered.set(self.list.registered.get() + 1);
+                let container: IConnectionPointContainer = window.ok()?.cast()?;
+                // SAFETY: plain call on a valid interface with a valid IID.
+                let point = unsafe { container.FindConnectionPoint(&DWebBrowserEvents2::IID) }?;
+                let sink: IUnknown = self.listener.cast()?;
+                // SAFETY: plain call on a valid interface.
+                unsafe { point.Advise(&sink) }?;
+                pump();
+                Ok(COOKIE)
+            }
+            fn RegisterPending(
+                &self,
+                _: i32,
+                _: *const VARIANT,
+                _: *const VARIANT,
+                _: ShellWindowTypeConstants,
+            ) -> windows::core::Result<i32> {
+                Err(E_NOTIMPL.into())
+            }
+            fn Revoke(&self, cookie: i32) -> windows::core::Result<()> {
+                self.list.revoked.borrow_mut().push(cookie);
+                Ok(())
+            }
+            fn OnNavigate(
+                &self,
+                cookie: i32,
+                location: *const VARIANT,
+            ) -> windows::core::Result<()> {
+                if location.is_null() {
+                    return Err(E_POINTER.into());
+                }
+                pump();
+                let seen = self.seen.borrow().len();
+                self.list.navigations.borrow_mut().push((cookie, seen));
+                Ok(())
+            }
+            fn OnActivated(&self, _: i32, _: VARIANT_BOOL) -> windows::core::Result<()> {
+                Ok(())
+            }
+            fn FindWindowSW(
+                &self,
+                _: *const VARIANT,
+                _: *const VARIANT,
+                _: ShellWindowTypeConstants,
+                _: *mut i32,
+                _: ShellWindowFindWindowOptions,
+            ) -> windows::core::Result<IDispatch> {
+                Err(E_NOTIMPL.into())
+            }
+            fn OnCreated(&self, _: i32, _: Ref<IUnknown>) -> windows::core::Result<()> {
+                Ok(())
+            }
+            fn ProcessAttachDetach(&self, _: VARIANT_BOOL) -> windows::core::Result<()> {
+                Ok(())
+            }
+        }
     }
-    use recorder::Recorder;
+    use recorder::{FakeWindows, Recorder};
+
+    /// The cookie [`FakeWindows`] registers windows under.
+    const COOKIE: i32 = 42;
+
+    /// What [`FakeWindows`] was asked: registrations, each `OnNavigate` (its cookie, and how many
+    /// events the listener had got when it returned) and each revoke.
+    #[derive(Default)]
+    struct WindowList {
+        registered: Cell<u32>,
+        navigations: RefCell<Vec<(i32, usize)>>,
+        revoked: RefCell<Vec<i32>>,
+    }
+
+    /// Dispatches every message queued for this thread, also those posted meanwhile.
+    fn pump() {
+        use windows::Win32::UI::WindowsAndMessaging::PM_REMOVE;
+        let mut msg = MSG::default();
+        // SAFETY: msg is a valid out pointer; this thread's own messages.
+        while unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: msg came from PeekMessageW.
+            unsafe { DispatchMessageW(&raw const msg) };
+        }
+    }
 
     /// The text of a `VT_BSTR` argument, or of a by-reference VARIANT holding one.
     fn text_of(arg: &VARIANT) -> Option<String> {
@@ -2775,6 +3020,8 @@ mod tests {
             type_info: None,
             sinks: RefCell::default(),
             next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
             selected: RefCell::default(),
             changed: Box::new(move || counted.set(counted.get() + 1)),
             select: Box::new(|_| {}),
@@ -2853,7 +3100,7 @@ mod tests {
     fn only_the_folders_own_entry_in_its_parent_hints() {
         use arke_core::{Entry, EntryKind};
         use std::ffi::OsStr;
-        let parent = Path::new(r"C:\Users\me\WPS Cloud");
+        let parent = Path::new(r"C:\Users\me\Cloud");
         let at = |name: &str| parent.join(name);
         let present =
             |name: &str| Change::Present(at(name), Entry::new(name, EntryKind::Dir, 0, None, 0x10));
@@ -2918,6 +3165,8 @@ mod tests {
             type_info: None,
             sinks: RefCell::default(),
             next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
             selected: RefCell::default(),
             changed: Box::new(move || counted.set(counted.get() + 1)),
             select: Box::new(|_| {}),
@@ -2994,5 +3243,144 @@ mod tests {
         // SAFETY: the window made above, on this thread.
         let _ = unsafe { DestroyWindow(state.messages) };
         CURRENT.with(|c| *c.borrow_mut() = None);
+    }
+
+    /// A visit of `dir` as its thread sets it up: its state (relists counted in `relists`), its
+    /// message window, and the browser the window procedure tells listeners with ([`CURRENT`]).
+    /// Returns the state and the browser.
+    fn running_visit(
+        dir: &Path,
+        relists: &Rc<Cell<u32>>,
+        running: &Arc<Running>,
+    ) -> (Rc<State>, IDispatch) {
+        let name = arke_core::wide(dir);
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: NUL-terminated name; raw receives an allocated list.
+        unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &raw mut raw, 0, None) }.unwrap();
+        let counted = Rc::clone(relists);
+        let state = Rc::new(State {
+            hwnd: HWND::default(),
+            messages: message_window().unwrap(),
+            dir: dir.to_path_buf(),
+            folder: Pidl(raw),
+            url: String::new(),
+            name: String::new(),
+            type_info: None,
+            sinks: RefCell::default(),
+            next_cookie: Cell::new(0),
+            published: Cell::new(false),
+            registration: RefCell::default(),
+            selected: RefCell::default(),
+            changed: Box::new(move || counted.set(counted.get() + 1)),
+            select: Box::new(|_| {}),
+            running: Arc::clone(running),
+            relist: Cell::default(),
+            journal: RefCell::default(),
+        });
+        state.journal.borrow_mut().start();
+        let view: IShellView = com::View {
+            state: Rc::clone(&state),
+        }
+        .into();
+        let browser: IWebBrowser2 = com::Browser {
+            state: Rc::clone(&state),
+            view,
+        }
+        .into();
+        let dispatch: IDispatch = browser.cast().unwrap();
+        CURRENT.with(|c| {
+            *c.borrow_mut() = Some(Current {
+                state: Rc::clone(&state),
+                browser: dispatch.clone(),
+            });
+        });
+        (state, dispatch)
+    }
+
+    /// A listener that subscribes while the window is being registered, before `OnNavigate`, gets
+    /// the navigation events only once `OnNavigate` returned, exactly once, though its wake-up is
+    /// dispatched meanwhile. F5 publishes the folder again on the same cookie, registering nothing
+    /// new, and tells it once more. F5 before the folder is published, or once the visit ended,
+    /// does nothing.
+    #[test]
+    fn an_early_listener_is_told_after_the_navigation_and_again_on_f5() {
+        const SLOT: u64 = u64::MAX - 2;
+        // S_FALSE if the thread has COM already; without it the test fails on its own.
+        // SAFETY: this test thread's apartment.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir = tmp_dir.path().to_path_buf();
+        let relists = Rc::new(Cell::new(0));
+        let running = Arc::new(Running::default());
+        let (state, dispatch) = running_visit(&dir, &relists, &running);
+        *running.window.lock() = Some(state.messages.0 as isize);
+        VISITS.lock().insert(SLOT, Arc::clone(&running));
+        let seen: Seen = Rc::default();
+        let list = Rc::new(WindowList::default());
+        let windows: IShellWindows = FakeWindows {
+            list: Rc::clone(&list),
+            listener: Recorder {
+                seen: Rc::clone(&seen),
+            }
+            .into(),
+            seen: Rc::clone(&seen),
+        }
+        .into();
+
+        revisit(SLOT);
+        pump();
+        assert!(list.navigations.borrow().is_empty(), "F5 before publishing");
+
+        let cookie = publish(&state, &windows, state.folder.0.cast_const(), &dispatch).unwrap();
+        pump();
+        let path = Some(dir.to_string_lossy().into_owned());
+        let sequence = [
+            (DISPID_BEFORENAVIGATE2, 7, path.clone()),
+            (DISPID_DOWNLOADBEGIN, 0, None),
+            (DISPID_NAVIGATECOMPLETE2, 2, path.clone()),
+            (DISPID_DOWNLOADCOMPLETE, 0, None),
+            (DISPID_DOCUMENTCOMPLETE, 2, path),
+        ];
+        assert_eq!((cookie, list.registered.get()), (COOKIE, 1));
+        assert_eq!(
+            *list.navigations.borrow(),
+            [(COOKIE, 0)],
+            "no event before it"
+        );
+        assert_eq!(*seen.borrow(), sequence, "told once, after it");
+        assert_eq!(
+            relists.get(),
+            1,
+            "one relist for the navigation and the telling"
+        );
+
+        revisit(SLOT);
+        pump();
+        assert_eq!(list.registered.get(), 1, "F5 registers nothing new");
+        assert_eq!(*list.navigations.borrow(), [(COOKIE, 0), (COOKIE, 5)]);
+        assert_eq!(seen.borrow().len(), 10);
+        assert_eq!(seen.borrow()[5..], sequence, "told once more, after it");
+        assert_eq!(
+            relists.get(),
+            2,
+            "what the listener did inside the events is listed"
+        );
+        assert!(list.revoked.borrow().is_empty(), "the registration stays");
+        let summary = state.journal.borrow().summary();
+        assert!(summary.contains("first refresh +"), "{summary}");
+
+        *running.window.lock() = None;
+        revisit(SLOT);
+        pump();
+        assert_eq!(
+            list.navigations.borrow().len(),
+            2,
+            "F5 once the visit ended"
+        );
+        // Cleanup at the end of the test: a failure here doesn't change what it showed.
+        VISITS.lock().remove(&SLOT);
+        CURRENT.with(|c| *c.borrow_mut() = None);
+        // SAFETY: the window made above, on this thread.
+        let _ = unsafe { DestroyWindow(state.messages) };
     }
 }

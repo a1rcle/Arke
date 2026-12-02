@@ -2,7 +2,7 @@
 //! The page itself is in `home.rs`; this handles open/close, the top bar, and yielding on navigation.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*, svg,
+    AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*, px, svg,
 };
 use rust_i18n::t;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use super::Workspace;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::home::{Favorite, HomeEvent, HomePage};
+use crate::page_filter::FilterPage as _;
 use crate::settings::SettingsStore;
 use crate::theme;
 
@@ -86,6 +87,35 @@ impl Workspace {
         }
     }
 
+    /// The Home page the active tab shows, as the search box's interface sees it.
+    pub(super) fn home_filter_page<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a dyn crate::page_filter::FilterPage> {
+        let page = self.home_here()?;
+        Some(page.view.read(cx) as &dyn crate::page_filter::FilterPage)
+    }
+
+    /// Something was typed in Home's search box: Home gives way in this tab, even one opened for
+    /// it (results show where the search began, as on File Explorer's Home), and the folder under
+    /// it searches `scope` with the keyboard in its box to go on typing (#559). Back returns to
+    /// Home.
+    fn search_from_home(
+        &mut self,
+        scope: crate::explorer::scope::Scope,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.take_home_here().is_none() {
+            return;
+        }
+        self.focus_active(window, cx);
+        let view = self.active_view().clone();
+        view.update(cx, |e, cx| e.search_from_page(scope, text, window, cx));
+        cx.notify();
+    }
+
     pub(super) fn home_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
         use gpui::Focusable as _;
         self.home_here().map(|p| p.view.focus_handle(cx))
@@ -152,7 +182,7 @@ impl Workspace {
             .net_places
             .clone();
         let favorites = sidebar_favorites(&places, cx);
-        let view = cx.new(|cx| HomePage::new(shell, places, favorites, shares, cx));
+        let view = cx.new(|cx| HomePage::new(shell, places, favorites, shares, window, cx));
         let events = cx.subscribe_in(&view, window, Self::on_home_event);
         let owner = self.owner_here(new_tab, cx);
         // One page per tab: a page this tab already has is replaced.
@@ -215,6 +245,10 @@ impl Workspace {
                 self.move_pin(path, crate::settings::PinSlot::Tile(*to), cx);
                 return;
             }
+            HomeEvent::Search { scope, text } => {
+                self.search_from_home(*scope, text.clone(), window, cx);
+                return;
+            }
             _ => {}
         }
         self.run_home_event(event, window, cx);
@@ -230,8 +264,7 @@ impl Workspace {
     ) {
         // Middle or Ctrl+click: a new tab, in the background (Home stays) or in front.
         if let HomeEvent::OpenInNewTab { path, activate } = event {
-            let at = self.active + 1;
-            self.open_folder_tab(path.clone(), at, *activate, window, cx);
+            self.open_child_tab(self.active, path.clone(), *activate, window, cx);
             return;
         }
         if self.home_opens_elsewhere(event, window, cx) {
@@ -252,7 +285,8 @@ impl Workspace {
             | HomeEvent::PlaceMenu { .. }
             | HomeEvent::FavoriteMenu { .. }
             | HomeEvent::FileMenu { .. }
-            | HomeEvent::MoveFavorite { .. } => {}
+            | HomeEvent::MoveFavorite { .. }
+            | HomeEvent::Search { .. } => {}
             HomeEvent::Reveal(path) => {
                 let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                     return;
@@ -262,6 +296,23 @@ impl Workspace {
                     e.navigate_selecting(parent, arke_core::NavKind::New, Some(name), cx);
                 });
             }
+        }
+    }
+
+    /// A folder typed or picked in Home's path bar (#479): it opens as a folder picked on Home
+    /// does (in this tab, or beside a pinned one). Home already gone: the pane just goes there.
+    pub(super) fn path_from_home(
+        &mut self,
+        source: &Entity<crate::explorer::Explorer>,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.home_open() && self.active_view().entity_id() == source.entity_id() {
+            self.run_home_event(&HomeEvent::OpenFolder(path.to_path_buf()), window, cx);
+        } else {
+            let path = path.to_path_buf();
+            source.update(cx, |e, cx| e.navigate(path, arke_core::NavKind::New, cx));
         }
     }
 
@@ -288,13 +339,13 @@ impl Workspace {
             | HomeEvent::PlaceMenu { .. }
             | HomeEvent::FavoriteMenu { .. }
             | HomeEvent::FileMenu { .. }
-            | HomeEvent::MoveFavorite { .. } => {
+            | HomeEvent::MoveFavorite { .. }
+            | HomeEvent::Search { .. } => {
                 return false;
             }
         };
         if self.active_pinned_elsewhere(&folder, cx) {
-            let at = self.active + 1;
-            self.open_folder_tab(folder.clone(), at, true, window, cx);
+            self.open_child_tab(self.active, folder.clone(), true, window, cx);
         } else {
             let own_tab = self.home_here().is_some_and(|p| p.owner.own_tab());
             let Some(view) = self
@@ -377,6 +428,17 @@ impl Workspace {
         Some(self.home_here()?.view.read(cx).favorites_for_test())
     }
 
+    /// Home's favorite card `path` during a drag: whether it is the one lifted, and where it
+    /// slides in from (`None` while closed).
+    #[cfg(test)]
+    pub(crate) fn home_card_drag_for_test(
+        &self,
+        path: &std::path::Path,
+        cx: &App,
+    ) -> Option<(bool, Option<(f32, f32)>)> {
+        Some(self.home_here()?.view.read(cx).card_drag_for_test(path))
+    }
+
     /// The card under Home's keyboard cursor (`None` while closed or with no ring and nothing
     /// picked).
     #[cfg(test)]
@@ -401,6 +463,15 @@ impl Workspace {
             return None;
         }
         let open = self.home_open();
+        // Lined up with the first row beside it, under the title row both share (#574): the tab
+        // strip with tabs on top, the pane's row of buttons with tabs in the sidebar. Centered
+        // on that row, so its text sits on the same line as the tabs' or the path bar's.
+        let beside = if Self::horizontal_tabs(cx) {
+            theme::h_bar()
+        } else {
+            theme::h_ctx()
+        };
+        let lead = ((beside - theme::h_row_side()) / 2.).max(px(0.));
         let row = div()
             .id("open-home")
             .debug_selector(|| "open-home".to_owned())
@@ -408,6 +479,7 @@ impl Workspace {
             .relative()
             .flex_none()
             .h(theme::h_row_side())
+            .mt(lead)
             .mx(theme::s_8())
             .mb(theme::s_4())
             .pl(theme::s_8())
@@ -424,17 +496,15 @@ impl Workspace {
             .child(crate::assets::tinted(Icon::KfHome, theme::icon(), theme::text()))
             .child(t!("home.title").into_owned())
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                if open {
-                    this.close_home(window, cx);
-                } else {
-                    this.open_home(e.modifiers().control, window, cx);
-                }
+                // Home while it is shown stays: closing it would close the tab that was
+                // opened for it (#581), and File Explorer's Home doesn't toggle either.
+                this.open_home(e.modifiers().control, window, cx);
             }))
-            // Middle click opens it in a new tab.
+            // Middle click opens it in a new tab behind.
             .on_mouse_down(
                 gpui::MouseButton::Middle,
                 cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
-                    this.open_home(true, window, cx);
+                    this.open_page_in_background(super::pages::PageKind::Home, window, cx);
                 }),
             )
             .on_mouse_down(
@@ -450,10 +520,17 @@ impl Workspace {
     /// Home page for the content area, or `None` when closed.
     pub(super) fn render_home_page(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let page = self.home_here()?;
+        // The search box, where a folder's is (#559).
+        let search = page.view.read(cx).search_box();
+        // The path bar, where a folder's is (#479): the pane under Home draws it, and gives the
+        // keyboard back to the page when done.
+        let focus = self.home_focus(cx)?;
+        let view = self.active_view().clone();
+        let path_row = view.update(cx, |e, cx| e.render_home_path_row(focus, window, cx));
         let top_bar = div()
             .h(theme::h_bar())
             .flex_none()
@@ -481,6 +558,8 @@ impl Workspace {
                     ),
             )
             .child(super::drag_area("home-drag", cx).flex_1().h_full())
+            .children(search.map(crate::page_filter::title_slot))
+            .child(super::drag_area("home-drag-end", cx).flex_1().h_full())
             .child(crate::explorer::caption_buttons(window));
         Some(
             div()
@@ -505,7 +584,8 @@ impl Workspace {
                         .bg(theme::paper())
                         .shadow(theme::elev_2())
                         .overflow_hidden()
-                        .child(page.view.clone()),
+                        .child(path_row)
+                        .child(div().flex().flex_1().min_h_0().child(page.view.clone())),
                 )
                 .into_any_element(),
         )

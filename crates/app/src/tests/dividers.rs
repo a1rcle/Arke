@@ -516,3 +516,140 @@ fn the_preview_edge_lights_up_and_stops_dragging_wherever_it_is_released(cx: &mu
     assert_ne!(again, dragged, "the second drag widened it again");
     assert_eq!(saved_preview_width(cx), again);
 }
+
+// ───────────────────────── A pane painted over the hit area (#567) ─────────────────────────
+
+/// A divider at x 100..108 and a pane laid out after it, over its right half, that starts
+/// something on a press (the split view's right pane, whose list starts a marquee).
+#[derive(Default)]
+struct Overlapped {
+    dragging: bool,
+    pane_pressed: usize,
+}
+
+impl Render for Overlapped {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hit = div().absolute().top_0().bottom_0().left(px(100.)).w(px(8.));
+        let line = div().h_full().w(px(2.)).mx_auto();
+        div()
+            .relative()
+            .size_full()
+            .child(
+                Splitter::new("test-divider", CursorStyle::ResizeColumn)
+                    .dragging(self.dragging)
+                    .on_start(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.dragging = true;
+                        cx.notify();
+                    }))
+                    .on_end(cx.listener(|this, _: &DragEnd, _, cx| {
+                        if std::mem::take(&mut this.dragging) {
+                            cx.notify();
+                        }
+                    }))
+                    .render(hit, line),
+            )
+            .child(
+                div()
+                    .id("pane")
+                    .absolute()
+                    .top_0()
+                    .left(px(104.))
+                    .w(px(90.))
+                    .h_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                            this.pane_pressed += 1;
+                            cx.notify();
+                        }),
+                    ),
+            )
+    }
+}
+
+/// A press anywhere on the divider's hit area takes the divider, also where a pane is painted
+/// over it: the pane never hears it.
+#[gpui::test]
+fn a_press_on_the_hit_area_under_a_pane_takes_the_divider(cx: &mut TestAppContext) {
+    let (view, cx) = cx.add_window_view(|_, _| Overlapped::default());
+    cx.simulate_resize(gpui::size(px(400.), px(300.)));
+    cx.run_until_parked();
+    let hit = cx
+        .debug_bounds("test-divider")
+        .expect("the divider is drawn");
+    for at in [
+        point(hit.left() + px(0.5), px(50.)),
+        point(hit.center().x, px(50.)),
+        point(hit.right() - px(0.5), px(50.)),
+    ] {
+        press(cx, at);
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.dragging),
+            "the press at {at:?} starts the drag"
+        );
+        release(cx, at);
+        assert!(!view.read_with(cx, |v, _| v.dragging), "released");
+    }
+    assert_eq!(
+        view.read_with(cx, |v, _| v.pane_pressed),
+        0,
+        "the pane under the hit area never heard a press"
+    );
+    // Beside the hit area the pane still takes its presses.
+    press(cx, point(hit.right() + px(20.), px(50.)));
+    release(cx, point(hit.right() + px(20.), px(50.)));
+    assert_eq!(view.read_with(cx, |v, _| v.pane_pressed), 1);
+}
+
+/// In the split view the divider's hit area reaches into the right pane, whose list starts a
+/// marquee on a press in its empty space. A press on the right side of the divider moves it
+/// instead, and starts no marquee (#567).
+#[gpui::test]
+fn the_pane_divider_wins_over_the_right_panes_list(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\left", 2);
+    fs.insert_many(r"C:\right", 2);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\left");
+    let left = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &left, "load", loaded(r"C:\left"));
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    left.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
+    cx.run_until_parked();
+    let right = ws.update(cx, |ws, _| ws.pane_views()[1].clone());
+    right.update(cx, |e, cx| {
+        e.navigate(PathBuf::from(r"C:\right"), NavKind::New, cx);
+    });
+    wait_until(cx, &right, "the right pane", loaded(r"C:\right"));
+    for _ in 0..4 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    let gutter = |cx: &mut VisualTestContext| {
+        cx.debug_bounds("pane-gutter")
+            .expect("the pane divider is drawn")
+    };
+    let list = right.update(cx, |v, _| v.list_bounds_for_test());
+    let before = gutter(cx);
+    // The right edge of the hit area, which lies over the right pane's list, in its empty space.
+    let at = point(before.right() - px(0.5), list.bottom() - px(40.));
+    assert!(list.contains(&at), "{at:?} is over the right list {list:?}");
+
+    press(cx, at);
+    cx.run_until_parked();
+    assert!(
+        !right.update(cx, |v, _| v.marquee_started_for_test()),
+        "no marquee starts in the right pane"
+    );
+    drag_to(cx, at + point(px(100.), px(0.)));
+    cx.run_until_parked();
+    let after = gutter(cx);
+    assert!(
+        after.left() > before.left() + px(50.),
+        "the divider moved with the pointer: {before:?} then {after:?}"
+    );
+    assert!(!right.update(cx, |v, _| v.marquee_started_for_test()));
+    release(cx, at + point(px(100.), px(0.)));
+    assert!(!right.update(cx, |v, _| v.marquee_started_for_test()));
+}

@@ -606,8 +606,10 @@ fn run_step(step: &Step, exe: &Path) -> Outcome {
             Ok(n) => Outcome::Done(Some(tn!("uninstall.passwords_removed", n).into_owned())),
             Err(err) => Outcome::Failed(err.to_string()),
         },
-        Step::ClearJumpList => crate::platform::windows::jumplist::clear()
-            .map_or_else(|e| Outcome::Failed(e.to_string()), |()| Outcome::Done(None)),
+        Step::ClearJumpList => {
+            crate::platform::windows::jumplist::clear(crate::platform::windows::taskbar_app_id())
+                .map_or_else(|e| Outcome::Failed(e.to_string()), |()| Outcome::Done(None))
+        }
         Step::DeleteData(folder) | Step::DeleteSettings(folder) => delete_folder(folder),
         Step::KeepSettings(_) | Step::KeepExe(_) | Step::LeaveToSetup | Step::KeepShared(_) => {
             Outcome::Done(None)

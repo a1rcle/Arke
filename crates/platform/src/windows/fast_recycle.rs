@@ -213,29 +213,50 @@ impl Batch {
             return Outcome::MEASURED;
         };
         // The first item moved to a bin on this version of Windows: Windows must count it. If it
-        // doesn't, put it back, and this item and every later one go to the engine. Checked
+        // doesn't, put it back, and this item and every later one go to the engine (only this
+        // delete's, when the bin was empty and the count proves nothing, see `Count`). Checked
         // before any room is made, so the count can only go up. (A crash between the record and
         // the move leaves the item where it was and an `$I` with no item, which Windows lists as
         // nothing to restore; no data moves without a record.)
         if let Some(count_before) = drive.unconfirmed.take()
             && !counted().confirmed()
         {
-            if windows_counted(&root, count_before) {
+            let count = windows_counted(&root, &drive.bin, count_before);
+            if count == Count::Up {
                 counted().confirm();
             } else {
-                log::warn!(
-                    "fast recycle: Windows didn't count {}; put back",
-                    path.display()
-                );
-                declined(|| format!("{}: Windows didn't count it", path.display()));
-                counted().fail();
+                if count == Count::Missed {
+                    log::warn!(
+                        "fast recycle: Windows didn't count {}; put back",
+                        path.display()
+                    );
+                    declined(|| format!("{}: Windows didn't count it", path.display()));
+                    counted().fail();
+                } else {
+                    log::info!(
+                        "fast recycle: an empty bin's count didn't change yet for {}; put back, \
+                         checked again on the next delete",
+                        path.display()
+                    );
+                    declined(|| format!("{}: count unchanged in an empty bin", path.display()));
+                }
                 let back = move_no_replace(
                     &arke_core::path::verbatim(&placed.item),
                     &arke_core::path::verbatim(path),
                 );
                 if back.is_ok() {
                     let _ = fs::remove_file(&placed.info);
+                    if count == Count::Unsure {
+                        // Still unchecked, so not turned off: the rest of this batch goes to the
+                        // engine (checking each item would wait on each), and the next delete
+                        // checks again, when the bin holds what the engine put there.
+                        self.drives.insert(root, None);
+                    }
                     return Outcome::MEASURED;
+                }
+                // It stays in the bin: the next item checks again rather than going unchecked.
+                if count == Count::Unsure {
+                    drive.unconfirmed = Some(count_before);
                 }
             }
         }
@@ -499,7 +520,7 @@ fn fixed_drive(root: &Path) -> bool {
 }
 
 /// This user's SID as text, the name of their bin folder.
-fn user_sid() -> Option<String> {
+pub(crate) fn user_sid() -> Option<String> {
     use windows::Win32::Foundation::{HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -866,13 +887,32 @@ fn declined(why: impl FnOnce() -> String) {
 #[cfg(any(test, feature = "test-support"))]
 static DECLINES: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
 
-/// Whether Windows' item count for the bin at `root` went above `before` after an item was
-/// moved in. The shell may take a moment to notice what was renamed into the bin, so the count
-/// is asked again a few times (at most ~0.3 s, and only while a version of Windows is unconfirmed).
-fn windows_counted(root: &Path, before: u64) -> bool {
+/// What Windows' item count for a bin said after the first item was moved in
+/// ([`windows_counted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Count {
+    /// It went up: Windows counts the items moved in.
+    Up,
+    /// It didn't, though the bin held items before: Windows doesn't count them.
+    Missed,
+    /// It didn't, but the bin was empty before. The shell may not have noticed its first item
+    /// yet (seen: still none after 0.3 s), so this says nothing either way.
+    Unsure,
+}
+
+/// Whether Windows' item count for the bin at `root` (folder `bin`) went above `before` after an
+/// item was moved in. The shell is told the bin changed first (as the batch does at its end),
+/// and may still take a moment to notice what was renamed into it, so the count is asked again
+/// a few times: at most ~0.3 s, or ~0.9 s for a bin that was empty, whose first item the shell
+/// was seen to notice late. Only while a version of Windows is unconfirmed, on a file operation
+/// thread; a count that goes up ends the wait at once.
+fn windows_counted(root: &Path, bin: &Path, before: u64) -> Count {
     const TRIES: u32 = 6;
+    const TRIES_EMPTY: u32 = 16;
     const WAIT: std::time::Duration = std::time::Duration::from_millis(60);
-    for attempt in 0..TRIES {
+    notify_bins(&[bin]);
+    let tries = if before == 0 { TRIES_EMPTY } else { TRIES };
+    let counts = (0..tries).map(|attempt| {
         if attempt > 0 {
             std::thread::sleep(WAIT);
         }
@@ -881,11 +921,21 @@ fn windows_counted(root: &Path, before: u64) -> bool {
         COUNT_CHECKS.lock().push(format!(
             "attempt {attempt}: before {before} items, now (bytes, items) {state:?}"
         ));
-        if state.is_some_and(|(_, count)| count > before) {
-            return true;
-        }
+        state.map(|(_, count)| count)
+    });
+    judge_count(before, counts)
+}
+
+/// The verdict on the counts Windows gave (`None`: not asked successfully), asked one after the
+/// other until one is above `before`.
+fn judge_count(before: u64, counts: impl IntoIterator<Item = Option<u64>>) -> Count {
+    if counts.into_iter().flatten().any(|count| count > before) {
+        Count::Up
+    } else if before == 0 {
+        Count::Unsure
+    } else {
+        Count::Missed
     }
-    false
 }
 
 /// What each count check saw, for the messages of failing live tests.
@@ -1063,7 +1113,9 @@ fn decode(bytes: &[u8]) -> Option<Record> {
 /// must go up. The version is then noted in `%LOCALAPPDATA%\Arke\bin-usage\counted.txt` and never
 /// checked again. If Windows didn't count it, the item is put back and every later one goes to
 /// the engine until Arke restarts; that isn't noted, since it may have been a one-off (the bin
-/// emptied at the same moment).
+/// emptied at the same moment). A bin that was empty proves nothing that way (the shell may not
+/// have noticed its first item yet): the item is put back and the rest of that delete goes to
+/// the engine, but the fast path stays on and the next delete checks again.
 struct Counted {
     /// Where confirmed versions are noted; `None` notes nothing.
     file: Option<PathBuf>,
@@ -1642,6 +1694,26 @@ mod tests {
             "a failure isn't remembered"
         );
         assert!(!Counted::new(None, "10.0.19045".into()).confirmed());
+    }
+
+    /// A count that goes up confirms; one that doesn't is a failure, unless the bin was empty:
+    /// the shell may not have noticed its first item yet, which proves nothing.
+    #[test]
+    fn an_empty_bin_that_counts_nothing_yet_is_unsure() {
+        assert_eq!(judge_count(3, [Some(3), None, Some(4)]), Count::Up);
+        assert_eq!(judge_count(0, [Some(0), Some(1)]), Count::Up);
+        assert_eq!(judge_count(3, [Some(3), Some(3)]), Count::Missed);
+        assert_eq!(judge_count(3, [None]), Count::Missed);
+        assert_eq!(judge_count(0, [Some(0), Some(0)]), Count::Unsure);
+        assert_eq!(judge_count(0, [None, None]), Count::Unsure);
+        // Asked lazily: no more once the count went up.
+        let mut asked = 0;
+        let counts = (1..=5u64).map(|n| {
+            asked += 1;
+            Some(n)
+        });
+        assert_eq!(judge_count(1, counts), Count::Up);
+        assert_eq!(asked, 2);
     }
 
     #[test]

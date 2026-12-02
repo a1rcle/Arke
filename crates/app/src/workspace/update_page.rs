@@ -251,20 +251,9 @@ fn route_row(
     text: &str,
     (input, focused): (&gpui::Entity<crate::text_input::TextInput>, bool),
 ) -> AnyElement {
-    let field = div()
-        .w(theme::scaled_px(240.))
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .rounded(theme::r_8())
-        .border_1()
-        .when(focused, |d| {
-            d.bg(theme::surface()).border_color(theme::signal_line())
-        })
-        .when(!focused, |d| {
-            d.bg(theme::wash()).border_color(theme::line())
-        })
+    // Grows with the row, so the placeholder shows whole; never narrower than an address.
+    let field = crate::components::field_frame(focused)
+        .w_full()
         .child(input.clone());
     let (desc, color) = match crate::update_route::Route::parse(text) {
         Ok(_) => (t!("update.route_desc").into_owned(), theme::text_subtle()),
@@ -297,7 +286,13 @@ fn route_row(
                         .child(desc),
                 ),
         )
-        .child(div().flex_none().child(field))
+        .child(
+            div()
+                .flex_1()
+                .min_w(theme::scaled_px(240.))
+                .max_w(theme::scaled_px(420.))
+                .child(field),
+        )
         .when(a11y, |d| d.child(crate::a11y::end_label_scope()))
         .into_any_element()
 }
@@ -459,30 +454,18 @@ pub(super) fn button(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
+    use crate::components::{Button, ButtonVariant};
+    let label = SharedString::from(label.into_owned());
+    Button::new(id, label.clone())
+        .variant(if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Standard
+        })
+        .into_div()
         .debug_selector(move || id.to_owned())
         .a11y_lazy(gpui::Role::Button, || label.to_string())
         .key_stop()
-        .h(theme::h_ctl_sm())
-        .px(theme::s_12())
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .text_size(theme::fs_12())
-        .when(primary, |d| {
-            d.bg(theme::signal())
-                .text_color(theme::on_signal())
-                .hover(|s| s.opacity(0.9))
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(theme::line_strong())
-                .hover(|s| s.bg(theme::wash()))
-        })
-        .child(label.into_owned())
         .on_click(on_click)
         .into_any_element()
 }
@@ -618,30 +601,20 @@ pub(super) fn update_notice(cx: &mut Context<Workspace>) -> Option<AnyElement> {
 fn notice_card(version: &str, body: String, actions: Vec<AnyElement>) -> AnyElement {
     let title = t!("update.available", version = version).into_owned();
     let dismiss = version.to_string();
-    let close = div()
-        .id("update-notice-close")
-        .debug_selector(|| "update-notice-close".to_owned())
-        .a11y(gpui::Role::Button, t!("palette.hint_close"))
-        .flex_none()
-        .size(theme::h_ctl_sm())
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::wash()))
-        .child(
-            svg()
-                .path(Icon::Close.path())
-                .size(theme::icon_sm())
-                .text_color(theme::text_muted()),
-        )
-        .on_click(move |_, _, cx| {
-            let version = dismiss.clone();
-            crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
-                s.update(|st| st.update_dismissed = Some(version), cx);
-            });
+    let close = crate::components::IconButton::new(
+        "update-notice-close",
+        Icon::Close,
+        t!("palette.hint_close"),
+    )
+    .size(crate::components::IconButtonSize::Medium)
+    .quiet()
+    .into_div()
+    .on_click(move |_, _, cx| {
+        let version = dismiss.clone();
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.update_dismissed = Some(version), cx);
         });
+    });
     crate::motion::corner_card(
         div()
             .id("update-notice")

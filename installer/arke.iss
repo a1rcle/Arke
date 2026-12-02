@@ -126,8 +126,10 @@ Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "arke.exe"; Flags: ignorever
 Source: "..\third_party\everything\Everything64.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"
-Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; Tasks: desktopicon
+; The installed copy's AppUserModelID (`crates/platform/src/windows/app_id.rs`): pinned from
+; these, Arke shares the taskbar button of its windows (#589).
+Name: "{autoprograms}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"
+Name: "{autodesktop}\Arke"; Filename: "{app}\arke.exe"; AppUserModelID: "Koimsurai.Arke"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\arke.exe"; Description: "{cm:LaunchProgram,Arke}"; Flags: nowait postinstall skipifsilent runasoriginaluser

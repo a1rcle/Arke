@@ -1,7 +1,10 @@
 //! Path bar: breadcrumbs, the › and "…" folder menus, and autocomplete while typing a path.
 //!
 //! - The bar sits in each pane's first row, between Up and the view buttons (see
-//!   `explorer/top_bar.rs`).
+//!   `explorer/top_bar.rs`). Its width comes from the pane's, never from the path (#528, see
+//!   `explorer/fold.rs`); a path too long for it collapses levels into "…", the drive and the
+//!   current folder staying. It is always drawn as a field, the search box's (#646), so it
+//!   reads as one box apart from the buttons beside it.
 //! - A segment navigates; a click on the blank end of the bar starts editing (also Ctrl+L, Alt+D).
 //! - A › between segments lists the folders in the level to its left (current one in bold) for
 //!   jumping to siblings; the trailing › lists subfolders. The collapsed "…" lists the hidden
@@ -9,6 +12,8 @@
 //!   and the network shares opened before (#354). The menu opens under the bar, or above it when
 //!   there is no room below.
 //! - While typing, matching folders show below: Up/Down to pick, Tab to complete, Enter to go.
+//! - The Home page has the bar too, reading "Home" (#479, `Explorer::render_home_path_row`): it
+//!   edits the same way, and Esc gives the keyboard back to the page.
 //!
 //! Folder listing always runs on a background thread; results carry a request id and stale ones are
 //! dropped.
@@ -41,6 +46,13 @@ actions!(explorer, [PathUp, PathDown, PathAccept, PathClose]);
 /// path (the breadcrumbs collapse before eating into it).
 fn path_blank_min() -> gpui::Pixels {
     crate::theme::scaled_px(40.)
+}
+/// The path bar's fill and line (#646): the search box's (`components::search_field`), so both
+/// read as the same kind of field. At rest the light wash with a clear line, set apart from the
+/// buttons around it; while `editing`, the surface inside the accent's line, as the search box
+/// being typed in.
+fn path_field(editing: bool) -> (gpui::Rgba, gpui::Rgba) {
+    crate::components::search_field(editing, false)
 }
 /// How much more readily the levels above the current folder shrink than the current folder
 /// itself, once collapsing levels into "…" isn't enough (a single very long name).
@@ -143,6 +155,12 @@ pub(super) struct PathBar {
     bounds: PathBounds,
     /// A path is being typed in the box (it shows instead of the breadcrumbs).
     pub(super) editing: bool,
+    /// Set while the bar is drawn on the Home page shown over this pane rather than in the
+    /// pane's own row (#479): the page's focus, where the keyboard goes back to instead of the
+    /// list. The bar reads "Home" then, and a folder it opens goes through the workspace, which
+    /// closes the page as for a folder picked on it. Set by whichever row draws the bar, and by
+    /// Ctrl+L on Home.
+    pub(super) home: Option<FocusHandle>,
     /// Width of the title bar slot the bar fills.
     pub(super) slot: SlotWidth,
 }
@@ -157,8 +175,14 @@ impl PathBar {
             suggest: Suggest::default(),
             bounds: PathBounds::default(),
             editing: false,
+            home: None,
             slot: SlotWidth::default(),
         }
+    }
+
+    /// The bar is drawn on the Home page (#479).
+    pub(super) const fn on_home(&self) -> bool {
+        self.home.is_some()
     }
 
     /// Starts editing with `text` in the box, all of it selected; Tab completes once it changes.
@@ -193,6 +217,9 @@ struct PathPopup {
     focus: FocusHandle,
     /// The window it is drawn in (`popup.rs`).
     popup: crate::popup::Single,
+    /// Where the list is scrolled, and its scrollbar's state (the same bar as the sidebar's).
+    scroll: gpui::ScrollHandle,
+    scrollbar: crate::scrollbar::ScrollbarDrag,
 }
 
 /// The › or "…" menu a press outside it closed: which one (`menu`, `current`) and where the
@@ -378,6 +405,8 @@ impl Explorer {
             request,
             focus,
             popup: crate::popup::Single::new(),
+            scroll: gpui::ScrollHandle::new(),
+            scrollbar: crate::scrollbar::ScrollbarDrag::default(),
         });
         cx.notify();
         request
@@ -421,8 +450,12 @@ impl Explorer {
         self.list_folders(dir, request);
     }
 
-    /// The first segment of the current path (the drive, or `\\server`).
+    /// The first segment of the current path (the drive, or `\\server`). None on Home, which is
+    /// on no drive.
     fn current_root(&self) -> Option<PathBuf> {
+        if self.path_bar.on_home() {
+            return None;
+        }
         self.display_path()
             .map_or_default(arke_core::path::breadcrumbs)
             .into_iter()
@@ -521,8 +554,24 @@ impl Explorer {
 
     pub(super) fn close_path_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.path_bar.popup.take().is_some() {
-            window.focus(&self.list_focus, cx);
+            self.path_bar_done(window, cx);
             cx.notify();
+        }
+    }
+
+    /// The keyboard leaves the path bar or its menu: back to the list, or on Home to the page.
+    pub(super) fn path_bar_done(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.path_bar.home.as_ref().unwrap_or(&self.list_focus);
+        window.focus(focus, cx);
+    }
+
+    /// Opens `target` picked or typed in the path bar: here, or on Home through the workspace,
+    /// which closes the page as for a folder picked on it (#479).
+    pub(super) fn open_from_path_bar(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if self.path_bar.on_home() {
+            cx.emit(ExplorerEvent::PathFromHome(target));
+        } else {
+            self.navigate(target, NavKind::New, cx);
         }
     }
 
@@ -568,7 +617,7 @@ impl Explorer {
             .and_then(|p| p.items.as_ref()?.get(ix).map(|item| item.go.clone()));
         self.close_path_popup(window, cx);
         match target {
-            Some(Go::Folder(target)) => self.navigate(target, NavKind::New, cx),
+            Some(Go::Folder(target)) => self.open_from_path_bar(target, cx),
             Some(Go::Home) => cx.emit(super::ExplorerEvent::OpenHome),
             None => {}
         }
@@ -756,25 +805,50 @@ impl Explorer {
         (widths, more)
     }
 
-    /// The path bar's room outside its breadcrumbs: the bar's padding, the leading and trailing ›
-    /// and the blank area for clicking to edit.
-    fn path_chrome() -> Pixels {
-        theme::s_4() * 2. + theme::s_20() * 2. + path_blank_min()
+    /// The tag after the breadcrumbs, and whether it is a filter's. While search results show in
+    /// place of the folder it says so (#562), with the place searched. A filtered pane beside the
+    /// active one says its query: the search box shows the active pane's, and this keeps a
+    /// filtered pane standing out at a glance (#216); a click brings it back to the box.
+    fn path_tag(&self) -> Option<(String, bool)> {
+        if let Some(place) = self.search_place() {
+            return Some((t!("search.results_in", place = place).into_owned(), false));
+        }
+        let filtered = self.pane.split && !self.pane.active && !self.query.trim().is_empty();
+        filtered.then(|| (self.query.clone(), true))
     }
 
-    /// The width the path bar needs to show every level (the selection's buttons fold before the
-    /// path bar loses one, #388).
-    pub(crate) fn path_full_width(&self, window: &Window) -> Pixels {
-        let (widths, _) = Self::crumb_widths(&self.display_crumbs(), window);
-        widths.iter().fold(Self::path_chrome(), |sum, w| sum + *w)
+    /// The room [`Self::path_tag`] takes after the breadcrumbs (none without a tag).
+    fn search_tag_width(&self, window: &Window) -> Pixels {
+        self.path_tag().map_or(Pixels::ZERO, |(label, filter)| {
+            let text = super::top_bar::text_width(
+                &label,
+                theme::fs_12(),
+                gpui::FontWeight::NORMAL,
+                window,
+            )
+            .ceil()
+            .min(tag_text_max());
+            let clear = if filter {
+                theme::s_16() + theme::s_2()
+            } else {
+                Pixels::ZERO
+            };
+            theme::s_4() + theme::s_6() * 2. + theme::icon_sm() + theme::s_4() + text + clear
+        })
+    }
+
+    /// The path bar's room outside its breadcrumbs: the bar's line and padding, the leading and
+    /// trailing › and the blank area for clicking to edit.
+    fn path_chrome() -> Pixels {
+        px(2.) + theme::s_4() * 2. + theme::s_20() * 2. + path_blank_min()
     }
 
     /// Segments to draw (index, name and path; None is the collapsed "…"), total count, and the
     /// collapsed segments.
     ///
-    /// The whole path shows whenever it fits; only when it doesn't do levels collapse into "…",
-    /// from the middle outwards (see [`super::layout::collapse_crumbs`]), keeping the drive and
-    /// the current folder.
+    /// The whole path shows whenever it fits the bar; only when it doesn't do levels collapse
+    /// into "…", from the middle outwards (see [`super::layout::collapse_crumbs`]), keeping the
+    /// drive and the current folder. The bar's width doesn't depend on the path (#528).
     #[expect(
         clippy::type_complexity,
         reason = "crumbs with their collapsed levels, taken apart right at the call"
@@ -846,12 +920,10 @@ impl Explorer {
         if compact && crumbs.len() > 1 {
             return Some(0..crumbs.len() - 1);
         }
-        // Whether levels collapse at all is the pane row's call, made with everything else in the
-        // row (`Explorer::row_layout`); how many is the slot's.
-        if !self.row_fold.path_collapses() {
-            return None;
-        }
-        let avail = slot - Self::path_chrome();
+        // The slot is the bar's share of the pane row and what the rest left over, the same in
+        // every folder (`Explorer::row_layout`, #528): the levels fold to fit it. Search results
+        // shown here take the room of their tag too (#562).
+        let avail = slot - Self::path_chrome() - self.search_tag_width(window);
         let (widths, more) = Self::crumb_widths(crumbs, window);
         super::layout::collapse_crumbs(&widths, avail, more)
     }
@@ -952,6 +1024,10 @@ impl Explorer {
         .top_0()
         .left_0()
         .size_full();
+        // Always a field, as the search box is (#646): one box with the same fill, set apart from
+        // the buttons around it. Its line is there in every state, clear at rest, so nothing
+        // moves when it shows.
+        let (fill, line) = path_field(self.path_bar.editing);
         let bar = div()
             .id("path-bar")
             .debug_selector(|| "path-bar".to_owned())
@@ -964,6 +1040,9 @@ impl Explorer {
             .items_center()
             .px(theme::s_4())
             .rounded(theme::r_8())
+            .border_1()
+            .bg(fill)
+            .border_color(line)
             .child(capture);
         if self.path_bar.editing {
             return bar
@@ -980,40 +1059,58 @@ impl Explorer {
                     }
                 }))
                 .px(theme::s_8())
-                .bg(theme::paper())
-                .border_1()
-                .border_color(theme::signal_line())
                 .child(div().flex_1().min_w_0().child(self.path_bar.input.clone()))
                 .into_any_element();
         }
-        let crumbs = self.crumb_elements(compact, window, cx);
-        let current_dir = self.display_path().map(Path::to_path_buf);
+        // On Home (#479) the bar reads "Home": no folder, so no levels, no trailing › and no
+        // tag; the leading › still lists the drives and places to jump to.
+        let on_home = self.path_bar.on_home();
+        let crumbs = if on_home {
+            vec![home_crumb()]
+        } else {
+            self.crumb_elements(compact, window, cx)
+        };
+        let current_dir = self
+            .display_path()
+            .filter(|_| !on_home)
+            .map(Path::to_path_buf);
         let open_menu = self.path_bar.popup.as_ref().map(|p| p.menu);
         // Leading ›: Home, Documents, the drives and network shares (left out while the bar is
         // shrunk).
-        let lead = (current_dir.is_some() && !compact)
+        let lead = ((on_home || current_dir.is_some()) && !compact)
             .then(|| Self::roots_chevron(open_menu == Some(Menu::Roots), cx));
+        // Search results shown in place of the folder: a tag saying so takes the place of the
+        // trailing › (#562), as File Explorer's address bar ends in "Search results in …".
+        let search_tag = self
+            .path_tag()
+            .filter(|_| !on_home)
+            .map(|(label, filter)| path_tag_element(label, filter, cx));
         // Trailing ›: subfolders of the current folder (left out while the bar is shrunk).
         let tail_open = open_menu == Some(Menu::Tail);
         let tail = current_dir
-            .filter(|_| !compact)
+            .filter(|_| !compact && search_tag.is_none())
             .map(|dir| Self::tail_chevron(dir, tail_open, cx));
-        // The bar fills its slot, so its highlight covers all of it.
+        // The bar fills its slot. Pointed at, its hairline shows, as a text box's at rest; the
+        // crumbs light up inside it.
         bar.cursor_text()
-            .hover(|s| s.bg(theme::wash()))
+            .hover(|s| s.border_color(theme::line()))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.start_edit_path(window, cx);
             }))
-            // Right click: copy address, copy path, edit address, clear history
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_path_menu(e.position, window, cx);
-                }),
-            )
+            // Right click: copy address, copy path, edit address, clear history. Not on Home,
+            // which has no address to copy (and the menu is drawn with the pane's list).
+            .when(!on_home, |bar| {
+                bar.on_mouse_down(
+                    gpui::MouseButton::Right,
+                    cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_path_menu(e.position, window, cx);
+                    }),
+                )
+            })
             .children(lead)
             .child(div().flex().items_center().min_w_0().children(crumbs))
+            .children(search_tag)
             .children(tail)
             // The blank end: a click edits the path. Tooltip only here, so it doesn't cover the
             // menus from segments and ›.
@@ -1243,12 +1340,17 @@ impl Explorer {
             None => note(t!("info.loading").into_owned()),
             Some(items) if items.is_empty() => note(t!("path.no_folders").into_owned()),
             Some(items) => div()
-                .id("path-popup-list")
-                .flex()
-                .flex_col()
-                .max_h(popup_max_h())
-                .overflow_y_scroll()
-                .children(items.iter().enumerate().flat_map(|(ix, item)| {
+                .relative()
+                .child(
+                    div()
+                        .id("path-popup-list")
+                        .debug_selector(|| "path-popup-list".to_owned())
+                        .flex()
+                        .flex_col()
+                        .max_h(popup_max_h())
+                        .overflow_y_scroll()
+                        .track_scroll(&popup.scroll)
+                        .children(items.iter().enumerate().flat_map(|(ix, item)| {
                     let current =
                         popup.current.is_some() && item.path() == popup.current.as_deref();
                     let icon = item.icon.map_or_else(
@@ -1280,7 +1382,14 @@ impl Explorer {
                     ))
                     .into_any_element();
                     line.into_iter().chain([row])
-                }))
+                })),
+                )
+                // The same scrollbar as the sidebar's places (#427, #558), only while the list is
+                // longer than the menu.
+                .child(crate::scrollbar::scrollbar(
+                    popup.scroll.clone(),
+                    Rc::clone(&popup.scrollbar),
+                ))
                 .into_any_element(),
         };
         let roots = popup.menu == Menu::Roots;
@@ -1322,7 +1431,7 @@ impl Explorer {
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.stop_edit_path(window, cx);
-                        this.navigate(path.clone(), NavKind::New, cx);
+                        this.open_from_path_bar(path.clone(), cx);
                     }),
                 )
             });
@@ -1396,6 +1505,117 @@ fn more_piece(i: usize, hidden: Vec<(String, PathBuf)>, cx: &mut Context<Explore
         .into_any_element()
 }
 
+/// Widest the text of the tag after the breadcrumbs gets (cut off with "…").
+fn tag_text_max() -> Pixels {
+    crate::theme::scaled_px(180.)
+}
+
+/// The tag after the breadcrumbs ([`Explorer::path_tag`]): the scope chip's look, so it reads as
+/// the search box's. A filter's (`filter`) brings the pane back to the box when clicked, and its
+/// × clears the filter.
+fn path_tag_element(label: String, filter: bool, cx: &mut Context<Explorer>) -> AnyElement {
+    let tag = div()
+        .id(if filter {
+            "path-filter-tag"
+        } else {
+            "path-search-tag"
+        })
+        .debug_selector(move || {
+            if filter {
+                "path-filter-tag".to_owned()
+            } else {
+                "path-search-tag".to_owned()
+            }
+        })
+        .flex()
+        .flex_shrink(1.)
+        .min_w_0()
+        .items_center()
+        .gap(theme::s_4())
+        .ml(theme::s_4())
+        .h(theme::s_20())
+        .px(theme::s_6())
+        .rounded(theme::r_4())
+        .bg(theme::signal_wash())
+        .text_size(theme::fs_12())
+        .text_color(theme::text())
+        .child(
+            svg()
+                .path(Icon::Search.path())
+                .size(theme::icon_sm())
+                .flex_none()
+                .text_color(theme::signal()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .max_w(tag_text_max())
+                .truncate()
+                .child(label),
+        );
+    if !filter {
+        return tag.into_any_element();
+    }
+    tag.cursor_pointer()
+        .a11y_button(t!("filter.chip_tip"))
+        // The press is the tag's: the bar around it would start editing the path.
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            cx.emit(ExplorerEvent::Activated);
+            // After the workspace has handled the activation, which focuses the pane's list.
+            cx.defer_in(window, Explorer::focus_filter_input);
+        }))
+        .child(
+            div()
+                .id("path-filter-tag-clear")
+                .debug_selector(|| "path-filter-tag-clear".to_owned())
+                .a11y_button(t!("a11y.clear_filter"))
+                .size(theme::s_16())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(theme::r_4())
+                .hover(|s| s.bg(theme::wash_strong()))
+                .child(
+                    svg()
+                        .path(Icon::Close.path())
+                        .size(theme::icon_sm())
+                        .text_color(theme::text_muted()),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.reset_filter(cx);
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+/// Home's one breadcrumb (#479), drawn as the current folder's is. It is no link: a click on it
+/// edits the path, as on the bar's blank end.
+fn home_crumb() -> AnyElement {
+    div()
+        .debug_selector(|| "crumb-home".to_owned())
+        .flex()
+        .items_center()
+        .min_w_0()
+        .child(
+            div()
+                .px(theme::s_6())
+                .py(theme::s_2())
+                .whitespace_nowrap()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::fs_15())
+                .font_weight(theme::FW_STRONG)
+                .text_color(theme::text())
+                .child(t!("home.title").into_owned()),
+        )
+        .into_any_element()
+}
+
 fn crumb_piece(
     i: usize,
     label: String,
@@ -1448,6 +1668,14 @@ fn crumb_piece(
                 }
             }
         })
+        // A favorite dragged out of the sidebar and let go on a folder stays a favorite (#16):
+        // the folder reports itself so the sidebar can tell.
+        .on_drag_move({
+            let dest = target.clone();
+            move |e: &gpui::DragMoveEvent<crate::workspace::DraggedPin>, _, cx| {
+                super::report_drop_target(&dest, e, cx);
+            }
+        })
         .on_drop({
             let dest = target.clone();
             move |dragged: &super::DraggedFiles, window, cx| {
@@ -1487,11 +1715,11 @@ fn crumb_piece(
         }))
         .on_mouse_down(
             gpui::MouseButton::Middle,
-            cx.listener(move |_, _: &MouseDownEvent, _, cx| {
+            cx.listener(move |_, e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 cx.emit(super::ExplorerEvent::OpenInNewTab {
                     path: target.clone(),
-                    activate: false,
+                    activate: e.modifiers.control,
                 });
             }),
         )
@@ -1706,6 +1934,12 @@ impl Explorer {
         Some((popup.popup.placed(), popup.highlighted, popup.keyboard))
     }
 
+    /// Tests: how far the open › menu's list is scrolled down, and how far it can be.
+    pub(crate) fn path_popup_scroll_for_test(&self) -> Option<(Pixels, Pixels)> {
+        let popup = self.path_bar.popup.as_ref()?;
+        Some((-popup.scroll.offset().y, popup.scroll.max_offset().y))
+    }
+
     /// Tests: the open › menu's rows as (name, detail, in bold).
     pub(crate) fn path_popup_rows_for_test(&self) -> Option<Vec<(String, Option<String>, bool)>> {
         let popup = self.path_bar.popup.as_ref()?;
@@ -1726,6 +1960,11 @@ impl Explorer {
     /// Tests: where the path bar was drawn.
     pub(crate) fn path_bar_bounds_for_test(&self) -> Bounds<Pixels> {
         self.path_bar.bounds.get()
+    }
+
+    /// Tests: the fill and line the path bar draws now (resting or being edited).
+    pub(crate) fn path_field_for_test(&self) -> (gpui::Rgba, gpui::Rgba) {
+        path_field(self.path_bar.editing)
     }
 
     /// Tests: current autocomplete entries.
