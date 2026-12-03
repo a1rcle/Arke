@@ -32,18 +32,19 @@ fn check_box(state: Check, visible: bool) -> gpui::Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(crate::theme::scaled_px(4.))
+        .rounded(theme::r_4())
         .border_1()
         .when(on, |d| d.bg(theme::signal()).border_color(theme::signal()))
+        // The check box's edge; the paper's fill keeps it readable over a selected row.
         .when(!on, |d| {
-            d.bg(theme::surface()).border_color(theme::text_subtle())
+            d.bg(theme::surface()).border_color(theme::line_strong())
         })
         .when(!visible && !on, gpui::Styled::invisible)
         .children(match state {
             Check::On => Some(
                 svg()
                     .path(Icon::Check.path())
-                    .size(crate::theme::scaled_px(12.))
+                    .size(theme::icon_sm())
                     .text_color(theme::on_signal())
                     .into_any_element(),
             ),

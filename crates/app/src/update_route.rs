@@ -120,7 +120,7 @@ fn is_host_port(text: &str) -> bool {
     port_ok && host_ok
 }
 
-/// The route updates use now (Settings, kept in step by `lib.rs`).
+/// The route updates use now (Settings, kept in step by `follow_settings.rs`).
 static CURRENT: LazyLock<RwLock<Route>> = LazyLock::new(|| RwLock::new(Route::Direct));
 
 /// What the last update request went through, for Settings.

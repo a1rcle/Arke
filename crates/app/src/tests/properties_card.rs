@@ -572,6 +572,7 @@ fn the_window_fits_its_content_and_remembers_its_place(cx: &mut TestAppContext) 
                         width: 800.,
                         height: None,
                         scale: None,
+                        other: serde_json::Map::new(),
                     });
                 },
                 cx,
@@ -598,6 +599,7 @@ fn the_window_fits_its_content_and_remembers_its_place(cx: &mut TestAppContext) 
                         width: 500.,
                         height: None,
                         scale: None,
+                        other: serde_json::Map::new(),
                     });
                 },
                 cx,
@@ -618,6 +620,7 @@ fn the_window_fits_its_content_and_remembers_its_place(cx: &mut TestAppContext) 
                         width: 800.,
                         height: Some(700.),
                         scale: None,
+                        other: serde_json::Map::new(),
                     });
                 },
                 cx,

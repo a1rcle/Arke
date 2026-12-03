@@ -169,6 +169,13 @@ Zed's Windows platform crate (Apache-2.0), unchanged except for:
   back to OLE and the cursor; nothing said is a copy, as before. `drop_allows` tells the app what
   the source allows while its drag is dispatched. The drop itself still reports a copy to the
   source, since Arke moves the files itself and a source told "moved" may delete them.
+- `src/drop_effect.rs` (`note_button`, `dragged_with_right_button`) and `src/window.rs`
+  `DragEnter`, `DragOver`: a drag from another program made with the right button is noted from
+  `MK_RBUTTON` in its key state, and `dragged_with_right_button` tells the app so while the drag
+  and the drop are dispatched, until the drag ends. Upstream dropped the button, so a right drag
+  from File Explorer was a plain left drop; Arke now opens its copy/move menu on the drop, as
+  File Explorer does (#667). The drop's own key state no longer has the button (it was released),
+  so the drop goes by what the drag reported while it moved.
 - `src/window.rs` `listed_paths`: a source that answers `QueryGetData` for `CF_HDROP` but refuses
   `GetData` with `DV_E_FORMATETC` while the drag passes over (WeChat hands it over only on the drop)
   is logged at debug level, not as an error (#482).

@@ -4,7 +4,7 @@
 //!
 //! Core entries (open, cut, copy, rename, delete, paste, new) cannot be hidden.
 //! Stores stable keys in `Settings::menu_hidden` and `Settings::menu_order` (`menu_order.rs`);
-//! `explorer/menu.rs` applies them.
+//! `explorer/menu/build.rs` applies them.
 
 use std::cell::Cell;
 
@@ -14,12 +14,12 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use super::Workspace;
+use super::settings_panel::{Browse, SettingsEvent, SettingsPanel};
 use crate::assets::Icon;
 use crate::menu_order::{self, Slot};
 use crate::reorder::Reorder;
 use crate::settings::{Settings, SettingsStore};
-use crate::text_input::{InputEvent, TextInput};
+use crate::text_input::TextInput;
 use crate::theme::{self, UiFont as _};
 
 /// Element ids for the remove buttons (caps the custom apps).
@@ -254,9 +254,8 @@ impl Render for MenuRowPreview {
             .items_center()
             .gap(theme::s_16())
             .rounded(theme::r_8())
-            .bg(theme::frame_solid())
-            .border_1()
-            .border_color(theme::line())
+            // A drag preview: the overlay, lifted, no border.
+            .bg(theme::overlay())
             .shadow(theme::elev_float())
             .ui_font()
             .text_size(theme::fs_14())
@@ -307,6 +306,9 @@ fn draggable(row: gpui::Stateful<gpui::Div>, drag: DraggedMenuRow) -> AnyElement
     let row = crate::reorder::draggable(row.relative().group(group).child(grip), lifted)
         .on_drag(drag, |row, grab, _, cx| {
             REORDER.with(|r| r.lift((row.pinned, row.key.clone()), grab));
+            let settings = &SettingsStore::global(cx).read(cx).settings;
+            let order = (settings.menu_pinned.clone(), settings.menu_order.clone());
+            ORIGIN.with(|o| *o.borrow_mut() = Some(order));
             let width = px(ROW_W.get());
             cx.new(|_| MenuRowPreview {
                 row: row.clone(),
@@ -326,8 +328,38 @@ fn draggable(row: gpui::Stateful<gpui::Div>, drag: DraggedMenuRow) -> AnyElement
         .on_drop(|row: &DraggedMenuRow, window, _| {
             let key = (row.pinned, row.key.clone());
             REORDER.with(|r| r.settle(key, window.mouse_position(), 1.));
+            forget_reorder();
         })
         .into_any_element()
+}
+
+thread_local! {
+    /// The menu's pinned rows and order as they were when a row drag started: the drag reorders
+    /// them live, and Esc puts them back.
+    static ORIGIN: std::cell::RefCell<Option<(Vec<String>, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The row drag is over: nothing to put back any more.
+pub(super) fn forget_reorder() {
+    ORIGIN.with(|o| *o.borrow_mut() = None);
+}
+
+/// Esc during a row drag: the rows go back to the order they had when it started.
+pub(super) fn cancel_reorder(cx: &mut App) {
+    let Some((pinned, order)) = ORIGIN.with(|o| o.borrow_mut().take()) else {
+        return;
+    };
+    REORDER.with(Reorder::moving);
+    SettingsStore::global(cx).update(cx, |store, cx| {
+        store.update(
+            |s| {
+                s.menu_pinned = pinned;
+                s.menu_order = order;
+            },
+            cx,
+        );
+    });
 }
 
 /// The dragged row is over row `key` of the list: it takes that row's place, once the pointer is
@@ -470,7 +502,7 @@ pub(super) fn menu_section(
     s: &Settings,
     app_input: &Entity<TextInput>,
     window: &Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> Vec<AnyElement> {
     // Before the rows: a drag that ended puts its row back.
     REORDER.with(|r| r.frame(cx.has_active_drag()));
@@ -609,7 +641,7 @@ fn open_with_card(
     s: &Settings,
     input: &Entity<TextInput>,
     window: &Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let mut rows: Vec<AnyElement> = Vec::new();
     for (ix, exe) in s.open_with_extra.iter().enumerate().take(EXTRA_IDS.len()) {
@@ -656,8 +688,8 @@ fn open_with_card(
                 beside_field(div()).child(super::settings_panel::text_button(
                     "openwith-browse",
                     t!("settings.browse"),
-                    cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.browse(super::settings_panel::Browse::OpenWithProgram, window, cx);
+                    cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::Browse(Browse::OpenWithProgram));
                     }),
                 )),
             )
@@ -696,42 +728,6 @@ fn app_row(name: String, path: Option<String>, control: AnyElement) -> AnyElemen
             d.child(crate::a11y::end_label_scope())
         })
         .into_any_element()
-}
-
-impl Workspace {
-    /// New app path field. Enter adds it (quotes from Explorer's "Copy as path" are stripped), Esc cancels.
-    pub(super) fn on_app_input(
-        &mut self,
-        input: &Entity<TextInput>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if *event == InputEvent::Changed {
-            return;
-        }
-        if *event == InputEvent::Confirm {
-            let text = input.read(cx).committed_text();
-            let text = text.trim().trim_matches('"').trim().to_string();
-            if !text.is_empty() {
-                let exe = std::path::PathBuf::from(text);
-                input.update(cx, |input, cx| input.set_text("", cx));
-                SettingsStore::global(cx).update(cx, |store, cx| {
-                    store.update(
-                        |st| {
-                            if !st.open_with_extra.contains(&exe) {
-                                st.open_with_extra.push(exe);
-                            }
-                        },
-                        cx,
-                    );
-                });
-            }
-        }
-        if let Some(page) = &self.pages.settings {
-            window.focus(&page.focus, cx);
-        }
-    }
 }
 
 /// One label of the real menu, as it reads there (the archive's name is an example one).
@@ -978,7 +974,7 @@ mod tests {
     /// list and the menu can't drift apart (#655), and reads as them in every language.
     #[test]
     fn rows_are_named_as_the_menu_names_them() {
-        let menu = include_str!("../explorer/menu.rs");
+        let menu = include_str!("../explorer/menu/build.rs");
         for pref in super::MENU_PREFS {
             assert!(!pref.label.is_empty(), "{}", pref.key);
             for key in pref.label {

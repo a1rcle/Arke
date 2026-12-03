@@ -27,7 +27,7 @@ use gpui::{
     SharedString, Window, div, prelude::*, px, svg,
 };
 
-use super::view::{date_cell, size_cell};
+use super::view::cells::{date_cell, size_cell};
 use super::{AppEvent, Explorer, ViewMode, layout, spawn_thread};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -104,10 +104,9 @@ impl Render for HeaderGhost {
             .px(theme::s_8())
             .py(theme::s_4())
             .rounded(theme::r_8())
+            // A drag preview: the overlay, lifted, no border.
             .bg(theme::overlay())
             .shadow(theme::elev_float())
-            .border_1()
-            .border_color(theme::line())
             .text_size(theme::fs_12())
             .text_color(theme::text())
             .child(self.0.clone())
@@ -504,7 +503,7 @@ impl Explorer {
     fn autofit_column(&mut self, col: Col, window: &Window, cx: &mut Context<Self>) {
         let width = self.content_width(col, window);
         log::info!("column fit: {col:?} {width:?}");
-        crate::prefs::set_width(col, width);
+        crate::prefs::set_width(col, width, cx);
         self.details.resized = true;
         self.save_column_widths(cx);
     }
@@ -598,7 +597,8 @@ impl Explorer {
                     )
                 }
                 Col::Size => {
-                    let text = super::view::size_text(entry, self.folder_size(&entry.name)).0;
+                    let text =
+                        super::view::cells::size_text(entry, self.folder_size(&entry.name)).0;
                     text_w(&text, theme::fs_14())
                 }
                 Col::Type => text_w(&arke_core::format::type_label(entry), theme::fs_12()),
@@ -638,7 +638,7 @@ impl Explorer {
                 Col::Name => self.name_lead(None) + text_w(&entry.name, theme::fs_14()),
                 Col::Modified => text_w(&self.date_text(entry.modified, true), theme::fs_12()),
                 Col::Location => text_w(
-                    &super::view::hit_location(base.as_deref(), hit),
+                    &super::view::cells::hit_location(base.as_deref(), hit),
                     theme::fs_12(),
                 ),
                 Col::Size if !entry.is_dir_like() => {
@@ -838,7 +838,7 @@ fn drop_side(moved: Col, target: Col) -> Option<bool> {
 /// frame used to format every date on screen again: a few Win32 time conversions per cell (one
 /// of them for the current time) and a translation.
 #[derive(Default)]
-struct DateTexts {
+pub(super) struct DateTexts {
     /// The minute (UTC, since 1970) and the language the texts were made in. A short form
     /// ("Today 07:49") changes when the local day does, and local midnight always falls on a
     /// minute boundary (time zone offsets are whole minutes), so it can't change within one.
@@ -851,7 +851,7 @@ impl DateTexts {
     /// Most texts kept: scrolling through a big folder within a minute starts over past this.
     const MAX: usize = 4096;
 
-    fn text(
+    pub(super) fn text(
         &mut self,
         time: SystemTime,
         full: bool,
@@ -978,7 +978,7 @@ impl Explorer {
                 if let Some((c, from, start)) = this.details.drag
                     && c == col
                 {
-                    crate::prefs::set_width(col, Some(start + e.position.x - from));
+                    crate::prefs::set_width(col, Some(start + e.position.x - from), cx);
                     this.details.resized = true;
                     cx.notify();
                 }

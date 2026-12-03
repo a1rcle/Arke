@@ -1,6 +1,7 @@
 //! GPUI tests for PDF and Office previews, cloud sync states and the shelf.
 
 use super::*;
+use crate::explorer::drop_policy::{Role, Target};
 use crate::explorer::{PreviewBody, ShelfDrag};
 use crate::shelf::ShelfStore;
 use arke_core::entry::CloudSync;
@@ -8,16 +9,16 @@ use arke_core::filetype::FileKind;
 use std::sync::Arc;
 
 /// Page and page count of the PDF on screen.
-fn pdf_page(v: &Explorer) -> Option<(u32, u32)> {
-    match v.preview.as_ref().map(|p| &p.body) {
+fn pdf_page(v: &Explorer, cx: &App) -> Option<(u32, u32)> {
+    match v.preview.read(cx).shown().map(|p| &p.body) {
         Some(PreviewBody::Pdf(view)) => Some((view.page, view.render.pages)),
         _ => None,
     }
 }
 
 fn wait_page(cx: &mut VisualTestContext, view: &Entity<Explorer>, page: u32) {
-    wait_until(cx, view, &format!("page {page}"), |v| {
-        pdf_page(v) == Some((page, 5))
+    wait_until_app(cx, view, &format!("page {page}"), |v, cx| {
+        pdf_page(v, cx) == Some((page, 5))
     });
 }
 
@@ -41,12 +42,12 @@ fn quick_look_turns_pdf_pages(cx: &mut TestAppContext) {
     wait_page(cx, &view, 4);
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
-    assert_eq!(view.update(cx, |v, _| pdf_page(v)), Some((4, 5)));
+    assert_eq!(view.update(cx, |v, cx| pdf_page(v, cx)), Some((4, 5)));
     cx.simulate_keystrokes("home");
     wait_page(cx, &view, 0);
     cx.simulate_keystrokes("left pageup");
     cx.run_until_parked();
-    assert_eq!(view.update(cx, |v, _| pdf_page(v)), Some((0, 5)));
+    assert_eq!(view.update(cx, |v, cx| pdf_page(v, cx)), Some((0, 5)));
     assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.pdf"]);
     // Every page was rendered off the UI thread for Quick Look's box; page 0 came from the cache
     // the second time.
@@ -60,9 +61,10 @@ fn quick_look_turns_pdf_pages(cx: &mut TestAppContext) {
     );
     // Up and Down still move between files.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "text preview", |v| {
+    wait_until_app(cx, &view, "text preview", |v, cx| {
         v.preview
-            .as_ref()
+            .read(cx)
+            .shown()
             .is_some_and(|p| p.entry.name.as_ref() == "b.txt")
     });
     cx.simulate_keystrokes("right");
@@ -95,9 +97,9 @@ fn online_only_pdfs_are_not_rendered(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\p");
     wait_until(cx, &view, "load", loaded(r"C:\p"));
     cx.simulate_keystrokes("down space");
-    wait_until(cx, &view, "cloud body", |v| {
+    wait_until_app(cx, &view, "cloud body", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(PreviewBody::Cloud)
         )
     });
@@ -423,16 +425,21 @@ fn shelf_collects_items_and_copies_or_moves_them(cx: &mut TestAppContext) {
     assert_eq!(shelf_paths(cx).len(), 3);
 
     // Dragging a shelf item out copies even on the same drive; Shift would move.
-    let dragged = crate::explorer::DraggedFiles {
-        source: view.downgrade(),
-        ix: 0,
-        shelf: Some(ShelfDrag {
+    let dragged = crate::explorer::DraggedFiles::from_shelf(
+        view.downgrade(),
+        ShelfDrag {
             paths: Arc::new(vec![PathBuf::from(r"C:\one\a.txt")]),
             kind: FileKind::Text,
-        }),
-    };
+        },
+    );
     cx.update(|window, cx| {
-        crate::explorer::drop_into(&dragged, PathBuf::from(r"C:\two\sub"), window, cx);
+        crate::explorer::drop_for_test(
+            &dragged,
+            Target::Folder(Role::ListRow),
+            Some(PathBuf::from(r"C:\two\sub")),
+            window,
+            cx,
+        );
     });
     wait_shell("drag copy", || shell.ops().len() == 2);
     assert_eq!(
@@ -610,8 +617,8 @@ fn dragging_the_preview_edge_resizes_and_saves_it(cx: &mut TestAppContext) {
 }
 
 /// Slide on screen and slide count in Quick Look.
-fn slide(v: &Explorer) -> Option<(usize, usize)> {
-    match v.preview.as_ref().map(|p| &p.body) {
+fn slide(v: &Explorer, cx: &App) -> Option<(usize, usize)> {
+    match v.preview.read(cx).shown().map(|p| &p.body) {
         Some(PreviewBody::Slides(view)) => Some((view.page, view.deck.slides.len())),
         _ => None,
     }
@@ -658,28 +665,37 @@ fn quick_look_previews_office_files(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, shell, r"C:\o");
     wait_until(cx, &view, "load", loaded(r"C:\o"));
     cx.simulate_keystrokes("down space");
-    wait_until(cx, &view, "slides", |v| slide(v) == Some((0, 3)));
+    wait_until_app(cx, &view, "slides", |v, cx| slide(v, cx) == Some((0, 3)));
     cx.simulate_keystrokes("right");
-    wait_until(cx, &view, "slide 2", |v| slide(v) == Some((1, 3)));
+    wait_until_app(cx, &view, "slide 2", |v, cx| slide(v, cx) == Some((1, 3)));
     cx.simulate_keystrokes("end");
-    wait_until(cx, &view, "last slide", |v| slide(v) == Some((2, 3)));
+    wait_until_app(cx, &view, "last slide", |v, cx| {
+        slide(v, cx) == Some((2, 3))
+    });
     cx.simulate_keystrokes("right home");
-    wait_until(cx, &view, "first slide", |v| slide(v) == Some((0, 3)));
+    wait_until_app(cx, &view, "first slide", |v, cx| {
+        slide(v, cx) == Some((0, 3))
+    });
     assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.pptx"]);
 
     cx.simulate_keystrokes("down");
-    let sheet = |v: &Explorer| match v.preview.as_ref().map(|p| &p.body) {
+    let sheet = |v: &Explorer, cx: &App| match v.preview.read(cx).shown().map(|p| &p.body) {
         Some(PreviewBody::Workbook(w)) => Some((w.book.index, w.book.sheet.rows.len())),
         _ => None,
     };
-    wait_until(cx, &view, "first sheet", |v| sheet(v) == Some((0, 1)));
-    view.update(cx, |v, cx| v.select_sheet(1, cx));
-    wait_until(cx, &view, "second sheet", |v| sheet(v) == Some((1, 2)));
+    wait_until_app(cx, &view, "first sheet", |v, cx| {
+        sheet(v, cx) == Some((0, 1))
+    });
+    let preview = view.read_with(cx, |v, _| v.preview.clone());
+    preview.update(cx, |p, cx| p.select_sheet(1, cx));
+    wait_until_app(cx, &view, "second sheet", |v, cx| {
+        sheet(v, cx) == Some((1, 2))
+    });
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "document", |v| {
+    wait_until_app(cx, &view, "document", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(PreviewBody::Document(doc)) if matches!(
                 doc.blocks.first(),
                 Some(arke_core::office::Block::Heading { level: 1, .. })
@@ -687,16 +703,19 @@ fn quick_look_previews_office_files(cx: &mut TestAppContext) {
         )
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "protected", |v| {
+    wait_until_app(cx, &view, "protected", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(PreviewBody::Unreadable(reason)) if reason.contains("password")
         )
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "old binary format", |v| {
+    wait_until_app(cx, &view, "old binary format", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| (p.entry.name.as_ref(), &p.body)),
+            v.preview
+                .read(cx)
+                .shown()
+                .map(|p| (p.entry.name.as_ref(), &p.body)),
             Some(("e.doc", PreviewBody::Nothing))
         )
     });
@@ -727,8 +746,10 @@ fn the_pane_scrolls_through_every_pdf_page(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down");
     wait_page(cx, &view, 0);
     // The first page and the one after it, for the slot the pane draws them in.
-    wait_until(cx, &view, "first pages", |v| {
-        v.pane_pdf_pages_for_test()
+    wait_until_app(cx, &view, "first pages", |v, cx| {
+        v.preview
+            .read(cx)
+            .pane_pdf_pages_for_test()
             .is_some_and(|p| p.contains(&0) && p.contains(&1))
     });
     let pane_w = shell.pdf_renders.lock()[0].2.0;
@@ -746,8 +767,10 @@ fn the_pane_scrolls_through_every_pdf_page(cx: &mut TestAppContext) {
 
     // Down to the end: the last page renders, the first ones are freed.
     wheel(cx, -5000.);
-    wait_until(cx, &view, "last page", |v| {
-        v.pane_pdf_pages_for_test()
+    wait_until_app(cx, &view, "last page", |v, cx| {
+        v.preview
+            .read(cx)
+            .pane_pdf_pages_for_test()
             .is_some_and(|p| p.contains(&4) && p.iter().all(|&page| page >= 2))
     });
     assert!(cx.debug_bounds("pane-pdf-page-5").is_some());
@@ -760,12 +783,14 @@ fn the_pane_scrolls_through_every_pdf_page(cx: &mut TestAppContext) {
         "{renders:?}"
     );
     // Quick Look's page stays where it was.
-    assert_eq!(view.update(cx, |v, _| pdf_page(v)), Some((0, 5)));
+    assert_eq!(view.update(cx, |v, cx| pdf_page(v, cx)), Some((0, 5)));
 
     // Back to the top: the first page again, the last ones freed.
     wheel(cx, 5000.);
-    wait_until(cx, &view, "first page again", |v| {
-        v.pane_pdf_pages_for_test()
+    wait_until_app(cx, &view, "first page again", |v, cx| {
+        v.preview
+            .read(cx)
+            .pane_pdf_pages_for_test()
             .is_some_and(|p| p.contains(&0) && p.iter().all(|&page| page <= 2))
     });
     assert!(cx.debug_bounds("pane-pdf-page-1").is_some());
@@ -805,7 +830,7 @@ fn the_pane_lists_every_slide(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\o"));
     show_preview_pane(cx);
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "slides", |v| slide(v) == Some((0, 3)));
+    wait_until_app(cx, &view, "slides", |v, cx| slide(v, cx) == Some((0, 3)));
     cx.run_until_parked();
     for selector in ["pane-slide-1", "pane-slide-2", "pane-slide-3"] {
         assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");
@@ -814,14 +839,16 @@ fn the_pane_lists_every_slide(cx: &mut TestAppContext) {
     let first = cx.debug_bounds("pane-slide-1").expect("drawn");
     let second = cx.debug_bounds("pane-slide-2").expect("drawn");
     assert!(second.top() >= first.bottom());
-    assert!(view.update(cx, |v, _| matches!(
-        v.preview.as_ref().map(|p| &p.body),
+    assert!(view.update(cx, |v, cx| matches!(
+        v.preview.read(cx).shown().map(|p| &p.body),
         Some(PreviewBody::Slides(s)) if s.has_thumb()
     )));
 
     // Without a thumbnail every slide is a card.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "second deck", |v| slide(v) == Some((0, 2)));
+    wait_until_app(cx, &view, "second deck", |v, cx| {
+        slide(v, cx) == Some((0, 2))
+    });
     cx.run_until_parked();
     assert!(cx.debug_bounds("pane-slide-2").is_some());
     assert!(cx.debug_bounds("pane-slide-3").is_none());
@@ -829,8 +856,11 @@ fn the_pane_lists_every_slide(cx: &mut TestAppContext) {
 
 /// The pane's scroll position (x, y) and how far it can scroll (x, y).
 fn pane_scroll(cx: &mut VisualTestContext, view: &Entity<Explorer>) -> ((f32, f32), (f32, f32)) {
-    view.update(cx, |v, _| {
-        let (at, max) = (v.previewer.scroll.offset(), v.previewer.scroll.max_offset());
+    view.update(cx, |v, cx| {
+        let (at, max) = (
+            v.preview.read(cx).previewer.scroll.offset(),
+            v.preview.read(cx).previewer.scroll.max_offset(),
+        );
         (
             (at.x.as_f32(), at.y.as_f32()),
             (max.x.as_f32(), max.y.as_f32()),
@@ -888,9 +918,9 @@ fn a_wide_spreadsheet_scrolls_sideways_in_the_pane(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\w"));
     show_preview_pane(cx);
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "sheet", |v| {
+    wait_until_app(cx, &view, "sheet", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(PreviewBody::Workbook(_))
         )
     });
@@ -969,8 +999,8 @@ fn a_wide_csv_scrolls_sideways_while_code_still_wraps(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\c"));
     show_preview_pane(cx);
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "csv", |v| {
-        v.preview.as_ref().is_some_and(|p| {
+    wait_until_app(cx, &view, "csv", |v, cx| {
+        v.preview.read(cx).shown().is_some_and(|p| {
             p.entry.name.as_ref() == "a.csv" && matches!(p.body, PreviewBody::Text { .. })
         })
     });
@@ -990,8 +1020,8 @@ fn a_wide_csv_scrolls_sideways_while_code_still_wraps(cx: &mut TestAppContext) {
 
     // The same lines in a .txt wrap: nothing to scroll sideways.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "txt", |v| {
-        v.preview.as_ref().is_some_and(|p| {
+    wait_until_app(cx, &view, "txt", |v, cx| {
+        v.preview.read(cx).shown().is_some_and(|p| {
             p.entry.name.as_ref() == "b.txt" && matches!(p.body, PreviewBody::Text { .. })
         })
     });

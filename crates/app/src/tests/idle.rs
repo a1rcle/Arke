@@ -83,6 +83,9 @@ fn an_idle_window_asks_for_no_redraws(cx: &mut TestAppContext) {
     let redraws = Rc::new(Cell::new(0));
     let _workspace = count_notifies(cx, &ws, &redraws);
     let _explorer = count_notifies(cx, &view, &redraws);
+    // The sidebar draws as a view of its own and asks for its own frames.
+    let sidebar = ws.update(cx, |ws, _| ws.sidebar().clone());
+    let _sidebar = count_notifies(cx, &sidebar, &redraws);
     // Other real threads (the places list, the drives' free space) answer in their own time too:
     // let a stretch of real time go by without a redraw before counting.
     let mut quiet = 0;

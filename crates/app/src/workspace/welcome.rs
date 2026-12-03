@@ -100,7 +100,7 @@ enum Group {
 
 /// The guide's state, shared by every window but shown in one.
 #[derive(Default)]
-struct Guide {
+pub(crate) struct Guide {
     /// Opened by hand (Settings, the palette, What's new); a first run shows it without this.
     reopened: bool,
     step: Step,

@@ -154,26 +154,11 @@ fn toggle(
     tip: String,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        // A new id per state, so the tooltip from before the click doesn't linger.
-        .id(SharedString::from(format!("{id}-{on}")))
-        .a11y_toggle(tip.clone(), on)
-        .h(theme::h_ctl_sm())
-        .px(theme::s_6())
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .when(on, |d| d.bg(theme::wash_strong()))
-        .when(!on, |d| d.hover(|s| s.bg(theme::wash())))
+    // A new id per state, so the tooltip from before the click doesn't linger.
+    crate::components::Toggle::new(SharedString::from(format!("{id}-{on}")), icon, tip.clone(), on)
+        .into_div()
         // The id without the state, so the keyboard stays on it.
         .toolbar_button(id, on_click)
-        .child(svg().path(icon.path()).size(theme::icon()).text_color(if on {
-            theme::text()
-        } else {
-            theme::text_subtle()
-        }))
         .tooltip_below(tip)
 }
 

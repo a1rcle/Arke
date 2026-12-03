@@ -213,18 +213,6 @@ impl Workspace {
         });
     }
 
-    /// Right click on a back or forward button outside the panes: lists the active pane's
-    /// folders.
-    pub(super) fn history_menu_listener(
-        back: bool,
-        cx: &mut Context<Self>,
-    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-            let view = this.active_view().clone();
-            this.open_history_menu(&view, back, e.position, cx);
-        })
-    }
-
     /// Opens the back (or forward) history menu for `view`, as a right click on the button does.
     #[cfg(test)]
     pub(crate) fn open_history_menu_for_test(
@@ -268,7 +256,7 @@ impl Workspace {
                 }),
         );
         if items.is_empty() {
-            self.sidebar_menu = None;
+            self.menu = None;
             cx.notify();
         } else {
             self.open_sidebar_menu(position, items, cx);
@@ -424,21 +412,9 @@ impl Workspace {
             self.sync_nav_buttons(cx);
         }
         if kind != NavKind::Refresh && self.menu_lists_history_of(pane) {
-            self.sidebar_menu = None;
+            self.menu = None;
             cx.notify();
         }
-    }
-
-    /// Labels of the open back/forward menu, if one is open.
-    #[cfg(test)]
-    pub(crate) fn history_menu_labels_for_test(&self) -> Option<Vec<String>> {
-        self.sidebar_menu_labels_for_test()
-    }
-
-    /// The second line of each row of the open menu.
-    #[cfg(test)]
-    pub(crate) fn menu_details_for_test(&self) -> Option<Vec<String>> {
-        self.sidebar_menu_details_for_test()
     }
 
     /// Row `ix` of the open menu, to choose later (as a click that comes after other events).

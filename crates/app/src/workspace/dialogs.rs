@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use gpui::{AppContext as _, Context, Entity, Subscription, Window};
 
-use super::{Workspace, reopen_path_after_sign_in};
+use super::Workspace;
+use super::events::reopen_path_after_sign_in;
 use crate::archive_password::{ArchivePasswordDialog, ArchivePasswordEvent, PasswordAsk};
 use crate::explorer::Explorer;
+use crate::motion::Leaving;
 use crate::net_dialog::{NetDialog, NetDialogEvent, NetDialogKind};
 use crate::settings::SettingsStore;
 
@@ -25,19 +27,31 @@ pub(super) struct Dialogs {
     /// Further archives asking for their password while that dialog is open (several extracted
     /// at once, #407): asked one after another.
     password_waiting: Vec<(Entity<Explorer>, PasswordAsk)>,
+    /// A cancelled network dialog fading out (it draws itself leaving).
+    net_closing: Option<Leaving<Entity<NetDialog>>>,
+    /// A cancelled archive password dialog fading out.
+    password_closing: Option<Leaving<Entity<ArchivePasswordDialog>>>,
 }
 
 impl Dialogs {
-    /// The network dialog, while it is open.
+    /// The network dialog to draw: the open one, or a cancelled one fading out.
     pub(super) fn net(&self) -> Option<Entity<NetDialog>> {
-        self.net.as_ref().map(|slot| slot.dialog.clone())
+        self.net.as_ref().map_or_else(
+            || self.net_closing.as_ref().map(|ghost| ghost.value.clone()),
+            |slot| Some(slot.dialog.clone()),
+        )
     }
 
-    /// The archive password dialog, while it is open.
+    /// The archive password dialog to draw: the open one, or a cancelled one fading out.
     pub(super) fn archive_password(&self) -> Option<Entity<ArchivePasswordDialog>> {
-        self.archive_password
-            .as_ref()
-            .map(|slot| slot.dialog.clone())
+        self.archive_password.as_ref().map_or_else(
+            || {
+                self.password_closing
+                    .as_ref()
+                    .map(|ghost| ghost.value.clone())
+            },
+            |slot| Some(slot.dialog.clone()),
+        )
     }
 }
 
@@ -119,11 +133,21 @@ impl Workspace {
             return;
         };
         self.focus_active(window, cx);
-        if let ArchivePasswordEvent::Submit(password) = event {
-            let password = password.clone();
-            slot.view.update(cx, |v, cx| {
-                v.extract_archive(slot.archive, slot.here, Some(password), cx);
-            });
+        match event {
+            ArchivePasswordEvent::Submit(password) => {
+                let password = password.clone();
+                slot.view.update(cx, |v, cx| {
+                    v.extract_archive(slot.archive, slot.here, Some(password), cx);
+                });
+            }
+            ArchivePasswordEvent::Closed => {
+                Leaving::start(
+                    self,
+                    slot.dialog,
+                    |this| &mut this.dialogs.password_closing,
+                    cx,
+                );
+            }
         }
         if !self.dialogs.password_waiting.is_empty() {
             let (view, ask) = self.dialogs.password_waiting.remove(0);
@@ -134,7 +158,10 @@ impl Workspace {
 
     #[cfg(test)]
     pub(crate) fn archive_password_for_test(&self) -> Option<Entity<ArchivePasswordDialog>> {
-        self.dialogs.archive_password()
+        self.dialogs
+            .archive_password
+            .as_ref()
+            .map(|slot| slot.dialog.clone())
     }
 
     fn on_net_dialog(
@@ -149,7 +176,14 @@ impl Workspace {
         };
         self.focus_active(window, cx);
         match event {
-            NetDialogEvent::Closed => {}
+            NetDialogEvent::Closed => {
+                Leaving::start(
+                    self,
+                    slot.dialog.clone(),
+                    |this| &mut this.dialogs.net_closing,
+                    cx,
+                );
+            }
             NetDialogEvent::UseSystemDialog => self.system_drive_dialog(true, window, cx),
             NetDialogEvent::Connected => {
                 // Reload the sidebar drives and reopen the path in the tab that asked to log in.
@@ -196,6 +230,6 @@ impl Workspace {
 
     #[cfg(test)]
     pub(crate) fn net_dialog_for_test(&self) -> Option<Entity<NetDialog>> {
-        self.dialogs.net()
+        self.dialogs.net.as_ref().map(|slot| slot.dialog.clone())
     }
 }

@@ -12,16 +12,15 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnimationExt, App, ClickEvent, Context, FocusHandle, KeyBinding, SharedString, Window, actions,
-    anchored, deferred, div, point, prelude::*, px,
+    App, ClickEvent, Context, FocusHandle, KeyBinding, SharedString, Window, actions, anchored,
+    deferred, point, prelude::*, px,
 };
 use rust_i18n::t;
 
 use super::Explorer;
 use super::ops::{OpFollowUp, PropertiesAsk};
-use crate::a11y::A11yExt as _;
 use crate::shell::FileOp;
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 
 actions!(explorer, [ConfirmOk, ConfirmCancel]);
 
@@ -381,11 +380,12 @@ impl Explorer {
     }
 
     /// Space presses the dialog's confirm button, which acts on the release. The press is kept
-    /// from the list behind (Quick Look) and only counts if it began here.
+    /// from the list behind (Quick Look) and only counts if it began here. On a button the
+    /// keyboard moved to (Tab), Space presses that button instead.
     fn confirm_key_down(
         &mut self,
         event: &gpui::KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "space"
@@ -393,7 +393,8 @@ impl Explorer {
             && let Some(confirm) = self.confirm_dialog.open.as_mut()
         {
             // The button shows pressed while the key is down (a held key repeats: once).
-            if !std::mem::replace(&mut confirm.space_down, true) {
+            if confirm.focus.is_focused(window) && !std::mem::replace(&mut confirm.space_down, true)
+            {
                 cx.notify();
             }
             cx.stop_propagation();
@@ -495,152 +496,58 @@ impl Explorer {
     }
 
     /// The veil and the dialog: entering, or (`leaving`: the ghost's animation id) fading out.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the veil and the dialog are one element tree"
-    )]
     fn confirm_dialog(
         confirm: &Confirm,
         leaving: Option<gpui::ElementId>,
         viewport: gpui::Size<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let out = leaving.is_some();
+        use crate::components::{Button, Dialog, DialogButtons};
+        // Space is held on the dialog: its default button shows pressed, as under the mouse.
+        let pressed = if confirm.danger {
+            theme::danger_pressed()
+        } else {
+            theme::accent_pressed()
+        };
         // The veil covers the whole window (sidebar, tabs and title bar too) and, while the
         // dialog is open, takes every press, hover and wheel turn, so nothing behind it can be
         // clicked or changed (#368). Fading out, it lets them through like Quick Look's.
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
-                div()
-                    .id("confirm-veil")
-                    .when(!out, |d| {
-                        d.occlude().on_scroll(|_, _, cx| cx.stop_propagation())
-                    })
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::veil())
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                Dialog::new("confirm", confirm.title.clone())
+                    .alert(true)
+                    .message(confirm.body.clone())
+                    .viewport(viewport)
+                    .leaving(leaving)
+                    .key_context(CONTEXT)
+                    .focus_scope(&confirm.focus)
+                    .on_action(cx.listener(Self::confirm_ok))
+                    .on_action(cx.listener(Self::confirm_cancel))
+                    .on_key_down(cx.listener(Self::confirm_key_down))
+                    .on_key_up(cx.listener(Self::confirm_key_up))
+                    .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
                         this.confirm_cancel(&ConfirmCancel, window, cx);
                     }))
-                    .child(
-                        div()
-                            .id("confirm")
-                            .a11y(gpui::Role::AlertDialog, confirm.title.clone())
-                            .aria_description(confirm.body.clone())
-                            .key_context(CONTEXT)
-                            .track_focus(&confirm.focus)
-                            .on_action(cx.listener(Self::confirm_ok))
-                            .on_action(cx.listener(Self::confirm_cancel))
-                            .on_key_down(cx.listener(Self::confirm_key_down))
-                            .on_key_up(cx.listener(Self::confirm_key_up))
-                            .w(crate::theme::scaled_px(420.))
-                            .p(theme::s_20())
-                            .flex()
-                            .flex_col()
-                            .gap(theme::s_12())
-                            .rounded(theme::r_12())
-                            .bg(theme::overlay())
-                            .shadow(theme::elev_3())
-                            .ui_font()
-                            .text_size(theme::fs_14())
-                            .text_color(theme::text())
-                            // A click inside isn't one outside. A keyboard click (Space released
-                            // on the focused dialog) is left to `confirm_key_up`.
-                            .on_click(|event, _, cx| {
-                                if !event.is_keyboard() {
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .child(
-                                div()
-                                    .text_size(theme::fs_15())
-                                    .font_weight(theme::FW_STRONG)
-                                    .child(confirm.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::text_muted())
-                                    .child(confirm.body.clone()),
-                            )
-                            .child(
-                                div()
-                                    .pt(theme::s_8())
-                                    .flex()
-                                    .flex_wrap()
-                                    .justify_end()
-                                    .gap(theme::s_8())
-                                    .child(
-                                        dialog_button(
-                                            "confirm-cancel",
-                                            confirm.action.cancel_label(),
-                                            false,
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                                this.confirm_cancel(&ConfirmCancel, window, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        dialog_button(
-                                            "confirm-ok",
-                                            confirm.ok.clone(),
-                                            true,
-                                            confirm.danger,
-                                        )
-                                        // Space is held on it: pressed, as under the mouse.
-                                        .when(confirm.space_down, |d| d.opacity(0.8))
-                                        .on_click(
-                                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                                this.confirm_ok(&ConfirmOk, window, cx);
-                                            }),
-                                        ),
-                                    ),
+                    .buttons(
+                        DialogButtons::new(
+                            Button::new("confirm-cancel", confirm.action.cancel_label()).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_cancel(&ConfirmCancel, window, cx);
+                                }),
                             ),
-                    )
-                    .with_animation(
-                        leaving.unwrap_or_else(|| gpui::ElementId::Name("confirm-appear".into())),
-                        if out {
-                            crate::motion::exit()
-                        } else {
-                            crate::motion::enter()
-                        },
-                        move |el, t| {
-                            if out {
-                                crate::motion::slide_out(el, t, 0., 0.)
-                            } else {
-                                crate::motion::slide_in(el, t, 0., 0.)
-                            }
-                        },
+                            Button::new("confirm-ok", confirm.ok.clone())
+                                .when(confirm.space_down, |b| b.bg(pressed))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_ok(&ConfirmOk, window, cx);
+                                })),
+                        )
+                        .danger(confirm.danger),
                     ),
             ),
         )
         .with_priority(2)
         .into_any_element()
     }
-}
-
-/// Dialog button: primary uses the accent color (danger for delete), the others are outlined.
-pub(super) fn dialog_button(
-    id: impl Into<gpui::ElementId>,
-    label: SharedString,
-    primary: bool,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    use crate::components::{Button, ButtonSize, ButtonVariant};
-    let variant = match (primary, danger) {
-        (true, true) => ButtonVariant::Danger,
-        (true, false) => ButtonVariant::Primary,
-        (false, _) => ButtonVariant::Standard,
-    };
-    Button::new(id, label)
-        .variant(variant)
-        .size(ButtonSize::Regular)
-        .into_div()
 }
 
 /// Whether a rename changes the extension (folders and case-only changes don't count).

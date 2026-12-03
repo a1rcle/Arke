@@ -2,10 +2,10 @@
 //!
 //! Every animation in Arke uses one of these durations and easings:
 //!
-//! - [`FAST`] (120 ms): a control changing state in place (switch thumb).
-//! - [`MENU`] (80 ms): a context menu, submenu or tooltip appearing. A short fade in place, no
-//!   slide, like Windows 11 menus: a menu is opened to pick from right away, so it shouldn't
-//!   travel.
+//! - [`FAST`] (120 ms): a control changing state in place (switch thumb, a chevron turning).
+//! - [`MENU`] (80 ms): a context menu, submenu, dropdown list or tooltip appearing. A short fade
+//!   in place, no slide, like Windows 11 menus: a menu is opened to pick from right away, so it
+//!   shouldn't travel.
 //! - [`BASE`] (180 ms): a surface entering or moving: flyouts, dialogs, toasts, Quick Look,
 //!   panels, the sidebar expanding, a new split pane, the view switch crossfade, tabs and tiles
 //!   sliding after a reorder.
@@ -17,11 +17,12 @@
 //! (the sidebar) eases out more gently ([`drawer`]), so the slide is seen. Leaving moves away
 //! eased in ([`ease_in`]) but fades linearly, so it visibly starts on the very next frame (an
 //! eased-in fade stays near full opacity for its first half and reads as a delay).
-//! Offsets are [`NUDGE`] (flyouts dropping from their button), [`SLIDE`] (palette, dialogs) and
-//! [`SLIDE_LG`] (Quick Look card, preview pane, a new split pane). Context menus and tooltips
-//! don't move, entering or leaving. Whatever moves is laid out in its final place at once: only
-//! its offset and opacity animate, so it can be used (and the content beside it has its new size)
-//! from the first frame.
+//! Offsets are [`NUDGE`] (flyouts dropping from their button), [`SLIDE`] (the palette) and
+//! [`SLIDE_LG`] (Quick Look card, preview pane, a new split pane). Menus, dropdown lists and
+//! tooltips don't move, entering or leaving; dialogs fade in and out where they are, with their
+//! veil: a modal over a veil is seen at once without travelling. Whatever moves is laid out in its
+//! final place at once: only its offset and opacity animate, so it can be used (and the content
+//! beside it has its new size) from the first frame.
 //!
 //! Nothing that should be instant is animated: folder switches, tab switches, list navigation,
 //! selection, typing, scrolling, resizing by drag. Hover and press styles are instant too (GPUI has
@@ -61,7 +62,7 @@ pub const FLASH: Duration = Duration::from_millis(1600);
 
 /// Entrance offset for flyouts dropping from their button.
 pub const NUDGE: f32 = 4.;
-/// Entrance offset for menus, the palette and dialogs.
+/// Entrance offset for the palette.
 pub const SLIDE: f32 = 8.;
 /// Entrance offset for large surfaces (Quick Look card, preview pane).
 pub const SLIDE_LG: f32 = 12.;
@@ -354,6 +355,40 @@ impl<T: 'static> Leaving<T> {
             let _ = this.update(cx, |view, cx| {
                 let ghost = slot(view);
                 if ghost.as_ref().is_some_and(|g| g.serial == serial) {
+                    *ghost = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// [`Self::start`] for a ghost kept in something the view may drop meanwhile (a page that
+    /// can be closed): `slot` finds its place, `None` once that is gone (and then there is no
+    /// ghost).
+    pub fn start_in<V: 'static>(
+        view: &mut V,
+        value: T,
+        slot: fn(&mut V) -> Option<&mut Option<Self>>,
+        cx: &mut Context<V>,
+    ) {
+        if !enabled() {
+            return;
+        }
+        let Some(place) = slot(view) else {
+            return;
+        };
+        let serial = NEXT_LEAVING.fetch_add(1, Ordering::Relaxed);
+        *place = Some(Self { value, serial });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(EXIT + Duration::from_millis(20))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(ghost) = slot(view)
+                    && ghost.as_ref().is_some_and(|g| g.serial == serial)
+                {
                     *ghost = None;
                     cx.notify();
                 }

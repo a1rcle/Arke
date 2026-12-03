@@ -4,9 +4,10 @@ use super::*;
 use crate::explorer::PreviewBody;
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
 
-fn previewed(v: &Explorer) -> bool {
+fn previewed(v: &Explorer, cx: &App) -> bool {
     v.preview
-        .as_ref()
+        .read(cx)
+        .shown()
         .is_some_and(|p| !matches!(p.body, PreviewBody::Loading(_)))
 }
 
@@ -35,7 +36,7 @@ fn long_text(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestConte
     wait_until(cx, &view, "load", loaded(r"C:\q"));
     cx.simulate_resize(gpui::size(px(1200.), px(800.)));
     cx.simulate_keystrokes("down space");
-    wait_until(cx, &view, "text previewed", previewed);
+    wait_until_app(cx, &view, "text previewed", previewed);
     cx.run_until_parked();
     (view, cx)
 }
@@ -68,7 +69,9 @@ fn wheel_scrolls_text_in_quick_look(cx: &mut TestAppContext) {
     let (view, cx) = long_text(cx);
     let list_before = view.update(cx, |v, _| v.list_scroll_for_test().y);
     wheel(cx, -5., Modifiers::none());
-    let offset = view.update(cx, |v, _| v.previewer.look_scroll.offset().y);
+    let offset = view.update(cx, |v, cx| {
+        v.preview.read(cx).previewer.look_scroll.offset().y
+    });
     assert!(offset < px(0.), "the text should scroll, offset {offset:?}");
     assert_eq!(
         view.update(cx, |v, _| v.list_scroll_for_test().y),
@@ -82,18 +85,27 @@ fn wheel_scrolls_text_in_quick_look(cx: &mut TestAppContext) {
 #[gpui::test]
 fn ctrl_wheel_zooms_text_in_quick_look(cx: &mut TestAppContext) {
     let (view, cx) = long_text(cx);
-    let tall =
-        |cx: &mut VisualTestContext| view.update(cx, |v, _| v.previewer.look_scroll.max_offset().y);
+    let tall = |cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| {
+            v.preview.read(cx).previewer.look_scroll.max_offset().y
+        })
+    };
     let before = tall(cx);
     let icons = view.update(cx, |v, _| v.icons.size);
-    assert!((view.update(cx, |v, _| v.doc_zoom()) - 1.).abs() < f32::EPSILON);
+    assert!((view.update(cx, |v, cx| v.preview.read(cx).doc_zoom()) - 1.).abs() < f32::EPSILON);
 
     wheel(cx, 3., ctrl());
     wheel(cx, 3., ctrl());
-    let zoom = view.update(cx, |v, _| v.doc_zoom());
+    let zoom = view.update(cx, |v, cx| v.preview.read(cx).doc_zoom());
     assert!(zoom > 1.2, "two notches in, zoom {zoom}");
     assert_eq!(
-        view.update(cx, |v, _| v.previewer.look_scroll.offset().y),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .previewer
+            .look_scroll
+            .offset()
+            .y),
         px(0.)
     );
     assert!(tall(cx) > before, "larger text makes the page longer");
@@ -101,13 +113,13 @@ fn ctrl_wheel_zooms_text_in_quick_look(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("ql-doc-zoom").is_some(), "zoom chip shown");
 
     cx.simulate_keystrokes("ctrl--");
-    assert!(view.update(cx, |v, _| v.doc_zoom()) < zoom);
+    assert!(view.update(cx, |v, cx| v.preview.read(cx).doc_zoom()) < zoom);
     cx.simulate_keystrokes("ctrl-0");
-    assert!((view.update(cx, |v, _| v.doc_zoom()) - 1.).abs() < f32::EPSILON);
+    assert!((view.update(cx, |v, cx| v.preview.read(cx).doc_zoom()) - 1.).abs() < f32::EPSILON);
     cx.run_until_parked();
     assert!(cx.debug_bounds("ql-doc-zoom").is_none(), "no chip at 100%");
     cx.simulate_keystrokes("ctrl-=");
-    assert!(view.update(cx, |v, _| v.doc_zoom()) > 1.);
+    assert!(view.update(cx, |v, cx| v.preview.read(cx).doc_zoom()) > 1.);
 
     // Esc and Space still close it; reopened, it starts at 100%.
     cx.simulate_keystrokes("escape");
@@ -116,14 +128,14 @@ fn ctrl_wheel_zooms_text_in_quick_look(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("space");
     assert!(view.update(cx, |v, _| v.quick_look.open));
-    assert!((view.update(cx, |v, _| v.doc_zoom()) - 1.).abs() < f32::EPSILON);
+    assert!((view.update(cx, |v, cx| v.preview.read(cx).doc_zoom()) - 1.).abs() < f32::EPSILON);
     cx.simulate_keystrokes("space");
     assert!(!view.update(cx, |v, _| v.quick_look.open));
 }
 
 /// Page and page count of the PDF on screen.
-fn pdf_page(v: &Explorer) -> Option<u32> {
-    match v.preview.as_ref().map(|p| &p.body) {
+fn pdf_page(v: &Explorer, cx: &App) -> Option<u32> {
+    match v.preview.read(cx).shown().map(|p| &p.body) {
         Some(PreviewBody::Pdf(view)) if view.render.pages == 5 => Some(view.page),
         _ => None,
     }
@@ -140,13 +152,15 @@ fn wheel_turns_pdf_pages_after_scrolling_them(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\p"));
     cx.simulate_resize(gpui::size(px(1200.), px(800.)));
     cx.simulate_keystrokes("down space");
-    wait_until(cx, &view, "page 0", |v| pdf_page(v) == Some(0));
+    wait_until_app(cx, &view, "page 0", |v, cx| pdf_page(v, cx) == Some(0));
     cx.run_until_parked();
 
     wheel(cx, -3., Modifiers::none());
-    wait_until(cx, &view, "page 1", |v| pdf_page(v) == Some(1));
+    wait_until_app(cx, &view, "page 1", |v, cx| pdf_page(v, cx) == Some(1));
     wheel(cx, 3., Modifiers::none());
-    wait_until(cx, &view, "back to page 0", |v| pdf_page(v) == Some(0));
+    wait_until_app(cx, &view, "back to page 0", |v, cx| {
+        pdf_page(v, cx) == Some(0)
+    });
 
     // Zoomed in, the page is taller than the stage and is rendered for the larger box.
     let fitted = shell
@@ -169,32 +183,54 @@ fn wheel_turns_pdf_pages_after_scrolling_them(cx: &mut TestAppContext) {
     wait_until(cx, &view, "zoomed page rendered larger", |_| {
         rendered_larger()
     });
-    assert_eq!(view.update(cx, |v, _| pdf_page(v)), Some(0));
-    assert!(view.update(cx, |v, _| v.previewer.look_scroll.max_offset().y) > px(0.));
+    assert_eq!(view.update(cx, |v, cx| pdf_page(v, cx)), Some(0));
+    assert!(
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .previewer
+            .look_scroll
+            .max_offset()
+            .y)
+            > px(0.)
+    );
 
     wheel(cx, -1., Modifiers::none());
     assert!(
-        view.update(cx, |v, _| v.previewer.look_scroll.offset().y) < px(0.),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .previewer
+            .look_scroll
+            .offset()
+            .y)
+            < px(0.),
         "the first notch scrolls the page"
     );
-    assert_eq!(view.update(cx, |v, _| pdf_page(v)), Some(0));
+    assert_eq!(view.update(cx, |v, cx| pdf_page(v, cx)), Some(0));
     // Stop once the turn is asked for: the page renders in the background, and more notches
     // before it lands would scroll the new page.
-    let turning_to = |v: &Explorer| match v.preview.as_ref().map(|p| &p.body) {
+    let turning_to = |v: &Explorer, cx: &App| match v.preview.read(cx).shown().map(|p| &p.body) {
         Some(PreviewBody::Pdf(view)) => Some(view.turning_to()),
         _ => None,
     };
     for _ in 0..60 {
-        if view.update(cx, |v, _| turning_to(v)) == Some(1) {
+        if view.update(cx, |v, cx| turning_to(v, cx)) == Some(1) {
             break;
         }
         wheel(cx, -3., Modifiers::none());
     }
-    wait_until(cx, &view, "page 1 after scrolling", |v| {
-        pdf_page(v) == Some(1)
+    wait_until_app(cx, &view, "page 1 after scrolling", |v, cx| {
+        pdf_page(v, cx) == Some(1)
     });
     assert_eq!(
-        view.update(cx, |v, _| v.previewer.look_scroll.offset().y),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .previewer
+            .look_scroll
+            .offset()
+            .y),
         px(0.),
         "the next page starts at its top"
     );

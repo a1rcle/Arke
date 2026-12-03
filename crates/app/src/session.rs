@@ -93,7 +93,12 @@ fn change(cx: &mut App, f: impl FnOnce(&mut Vec<(WindowId, SessionWindow)>)) {
     SettingsStore::global(cx).update(cx, |store, cx| {
         store.update(
             |st| {
-                st.session = windows[0].session.clone();
+                // Built from what is on screen: keep the unknown keys the saved session had.
+                let mut session = windows[0].session.clone();
+                session.keep_unknown_keys_of(&st.session);
+                st.session = session;
+                let mut windows = windows;
+                SessionWindow::keep_unknown_keys_of(&mut windows, &st.session_windows);
                 st.session_windows = windows;
             },
             cx,

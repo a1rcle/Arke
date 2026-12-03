@@ -23,13 +23,15 @@ impl Folder {
     }
 }
 
-fn shown_text(v: &Explorer) -> Option<String> {
-    v.preview.as_ref()?.body.text()
+fn shown_text(v: &Explorer, cx: &App) -> Option<String> {
+    v.preview.read(cx).shown()?.body.text()
 }
 
-fn size_row(v: &Explorer) -> Option<String> {
+fn size_row(v: &Explorer, cx: &App) -> Option<String> {
     let label = t!("col.size").to_string();
-    v.preview_info_for_test()
+    v.preview
+        .read(cx)
+        .preview_info_for_test()
         .into_iter()
         .find_map(|(k, value)| (k == label).then_some(value))
 }
@@ -106,22 +108,28 @@ fn save_and_check(tag: &str, save: fn(&Path, &str), cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", |v| {
-        shown_text(v).is_some_and(|t| t.contains("old"))
+    wait_until_app(cx, &view, "previewed", |v, cx| {
+        shown_text(v, cx).is_some_and(|t| t.contains("old"))
     });
-    let before = view.update(cx, |v, _| {
-        (size_row(v), v.preview.as_ref().map(|p| p.entry.modified))
+    let before = view.update(cx, |v, cx| {
+        (
+            size_row(v, cx),
+            v.preview.read(cx).shown().map(|p| p.entry.modified),
+        )
     });
     // Different write times even on a coarse clock.
     std::thread::sleep(Duration::from_millis(50));
     let text = "the saved text, longer than before";
     let saved_at = Instant::now();
     save(&file, text);
-    wait_until(cx, &view, "the saved text", |v| {
-        shown_text(v).is_some_and(|t| t.contains(text))
+    wait_until_app(cx, &view, "the saved text", |v, cx| {
+        shown_text(v, cx).is_some_and(|t| t.contains(text))
     });
-    let after = view.update(cx, |v, _| {
-        (size_row(v), v.preview.as_ref().map(|p| p.entry.modified))
+    let after = view.update(cx, |v, cx| {
+        (
+            size_row(v, cx),
+            v.preview.read(cx).shown().map(|p| p.entry.modified),
+        )
     });
     assert_ne!(before.0, after.0, "{tag}: the size row stayed");
     assert_ne!(before.1, after.1, "{tag}: the modified time stayed");

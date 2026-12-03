@@ -307,7 +307,7 @@ impl Explorer {
                 .debug_selector(|| "caption-lead".to_owned())
                 .w(theme::s_8()),
         )
-        .child(super::view::caption_group(window))
+        .child(super::view::buttons::caption_group(window))
         .child(Self::title_drag("title-end", cx).w(theme::s_8()))
         .into_any_element()
     }
@@ -466,7 +466,7 @@ impl Explorer {
                     .child(path),
             )
             .child(info)
-            .child(super::view::vertical_divider())
+            .child(super::view::buttons::vertical_divider())
             .child(view)
             .into_any_element()
     }

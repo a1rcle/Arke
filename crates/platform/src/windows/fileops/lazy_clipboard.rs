@@ -33,10 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use super::{
-    Com, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, Global, OpenedClipboard,
-    drop_effect_format, hdrop_bytes,
-};
+use super::clipboard::{OpenedClipboard, drop_effect_format, hdrop_bytes};
+use super::{Com, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, Global};
 use crate::error::PlatformError;
 use crate::types::ClipboardFiles;
 
@@ -195,7 +193,7 @@ fn format_id(format: Format) -> u32 {
 
 /// Shell IDs for the paths as a CIDA, the way Explorer's folder hands out its items: the folder
 /// plus one-level child IDs when all items share a folder, else the desktop plus full IDs. The
-/// same shape as [`super::drag_data_object`] gives a drag.
+/// same shape as [`super::drag::drag_data_object`] gives a drag.
 fn ids_for_paths(paths: &[PathBuf]) -> Option<Vec<u8>> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -230,7 +228,7 @@ fn ids_for_paths(paths: &[PathBuf]) -> Option<Vec<u8>> {
         unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &raw mut pidl, 0, None) }.ok()?;
         pidls.0.push(pidl);
     }
-    let folder = super::common_parent(paths).and_then(|_| {
+    let folder = super::drag::common_parent(paths).and_then(|_| {
         // SAFETY: the first item's PIDL is valid (Pidls owns it).
         let parent = unsafe { SHBindToParent::<IPersistFolder2>(pidls.0[0].cast_const(), None) };
         let pidl = parent

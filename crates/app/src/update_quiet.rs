@@ -107,7 +107,7 @@ pub(crate) fn set_host_for_test(host: Arc<dyn Host>, cx: &mut App) {
 // ───────────────────────── State ─────────────────────────
 
 #[derive(Default)]
-struct Quiet {
+pub(crate) struct Quiet {
     /// Downloaded and verified, waiting for a restart.
     ready: Option<(Release, PathBuf)>,
     /// The release the background download is for, while it runs or waits to try again.

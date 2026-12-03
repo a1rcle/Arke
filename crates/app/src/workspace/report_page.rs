@@ -17,11 +17,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use super::Workspace;
-use super::settings_panel::expander;
+use super::settings_panel::{SettingsEvent, SettingsPanel, expander};
 use super::update_page::{button, open_url};
 use crate::assets::Icon;
 use crate::build_info;
-use crate::keynav::KeyStop as _;
 use crate::settings::{Settings, SettingsStore};
 use crate::theme;
 
@@ -33,11 +32,11 @@ const SUPPORT_EMAIL: &str = "service@koimsurai.com";
 
 /// Result of the last action, shown in the card: a message or the error text.
 #[derive(Clone, Default)]
-pub(super) struct ReportNote(pub(super) Option<Result<String, String>>);
+pub(crate) struct ReportNote(pub(super) Option<Result<String, String>>);
 
 /// The report as it will be sent, prepared in the background and shown in the card.
 #[derive(Clone)]
-struct ReportDraft {
+pub(crate) struct ReportDraft {
     /// Replace file and folder names with `***`.
     mask_names: bool,
     include_log: bool,
@@ -298,7 +297,27 @@ fn text_to_send(cx: &App) -> (Option<String>, bool, bool) {
     (d.text.filter(|_| !d.loading), d.include_log, d.mask_names)
 }
 
+/// What a "Report a problem" button asks of the window: they use its shell and folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReportAction {
+    /// Copy the report; with a repository, also open a new issue there.
+    Copy(Option<&'static str>),
+    /// Copy the support address.
+    CopyEmail,
+    /// Save the report to Downloads.
+    Save,
+}
+
 impl Workspace {
+    /// A "Report a problem" button on the Settings page.
+    pub(super) fn report(&mut self, action: ReportAction, cx: &mut Context<Self>) {
+        match action {
+            ReportAction::Copy(repo) => self.copy_report(repo, cx),
+            ReportAction::CopyEmail => self.copy_support_email(cx),
+            ReportAction::Save => self.save_report(cx),
+        }
+    }
+
     /// Copies the full report to the clipboard, then, with `repo`, opens a new issue there filled
     /// in with it ([`issue_url`]).
     fn copy_report(&mut self, repo: Option<&'static str>, cx: &mut Context<Self>) {
@@ -350,22 +369,6 @@ impl Workspace {
             }
         })
         .detach();
-    }
-
-    /// Closes Settings and shows the log file, selected, in the active tab.
-    fn reveal_log(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let Some(path) = crate::crashlog::log_path() else {
-            return;
-        };
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return;
-        };
-        self.close_settings(&super::settings_panel::CloseSettings, window, cx);
-        let name = Arc::from(name.to_string_lossy().as_ref());
-        let dir = dir.to_path_buf();
-        self.active_view().clone().update(cx, |v, cx| {
-            v.navigate_selecting(dir, arke_core::NavKind::New, Some(name), cx);
-        });
     }
 
     /// Saves a timestamped report `.txt` to Downloads and selects it in the file list (in Arke,
@@ -439,53 +442,51 @@ pub(super) fn report_card(
     open: bool,
     scroll: &gpui::ScrollHandle,
     scrollbar: &crate::scrollbar::ScrollbarDrag,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> gpui::AnyElement {
     let repo = build_info::RELEASES_REPO;
     let note = cx.try_global::<ReportNote>().cloned().unwrap_or_default().0;
     let mut actions = div().flex().flex_wrap().gap(theme::s_8());
     if !repo.is_empty() {
-        let workspace = cx.entity().downgrade();
         actions = actions.child(button(
             "report-github",
             t!("report.github"),
             true,
-            move |_, _, cx: &mut App| {
-                let _ = workspace.update(cx, |ws, cx| ws.copy_report(Some(repo), cx));
-            },
+            cx.listener(move |_, _: &gpui::ClickEvent, _, cx| {
+                cx.emit(SettingsEvent::Report(ReportAction::Copy(Some(repo))));
+            }),
         ));
     }
-    let workspace = cx.entity().downgrade();
     actions = actions.child(button(
         "report-copy",
         t!("report.copy"),
         repo.is_empty(),
-        move |_, _, cx: &mut App| {
-            let _ = workspace.update(cx, |ws, cx| ws.copy_report(None, cx));
-        },
+        cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+            cx.emit(SettingsEvent::Report(ReportAction::Copy(None)));
+        }),
     ));
-    let workspace = cx.entity().downgrade();
     actions = actions.child(button(
         "report-save",
         t!("report.save"),
         false,
-        move |_, _, cx: &mut App| {
-            let _ = workspace.update(cx, Workspace::save_report);
-        },
+        cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+            cx.emit(SettingsEvent::Report(ReportAction::Save));
+        }),
     ));
     // Only when logging to a file (not in a debug build, which logs to the console).
     if crate::crashlog::log_path().is_some() {
-        let workspace = cx.entity().downgrade();
         actions = actions.child(button(
             "report-log-file",
             t!("report.open_log"),
             false,
-            move |_, window, cx: &mut App| {
-                let _ = workspace.update(cx, |ws, cx| ws.reveal_log(window, cx));
-            },
+            // Settings closes and the log shows, selected, in the active tab.
+            cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+                if let Some(path) = crate::crashlog::log_path() {
+                    cx.emit(SettingsEvent::Reveal(path.to_path_buf()));
+                }
+            }),
         ));
     }
-    let workspace = cx.entity().downgrade();
     let email = div()
         .flex()
         .flex_wrap()
@@ -501,9 +502,9 @@ pub(super) fn report_card(
             "report-email-copy",
             t!("menu.copy"),
             false,
-            move |_, _, cx: &mut App| {
-                let _ = workspace.update(cx, Workspace::copy_support_email);
-            },
+            cx.listener(|_, _: &gpui::ClickEvent, _, cx| {
+                cx.emit(SettingsEvent::Report(ReportAction::CopyEmail));
+            }),
         ));
     let d = draft(cx);
     // Prepared when the card is first opened; Refresh picks up newer log lines.
@@ -571,7 +572,7 @@ pub(super) fn report_card(
                 .py(theme::s_8())
                 .rounded(theme::r_8())
                 .bg(theme::wash())
-                .font_family("Cascadia Mono")
+                .font_family(theme::MONO_FONT)
                 .text_size(theme::fs_12())
                 .text_color(theme::text_muted())
                 .child(SharedString::from(preview)),
@@ -632,39 +633,10 @@ pub(super) fn check_row(
     on: bool,
     toggle: impl Fn(&mut App) + 'static,
 ) -> gpui::AnyElement {
-    use crate::a11y::A11yExt as _;
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .a11y(gpui::Role::CheckBox, label.to_string())
+    crate::components::Checkbox::new(id, label.into_owned(), on)
         .key_stop()
-        .aria_toggled(crate::a11y::toggled(on))
-        .flex()
-        .items_center()
-        .gap(theme::s_8())
-        .cursor_pointer()
         .text_size(theme::fs_13())
-        .child(
-            div()
-                .size(theme::icon())
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(theme::r_4())
-                .border_1()
-                .when(on, |d| {
-                    d.bg(theme::signal()).border_color(theme::signal()).child(
-                        svg()
-                            .path(Icon::Check.path())
-                            .size(theme::icon_sm())
-                            .text_color(theme::on_signal()),
-                    )
-                })
-                .when(!on, |d| d.border_color(theme::line_strong())),
-        )
-        .child(label.into_owned())
-        .on_click(move |_, _, cx| toggle(cx))
+        .on_toggle(move |_, _, cx| toggle(cx))
         .into_any_element()
 }
 

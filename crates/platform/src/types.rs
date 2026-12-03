@@ -712,6 +712,26 @@ impl std::fmt::Debug for NetConnect {
     }
 }
 
+/// What the program a drag of files ends in may do with them (the effects the drag offers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragOffers {
+    /// Copy them.
+    pub copy: bool,
+    /// Move them.
+    pub moves: bool,
+    /// Make shortcuts to them.
+    pub links: bool,
+}
+
+impl DragOffers {
+    /// Copy, move and shortcuts.
+    pub const ALL: Self = Self {
+        copy: true,
+        moves: true,
+        links: true,
+    };
+}
+
 /// Image under the cursor when dragging into other programs: BGRA, premultiplied alpha, top-down (Windows bitmap layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DragImage {

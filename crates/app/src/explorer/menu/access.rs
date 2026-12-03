@@ -1,0 +1,701 @@
+//! Access keys: the letter that picks a row of a menu, how a row and an icon button show it,
+//! and what a typed letter comes to.
+
+use gpui::SharedString;
+use rust_i18n::t;
+
+use super::{MenuCommand, MenuEntry};
+use crate::shell::Access;
+
+/// Whether `locale` writes the key after the text, as `(C)`, not under a letter of it.
+fn writes_key_after(locale: &str) -> bool {
+    locale.starts_with("zh") || locale.starts_with("ja")
+}
+
+/// The access key for `letter` in `label`: its first occurrence there, compared without case and
+/// outside `skip`, which is where it is underlined. When the letter isn't in the label (or the
+/// language writes the key after the text), it goes after it as `(C)`, which is still right.
+fn derive_access(letter: char, label: &str, skip: Option<&str>, after: bool) -> Access {
+    if !after {
+        let hole = skip.and_then(|s| label.find(s).map(|at| at..at + s.len()));
+        let found = label.char_indices().find(|(at, c)| {
+            c.to_lowercase().eq(letter.to_lowercase())
+                && !hole.as_ref().is_some_and(|h| h.contains(at))
+        });
+        if let Some((at, key)) = found {
+            return Access { key, at: Some(at) };
+        }
+    }
+    Access {
+        key: letter.to_uppercase().next().unwrap_or(letter),
+        at: None,
+    }
+}
+
+/// The access key of row `name` with `label`, under `locale`'s `access.*` letter; `None` where it
+/// has none.
+fn access_in(locale: &str, name: &str, label: &str, skip: Option<&str>) -> Option<Access> {
+    let key = format!("access.{name}");
+    let letter = t!(key.as_str(), locale = locale).chars().next()?;
+    letter
+        .is_alphanumeric()
+        .then(|| derive_access(letter, label, skip, writes_key_after(locale)))
+}
+
+pub(super) fn own_access(name: &str, label: &str, skip: Option<&str>) -> Option<Access> {
+    access_in(&rust_i18n::locale(), name, label, skip)
+}
+
+/// Whether access keys are drawn underlined, by the Windows rule: not in a menu opened with the
+/// mouse, until a key is pressed in it; from the start in one opened from the keyboard, or when
+/// Windows is set to always underline them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cues(bool);
+
+impl Cues {
+    /// A menu just opened, from the keyboard or not, with Windows' "always underline" as it is.
+    pub(crate) const fn opened(from_keyboard: bool, always: bool) -> Self {
+        Self(from_keyboard || always)
+    }
+
+    pub(crate) const fn shown(self) -> bool {
+        self.0
+    }
+
+    /// The keyboard is in use in the menu.
+    pub(crate) const fn pressed(&mut self) {
+        self.0 = true;
+    }
+}
+
+/// What a letter typed in a menu level comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessHit {
+    /// No enabled item has that key.
+    Nothing,
+    /// One item or icon button has it: run it.
+    Run(MenuCommand),
+    /// One submenu has it: open it (its row).
+    Open(usize),
+    /// Several rows have it: the highlight goes to this one, the next after the highlighted row.
+    Move(usize),
+}
+
+/// Looks `typed` up among the access keys of `entries` (a menu level), whose row `highlighted` is
+/// highlighted. Disabled rows are skipped. Icon buttons count too, but only a lone match runs
+/// them: the highlight can't rest on a button.
+pub(crate) fn access_hit(
+    entries: &[MenuEntry],
+    highlighted: Option<usize>,
+    typed: char,
+) -> AccessHit {
+    let has = |access: Option<Access>| access.is_some_and(|a| a.matches(typed));
+    let mut rows: Vec<usize> = Vec::new();
+    let mut buttons: Vec<MenuCommand> = Vec::new();
+    for (ix, entry) in entries.iter().enumerate() {
+        match entry {
+            MenuEntry::Item(i) if i.enabled && has(i.access) => rows.push(ix),
+            MenuEntry::Submenu {
+                enabled: true,
+                access,
+                ..
+            } if has(*access) => rows.push(ix),
+            MenuEntry::Actions(items) => buttons.extend(
+                items
+                    .iter()
+                    .filter(|i| i.enabled && has(i.access))
+                    .map(|i| i.command),
+            ),
+            _ => {}
+        }
+    }
+    match (rows.as_slice(), buttons.as_slice()) {
+        ([], [command]) => AccessHit::Run(*command),
+        ([ix], []) => match &entries[*ix] {
+            MenuEntry::Item(i) => AccessHit::Run(i.command),
+            _ => AccessHit::Open(*ix),
+        },
+        ([first, ..], _) => {
+            let next = highlighted
+                .and_then(|h| rows.iter().copied().find(|&ix| ix > h))
+                .unwrap_or(*first);
+            AccessHit::Move(next)
+        }
+        _ => AccessHit::Nothing,
+    }
+}
+
+/// `hit` with Shift held: Delete's key then deletes permanently, as Shift+Delete does. Every other
+/// key is the same with or without it.
+pub(super) const fn shift_hit(hit: AccessHit, shift: bool) -> AccessHit {
+    match hit {
+        AccessHit::Run(MenuCommand::Delete) if shift => AccessHit::Run(MenuCommand::DeleteForever),
+        other => other,
+    }
+}
+
+/// Adds rows to a menu already made (what the pane row folded into "⋯", #474). A row keeps its
+/// access key only if no row already there has it, as two rows never share one (#422); "Sort by"
+/// beside a folder's Open loses its O. Sharing with a top-row button is fine, as everywhere.
+pub(super) fn add_rows(entries: &mut Vec<MenuEntry>, added: Vec<MenuEntry>) {
+    let key = |entry: &MenuEntry| match entry {
+        MenuEntry::Item(row) => row.access.map(|a| a.key.to_ascii_lowercase()),
+        MenuEntry::Submenu { access, .. } => access.map(|a| a.key.to_ascii_lowercase()),
+        MenuEntry::Actions(_) | MenuEntry::Separator => None,
+    };
+    for mut entry in added {
+        if let Some(mine) = key(&entry)
+            && entries.iter().any(|row| key(row) == Some(mine))
+        {
+            match &mut entry {
+                MenuEntry::Item(row) => row.access = None,
+                MenuEntry::Submenu { access, .. } => *access = None,
+                MenuEntry::Actions(_) | MenuEntry::Separator => {}
+            }
+        }
+        entries.push(entry);
+    }
+}
+
+/// The command a click runs: Shift+click on Delete deletes permanently, as in File Explorer.
+pub(super) const fn click_command(command: MenuCommand, shift: bool) -> MenuCommand {
+    match command {
+        MenuCommand::Delete if shift => MenuCommand::DeleteForever,
+        other => other,
+    }
+}
+
+/// The text a row with `access` draws, and where the key is in it: the label, with the key
+/// after it as `(O)` in the CJK form.
+pub(super) fn drawn_text(label: SharedString, access: Access) -> (SharedString, usize) {
+    if let Some(at) = access.at {
+        (label, at)
+    } else {
+        let at = label.len() + 1;
+        (format!("{label}({})", access.key).into(), at)
+    }
+}
+
+/// The key an icon button underlines in its label: only one that is a letter of it. The CJK form,
+/// `(N)` after the text, would crowd the small buttons, so [`button_key`] shows that one instead
+/// (#422).
+pub(super) const fn button_text_access(access: Option<Access>) -> Option<Access> {
+    match access {
+        Some(Access { at: Some(_), .. }) => access,
+        _ => None,
+    }
+}
+
+/// The key an icon button shows beside its icon: one that isn't a letter of its label, and only
+/// while the underlines are shown.
+pub(super) const fn button_key(access: Option<Access>, cues: Cues) -> Option<char> {
+    match access {
+        Some(Access { key, at: None }) if cues.shown() => Some(key),
+        _ => None,
+    }
+}
+
+/// Access keys in Arke's own menus (#422).
+#[cfg(test)]
+mod access_tests {
+    use super::super::{MenuItem, action, decorate, item};
+    use super::*;
+
+    const LOCALES: [&str; 7] = ["en", "zh-TW", "zh-CN", "de", "es", "pt-BR", "ja"];
+
+    /// No key for these: every letter of their words was taken by something they share a menu
+    /// with.
+    const NO_KEY: [(&str, &str); 6] = [
+        ("es", "copy_rel"),
+        ("es", "link"),
+        ("es", "keep"),
+        ("es", "free"),
+        ("es", "compare"),
+        ("pt-BR", "compare"),
+    ];
+
+    /// The own items each menu can show at once, by their `access.*` key. An item that never shows
+    /// with another (a folder's "Add to favorites" and "Remove from favorites") is in its own
+    /// copy of the menu. "Open with <app>", the pane items and the PC search ones have no key.
+    const BUTTONS: &[&str] = &["new_folder", "cut", "copy", "rename", "delete"];
+
+    const MENUS: &[(&str, &str)] = &[
+        (
+            "folder",
+            "open open_tab new search_folder fav_add terminal compress move_new new_window shelf \
+         copy_path reveal props more new_folder cut copy rename delete copy_rel link keep \
+         free",
+        ),
+        (
+            "folder_rm",
+            "open open_tab new search_folder fav_remove terminal compress move_new new_window \
+         shelf copy_path reveal props more new_folder cut copy rename delete copy_rel link \
+         keep free",
+        ),
+        (
+            "file_archive",
+            "open compress move_new choose_app shelf copy_path reveal props more cut copy rename \
+         delete extract_to extract_here copy_rel link keep free",
+        ),
+        (
+            "files_archives",
+            "open compress move_new shelf copy_path reveal props more cut copy rename delete \
+         extract_each extract_here copy_rel keep free",
+        ),
+        (
+            "file_image",
+            "open compress move_new choose_app shelf copy_path reveal props more cut copy rename \
+         delete set_bg copy_rel link keep free",
+        ),
+        (
+            "file_json",
+            "open compress move_new choose_app shelf copy_path reveal props more cut copy rename \
+         delete import copy_rel link keep free",
+        ),
+        (
+            "file_lnk",
+            "open compress move_new choose_app shelf copy_path reveal props more cut copy rename \
+         delete file_location copy_rel link keep free",
+        ),
+        (
+            "background",
+            "new paste redo_op view sort_by refresh copy_path open_explorer terminal fav_add \
+         props more undo",
+        ),
+        (
+            "background_rm",
+            "new paste redo_op view sort_by refresh copy_path open_explorer terminal fav_remove \
+         props more undo",
+        ),
+        ("view_sub", "view_details view_icons view_columns"),
+        ("new_bg", "new_folder new_text"),
+        ("new_in", "new_file_in new_folder_in"),
+        ("sort_sub", "asc desc"),
+        (
+            "path",
+            "copy_address copy_as_path edit_address clear_history",
+        ),
+        ("drop", "drop_move drop_copy drop_shortcut drop_cancel"),
+        ("header", "reset_cols"),
+        (
+            "background_op",
+            "new paste redo_op view sort_by refresh copy_path open_explorer terminal fav_add \
+         props more undo_op",
+        ),
+        (
+            "background_rm_op",
+            "new paste redo_op view sort_by refresh copy_path open_explorer terminal fav_remove \
+         props more undo_op",
+        ),
+    ];
+
+    /// The `access.*` key of each row and the `menu.*`-style key of the label it comes with.
+    const LABELS: &str = "open=menu.open open_tab=menu.open_in_new_tab new=menu.new new_folder=menu.new_folder \
+         new_text=menu.new_text_file new_file_in=menu.new_file_in \
+         new_folder_in=menu.new_folder_in search_folder=menu.search_in_folder \
+         fav_add=sidebar.add_favorite fav_remove=sidebar.remove_favorite \
+         terminal=menu.open_terminal extract_to=menu.extract_to extract_each=menu.extract_each \
+         extract_here=menu.extract_here set_bg=menu.set_background \
+         import=menu.import_settings compress=menu.compress move_new=menu.move_to_new_folder \
+         new_window=menu.open_new_window link=menu.go_to_link_target \
+         file_location=menu.open_file_location choose_app=menu.choose_app \
+         shelf=menu.add_to_shelf copy_path=menu.copy_path copy_rel=menu.copy_relative_path \
+         reveal=menu.reveal_in_explorer props=menu.properties more=menu.more_options \
+         keep=menu.keep_on_device free=menu.free_up_space cut=menu.cut copy=menu.copy \
+         rename=menu.rename delete=menu.delete paste=menu.paste undo=menu.undo \
+         undo_op=menu.undo_op redo_op=menu.redo_op refresh=menu.refresh \
+         open_explorer=menu.open_in_explorer view=menu.view view_details=menu.view_details \
+         view_icons=view.icons view_columns=settings.view_columns sort_by=settings.sort_by \
+         asc=settings.ascending desc=settings.descending copy_address=menu.copy_address \
+         copy_as_path=menu.copy_as_path edit_address=menu.edit_address \
+         clear_history=menu.clear_history reset_cols=menu.reset_column_order \
+         drop_move=dnd.menu_move drop_copy=dnd.menu_copy drop_shortcut=dnd.menu_shortcut \
+         drop_cancel=dnd.menu_cancel sync=compare.sync_tip compare=compare.compare_tip";
+
+    /// The pane row's "⋯" adds to a menu (#474): "Sort by" to the selection's, and in a split
+    /// tab synchronized browsing and compare to it or to the folder's.
+    fn more_menus() -> Vec<(String, String)> {
+        const SELECTION: [&str; 7] = [
+            "folder",
+            "folder_rm",
+            "file_archive",
+            "files_archives",
+            "file_image",
+            "file_json",
+            "file_lnk",
+        ];
+        MENUS
+            .iter()
+            .filter_map(|(menu, names)| {
+                let added = if menu.starts_with("background") {
+                    "sync compare"
+                } else if SELECTION.contains(menu) {
+                    // "Sort by" comes too, but keeps its key only where no row has it
+                    // (`add_rows`): beside Open, every language's is taken.
+                    "sync compare"
+                } else {
+                    return None;
+                };
+                Some((format!("{menu}, from ⋯"), format!("{names} {added}")))
+            })
+            .collect()
+    }
+
+    fn letter(locale: &str, name: &str) -> Option<char> {
+        let key = format!("access.{name}");
+        let text = t!(key.as_str(), locale = locale);
+        assert!(text != key.as_str(), "{locale}: {key} is not translated");
+        text.chars().next().filter(|c| c.is_alphanumeric())
+    }
+
+    #[test]
+    fn no_two_items_of_a_menu_share_an_access_key() {
+        let menus: Vec<(String, String)> = MENUS
+            .iter()
+            .map(|(menu, names)| ((*menu).to_owned(), (*names).to_owned()))
+            .chain(more_menus())
+            .collect();
+        for locale in LOCALES {
+            for (menu, names) in &menus {
+                let mut seen: Vec<(char, &str)> = Vec::new();
+                for name in names.split_whitespace() {
+                    let Some(letter) = letter(locale, name) else {
+                        assert!(
+                            NO_KEY.iter().any(|&(l, n)| l == locale && n == name),
+                            "{locale}: access.{name} has no letter"
+                        );
+                        continue;
+                    };
+                    let letter = letter.to_ascii_lowercase();
+                    // A row may share its letter with a top-row button: the letter only
+                    // highlights the row (`access_hit`). Two rows or two buttons may not.
+                    // ("New folder" is a row in the "New" menu.)
+                    let is_button = |n: &str| BUTTONS.contains(&n) && menu != "new_bg";
+                    let button = is_button(name);
+                    if let Some((_, other)) = seen
+                        .iter()
+                        .find(|(l, o)| *l == letter && is_button(o) == button)
+                    {
+                        panic!("{locale}, {menu}: {other} and {name} share the key {letter}");
+                    }
+                    seen.push((letter, name));
+                }
+            }
+        }
+    }
+
+    /// A letter that is not in its label would fall back to `(K)` after the text, which is right
+    /// but not what our own languages are meant to do: every Western letter is in its word.
+    #[test]
+    fn every_letter_of_a_western_language_is_in_its_label() {
+        for locale in ["en", "de", "es", "pt-BR"] {
+            for pair in LABELS.split_whitespace() {
+                let (name, label_key) = pair.split_once('=').expect("name=key");
+                let Some(letter) = letter(locale, name) else {
+                    continue;
+                };
+                let label = t!(label_key, locale = locale, name = "", dest = "", op = "");
+                let access = access_in(locale, name, &label, None).expect("a letter");
+                assert!(
+                    access
+                        .at
+                        .is_some_and(|at| label[at..].starts_with(access.key)),
+                    "{locale}: {letter} is not in {label:?} ({name})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_and_japanese_write_the_key_after_the_text() {
+        for locale in ["zh-TW", "zh-CN", "ja"] {
+            for pair in LABELS.split_whitespace() {
+                let (name, label_key) = pair.split_once('=').expect("name=key");
+                let label = t!(label_key, locale = locale, name = "", dest = "", op = "");
+                let access = access_in(locale, name, &label, None).expect("a letter");
+                assert_eq!(access.at, None, "{locale}: {name}");
+                assert!(access.key.is_ascii_uppercase(), "{locale}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_key_is_the_first_occurrence_of_the_letter_outside_what_was_put_in() {
+        let at = |letter, label, skip| derive_access(letter, label, skip, false);
+        assert_eq!(
+            at('c', "Copy", None),
+            Access {
+                key: 'C',
+                at: Some(0)
+            }
+        );
+        assert_eq!(
+            at('P', "Copy path", None),
+            Access {
+                key: 'p',
+                at: Some(2)
+            }
+        );
+        // The name put in is passed over: "Move to a" has its own `o` first.
+        assert_eq!(at('o', "Move to Zoo", Some("Zoo")).at, Some(1));
+        assert_eq!(at('z', "Move to Zoo", Some("Zoo")).at, None);
+        // A letter the label doesn't have, and a language that writes it after the text.
+        assert_eq!(at('q', "Copy", None), Access { key: 'Q', at: None });
+        assert_eq!(
+            derive_access('c', "複製", None, true),
+            Access { key: 'C', at: None }
+        );
+    }
+
+    fn keyed(label: &str, letter: char, command: MenuCommand) -> MenuEntry {
+        match item(label.to_owned(), None, command) {
+            MenuEntry::Item(row) => MenuEntry::Item(MenuItem {
+                access: Some(derive_access(letter, label, None, false)),
+                ..row
+            }),
+            other => other,
+        }
+    }
+
+    fn off(label: &str, letter: char, command: MenuCommand) -> MenuEntry {
+        match keyed(label, letter, command) {
+            MenuEntry::Item(row) => MenuEntry::Item(MenuItem {
+                enabled: false,
+                ..row
+            }),
+            other => other,
+        }
+    }
+
+    fn button(label: &str, letter: char, command: MenuCommand, enabled: bool) -> MenuItem {
+        MenuItem {
+            access: Some(derive_access(letter, label, None, false)),
+            ..action(label.to_owned(), command, enabled)
+        }
+    }
+
+    fn submenu(label: &str, letter: char, enabled: bool) -> MenuEntry {
+        MenuEntry::Submenu {
+            label: label.to_owned().into(),
+            access: Some(derive_access(letter, label, None, false)),
+            enabled,
+            icon: None,
+            glyph: None,
+            children: Vec::new(),
+            shell: false,
+            lazy: None,
+            key: None,
+            pin: None,
+        }
+    }
+
+    /// Rows "⋯" adds keep their key only where no row has it yet (#474).
+    #[test]
+    fn rows_added_to_a_menu_give_up_a_key_a_row_has() {
+        use MenuCommand as C;
+        let mut entries = vec![
+            keyed("Open", 'o', C::Open),
+            MenuEntry::Actions(vec![button("Rename", 'm', C::Rename, true)]),
+        ];
+        add_rows(
+            &mut entries,
+            vec![
+                MenuEntry::Separator,
+                submenu("Sort by", 'o', true),
+                keyed("Synchronized browsing", 'n', C::ToggleSync),
+                keyed("Compare folders", 'm', C::ToggleCompare),
+            ],
+        );
+        let keys: Vec<Option<char>> = entries
+            .iter()
+            .map(|entry| match entry {
+                MenuEntry::Item(row) => row.access.map(|a| a.key),
+                MenuEntry::Submenu { access, .. } => access.map(|a| a.key),
+                _ => None,
+            })
+            .collect();
+        // Sort by loses the O Open has; Compare keeps the M it shares with a button.
+        assert_eq!(keys, [Some('O'), None, None, None, Some('n'), Some('m')]);
+        assert_eq!(access_hit(&entries, None, 'o'), AccessHit::Run(C::Open));
+    }
+
+    #[test]
+    fn a_letter_with_one_match_runs_it_shift_or_not() {
+        use MenuCommand as C;
+        let entries = [
+            keyed("Open", 'o', C::Open),
+            keyed("Cut", 't', C::Cut),
+            keyed("Copy", 'c', C::Copy),
+        ];
+        assert_eq!(access_hit(&entries, None, 'c'), AccessHit::Run(C::Copy));
+        assert_eq!(access_hit(&entries, Some(0), 'C'), AccessHit::Run(C::Copy));
+        assert_eq!(access_hit(&entries, None, 'T'), AccessHit::Run(C::Cut));
+    }
+
+    #[test]
+    fn open_in_terminal_takes_t_and_shares_it_with_cut() {
+        use MenuCommand as C;
+        let label = t!("menu.open_terminal", locale = "en");
+        let access = access_in("en", "terminal", &label, None).expect("a letter");
+        assert_eq!(access.key, 'T');
+        let entries = [
+            keyed("Cut", 't', C::Cut),
+            keyed("Open in Terminal", 't', C::OpenTerminal),
+        ];
+        // The first T lights one, the next moves to the other, and a third wraps.
+        assert_eq!(access_hit(&entries, None, 't'), AccessHit::Move(0));
+        assert_eq!(access_hit(&entries, Some(0), 't'), AccessHit::Move(1));
+        assert_eq!(access_hit(&entries, Some(1), 't'), AccessHit::Move(0));
+        // Alone, it runs at once.
+        assert_eq!(
+            access_hit(&entries[1..], None, 't'),
+            AccessHit::Run(C::OpenTerminal)
+        );
+    }
+
+    #[test]
+    fn shift_with_deletes_key_deletes_for_good_and_nothing_else_changes() {
+        use MenuCommand as C;
+        let buttons = MenuEntry::Actions(vec![
+            button("Cut", 't', C::Cut, true),
+            button("Delete", 'd', C::Delete, true),
+        ]);
+        let entries = [keyed("Open", 'o', C::Open), buttons];
+        let hit = |typed, shift| shift_hit(access_hit(&entries, None, typed), shift);
+        assert_eq!(hit('D', true), AccessHit::Run(C::DeleteForever));
+        assert_eq!(hit('d', false), AccessHit::Run(C::Delete));
+        assert_eq!(hit('T', true), AccessHit::Run(C::Cut));
+        assert_eq!(hit('O', true), AccessHit::Run(C::Open));
+        assert_eq!(hit('Z', true), AccessHit::Nothing);
+    }
+
+    #[test]
+    fn a_button_sharing_a_rows_key_is_not_underlined() {
+        use MenuCommand as C;
+        let mut entries = [
+            keyed("Open in Terminal", 't', C::OpenTerminal),
+            MenuEntry::Actions(vec![
+                button("Cut", 't', C::Cut, true),
+                button("Copy", 'c', C::Copy, true),
+            ]),
+        ];
+        decorate(&mut entries);
+        let MenuEntry::Actions(items) = &entries[1] else {
+            return;
+        };
+        assert_eq!(items[0].access, None);
+        assert!(items[1].access.is_some());
+        // The row is now the only T, so it runs at once.
+        assert_eq!(
+            access_hit(&entries, None, 't'),
+            AccessHit::Run(C::OpenTerminal)
+        );
+    }
+
+    #[test]
+    fn a_submenu_with_the_key_is_opened() {
+        use MenuCommand as C;
+        let entries = [keyed("Open", 'o', C::Open), submenu("New", 'w', true)];
+        assert_eq!(access_hit(&entries, None, 'w'), AccessHit::Open(1));
+    }
+
+    #[test]
+    fn rows_sharing_a_key_take_turns_and_wrap() {
+        use MenuCommand as C;
+        let entries = [
+            keyed("Copy", 'c', C::Copy),
+            keyed("Open", 'o', C::Open),
+            keyed("Copy path", 'c', C::CopyPath),
+            keyed("Cut", 't', C::Cut),
+        ];
+        assert_eq!(access_hit(&entries, None, 'c'), AccessHit::Move(0));
+        assert_eq!(access_hit(&entries, Some(0), 'c'), AccessHit::Move(2));
+        assert_eq!(access_hit(&entries, Some(2), 'c'), AccessHit::Move(0));
+        // From a row that doesn't have the key: the next one after it.
+        assert_eq!(access_hit(&entries, Some(1), 'c'), AccessHit::Move(2));
+    }
+
+    #[test]
+    fn a_key_nothing_has_does_nothing() {
+        use MenuCommand as C;
+        let entries = [
+            keyed("Open", 'o', C::Open),
+            keyed("Cut", 't', C::Cut),
+            MenuEntry::Separator,
+        ];
+        assert_eq!(access_hit(&entries, Some(1), 'z'), AccessHit::Nothing);
+        assert_eq!(access_hit(&[], None, 'o'), AccessHit::Nothing);
+    }
+
+    #[test]
+    fn disabled_rows_are_skipped() {
+        use MenuCommand as C;
+        let entries = [
+            off("Copy", 'c', C::Copy),
+            keyed("Copy path", 'c', C::CopyPath),
+        ];
+        assert_eq!(access_hit(&entries, None, 'c'), AccessHit::Run(C::CopyPath));
+        let entries = [off("Copy", 'c', C::Copy), off("Cut", 't', C::Cut)];
+        assert_eq!(access_hit(&entries, None, 'c'), AccessHit::Nothing);
+        assert_eq!(
+            access_hit(&[submenu("View", 'v', false)], None, 'v'),
+            AccessHit::Nothing
+        );
+    }
+
+    #[test]
+    fn the_icon_row_takes_part_with_its_own_letters() {
+        use MenuCommand as C;
+        let buttons = MenuEntry::Actions(vec![
+            button("Cut", 't', C::Cut, true),
+            button("Delete", 'd', C::Delete, false),
+            button("Rename", 'n', C::Rename, true),
+        ]);
+        let entries = [keyed("Open", 'o', C::Open), buttons.clone()];
+        assert_eq!(access_hit(&entries, None, 't'), AccessHit::Run(C::Cut));
+        assert_eq!(access_hit(&entries, None, 'n'), AccessHit::Run(C::Rename));
+        // Disabled, like the rows.
+        assert_eq!(access_hit(&entries, None, 'd'), AccessHit::Nothing);
+        // A row and a button with the same key: the row takes the highlight, nothing runs.
+        let entries = [keyed("Cut all", 't', C::Open), buttons];
+        assert_eq!(access_hit(&entries, None, 't'), AccessHit::Move(0));
+    }
+
+    #[test]
+    fn the_underlines_follow_how_the_menu_opened() {
+        // Opened with the mouse: hidden, until a key is pressed in it.
+        let mut cues = Cues::opened(false, false);
+        assert!(!cues.shown());
+        cues.pressed();
+        assert!(cues.shown());
+        // Opened from the keyboard, or with Windows set to always underline them: shown.
+        assert!(Cues::opened(true, false).shown());
+        assert!(Cues::opened(false, true).shown());
+        assert!(!Cues::default().shown());
+    }
+
+    #[test]
+    fn icon_buttons_never_write_their_key_after_the_text() {
+        let off = Cues::opened(false, false);
+        let on = Cues::opened(true, false);
+        // The CJK form: no "(N)" in the text; N shows beside the icon, with the underlines only.
+        let cjk = Some(derive_access('n', "新增資料夾", None, true));
+        assert_eq!(button_text_access(cjk), None);
+        assert_eq!(
+            (button_key(cjk, off), button_key(cjk, on)),
+            (None, Some('N'))
+        );
+        // A letter of the label: underlined in it, as in the rows, and nothing beside the icon.
+        let latin = Some(derive_access('n', "New folder", None, false));
+        assert_eq!(button_text_access(latin), latin);
+        assert_eq!(button_key(latin, on), None);
+        // A Latin label without the letter shows it beside the icon too.
+        let missing = Some(derive_access('x', "Delete", None, false));
+        assert_eq!(button_text_access(missing), None);
+        assert_eq!(button_key(missing, on), Some('X'));
+        assert_eq!(
+            (button_text_access(None), button_key(None, on)),
+            (None, None)
+        );
+    }
+}

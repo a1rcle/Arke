@@ -4,33 +4,23 @@
 //! Confirming starts `arke --uninstall --wait-pid <this process>` and quits; that process removes
 //! everything once this one is gone and shows the summary (`uninstall.rs`).
 
-use std::borrow::Cow;
-
-use gpui::{
-    AnimationExt, App, ClickEvent, Context, FocusHandle, KeyBinding, SharedString, Window, actions,
-    div, prelude::*,
-};
+use gpui::{App, ClickEvent, Context, FocusHandle, KeyBinding, Window, actions, div, prelude::*};
 use rust_i18n::t;
 
-use super::Workspace;
-use super::settings_panel::card;
-use crate::a11y::A11yExt as _;
+use super::settings_panel::{SettingsPanel, card};
 use crate::assets::Icon;
-use crate::keynav::KeyStop as _;
-use crate::theme::{self, UiFont as _};
+use crate::components::{Button, ButtonVariant, Dialog, DialogButtons, DialogWidth, error_line};
+use crate::motion::Leaving;
+use crate::theme;
 use crate::uninstall::{self, Step};
 
-actions!(workspace, [CancelUninstall, DialogNext, DialogPrev]);
+actions!(workspace, [CancelUninstall]);
 
 const CONTEXT: &str = "UninstallDialog";
 
 pub(super) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("escape", CancelUninstall, Some(CONTEXT)),
-        // Tab stays in the dialog (#322).
-        KeyBinding::new("tab", DialogNext, Some(CONTEXT)),
-        KeyBinding::new("shift-tab", DialogPrev, Some(CONTEXT)),
-    ]);
+    // Tab staying in the dialog (#322) is the dialog's own (`components::dialog`).
+    cx.bind_keys([KeyBinding::new("escape", CancelUninstall, Some(CONTEXT))]);
 }
 
 /// The open confirmation.
@@ -43,69 +33,30 @@ pub(super) struct UninstallAsk {
     focus: FocusHandle,
 }
 
-/// The About card's button: outlined in the danger color, so it reads as destructive without
-/// shouting next to the other cards.
-fn danger_button(
-    id: &'static str,
-    label: Cow<'static, str>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::AnyElement {
-    let label = SharedString::from(label.into_owned());
-    crate::components::Button::new(id, label.clone())
-        .variant(crate::components::ButtonVariant::DangerOutline)
-        .into_div()
-        .debug_selector(move || id.to_owned())
-        .a11y_button(label)
-        .key_stop()
-        .on_click(on_click)
-        .into_any_element()
-}
-
 /// Settings > About row.
-pub(super) fn uninstall_card(cx: &mut Context<Workspace>) -> gpui::AnyElement {
+pub(super) fn uninstall_card(cx: &mut Context<SettingsPanel>) -> gpui::AnyElement {
     card(
         Icon::Trash,
         t!("uninstall.title"),
         Some(t!("uninstall.desc")),
-        danger_button(
-            "uninstall-open",
-            t!("uninstall.button"),
-            cx.listener(|this, _: &ClickEvent, window, cx| this.ask_uninstall(window, cx)),
-        ),
+        // Outlined in the danger color: destructive, without shouting next to the other cards.
+        Button::new("uninstall-open", t!("uninstall.button").into_owned())
+            .variant(ButtonVariant::DangerOutline)
+            .key_stop()
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.ask_uninstall(window, cx)),
+            )
+            .into_any_element(),
     )
 }
 
-/// Dialog button: the primary one is filled in the danger color, the other outlined.
-fn dialog_button(
-    id: &'static str,
-    label: Cow<'static, str>,
-    primary: bool,
-) -> gpui::Stateful<gpui::Div> {
-    use crate::components::{Button, ButtonSize, ButtonVariant};
-    let label = SharedString::from(label.into_owned());
-    Button::new(id, label.clone())
-        .variant(if primary {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Standard
-        })
-        .size(ButtonSize::Regular)
-        .into_div()
-        .debug_selector(move || id.to_owned())
-        .a11y_button(label)
-        .key_stop()
-}
-
-impl Workspace {
+impl SettingsPanel {
     /// Opens the confirmation and asks Windows in the background whether the search service is
     /// installed.
     pub(super) fn ask_uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.pages.settings else {
-            return;
-        };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        page.uninstall = Some(UninstallAsk {
+        self.uninstall = Some(UninstallAsk {
             keep_settings: false,
             service: None,
             error: None,
@@ -118,12 +69,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             if let Ok(installed) = rx.recv_async().await {
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(ask) = this
-                        .pages
-                        .settings
-                        .as_mut()
-                        .and_then(|p| p.uninstall.as_mut())
-                    {
+                    if let Some(ask) = this.uninstall.as_mut() {
                         ask.service = Some(installed);
                         cx.notify();
                     }
@@ -134,27 +80,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Esc, Cancel or a press outside: the confirmation fades out.
     fn cancel_uninstall(
         &mut self,
         _: &CancelUninstall,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(page) = &mut self.pages.settings
-            && page.uninstall.take().is_some()
-        {
-            window.focus(&page.focus, cx);
+        if let Some(ask) = self.uninstall.take() {
+            window.focus(&self.focus, cx);
+            Leaving::start(self, ask, |this| &mut this.uninstall_closing, cx);
             cx.notify();
         }
     }
 
     fn toggle_keep_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(ask) = self
-            .pages
-            .settings
-            .as_mut()
-            .and_then(|p| p.uninstall.as_mut())
-        {
+        if let Some(ask) = self.uninstall.as_mut() {
             ask.keep_settings = !ask.keep_settings;
             cx.notify();
         }
@@ -162,12 +103,7 @@ impl Workspace {
 
     /// "Remove Arke": hands over to `arke --uninstall` and quits.
     fn confirm_uninstall(&mut self, cx: &mut Context<Self>) {
-        let Some(ask) = self
-            .pages
-            .settings
-            .as_mut()
-            .and_then(|p| p.uninstall.as_mut())
-        else {
+        let Some(ask) = self.uninstall.as_mut() else {
             return;
         };
         match uninstall::start_from_app(ask.keep_settings) {
@@ -192,23 +128,20 @@ impl Workspace {
     /// Whether the confirmation is open, and with "Keep my settings" ticked (tests).
     #[cfg(test)]
     pub(crate) fn uninstall_ask_for_test(&self) -> Option<bool> {
-        self.pages
-            .settings
-            .as_ref()
-            .and_then(|p| p.uninstall.as_ref())
-            .map(|a| a.keep_settings)
+        self.uninstall.as_ref().map(|a| a.keep_settings)
     }
 
-    /// The confirmation over the settings page, or `None` when closed.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The dialog reads top to bottom: title, list, option, notes, buttons"
-    )]
+    /// The confirmation over the settings page (or one cancelled, fading out), or `None` when
+    /// closed.
     pub(super) fn render_uninstall_dialog(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let ask = self.pages.settings.as_ref()?.uninstall.as_ref()?;
+        let (ask, leaving) = match (&self.uninstall, &self.uninstall_closing) {
+            (Some(ask), _) => (ask, None),
+            (None, Some(ghost)) => (&ghost.value, Some(ghost.id("uninstall-leave"))),
+            (None, None) => return None,
+        };
         let machine = uninstall::Machine::detect(ask.service == Some(true))?;
         let steps = uninstall::plan(&machine, ask.keep_settings);
         let items = steps
@@ -240,138 +173,64 @@ impl Workspace {
             .collect::<Vec<_>>();
         let has_service = steps.contains(&Step::RemoveService);
         let keep = ask.keep_settings;
-        let panel = div()
-            .id("uninstall-dialog")
-            .a11y(gpui::Role::AlertDialog, t!("uninstall.confirm_title"))
-            .key_context(CONTEXT)
-            .track_focus(&ask.focus)
-            .on_action(cx.listener(Self::cancel_uninstall))
-            .on_action(cx.listener(|this, _: &DialogNext, window, cx| {
-                if let Some(ask) = this
-                    .pages
-                    .settings
-                    .as_ref()
-                    .and_then(|p| p.uninstall.as_ref())
-                {
-                    crate::keynav::next_within(&ask.focus.clone(), window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &DialogPrev, window, cx| {
-                if let Some(ask) = this
-                    .pages
-                    .settings
-                    .as_ref()
-                    .and_then(|p| p.uninstall.as_ref())
-                {
-                    crate::keynav::prev_within(&ask.focus.clone(), window, cx);
-                }
-            }))
-            .w(crate::theme::scaled_px(520.))
-            .max_w_full()
-            .p(theme::s_20())
-            .flex()
-            .flex_col()
-            .gap(theme::s_12())
-            .rounded(theme::r_12())
-            .bg(theme::overlay())
-            .shadow(theme::elev_3())
-            .ui_font()
-            .text_size(theme::fs_13())
-            .text_color(theme::text())
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_size(theme::fs_15())
-                    .font_weight(theme::FW_STRONG)
-                    .child(t!("uninstall.confirm_title").into_owned()),
-            )
-            .child(
-                div()
-                    .text_color(theme::text_muted())
-                    .child(t!("uninstall.intro").into_owned()),
-            )
-            .child(div().flex().flex_col().gap(theme::s_6()).children(items))
-            .child(
-                div()
-                    .pt(theme::s_4())
-                    .flex()
-                    .flex_col()
-                    .gap(theme::s_4())
-                    .child(super::report_page::check_row(
-                        "uninstall-keep",
-                        t!("uninstall.keep"),
-                        keep,
-                        {
-                            let workspace = cx.entity().downgrade();
-                            move |cx| {
-                                let _ = workspace.update(cx, Self::toggle_keep_settings);
-                            }
-                        },
-                    ))
-                    .child(
-                        div()
-                            .pl(theme::icon() + theme::s_8())
-                            .text_size(theme::fs_12())
-                            .text_color(theme::text_subtle())
-                            .child(t!("uninstall.keep_desc").into_owned()),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(theme::fs_12())
-                    .text_color(theme::text_muted())
-                    .when(has_service, |d| {
-                        d.child(div().child(t!("uninstall.uac_note").into_owned()))
-                    })
-                    .child(div().child(t!("uninstall.closes_note").into_owned())),
-            )
-            .children(ask.error.clone().map(|error| {
-                div()
-                    .text_size(theme::fs_12())
-                    .text_color(theme::danger())
-                    .child(error)
-            }))
-            .child(
-                div()
-                    .pt(theme::s_8())
-                    .flex()
-                    .justify_end()
-                    .gap(theme::s_8())
-                    .child(
-                        dialog_button("uninstall-cancel", t!("confirm.cancel"), false).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.cancel_uninstall(&CancelUninstall, window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        dialog_button("uninstall-confirm", t!("uninstall.ok"), true).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_uninstall(cx)),
-                        ),
-                    ),
-            );
-        Some(
+        let dialog = Dialog::new(
+            "uninstall-dialog",
+            t!("uninstall.confirm_title").into_owned(),
+        )
+        .alert(true)
+        .width(DialogWidth::Form)
+        .message(t!("uninstall.intro").into_owned())
+        .leaving(leaving)
+        .key_context(CONTEXT)
+        .focus_scope(&ask.focus)
+        .on_action(cx.listener(Self::cancel_uninstall))
+        .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+            this.cancel_uninstall(&CancelUninstall, window, cx);
+        }))
+        .child(div().flex().flex_col().gap(theme::s_6()).children(items))
+        .child(
             div()
-                .id("uninstall-veil")
-                .absolute()
-                .inset_0()
-                .p(theme::s_16())
+                .pt(theme::s_4())
                 .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme::veil())
-                .occlude()
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
+                .flex_col()
+                .gap(theme::s_4())
+                .child(super::report_page::check_row(
+                    "uninstall-keep",
+                    t!("uninstall.keep"),
+                    keep,
+                    {
+                        let panel = cx.entity().downgrade();
+                        move |cx| {
+                            let _ = panel.update(cx, Self::toggle_keep_settings);
+                        }
+                    },
+                ))
+                .child(
+                    theme::type_caption(div().pl(theme::icon() + theme::s_8()))
+                        .child(t!("uninstall.keep_desc").into_owned()),
+                ),
+        )
+        .child(
+            theme::type_detail(div())
+                .when(has_service, |d| {
+                    d.child(div().child(t!("uninstall.uac_note").into_owned()))
+                })
+                .child(div().child(t!("uninstall.closes_note").into_owned())),
+        )
+        .children(ask.error.clone().map(error_line))
+        .buttons(
+            DialogButtons::new(
+                Button::new("uninstall-cancel", t!("confirm.cancel").into_owned()).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.cancel_uninstall(&CancelUninstall, window, cx);
                     }),
-                )
-                .child(panel)
-                .with_animation("uninstall-appear", crate::motion::enter(), |el, t| {
-                    crate::motion::slide_in(el, t, 0., 0.)
-                })
-                .into_any_element(),
-        )
+                ),
+                Button::new("uninstall-confirm", t!("uninstall.ok").into_owned()).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_uninstall(cx)),
+                ),
+            )
+            .danger(true),
+        );
+        Some(dialog.into_any_element())
     }
 }

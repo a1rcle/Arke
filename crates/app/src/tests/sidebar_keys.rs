@@ -97,7 +97,7 @@ fn region(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> &'static str {
 }
 
 fn cursor(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
-    ws.update(cx, |ws, _| ws.sidebar_cursor_for_test())
+    ws.update(cx, |ws, cx| ws.sidebar().read(cx).cursor())
 }
 
 /// F6 goes from the list to the sidebar, the path bar, the pane row's buttons, the search box and
@@ -163,8 +163,10 @@ fn f6_lands_on_the_nearest_folder_above_when_the_current_one_is_hidden(cx: &mut 
     assert_eq!(region(&ws, cx), "sidebar");
     assert_eq!(cursor(&ws, cx).as_deref(), Some(r"tree-0-C:\"));
     assert!(
-        !ws.update(cx, |ws, _| ws
-            .tree_for_test()
+        !ws.update(cx, |ws, cx| ws
+            .sidebar()
+            .read(cx)
+            .tree()
             .is_open(Path::new(r"C:\"), false)),
         "nothing opens for it"
     );
@@ -306,8 +308,10 @@ fn the_arrow_keys_switch_drives(cx: &mut TestAppContext) {
     );
     key(cx, "left");
     assert!(
-        !ws.update(cx, |ws, _| ws
-            .tree_for_test()
+        !ws.update(cx, |ws, cx| ws
+            .sidebar()
+            .read(cx)
+            .tree()
             .is_open(Path::new(r"C:\"), false)),
         "the drive collapses"
     );
@@ -376,10 +380,8 @@ fn a_click_in_the_sidebar_leaves_the_keyboard_in_the_list(cx: &mut TestAppContex
 #[gpui::test]
 fn the_path_bar_folders_have_the_sidebar_menu(cx: &mut TestAppContext) {
     let (ws, cx) = window(cx);
-    let labels = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test())
-            .unwrap_or_default()
-    };
+    let labels =
+        |cx: &mut VisualTestContext| ws.update(cx, |ws, _| ws.menu_labels()).unwrap_or_default();
     let right_click = |cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>| {
         cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());

@@ -29,6 +29,8 @@
 //!   whole menu is still being read.
 //! - A submenu filled only when opened (`platform::context_menu::fill_submenu`) is filled in the
 //!   host that read its menu, answered the same way.
+//! - The drag-and-drop handlers of a folder (an archiver's "Extract here") are found and read the
+//!   same way, one at a time, for Arke's drop menu, and their items run here too.
 //!
 //! Transport is one JSON message per line over stdin/stdout. Arke reads and writes on
 //! dedicated threads; the UI thread never waits on the host.
@@ -96,6 +98,20 @@ enum HostRequest {
         background: bool,
         #[serde(default)]
         extended: bool,
+        handler: MenuHandler,
+        /// Arke's menu asking; older menus' extension menus are released.
+        group: u64,
+    },
+    /// The drag-and-drop handlers of `folder` (answered at once, beside a whole menu being read).
+    DropHandlers {
+        id: u64,
+        folder: PathBuf,
+    },
+    /// One drag-and-drop handler's menu for `paths` dropped on `folder` (answered when ready).
+    QueryDropHandler {
+        id: u64,
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
         handler: MenuHandler,
         /// Arke's menu asking; older menus' extension menus are released.
         group: u64,
@@ -259,6 +275,8 @@ where
                 }
                 HostRequest::Handlers { .. }
                 | HostRequest::QueryHandler { .. }
+                | HostRequest::DropHandlers { .. }
+                | HostRequest::QueryDropHandler { .. }
                 | HostRequest::FillSubmenu { .. } => continue,
             };
             send_reply(&reply);
@@ -342,6 +360,8 @@ fn start_reader<R: BufRead + Send + 'static>(
                 match request {
                     HostRequest::Handlers { .. }
                     | HostRequest::QueryHandler { .. }
+                    | HostRequest::DropHandlers { .. }
+                    | HostRequest::QueryDropHandler { .. }
                     | HostRequest::FillSubmenu { .. } => {
                         serve_extension(request, send_reply.clone());
                     }
@@ -382,6 +402,31 @@ fn serve_extension(request: HostRequest, send_reply: impl Fn(&HostReply) + Send 
                     let started = std::time::Instant::now();
                     let menu = crate::platform::context_menu::query_handler(
                         &paths, background, extended, &handler, group,
+                    );
+                    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    HostReply {
+                        id,
+                        result: menu
+                            .map(|menu| Reply::Part { menu, ms })
+                            .map_err(|e| e.to_string()),
+                    }
+                }
+                HostRequest::DropHandlers { id, folder } => HostReply {
+                    id,
+                    result: Ok(Reply::Handlers(
+                        crate::platform::context_menu::drop_handlers(&folder),
+                    )),
+                },
+                HostRequest::QueryDropHandler {
+                    id,
+                    paths,
+                    folder,
+                    handler,
+                    group,
+                } => {
+                    let started = std::time::Instant::now();
+                    let menu = crate::platform::context_menu::query_drop_handler(
+                        &paths, &folder, &handler, group,
                     );
                     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     HostReply {
@@ -1112,6 +1157,62 @@ pub(crate) fn query_handler(
             paths: paths.to_vec(),
             background,
             extended,
+            handler: handler.clone(),
+            group,
+        })?;
+        Ok((h.generation, wait))
+    })?;
+    match wait.recv_timeout(QUERY_TIMEOUT) {
+        Ok(Ok(Reply::Part { mut menu, ms })) => {
+            menu.session = (generation << 32) | (menu.session & 0xFFFF_FFFF);
+            Ok((menu, Duration::from_millis(ms)))
+        }
+        Ok(Err(e)) => Err(e),
+        Err(flume::RecvTimeoutError::Timeout) => Err(ShellError::HostTimeout),
+        Ok(Ok(_)) | Err(flume::RecvTimeoutError::Disconnected) => Err(ShellError::HostGone),
+    }
+}
+
+/// The drag-and-drop handlers of `folder`, whose items go in Arke's drop menu. Call from a
+/// background thread.
+pub(crate) fn drop_menu_handlers(folder: &std::path::Path) -> Result<Vec<MenuHandler>, ShellError> {
+    if !isolated() {
+        return Ok(crate::platform::context_menu::drop_handlers(folder));
+    }
+    let wait = with_host(|h| {
+        submit(h, |id| HostRequest::DropHandlers {
+            id,
+            folder: folder.to_path_buf(),
+        })
+    })?;
+    match wait.recv_timeout(QUERY_TIMEOUT) {
+        Ok(Ok(Reply::Handlers(found))) => Ok(found),
+        Ok(Err(e)) => Err(e),
+        Err(flume::RecvTimeoutError::Timeout) => Err(ShellError::HostTimeout),
+        Ok(Ok(_)) | Err(flume::RecvTimeoutError::Disconnected) => Err(ShellError::HostGone),
+    }
+}
+
+/// One drag-and-drop handler's menu for `paths` let go on `folder`, read in the host on a thread
+/// of its own, and how long that took. Its items are invoked and released like a single
+/// extension's ([`query_handler`]); `group` is the same. Call from a background thread.
+pub(crate) fn query_drop_handler(
+    paths: &[PathBuf],
+    folder: &std::path::Path,
+    handler: &MenuHandler,
+    group: u64,
+) -> Result<(ShellMenu, Duration), ShellError> {
+    if !isolated() {
+        let started = std::time::Instant::now();
+        let menu =
+            crate::platform::context_menu::query_drop_handler(paths, folder, handler, group)?;
+        return Ok((menu, started.elapsed()));
+    }
+    let (generation, wait) = with_host(|h| {
+        let wait = submit(h, |id| HostRequest::QueryDropHandler {
+            id,
+            paths: paths.to_vec(),
+            folder: folder.to_path_buf(),
             handler: handler.clone(),
             group,
         })?;

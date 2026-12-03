@@ -19,8 +19,7 @@ fn search_box(
     ws: &Entity<Workspace>,
     cx: &mut VisualTestContext,
 ) -> Entity<crate::text_input::TextInput> {
-    ws.update(cx, |ws, _| ws.settings_search_for_test())
-        .expect("Settings is open")
+    read_settings(ws, cx, |p, _| p.search_for_test()).expect("Settings is open")
 }
 
 fn in_box(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
@@ -52,12 +51,11 @@ fn search(ws: &Entity<Workspace>, cx: &mut VisualTestContext, query: &str) -> Ve
 }
 
 fn hits(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(usize, String)> {
-    ws.update(cx, |ws, _| ws.settings_search_hits_for_test())
+    read_settings(ws, cx, |p, _| p.search_hits_for_test()).unwrap_or_default()
 }
 
 fn target(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (usize, Option<String>) {
-    ws.update(cx, |ws, _| ws.settings_search_target_for_test())
-        .expect("Settings is open")
+    read_settings(ws, cx, |p, _| p.search_target_for_test()).expect("Settings is open")
 }
 
 /// The names of the pages, in order.
@@ -165,9 +163,7 @@ fn enter_shows_the_page_and_lights_the_setting(cx: &mut TestAppContext) {
         lit.top() >= gpui::px(0.) && lit.bottom() <= viewport.height,
         "the row is scrolled into view: {lit:?} in {viewport:?}"
     );
-    let (scrolled, _) = ws
-        .update(cx, |ws, _| ws.settings_scroll_for_test())
-        .unwrap();
+    let (scrolled, _) = read_settings(&ws, cx, |p, _| p.scroll_for_test()).unwrap();
     assert!(scrolled < gpui::px(0.), "the page scrolled down to it");
 
     // Another page from the categories: nothing is lit there.
@@ -254,4 +250,16 @@ fn a_category_ends_the_search(cx: &mut TestAppContext) {
     assert_eq!(typed(&ws, cx), "");
     assert!(cx.debug_bounds("settings-search-results").is_none());
     assert_eq!(target(&ws, cx), (2, None));
+}
+
+/// What a drag with no key does is found by its name, on the Files page.
+#[gpui::test]
+fn the_drag_default_setting_is_found(cx: &mut TestAppContext) {
+    let (ws, cx) = settings_window(cx);
+    let title = t!("settings.drag_default").into_owned();
+    let found = search(&ws, cx, &title.to_lowercase());
+    assert_eq!(found.first(), Some(&(1, title.clone())), "{found:?}");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(target(&ws, cx), (1, Some(title)), "Files, with the row lit");
 }

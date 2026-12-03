@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use rust_i18n::t;
 
 use crate::explorer::ViewMode;
+use crate::explorer::drop_policy::DragDefault;
 use crate::settings::{
     FolderOrder, NavScope, NewTabAction, Settings, SortBy, StartLocation, TabLayout,
 };
@@ -110,6 +111,7 @@ const COMMANDER: &[Item] = &[
     Item::Tabs(TabLayout::Horizontal),
     Item::NewTab(NewTabAction::CurrentFolder),
     Item::ConfirmRecycle(true),
+    Item::DragDefault(DragDefault::Copy),
 ];
 
 /// Directory Opus and XYplorer: only what both do out of the box.
@@ -166,6 +168,7 @@ pub(crate) enum Item {
     SidebarFollow(bool),
     Checkboxes(bool),
     ConfirmRecycle(bool),
+    DragDefault(DragDefault),
 }
 
 impl Item {
@@ -195,6 +198,7 @@ impl Item {
             Self::SidebarFollow(v) => s.sidebar_follow = v,
             Self::Checkboxes(v) => s.show_checkboxes = v,
             Self::ConfirmRecycle(v) => s.confirm_recycle = v,
+            Self::DragDefault(v) => s.drag_default = v,
         }
     }
 
@@ -221,6 +225,7 @@ impl Item {
             Self::SidebarFollow(v) => s.sidebar_follow == v,
             Self::Checkboxes(v) => s.show_checkboxes == v,
             Self::ConfirmRecycle(v) => s.confirm_recycle == v,
+            Self::DragDefault(v) => s.drag_default == v,
         }
     }
 
@@ -247,6 +252,7 @@ impl Item {
             Self::SidebarFollow(_) => t!("settings.sidebar_follow"),
             Self::Checkboxes(_) => t!("settings.checkboxes"),
             Self::ConfirmRecycle(_) => t!("settings.confirm_recycle"),
+            Self::DragDefault(_) => t!("settings.drag_default"),
         }
     }
 
@@ -294,6 +300,8 @@ impl Item {
             Self::Start(StartLocation::LastSession) => t!("settings.start_session"),
             Self::NavScope(NavScope::AcrossTabs) => t!("settings.nav_scope_across"),
             Self::NavScope(NavScope::WithinTab) => t!("settings.nav_scope_within"),
+            Self::DragDefault(DragDefault::Explorer) => t!("settings.drag_default_explorer"),
+            Self::DragDefault(DragDefault::Copy) => t!("settings.drag_default_copy"),
         }
     }
 }
@@ -443,6 +451,7 @@ mod tests {
             Item::SidebarFollow(_) => &["sidebar_follow"],
             Item::Checkboxes(_) => &["show_checkboxes"],
             Item::ConfirmRecycle(_) => &["confirm_recycle"],
+            Item::DragDefault(_) => &["drag_default"],
         }
     }
 
@@ -517,6 +526,12 @@ mod tests {
         assert!(commander.confirm_recycle);
         assert_eq!(commander.folders, FolderOrder::AlwaysFirst);
         assert_eq!(commander.new_tab, NewTabAction::CurrentFolder);
+        assert_eq!(
+            commander.drag_default,
+            DragDefault::Copy,
+            "plain drags copy"
+        );
+        assert_eq!(explorer.drag_default, DragDefault::Explorer);
         let opus = applied(Source::Opus);
         assert!(opus.show_extensions && opus.full_dates);
         assert_eq!(opus.folders, FolderOrder::AlwaysFirst);

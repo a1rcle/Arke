@@ -55,10 +55,14 @@ preset rather than guessed.
 | Tabs and sidebar | Top | Documented for DC: `gDirTabPosition := tbpos_top` ([uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC: tabs above each panel |
 | Ctrl+T | New tab here | TC: Ctrl+T opens a new tab on the current folder ([Softpanorama](https://softpanorama.org/OFM/Total_commander/folder_tabs.shtml), third party) |
 | Ask before moving to the Recycle Bin | On | Documented for DC: delete confirmations on, "maximum secure behavior is chosen by default" ([DC manual](https://doublecmd.github.io/doc/en/configuration.html), [uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)); TC asks before deleting out of the box |
+| Dragging files with no key held | Always copy (Shift moves) | Documented for DC: `gDefaultDropEffect := True`, a plain drag copies on any drive ([uglobs.pas](https://raw.githubusercontent.com/doublecmd/doublecmd/master/src/uglobs.pas)). TC: option documented / third party. The official [history.txt](https://www.ghisler.com/history.txt) implies it (a fix where Shift held while dragging "copied instead of moved", so Shift is what moves); that a plain drag copies even on one drive is from forum threads ([p=178899](https://ghisler.ch/board/viewtopic.php?p=178899), [p=317449](https://www.ghisler.ch/board/viewtopic.php?p=317449)), not checked first-hand. No row in Settings yet; the preset is the only way to set it for now |
 
 Not mapped: dual pane (Arke has no setting that opens new tabs split; Ctrl+Shift+S and the tab
 menu still split a tab), the F-key layout (Arke has no keyboard scheme presets; F5 copying to the
-other pane would clash with Refresh), and where TC starts (it varies with "Save on exit").
+other pane would clash with Refresh), where TC starts (it varies with "Save on exit"), and the
+other drag keys: the two differ on Alt (TC moves, DC asks) and on Ctrl (DC moves, TC's isn't
+documented), so Arke's keys stay (Ctrl copies, Alt asks, Ctrl+Shift makes shortcuts, which both
+do too).
 
 ## Directory Opus / XYplorer
 

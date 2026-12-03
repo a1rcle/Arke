@@ -1,31 +1,38 @@
-//! Spring-loaded folders: hovering over a folder during a drag opens it, like Explorer and Finder.
+//! Spring-loaded places: holding a drag over some places acts after a pause, like Explorer and
+//! Finder. Which places do and what they do is the drop policy's to say
+//! (`explorer/drop_policy.rs`, which `explorer/dnd.rs` asks); this module runs the countdown.
 //!
-//! - On a path bar segment or sidebar folder, a thin bar fills over [`DELAY`] and then the folder
-//!   opens; moving away before it fills cancels, so a brush-past doesn't jump in.
-//! - On the Back button the same countdown goes back one folder (no need to drag out of the window
-//!   after a wrong turn).
-//! - If the drag ends without a drop (Esc, unaccepted target, another app), the tab returns to the
-//!   folder where the drag started. After a drop it stays in the new folder.
+//! - Over a place, a thin bar fills over [`SPRING_DELAY`] and then it acts; moving away before it
+//!   fills cancels, so a brush-past doesn't jump in. The same for drags from Arke and from
+//!   another program.
+//! - A folder opens in the tab, a sidebar tree row expands, a background tab comes forward, the
+//!   Back button goes back, the path bar's "..." lists its levels.
+//! - If the drag ends without a drop (Esc, a place that takes nothing, another app), all of that
+//!   is undone: the tab returns to the folder where the drag started, expanded rows close, and
+//!   the tab that was in front comes back. After a drop it stays.
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, DragMoveEvent, Entity, Global, WeakEntity, Window,
-    div, prelude::*, relative,
+    Animation, AnimationExt, AnyElement, App, Entity, Global, WeakEntity, Window, div, prelude::*,
+    relative,
 };
 
-use crate::explorer::{DraggedFiles, Explorer};
+use crate::explorer::Explorer;
 use crate::theme;
 use crate::workspace::Workspace;
 
-/// Hover time before opening
-pub(crate) const DELAY: Duration = Duration::from_millis(900);
+pub(crate) use crate::explorer::drop_policy::SPRING_DELAY;
 
 /// What to do when the timer fires.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Open(PathBuf),
+    /// Expands the sidebar's tree row of this folder (`true`: the one under a favorite).
+    Expand(PathBuf, bool),
+    /// Brings the tab with this id forward.
+    Activate(u64),
     Back,
     /// List these levels (the path bar's collapsed "...") in a menu whose rows take the drop.
     /// Opens no folder, so it also works on a pinned tab.
@@ -35,23 +42,36 @@ pub(crate) enum Action {
 impl Action {
     /// Whether it changes the tab's folder.
     const fn navigates(&self) -> bool {
-        !matches!(self, Self::Levels(_))
+        matches!(self, Self::Open(_) | Self::Back)
     }
 }
 
-/// Which tab acts: the list itself (path bar, Back in the list top bar) or the window's current tab
-/// (sidebar).
+/// Which tab acts: the list itself (path bar, Back in the list top bar), the window's current tab
+/// (sidebar), or a tab of the window's (the tabs).
 #[derive(Clone)]
 pub(crate) enum Target {
     Explorer(WeakEntity<Explorer>),
     Workspace(WeakEntity<Workspace>),
+    Tab {
+        workspace: WeakEntity<Workspace>,
+        view: WeakEntity<Explorer>,
+    },
 }
 
 impl Target {
-    fn view(&self, cx: &App) -> Option<Entity<Explorer>> {
+    /// The tab's list.
+    pub(crate) fn view(&self, cx: &App) -> Option<Entity<Explorer>> {
         match self {
             Self::Explorer(e) => e.upgrade(),
             Self::Workspace(w) => w.upgrade().map(|w| w.read(cx).active_view().clone()),
+            Self::Tab { view, .. } => view.upgrade(),
+        }
+    }
+
+    fn workspace(&self) -> Option<Entity<Workspace>> {
+        match self {
+            Self::Explorer(_) => None,
+            Self::Workspace(w) | Self::Tab { workspace: w, .. } => w.upgrade(),
         }
     }
 }
@@ -67,6 +87,11 @@ struct SpringState {
     pending: Option<Pending>,
     /// Where this drag was before its first auto-open; returned to if there's no drop
     origin: Option<(WeakEntity<Explorer>, PathBuf)>,
+    /// Tree rows this drag expanded; closed again if there's no drop.
+    expanded: Vec<(WeakEntity<Workspace>, PathBuf, bool)>,
+    /// The tab that was in front before this drag brought another forward; in front again if
+    /// there's no drop.
+    front: Option<(WeakEntity<Workspace>, u64)>,
     /// This drag was dropped (no need to go back)
     dropped: bool,
     /// Cursor position at the last auto-open. The path bar relayouts after opening and a different
@@ -75,27 +100,27 @@ struct SpringState {
     cooldown: Option<gpui::Point<gpui::Pixels>>,
 }
 
+impl SpringState {
+    fn left_something(&self) -> bool {
+        self.pending.is_some()
+            || self.origin.is_some()
+            || !self.expanded.is_empty()
+            || self.front.is_some()
+            || self.dropped
+    }
+}
+
 /// Cursor movement needed after an auto-open before a new countdown starts
 const MOVE_TO_REARM: f32 = 8.;
 
+// Not observed: a change that shows (a countdown starting or stopping, a folder opened) refreshes
+// the window here, and the rest happens during a drag, when GPUI refreshes the window on every
+// mouse move.
 impl Global for SpringState {}
 
-/// Called by drop targets while a drag passes over (`on_drag_move`): start the countdown on enter,
-/// cancel on leave. `key` identifies the target (the same folder in the path bar and sidebar are
-/// two targets).
-pub(crate) fn hover(
-    key: String,
-    action: Action,
-    target: Target,
-    e: &DragMoveEvent<DraggedFiles>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let inside = e.bounds.contains(&e.event.position);
-    hover_at(key, action, target, inside, e.event.position, window, cx);
-}
-
-/// [`hover`], with the pointer at `position`, `inside` the target or not.
+/// Called by places while a drag passes over (`on_drag_move`), with the pointer at `position`,
+/// `inside` the place or not: start the countdown on enter, cancel on leave. `key` identifies the
+/// place (the same folder in the path bar and sidebar are two places).
 pub(crate) fn hover_at(
     key: String,
     action: Action,
@@ -128,7 +153,7 @@ pub(crate) fn hover_at(
         window.refresh();
         window
             .spawn(cx, async move |cx| {
-                cx.background_executor().timer(DELAY).await;
+                cx.background_executor().timer(SPRING_DELAY).await;
                 let _ = cx.update(|window, cx| fire(&key, since, &action, &target, window, cx));
             })
             .detach();
@@ -138,7 +163,20 @@ pub(crate) fn hover_at(
     }
 }
 
-/// Timer fired: if still on the same target and still dragging, open it (or go back).
+/// The place `key` doesn't spring for the drag over it now (it would add to the favorites, say):
+/// its countdown, if one runs, stops.
+pub(crate) fn leave(key: &str, window: &mut Window, cx: &mut App) {
+    let running = cx
+        .try_global::<SpringState>()
+        .and_then(|s| s.pending.as_ref())
+        .is_some_and(|p| p.key == key);
+    if running {
+        cx.global_mut::<SpringState>().pending = None;
+        window.refresh();
+    }
+}
+
+/// Timer fired: if still on the same target and still dragging, act.
 fn fire(
     key: &str,
     since: Instant,
@@ -154,32 +192,63 @@ fn fire(
     if !still || !cx.has_active_drag() {
         return;
     }
-    let Some(view) = target.view(cx) else {
-        return;
-    };
-    // A pinned tab keeps its folder, and a drag shouldn't open tabs on the way: no spring there.
-    if action.navigates() && view.read(cx).keeps_folder() {
-        cx.global_mut::<SpringState>().pending = None;
-        return;
-    }
-    let here = view
-        .read(cx)
-        .display_path()
-        .map(std::path::Path::to_path_buf);
-    let state = cx.global_mut::<SpringState>();
-    state.pending = None;
-    state.cooldown = Some(window.mouse_position());
-    if state.origin.is_none()
-        && action.navigates()
-        && let Some(here) = here
     {
-        state.origin = Some((view.downgrade(), here));
+        let state = cx.global_mut::<SpringState>();
+        state.pending = None;
+        state.cooldown = Some(window.mouse_position());
     }
-    view.update(cx, |e, cx| match action {
-        Action::Open(path) => e.navigate(path.clone(), arke_core::NavKind::New, cx),
-        Action::Back => e.go_back(&crate::explorer::GoBack, window, cx),
-        Action::Levels(levels) => e.open_levels_for_drag(levels.clone(), window, cx),
-    });
+    match action {
+        Action::Expand(path, favorite) => {
+            if let Some(ws) = target.workspace() {
+                let expanded = ws.update(cx, |ws, cx| ws.spring_expand(path, *favorite, cx));
+                if expanded {
+                    cx.global_mut::<SpringState>().expanded.push((
+                        ws.downgrade(),
+                        path.clone(),
+                        *favorite,
+                    ));
+                }
+            }
+        }
+        Action::Activate(id) => {
+            if let Some(ws) = target.workspace() {
+                let was = ws.update(cx, |ws, cx| ws.spring_activate(*id, window, cx));
+                let state = cx.global_mut::<SpringState>();
+                if state.front.is_none()
+                    && let Some(was) = was
+                {
+                    state.front = Some((ws.downgrade(), was));
+                }
+            }
+        }
+        Action::Open(_) | Action::Back | Action::Levels(_) => {
+            let Some(view) = target.view(cx) else {
+                return;
+            };
+            // A pinned tab keeps its folder, and a drag shouldn't open tabs on the way: no spring
+            // there.
+            if action.navigates() && view.read(cx).keeps_folder() {
+                return;
+            }
+            let here = view
+                .read(cx)
+                .display_path()
+                .map(std::path::Path::to_path_buf);
+            let state = cx.global_mut::<SpringState>();
+            if state.origin.is_none()
+                && action.navigates()
+                && let Some(here) = here
+            {
+                state.origin = Some((view.downgrade(), here));
+            }
+            view.update(cx, |e, cx| match action {
+                Action::Open(path) => e.navigate(path.clone(), arke_core::NavKind::New, cx),
+                Action::Back => e.go_back(&crate::explorer::GoBack, window, cx),
+                Action::Levels(levels) => e.open_levels_for_drag(levels.clone(), window, cx),
+                Action::Expand(..) | Action::Activate(_) => {}
+            });
+        }
+    }
     window.refresh();
 }
 
@@ -192,38 +261,55 @@ pub(crate) fn pending_key(cx: &App) -> Option<String> {
         .map(|p| p.key.clone())
 }
 
-/// A drop happened (called from `drop_into`): no need to return to the original folder when the
-/// drag ends.
+/// A drop happened: what the countdowns did stays when the drag ends.
 pub(crate) fn note_drop(cx: &mut App) {
     cx.default_global::<SpringState>().dropped = true;
 }
 
-/// Cleanup after a drag ends (checked on every window redraw, run in a defer): without a drop and
-/// after an auto-open, return to the original folder.
-pub(crate) fn settle(cx: &mut App) {
-    if cx.has_active_drag() {
-        return;
-    }
-    let Some(state) = cx.try_global::<SpringState>() else {
-        return;
-    };
-    if state.pending.is_none() && state.origin.is_none() && !state.dropped {
+/// Cleanup after a drag ends (checked on every window redraw, run in a defer): without a drop,
+/// undoes what the countdowns did.
+pub(crate) fn settle(window: &mut Window, cx: &mut App) {
+    if cx.has_active_drag()
+        || !cx
+            .try_global::<SpringState>()
+            .is_some_and(SpringState::left_something)
+    {
         return;
     }
     let state = std::mem::take(cx.global_mut::<SpringState>());
-    if let (Some((view, path)), false) = (state.origin, state.dropped)
+    // The bar under a counting place is drawn from the state just cleared: redraw, or it stays on
+    // screen after the drop until something else repaints.
+    if state.pending.is_some() {
+        window.refresh();
+    }
+    if state.dropped {
+        return;
+    }
+    if let Some((view, path)) = state.origin
         && let Some(view) = view.upgrade()
     {
         view.update(cx, |e, cx| e.navigate(path, arke_core::NavKind::New, cx));
     }
+    for (ws, path, favorite) in state.expanded.into_iter().rev() {
+        if let Some(ws) = ws.upgrade() {
+            ws.update(cx, |ws, cx| ws.spring_collapse(&path, favorite, cx));
+        }
+    }
+    if let Some((ws, id)) = state.front
+        && let Some(ws) = ws.upgrade()
+    {
+        ws.update(cx, |ws, cx| {
+            ws.spring_activate(id, window, cx);
+        });
+    }
 }
 
-/// Whether cleanup is needed (not dragging, but a countdown or origin remains).
+/// Whether cleanup is needed (not dragging, but a countdown or something to undo remains).
 pub(crate) fn needs_settle(cx: &App) -> bool {
     !cx.has_active_drag()
         && cx
             .try_global::<SpringState>()
-            .is_some_and(|s| s.pending.is_some() || s.origin.is_some() || s.dropped)
+            .is_some_and(SpringState::left_something)
 }
 
 /// The filling bar under the target being counted down (place inside the target's `relative()`).
@@ -243,17 +329,18 @@ pub(crate) fn bar(key: &str, cx: &App) -> Option<AnyElement> {
             .h(gpui::px(2.))
             .rounded(theme::R_FULL)
             .bg(theme::signal())
+            .debug_selector(|| "spring-bar".to_owned())
             .with_animation(
                 gpui::ElementId::Name(id.into()),
-                Animation::new(DELAY),
+                Animation::new(SPRING_DELAY),
                 |el, t| el.w(relative(t)),
             )
             .into_any_element(),
     )
 }
 
-/// Wrap the Back button: hovering during a drag counts down and goes back. `slot` tells the list
-/// top bar button from the sidebar one.
+/// Wrap the Back button: hovering during a drag counts down and goes back, as the drop policy
+/// says. `slot` tells the list top bar button from the sidebar one.
 pub(crate) fn back_target(
     slot: &str,
     target: Target,
@@ -261,16 +348,15 @@ pub(crate) fn back_target(
     button: impl IntoElement,
     cx: &App,
 ) -> AnyElement {
-    let key = format!("back:{slot}");
+    use crate::explorer::TakesDrops as _;
+    let place = crate::explorer::DropPlace::new(crate::explorer::drop_policy::Target::Back, target)
+        .key(format!("back:{slot}"))
+        .look(crate::explorer::Look::Not);
     div()
         .relative()
         .flex_none()
         .child(button)
-        .children(bar(&key, cx))
-        .when(can_back, |d| {
-            d.on_drag_move(move |e: &DragMoveEvent<DraggedFiles>, window, cx| {
-                hover(key.clone(), Action::Back, target.clone(), e, window, cx);
-            })
-        })
+        .children(place.spring_bar(cx))
+        .when(can_back, |d| d.drop_target(place))
         .into_any_element()
 }

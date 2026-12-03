@@ -26,21 +26,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arke_core::filetype::FileKind;
 use arke_core::{DeltaOutcome, DirModel, DirService, Entry, IoEvent, NavKind, service};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, ExternalPaths, MouseDownEvent, Pixels,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, svg,
-    uniform_list,
+    AnyElement, ClickEvent, Context, Div, Entity, MouseDownEvent, Pixels, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, div, prelude::*, px, svg, uniform_list,
 };
 use rust_i18n::t;
 
-use super::view::listed_visual;
+use super::drop_policy::Role;
+use super::view::cells::listed_visual;
 use super::{
-    AppEvent, DraggedFiles, Explorer, ViewMode, accepts_drop, drop_external_into, drop_into,
-    layout, report_drop_target, report_external_target,
+    AppEvent, DragPreview, DraggedFiles, DropPlace, Explorer, Look, TakesDrops as _, ViewMode,
+    layout,
 };
 use crate::assets::Icon;
 use crate::media::MediaKey;
 use crate::prefs::ViewColumn;
-use crate::settings::Density;
+use crate::settings::{Density, KeepsUnknownKeys};
 use crate::shell::{Place, PlaceKind};
 use crate::splitter::{DragEnd, Splitter};
 use crate::theme;
@@ -351,6 +351,10 @@ impl Explorer {
             .collect()
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one row's look, hover, drop target and drag, read top to bottom"
+    )]
     fn render_parent_rows(
         &mut self,
         range: Range<usize>,
@@ -366,7 +370,7 @@ impl Explorer {
         let entries = Arc::clone(&listing.model.entries);
         let dir = listing.model.path.clone();
         let here = self.current_path().map(Path::to_path_buf);
-        let shares = super::view::lists_shares(Some(&dir));
+        let shares = super::view::cells::lists_shares(Some(&dir));
         // System icons for .exe/.lnk/.ico like the middle column, loaded after it so they don't
         // compete.
         let images: Vec<Option<Arc<gpui::RenderImage>>> = if self.media_ok(&dir, cx) {
@@ -398,14 +402,22 @@ impl Explorer {
                 let is_dir = entry.is_dir_like();
                 let name: Arc<str> = Arc::clone(&entry.name);
                 let parent = dir.clone();
-                let shown = super::view::shown_name(entry, show_ext);
+                let shown = super::view::cells::shown_name(entry, show_ext);
                 let cut = name_width(window, &shown) > width - parent_row_chrome(is_dir);
                 let drop_to = is_dir.then(|| path.clone());
                 div()
                     .id(("parent-col", ix))
                     .debug_selector(move || format!("parent-row-{ix}"))
+                    // Its item drags like a list row's (#525).
+                    .on_drag(
+                        DraggedFiles::from_parent_column(me.downgrade(), ix),
+                        |dragged, grab, _, cx| {
+                            let preview = DragPreview::start(dragged, grab, cx);
+                            cx.new(|_| preview)
+                        },
+                    )
                     .when(cut, |d| {
-                        d.tooltip(super::view::tooltip(SharedString::from(&*entry.name)))
+                        d.tooltip(crate::workspace::tooltip(SharedString::from(&*entry.name)))
                     })
                     .relative()
                     .h(parent_row_h)
@@ -439,7 +451,7 @@ impl Explorer {
                     )
                     .when(is_dir, |d| d.child(chevron()))
                     // A folder here takes drops like a folder row in the list.
-                    .when_some(drop_to, |d, dest| accept_drops(d, dest, true, me.clone()))
+                    .when_some(drop_to, |d, dest| accept_drops(d, dest, Role::Column, true, &me))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if is_dir {
                             // Sibling folder: go there
@@ -499,7 +511,7 @@ impl Explorer {
                 let row = div()
                     .id(("parent-drive", ix))
                     .debug_selector(move || format!("parent-drive-{ix}"))
-                    .when(cut, |d| d.tooltip(super::view::tooltip(tip)))
+                    .when(cut, |d| d.tooltip(crate::workspace::tooltip(tip)))
                     .relative()
                     .h(row_h)
                     .px(theme::s_8())
@@ -515,7 +527,7 @@ impl Explorer {
                     .child(crate::assets::tinted(icon, theme::icon(), theme::text_muted()))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(chevron());
-                accept_drops(row, root, true, me.clone())
+                accept_drops(row, root, Role::Column, true, &me)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.navigate(open.clone(), NavKind::New, cx);
                     }))
@@ -544,7 +556,7 @@ impl Explorer {
                 let dir = &listing.model.path;
                 // The empty space takes drops for the folder the column shows, like the list's
                 // own.
-                let column = accept_drops(column, dir.clone(), false, cx.entity());
+                let column = accept_drops(column, dir.clone(), Role::Column, false, &cx.entity());
                 if let Some(failed) = &listing.failed {
                     return parent_failed(column, dir, &failed.reason);
                 }
@@ -579,6 +591,12 @@ impl Explorer {
                 .px(theme::s_8())
                 .flex_1(),
             )
+            // A drag resting near its top or bottom scrolls it, as it does the current column.
+            .children(super::dnd::edge_scroller(
+                parent.scroll.0.borrow().base_handle.clone(),
+                super::dnd::ScrollAxis::Vertical,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -592,7 +610,7 @@ impl Explorer {
                 .model
                 .entries
                 .iter()
-                .map(|e| super::view::shown_name(e, self.display.show_extensions))
+                .map(|e| super::view::cells::shown_name(e, self.display.show_extensions))
                 .collect(),
             None => self
                 .column_drives()
@@ -647,7 +665,7 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         let width = width.clamp(layout::view_column_min(), self.view_column_room(col));
-        crate::prefs::set_view_column_width(col, Some(width));
+        crate::prefs::set_view_column_width(col, Some(width), cx);
         self.column_view.resized = Some(col);
         cx.notify();
     }
@@ -666,7 +684,7 @@ impl Explorer {
             ViewColumn::Current => self.view().map_or_else(Vec::new, |entries| {
                 entries
                     .iter()
-                    .map(|e| super::view::shown_name(e, show_ext))
+                    .map(|e| super::view::cells::shown_name(e, show_ext))
                     .collect()
             }),
         };
@@ -689,7 +707,7 @@ impl Explorer {
             .clamp(layout::view_column_min(), layout::view_column_fit_max())
             .min(self.view_column_room(col));
         log::info!("column view fit: {col:?} {width:?}");
-        crate::prefs::set_view_column_width(col, Some(width));
+        crate::prefs::set_view_column_width(col, Some(width), cx);
         self.column_view.resized = Some(col);
         self.save_view_column_widths(cx);
     }
@@ -702,7 +720,14 @@ impl Explorer {
         let widths = crate::prefs::stored_view_column_widths();
         log::info!("column view widths: {widths:?}");
         crate::settings::SettingsStore::global(cx).update(cx, |store, cx| {
-            store.update(|st| st.column_view_widths = widths, cx);
+            store.update(
+                |st| {
+                    let mut widths = widths;
+                    widths.keep_unknown_keys_of(Some(&st.column_view_widths));
+                    st.column_view_widths = widths;
+                },
+                cx,
+            );
         });
         cx.notify();
     }
@@ -746,7 +771,7 @@ impl Explorer {
                 }
                 name_width(
                     window,
-                    &super::view::shown_name(entry, self.display.show_extensions),
+                    &super::view::cells::shown_name(entry, self.display.show_extensions),
                 ) > room
             })
             .collect()
@@ -805,41 +830,29 @@ impl Explorer {
     }
 }
 
-/// Makes `d` take drops into `dest`, with the list's own functions: the same move or copy, drop
-/// menu, undo and card label as a folder row or the list's background. `highlight`: tint while a
-/// drag that `dest` accepts is over it (rows do; the empty space doesn't, like the list).
-pub(super) fn accept_drops<E: InteractiveElement + IntoElement>(
+/// Makes `d` take drops into `dest`, as the drop policy says for `role`, with the list's own
+/// functions: the same move or copy, drop menu, undo and card label as a folder row or the list's
+/// background. `highlight`: tinted while a drag that `dest` takes is over it (rows are; the empty
+/// space isn't, like the list).
+pub(super) fn accept_drops<E: InteractiveElement>(
     d: E,
     dest: PathBuf,
+    role: Role,
     highlight: bool,
-    target: Entity<Explorer>,
+    target: &Entity<Explorer>,
 ) -> E {
-    let (check, hovered, external) = (dest.clone(), dest.clone(), dest.clone());
-    let (hovered_external, pin_over) = (dest.clone(), dest.clone());
-    d.can_drop(move |value, _, cx| accepts_drop(value, &check, cx))
-        .when(highlight, |d| {
-            d.drag_over::<DraggedFiles>(|s, _, _, _| s.bg(theme::signal_wash()))
-                .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(theme::signal_wash()))
-                // A favorite dragged out of the sidebar and let go on a folder stays a favorite
-                // (#16): the folder reports itself so the sidebar can tell.
-                .on_drag_move(
-                    move |e: &gpui::DragMoveEvent<crate::workspace::DraggedPin>, _, cx| {
-                        report_drop_target(&pin_over, e, cx);
-                    },
-                )
-        })
-        .on_drag_move(move |e: &gpui::DragMoveEvent<DraggedFiles>, _, cx| {
-            report_drop_target(&hovered, e, cx);
-        })
-        .on_drag_move(move |e: &gpui::DragMoveEvent<ExternalPaths>, window, cx| {
-            report_external_target(&hovered_external, e, window, cx);
-        })
-        .on_drop(move |dragged: &DraggedFiles, window, cx| {
-            drop_into(dragged, dest.clone(), window, cx);
-        })
-        .on_drop(move |paths: &ExternalPaths, window, cx| {
-            drop_external_into(paths, external.clone(), &target, window, cx);
-        })
+    let place = DropPlace::folder(
+        dest,
+        role,
+        crate::spring::Target::Explorer(target.downgrade()),
+    );
+    // The column's blank space is a list's, as the list's own (`DropPlace::not_for_favorites`).
+    let place = if highlight {
+        place
+    } else {
+        place.look(Look::Not).not_for_favorites()
+    };
+    d.drop_target(place)
 }
 
 /// The parent column when its folder couldn't be listed: why, like the list's own error page.
@@ -871,15 +884,15 @@ fn parent_failed(column: Div, dir: &Path, reason: &str) -> AnyElement {
 /// The parent column when its folder lists nothing (all hidden, or a server without shares),
 /// like the list's empty state.
 fn parent_empty(column: Div, dir: &Path) -> AnyElement {
-    let state = if super::view::lists_shares(Some(dir)) {
+    let state = if super::view::cells::lists_shares(Some(dir)) {
         Explorer::empty_state(
-            crate::assets::tinted(Icon::NetDrive, theme::scaled_px(40.), theme::text_muted()),
+            crate::assets::tinted(Icon::NetDrive, theme::icon_empty(), theme::text_subtle()),
             t!("list.no_shares").into_owned(),
             None,
         )
     } else {
         Explorer::empty_state(
-            super::kind_icon(FileKind::Folder, theme::scaled_px(40.)),
+            super::kind_icon(FileKind::Folder, theme::icon_empty()),
             t!("list.empty").into_owned(),
             None,
         )
@@ -919,8 +932,34 @@ fn chevron() -> impl IntoElement {
         .text_color(theme::text_subtle())
 }
 
+impl Explorer {
+    /// The item of the parent column's row `ix` (its path and whether it is a folder), for a
+    /// drag from it (#525). `None` for the drives, which drag from the sidebar.
+    pub(super) fn parent_column_item(&self, ix: usize) -> Option<(PathBuf, bool)> {
+        let listing = self.column_view.parent.as_ref()?.listing.as_ref()?;
+        let entry = listing.model.entries.get(ix)?;
+        Some((listing.model.path.join(&*entry.name), entry.is_dir_like()))
+    }
+
+    /// The kind of the parent column's row `ix`, for the drag card's icon.
+    pub(super) fn parent_column_kind(&self, ix: usize) -> FileKind {
+        self.column_view
+            .parent
+            .as_ref()
+            .and_then(|c| c.listing.as_ref())
+            .and_then(|l| l.model.entries.get(ix))
+            .map_or(FileKind::Other, arke_core::filetype::file_kind)
+    }
+}
+
 #[cfg(test)]
 impl Explorer {
+    /// How far the parent column is scrolled down (`None` without one).
+    pub(crate) fn parent_column_scrolled(&self) -> Option<Pixels> {
+        let parent = self.column_view.parent.as_ref()?;
+        Some(-parent.scroll.0.borrow().base_handle.offset().y)
+    }
+
     pub(crate) fn parent_column_names(&self) -> Vec<String> {
         let Some(listing) = self
             .column_view

@@ -2,15 +2,12 @@
 //! The page itself is in `recycle_bin.rs`; this handles open/close, the top bar, and yielding on navigation.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, MouseButton, MouseDownEvent, Subscription,
-    Window, div, prelude::*, svg,
+    AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*, svg,
 };
 use rust_i18n::t;
 use std::sync::Arc;
 
 use super::Workspace;
-use super::sidebar::SidebarAction;
-use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::page_filter::FilterPage as _;
 use crate::recycle_bin::{RecycleBin, RecycleEvent};
@@ -158,83 +155,6 @@ impl Workspace {
     #[cfg(test)]
     pub(crate) fn close_recycle_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_recycle(window, cx);
-    }
-
-    /// Pinned-list row for the Recycle Bin. Click opens it here (Ctrl: new tab; middle click: a new tab behind).
-    pub(super) fn render_recycle_row(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.recycle_open();
-        let menu = vec![
-            (
-                t!("sidebar.open_in_new_tab").to_string().into(),
-                SidebarAction::OpenRecycleInNewTab,
-            ),
-            (
-                t!("sidebar.remove_favorite").to_string().into(),
-                SidebarAction::SetRecyclePinned(false),
-            ),
-        ];
-        let row = div()
-            .id("open-recycle")
-            .a11y(gpui::Role::TreeItem, t!("recycle.title"))
-            .aria_selected(open)
-            .h(theme::h_row_side())
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(theme::s_4())
-            .pl(theme::s_4())
-            .pr(theme::s_8())
-            .rounded(theme::r_8())
-            .cursor_pointer()
-            // Shown in the active tab: marked like the current folder in the tree above.
-            .relative()
-            .when(open, |d| d.bg(theme::selection()))
-            .when(!open, |d| d.hover(|s| s.bg(theme::wash())))
-            // Same width as a tree chevron, so the icon lines up with the folders above.
-            .child(div().size(theme::s_20()).flex_none())
-            .child(
-                svg()
-                    .path(Icon::Trash.path())
-                    .size(theme::icon())
-                    .flex_none()
-                    .text_color(theme::text_muted()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .pl(theme::s_4())
-                    .child(t!("recycle.title").into_owned()),
-            )
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                this.open_recycle(e.modifiers().control, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.open_page_in_background(super::pages::PageKind::Recycle, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.open_sidebar_menu(e.position, menu.clone(), cx);
-                }),
-            );
-        self.nav_row(
-            row,
-            gpui::SharedString::from("recycle"),
-            open,
-            || super::sidebar_keys::NavRow {
-                depth: 1,
-                expanded: None,
-                open: std::rc::Rc::new(|this, window, cx| this.open_recycle(false, window, cx)),
-                expand: None,
-            },
-            cx,
-        )
-        .into_any_element()
     }
 
     /// Settings changes repaint the workspace, so no notify is needed.

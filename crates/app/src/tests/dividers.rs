@@ -376,7 +376,9 @@ fn details(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestContext
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\w");
     wait_until(cx, &view, "load", loaded(r"C:\w"));
     cx.simulate_resize(gpui::size(px(1600.), px(800.)));
-    cx.update(|_, cx| crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings));
+    cx.update(|_, cx| {
+        crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings.clone(), cx);
+    });
     cx.run_until_parked();
     (view, cx)
 }
@@ -411,11 +413,11 @@ fn a_column_divider_lights_up_and_stops_dragging_wherever_it_is_released(cx: &mu
 
     let start = crate::prefs::width(Col::Modified);
     press(cx, hit.center());
-    assert!(view.read_with(cx, |v, _| v.divider_drag_for_test()));
+    assert!(view.read_with(cx, super::super::explorer::Explorer::divider_drag_for_test));
     drag_to(cx, hit.center() + point(px(40.), px(0.)));
     release(cx, NOWHERE);
     assert!(
-        !view.read_with(cx, |v, _| v.divider_drag_for_test()),
+        !view.read_with(cx, super::super::explorer::Explorer::divider_drag_for_test),
         "released outside"
     );
     assert_eq!(crate::prefs::width(Col::Modified), start + px(40.));
@@ -429,7 +431,7 @@ fn a_column_divider_lights_up_and_stops_dragging_wherever_it_is_released(cx: &mu
     drag_to(cx, hit.center() + point(px(20.), px(0.)));
     move_released(cx, hit.center() + point(px(30.), px(0.)));
     assert!(
-        !view.read_with(cx, |v, _| v.divider_drag_for_test()),
+        !view.read_with(cx, super::super::explorer::Explorer::divider_drag_for_test),
         "found released"
     );
     assert_eq!(crate::prefs::width(Col::Modified), start + px(60.));
@@ -447,7 +449,7 @@ fn with_preview(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestCo
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\p");
     wait_until(cx, &view, "load", loaded(r"C:\p"));
     cx.simulate_resize(gpui::size(px(1500.), px(800.)));
-    crate::prefs::set_preview_width(Some(px(360.)));
+    cx.update(|_, cx| crate::prefs::set_preview_width(Some(px(360.)), cx));
     // In the settings too: saving the width syncs the pane from them.
     cx.update(|_, cx| {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.preview_pane = true, cx));
@@ -495,7 +497,7 @@ fn the_preview_edge_lights_up_and_stops_dragging_wherever_it_is_released(cx: &mu
     drag_to(cx, hit.center() - point(px(50.), px(0.)));
     release(cx, NOWHERE);
     assert!(
-        !view.read_with(cx, |v, _| v.divider_drag_for_test()),
+        !view.read_with(cx, super::super::explorer::Explorer::divider_drag_for_test),
         "released outside"
     );
     let dragged = crate::prefs::stored_preview_width();
@@ -509,7 +511,7 @@ fn the_preview_edge_lights_up_and_stops_dragging_wherever_it_is_released(cx: &mu
     drag_to(cx, hit.center() - point(px(20.), px(0.)));
     move_released(cx, hit.center() - point(px(30.), px(0.)));
     assert!(
-        !view.read_with(cx, |v, _| v.divider_drag_for_test()),
+        !view.read_with(cx, super::super::explorer::Explorer::divider_drag_for_test),
         "found released"
     );
     let again = crate::prefs::stored_preview_width();

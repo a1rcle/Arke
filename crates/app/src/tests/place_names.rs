@@ -85,7 +85,9 @@ fn rename(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &str, name: 
         ws.rename_place_from_menu_for_test(Path::new(path), window, cx);
     });
     let input = ws
-        .update(cx, |ws, _| ws.place_rename_for_test(Path::new(path)))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).place_rename_input(Path::new(path))
+        })
         .expect("the box is open");
     input.update(cx, |input, cx| input.set_text(name.to_owned(), cx));
     cx.simulate_keystrokes("enter");
@@ -119,7 +121,9 @@ fn a_mapped_drive_is_renamed_in_the_sidebar(cx: &mut TestAppContext) {
     });
     refresh(cx);
     let input = ws
-        .update(cx, |ws, _| ws.place_rename_for_test(Path::new(DRIVE)))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).place_rename_input(Path::new(DRIVE))
+        })
         .expect("the box is open");
     assert_eq!(
         input.read_with(cx, |i, _| i.text().to_owned()),
@@ -137,8 +141,11 @@ fn a_mapped_drive_is_renamed_in_the_sidebar(cx: &mut TestAppContext) {
         vec![("z:".to_owned(), "Backup".to_owned())],
         "kept in Arke's settings"
     );
-    assert!(ws.update(cx, |ws, _| {
-        ws.place_rename_for_test(Path::new(DRIVE)).is_none()
+    assert!(ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .read(cx)
+            .place_rename_input(Path::new(DRIVE))
+            .is_none()
     }));
     assert!(sidebar_shows(cx, "Backup (Z:)"));
     assert!(!sidebar_shows(cx, r"docs (\\nas) (Z:)"));
@@ -155,7 +162,9 @@ fn an_empty_name_restores_the_default(cx: &mut TestAppContext) {
         ws.rename_place_from_menu_for_test(Path::new(DRIVE), window, cx);
     });
     let input = ws
-        .update(cx, |ws, _| ws.place_rename_for_test(Path::new(DRIVE)))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).place_rename_input(Path::new(DRIVE))
+        })
         .unwrap();
     assert_eq!(input.read_with(cx, |i, _| i.text().to_owned()), "Backup");
     input.update(cx, |input, cx| input.set_text("   ", cx));
@@ -179,14 +188,19 @@ fn escape_keeps_the_old_name(cx: &mut TestAppContext) {
         ws.rename_place_from_menu_for_test(Path::new(DRIVE), window, cx);
     });
     let input = ws
-        .update(cx, |ws, _| ws.place_rename_for_test(Path::new(DRIVE)))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).place_rename_input(Path::new(DRIVE))
+        })
         .unwrap();
     input.update(cx, |input, cx| input.set_text("Nope", cx));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(names(cx).is_empty());
-    assert!(ws.update(cx, |ws, _| {
-        ws.place_rename_for_test(Path::new(DRIVE)).is_none()
+    assert!(ws.update(cx, |ws, cx| {
+        ws.sidebar()
+            .read(cx)
+            .place_rename_input(Path::new(DRIVE))
+            .is_none()
     }));
     assert!(sidebar_shows(cx, r"docs (\\nas) (Z:)"));
 }
@@ -265,8 +279,10 @@ fn f2_renames_the_open_mapped_drive(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("f2");
     cx.run_until_parked();
     assert!(
-        ws.update(cx, |ws, _| ws
-            .place_rename_for_test(Path::new(r"C:\a"))
+        ws.update(cx, |ws, cx| ws
+            .sidebar()
+            .read(cx)
+            .place_rename_input(Path::new(r"C:\a"))
             .is_none()),
         "a plain folder has nothing to rename"
     );
@@ -278,7 +294,9 @@ fn f2_renames_the_open_mapped_drive(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("f2");
     cx.run_until_parked();
     let input = ws
-        .update(cx, |ws, _| ws.place_rename_for_test(Path::new(DRIVE)))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).place_rename_input(Path::new(DRIVE))
+        })
         .expect("F2 opened the box");
     input.update(cx, |input, cx| input.set_text("Backup", cx));
     cx.simulate_keystrokes("enter");
@@ -304,7 +322,9 @@ fn a_mapped_drive_is_renamed_on_home(cx: &mut TestAppContext) {
         "the card is the box"
     );
     let input = ws
-        .update(cx, |ws, _| ws.place_rename_for_test(Path::new(DRIVE)))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).place_rename_input(Path::new(DRIVE))
+        })
         .unwrap();
     input.update(cx, |input, cx| input.set_text("Backup", cx));
     cx.simulate_keystrokes("enter");

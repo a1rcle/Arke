@@ -26,7 +26,7 @@ use arke_core::index_query::{
 use arke_core::{Entry, Gen, SortSpec};
 use gpui::{
     AnimationExt as _, AnyElement, Bounds, ClickEvent, Context, Focusable as _, MouseButton,
-    MouseDownEvent, Pixels, Task, Window, canvas, div, prelude::*, px, svg,
+    MouseDownEvent, Pixels, Task, Window, canvas, div, prelude::*, svg,
 };
 use rust_i18n::t;
 
@@ -475,26 +475,14 @@ impl Explorer {
     ) -> AnyElement {
         let clear = self.any_filter().then(|| {
             let at = cursor == Some(PanelItem::ClearFilters);
-            div()
-                .id("filter-clear-all")
-                .a11y_button(t!("filter.clear_all"))
-                .when(at, gpui::StatefulInteractiveElement::aria_active_descendant)
-                .h(theme::s_24())
-                .px(theme::s_8())
-                .flex()
-                .items_center()
-                .rounded(theme::r_4())
-                .border_1()
-                .border_color(if at {
-                    theme::signal_line()
-                } else {
-                    theme::clear()
+            crate::components::Button::new("filter-clear-all", t!("filter.clear_all").into_owned())
+                .variant(crate::components::ButtonVariant::Subtle)
+                .into_div()
+                // The panel's keyboard cursor: the ring of a focused control (the panel keeps the
+                // real focus in its search box).
+                .when(at, |d| {
+                    d.aria_active_descendant().shadow(theme::focus_ring())
                 })
-                .cursor_pointer()
-                .text_size(theme::fs_12())
-                .text_color(theme::text_muted())
-                .hover(|s| s.bg(theme::wash_strong()).text_color(theme::text()))
-                .child(t!("filter.clear_all").into_owned())
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.clear_filters(window, cx);
                 }))
@@ -524,6 +512,7 @@ impl Explorer {
 
     /// A Type / Size / Date dropdown: "Type ⌄" when off; when set, a token "Type: Images ×".
     fn filter_button(&self, facet: Facet, at: bool, cx: &mut Context<Self>) -> AnyElement {
+        use crate::workspace::TooltipBelowExt as _;
         let value = self.facet_value(facet);
         let set = value.is_some();
         let open = self.panel.menu == Some(facet);
@@ -544,7 +533,8 @@ impl Explorer {
             )
             .size(crate::components::IconButtonSize::Small)
             .into_div()
-            .tooltip(crate::workspace::tooltip(t!("filter.remove")))
+            // A button in the panel's row of filters: its tooltip below it.
+            .tooltip_below(t!("filter.remove").into_owned())
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.set_facet(facet, None, window, cx);
@@ -576,13 +566,12 @@ impl Explorer {
             .text_size(theme::fs_12())
             .text_color(theme::text())
             .whitespace_nowrap()
-            .border_color(if at {
-                theme::signal_line()
-            } else if set {
+            .border_color(if set {
                 theme::clear()
             } else {
                 theme::line_strong()
             })
+            .when(at, |d| d.shadow(theme::focus_ring()))
             .when(set, |d| d.bg(theme::signal_wash()))
             .when(!set, |d| {
                 d.bg(if open {
@@ -617,7 +606,7 @@ impl Explorer {
 
     /// Row `ix` of `facet`'s menu (`count` rows): a check on the current choice, `at` the
     /// keyboard row (`focused`: reported as focused).
-    fn menu_row(
+    fn menu_option(
         facet: Facet,
         ix: usize,
         count: usize,
@@ -626,46 +615,11 @@ impl Explorer {
         at: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .id((facet_id(facet), ix))
-            .a11y(gpui::Role::ListBoxOption, choice.label.clone())
-            .aria_selected(choice.selected)
-            .aria_position_in_set(ix)
-            .aria_size_of_set(count)
-            .when(
-                focused,
-                gpui::StatefulInteractiveElement::aria_active_descendant,
-            )
-            .flex_none()
-            .h(theme::h_ctl_md())
-            .pl(theme::s_8())
-            .pr(theme::s_16())
-            .flex()
-            .items_center()
-            .gap(theme::s_8())
-            .rounded(theme::r_4())
-            .cursor_pointer()
-            .text_size(theme::fs_13())
-            .text_color(theme::text())
-            .whitespace_nowrap()
-            .hover(|s| s.bg(theme::wash()))
-            .when(at, |d| d.bg(theme::wash_strong()))
-            .child(
-                svg()
-                    .path(Icon::Check.path())
-                    .flex_none()
-                    .size(theme::icon())
-                    .text_color(if choice.selected {
-                        theme::signal()
-                    } else {
-                        theme::clear()
-                    }),
-            )
-            .child(
-                div()
-                    .when(choice.selected, |d| d.font_weight(theme::FW_STRONG))
-                    .child(choice.label),
-            )
+        crate::components::DropdownOption::new((facet_id(facet), ix), choice.label)
+            .selected(choice.selected)
+            .highlighted(at)
+            .focused(focused)
+            .position(ix, count)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.pick_menu_choice(facet, ix, window, cx);
             }))
@@ -696,7 +650,7 @@ impl Explorer {
         let mut rows: Vec<AnyElement> = Vec::with_capacity(count + 1);
         for (ix, choice) in choices.into_iter().enumerate() {
             let at = ix == self.panel.menu_cursor;
-            rows.push(Self::menu_row(
+            rows.push(Self::menu_option(
                 facet,
                 ix,
                 count,
@@ -707,15 +661,7 @@ impl Explorer {
             ));
             // "Any …" stands apart from the choices.
             if ix == 0 {
-                rows.push(
-                    div()
-                        .flex_none()
-                        .h(px(1.))
-                        .my(theme::s_2())
-                        .mx(theme::s_8())
-                        .bg(theme::line())
-                        .into_any_element(),
-                );
+                rows.push(crate::components::dropdown_divider().into_any_element());
             }
         }
         Some(
@@ -724,11 +670,11 @@ impl Explorer {
                 .left(left)
                 .top(top)
                 .child(
-                    div()
-                        .id(("filter-menu", facet_slot(facet)))
-                        .a11y(gpui::Role::ListBox, facet_name(facet).into_owned())
-                        .aria_size_of_set(count)
-                        .occlude()
+                    crate::components::Dropdown::new(("filter-menu", facet_slot(facet)), count)
+                        .label(facet_name(facet).into_owned())
+                        .min_w(theme::filter_menu_w())
+                        .children(rows)
+                        .into_div()
                         .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                         })
@@ -745,21 +691,11 @@ impl Explorer {
                                 }
                             })
                         })
-                        .min_w(theme::filter_menu_w())
-                        .p(theme::s_4())
-                        .flex()
-                        .flex_col()
-                        .gap(theme::s_2())
-                        .rounded(theme::r_8())
-                        .border_1()
-                        .border_color(theme::line())
-                        .bg(theme::overlay())
-                        .shadow(theme::elev_2())
-                        .children(rows)
+                        // A dropdown's list appears as a menu does: a short fade in place.
                         .with_animation(
                             ("filter-menu-appear", facet_slot(facet)),
-                            crate::motion::enter(),
-                            |el, t| crate::motion::slide_in(el, t, 0., -crate::motion::NUDGE),
+                            crate::motion::menu_enter(),
+                            crate::motion::fade_in,
                         ),
                 )
                 .into_any_element(),
@@ -791,12 +727,7 @@ impl Explorer {
             .items_center()
             .gap(theme::s_12())
             .rounded(theme::r_8())
-            .border_1()
-            .border_color(if at {
-                theme::signal_line()
-            } else {
-                theme::clear()
-            })
+            .when(at, |d| d.shadow(theme::focus_ring()))
             .when(usable, |d| {
                 d.cursor_pointer().hover(|s| s.bg(theme::wash()))
             })
@@ -823,7 +754,8 @@ impl Explorer {
                             .child(detail),
                     ),
             )
-            .child(switch_look(on, usable))
+            // The row takes the click and tells screen readers about the switch.
+            .child(crate::components::Switch::look(on, usable))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 if this.contents_usable() {
                     this.panel.cursor = PanelItem::Contents;
@@ -1035,41 +967,6 @@ fn chevron() -> impl IntoElement {
         .with_transformation(gpui::Transformation::rotate(gpui::radians(
             std::f32::consts::FRAC_PI_2,
         )))
-}
-
-/// A switch drawn like the settings switches; the row around it takes the click.
-fn switch_look(on: bool, usable: bool) -> impl IntoElement {
-    div()
-        .flex_none()
-        .w(crate::theme::scaled_px(40.))
-        .h(crate::theme::scaled_px(20.))
-        .flex()
-        .items_center()
-        .px(crate::theme::scaled_px(3.))
-        .rounded(theme::R_FULL)
-        .border_1()
-        .border_color(if on {
-            theme::clear()
-        } else {
-            theme::line_strong()
-        })
-        .bg(if on {
-            theme::signal()
-        } else {
-            theme::wash_strong()
-        })
-        .when(!usable, |d| d.opacity(0.4))
-        .child(
-            div()
-                .size(crate::theme::scaled_px(14.))
-                .rounded(theme::R_FULL)
-                .ml(px(if on { 18. } else { 0. }))
-                .bg(if on {
-                    theme::on_signal()
-                } else {
-                    theme::text_muted()
-                }),
-        )
 }
 
 #[cfg(test)]

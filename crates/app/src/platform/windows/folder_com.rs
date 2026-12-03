@@ -281,7 +281,7 @@ fn open(name: &str) {
         path,
         bench: None,
         bench_out: None,
-        launched_unix_ms: crate::unix_ms_now(),
+        launched_unix_ms: crate::open_request::unix_ms_now(),
         page,
         new_window: false,
     });

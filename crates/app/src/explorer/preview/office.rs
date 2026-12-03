@@ -25,10 +25,10 @@ use gpui::{
 use rust_i18n::t;
 
 use super::super::{AppEvent, kind_icon, spawn_thread};
-use super::{
-    Explorer, IMAGE_SIDE, PANE_IMAGE_RATIO, PageTurn, PreviewBody, PreviewData, fit_rect, pdf_pad,
-    pdf_pad_bottom,
-};
+use super::pane::{PANE_IMAGE_RATIO, PreviewPane};
+use super::quick_look::{pdf_pad, pdf_pad_bottom};
+use super::zoom::fit_rect;
+use super::{IMAGE_SIDE, PageTurn, PreviewBody, PreviewData};
 use crate::a11y::A11yExt as _;
 use crate::theme::{self, UiFont as _};
 
@@ -176,7 +176,7 @@ pub(super) fn details(body: &PreviewBody) -> Option<(String, String)> {
     }
 }
 
-impl Explorer {
+impl PreviewPane {
     /// A sheet read for the workbook on screen (a click on a sheet tab). Returns `data` when it
     /// was something else.
     pub(super) fn handle_sheet(

@@ -139,7 +139,7 @@ fn rename(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &Path, name:
     });
     refresh(cx);
     let input = ws
-        .update(cx, |ws, _| ws.favorite_rename_for_test(path))
+        .update(cx, |ws, cx| ws.sidebar().read(cx).favorite_rename_box(path))
         .expect("the box is open");
     input.update(cx, |input, cx| input.set_text(name.to_owned(), cx));
     cx.simulate_keystrokes("enter");
@@ -359,7 +359,7 @@ fn a_dragged_tile_leaves_a_gap_and_settles_into_it(cx: &mut TestAppContext) {
         Some(vec![p("b"), p("c"), p("d"), p("a")])
     );
     assert_eq!(
-        ws.update(cx, |ws, _| ws.tiles_sliding_for_test()),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).tiles_sliding()),
         vec![p("a"), p("b"), p("c"), p("d")],
         "every tile that moved slides, d up to the first row too"
     );
@@ -379,7 +379,7 @@ fn a_dragged_tile_leaves_a_gap_and_settles_into_it(cx: &mut TestAppContext) {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     let (dx, dy) = ws
-        .update(cx, |ws, _| ws.tile_slide_from_for_test(&p("a")))
+        .update(cx, |ws, cx| ws.sidebar().read(cx).tile_slide_from(&p("a")))
         .expect("it settles into its slot");
     assert!(
         (dx + 6. * lift).abs() < 0.5 && (dy + 4. * lift).abs() < 0.5,
@@ -459,7 +459,9 @@ fn a_favorite_is_renamed_where_it_shows(cx: &mut TestAppContext) {
     });
     refresh(cx);
     let input = ws
-        .update(cx, |ws, _| ws.favorite_rename_for_test(&p("a")))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).favorite_rename_box(&p("a"))
+        })
         .expect("the box is open");
     assert_eq!(input.read_with(cx, |i, _| i.text().to_owned()), "a");
     assert!(drawn(cx, "place-rename-box"), "in the tile");
@@ -511,13 +513,17 @@ fn escape_keeps_the_favorites_name(cx: &mut TestAppContext) {
     });
     refresh(cx);
     let input = ws
-        .update(cx, |ws, _| ws.favorite_rename_for_test(&p("a")))
+        .update(cx, |ws, cx| {
+            ws.sidebar().read(cx).favorite_rename_box(&p("a"))
+        })
         .unwrap();
     input.update(cx, |input, cx| input.set_text("Nope", cx));
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(current(cx).favorite_names.is_empty());
-    assert!(ws.update(cx, |ws, _| ws.favorite_rename_for_test(&p("a")).is_none()));
+    assert!(ws.update(cx, |ws, cx| {
+        ws.sidebar().read(cx).favorite_rename_box(&p("a")).is_none()
+    }));
     refresh(cx);
     assert!(drawn(cx, "tile a"));
 }
@@ -679,8 +685,10 @@ fn list_rows_slide_to_make_room(cx: &mut TestAppContext) {
         .collect();
     let pitch = f32::from(rows[1].top() - rows[0].top());
     let from = |ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: Option<&str>| {
-        ws.update(cx, |ws, _| {
-            ws.list_row_slide_from_for_test(path.map(p).as_deref())
+        ws.update(cx, |ws, cx| {
+            ws.sidebar()
+                .read(cx)
+                .list_row_slide_from(path.map(p).as_deref())
         })
     };
     let close = |got: Option<f32>, want: f32| got.is_some_and(|got| (got - want).abs() < 1.);

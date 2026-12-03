@@ -1,0 +1,280 @@
+//! Tests of recording changes from folder watches and the journal.
+
+use super::*;
+use crate::fs::WatchEvent;
+
+#[test]
+fn builds_in_background_then_follows_changes() {
+    let fs = FakeFs::new();
+    let me = Path::new(r"C:\Users\me");
+    fs.insert_dir(
+        me,
+        vec![Entry::new("report.docx", EntryKind::File, 1, None, 0)],
+    );
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+    assert_eq!(found(&svc, "report"), [r"C:\Users\me\report.docx"]);
+
+    // Created: watch event -> background stat -> searchable.
+    fs.add_file(me, "new-report.md", 1);
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![me.join("new-report.md")]),
+    );
+    wait("new file appears", || found(&svc, "new-report").len() == 1);
+
+    // Deleted: no longer found.
+    fs.remove(me, "report.docx");
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![me.join("report.docx")]),
+    );
+    wait("deleted file gone", || {
+        !found(&svc, "report")
+            .iter()
+            .any(|p| p.ends_with("report.docx"))
+    });
+
+    // Changes inside the recycle bin are ignored.
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![PathBuf::from(r"C:\$Recycle.Bin\S-1\$R1.docx")]),
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(found(&svc, "$R1").is_empty());
+}
+
+/// Without the journal, what the watcher saw while Arke ran is saved with the index: a file
+/// added then is found after a restart that loads the saved index as is (fresh enough, no
+/// walk), whether a periodic checkpoint or the one at quit (`save_changes`) has it.
+#[test]
+fn watched_changes_are_found_after_a_restart() {
+    let (dir, cache, _tmp) = temp_cache("watched");
+    let me = Path::new(r"C:\Users\me");
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        me,
+        vec![Entry::new("report.docx", EntryKind::File, 1, None, 0)],
+    );
+    let fresh = || IndexOptions {
+        refresh_after: Duration::from_hours(24),
+        ..opts(Some(cache.clone()))
+    };
+    let add = |name: &str| {
+        fs.add_file(me, name, 1);
+        fs.emit(Path::new(r"C:\"), &WatchEvent::Changed(vec![me.join(name)]));
+    };
+    {
+        let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, fresh(), || {});
+        wait("index built", || ready(&svc));
+        add("new-report.md");
+        wait("new file appears", || found(&svc, "new-report").len() == 1);
+        wait("periodic checkpoint", || svc.checkpoint_is_current());
+        assert!(dir.join("index.checkpoint").exists());
+        // Just before quitting: the periodic one would wait, the one at quit doesn't.
+        add("late-note.txt");
+        wait("late file appears", || found(&svc, "late-note").len() == 1);
+        // Skipped while the stat of a change is still being applied: asked again then.
+        wait("saved at quit", || {
+            svc.save_changes();
+            svc.checkpoint_is_current()
+        });
+    }
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, fresh(), || {});
+    wait("loaded", || ready(&svc));
+    assert_eq!(svc.last_rebuild(), None, "the saved index, as is, no walk");
+    assert_eq!(found(&svc, "new-report"), [r"C:\Users\me\new-report.md"]);
+    assert_eq!(found(&svc, "late-note"), [r"C:\Users\me\late-note.txt"]);
+    assert_eq!(found(&svc, "report.docx"), [r"C:\Users\me\report.docx"]);
+}
+
+/// Temporary files made and deleted since the build leave no removal records behind; a file
+/// the index has stays gone, and a new folder removed with what it held leaves nothing in
+/// search.
+#[test]
+fn removals_of_what_the_index_never_had_are_dropped() {
+    let fs = FakeFs::new();
+    let me = Path::new(r"C:\Users\me");
+    fs.insert_dir(
+        me,
+        vec![Entry::new("report.docx", EntryKind::File, 1, None, 0)],
+    );
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+    let removed = || svc.shared.overlay.lock().removed_count();
+    let emit = |paths: Vec<PathBuf>| fs.emit(Path::new(r"C:\"), &WatchEvent::Changed(paths));
+
+    // A folder made after the build, with a file in it, then removed: its record stays, so the
+    // file inside isn't found.
+    let made = me.join("made");
+    fs.add_entry(me, Entry::new("made", EntryKind::Dir, 0, None, 0));
+    fs.insert_dir(
+        &made,
+        vec![Entry::new("inside.txt", EntryKind::File, 1, None, 0)],
+    );
+    emit(vec![made.clone(), made.join("inside.txt")]);
+    wait("inside found", || found(&svc, "inside").len() == 1);
+    fs.remove(me, "made");
+    fs.remove_dir(&made);
+    emit(vec![made]);
+    wait("the removed folder's file gone", || {
+        found(&svc, "inside").is_empty()
+    });
+    // The indexed file is deleted too.
+    fs.remove(me, "report.docx");
+    emit(vec![me.join("report.docx")]);
+    wait("the indexed file gone", || found(&svc, "report").is_empty());
+
+    // Temporary files: made, seen, deleted.
+    for i in 0..6 {
+        let name = format!("~tmp{i}.tmp");
+        fs.add_file(me, &name, 1);
+        emit(vec![me.join(&name)]);
+        wait("seen", || found(&svc, &format!("~tmp{i}")).len() == 1);
+        fs.remove(me, &name);
+        emit(vec![me.join(&name)]);
+        wait("gone", || found(&svc, &format!("~tmp{i}")).is_empty());
+    }
+    wait("the temporary ones forgotten", || removed() <= 2);
+    assert!(
+        found(&svc, "report").is_empty(),
+        "the indexed file stays gone"
+    );
+    assert!(
+        found(&svc, "inside").is_empty(),
+        "nothing of the removed folder"
+    );
+    assert!(found(&svc, "~tmp").is_empty());
+}
+
+/// #310: renamed to change only the case, reported under the old spelling (which Windows
+/// still finds). Search shows the name it has now, once.
+#[test]
+fn a_case_only_rename_is_found_under_its_new_name() {
+    let fs = FakeFs::new();
+    let me = Path::new(r"C:\Users\me");
+    fs.insert_dir(
+        me,
+        vec![Entry::new("report.docx", EntryKind::File, 1, None, 0)],
+    );
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+    fs.remove(me, "report.docx");
+    fs.add_file(me, "Report.docx", 1);
+    fs.emit(
+        Path::new(r"C:\"),
+        &WatchEvent::Changed(vec![me.join("report.docx")]),
+    );
+    wait("the new spelling", || {
+        found(&svc, "report") == [r"C:\Users\me\Report.docx"]
+    });
+}
+
+/// A folder replaced by a new one at the same path (`rm -rf build && mkdir build`, or an
+/// updater moving a new `app` in place of the old one): the journal reports the folder itself,
+/// but not the old contents, whose records name a parent that no longer exists. None of the
+/// old contents may come back, after catching up or live.
+#[test]
+fn a_folder_replaced_at_the_same_path_leaves_nothing_behind() {
+    let (_, cache, _tmp) = temp_cache("replaced");
+    let me = Path::new(r"C:\Users\me");
+    let build = me.join("build");
+    let app = me.join("app");
+    let file = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        &build,
+        vec![
+            file("old-report.txt"),
+            Entry::new("sub", EntryKind::Dir, 0, None, 0),
+        ],
+    );
+    fs.insert_dir(build.join("sub"), vec![file("old-nested-report.txt")]);
+    fs.insert_dir(&app, vec![file("old-app-report.txt")]);
+    let journal = FakeJournal::new(5);
+    {
+        let svc = IndexService::start(
+            Arc::clone(&fs) as Arc<dyn Fs>,
+            journal_opts(&cache, &journal),
+            || {},
+        );
+        wait("first build", || ready(&svc));
+        wait("journal caught up", || svc.status().live);
+        assert_eq!(found(&svc, "report").len(), 3);
+    }
+    // While Arke is closed: `build` is deleted and made again, `app` is swapped for a new
+    // folder moved in under the same name.
+    fs.remove_dir(&build);
+    journal.push(&build, false);
+    fs.insert_dir(&build, vec![file("new-report.txt")]);
+    journal.push(&build, false);
+    journal.push(build.join("new-report.txt"), false);
+    fs.remove_dir(&app);
+    fs.insert_dir(&app, vec![file("new-app-report.txt")]);
+    journal.push(&app, true);
+
+    let svc = IndexService::start(
+        Arc::clone(&fs) as Arc<dyn Fs>,
+        journal_opts(&cache, &journal),
+        || {},
+    );
+    wait("offline changes replayed", || {
+        let f = found(&svc, "report");
+        f.iter().any(|p| p.ends_with("new-report.txt"))
+            && f.iter().any(|p| p.ends_with("new-app-report.txt"))
+    });
+    // Give any leftover a chance to show (the drain runs after a short settle).
+    std::thread::sleep(Duration::from_millis(400));
+    let mut f = found(&svc, "report");
+    f.sort();
+    assert_eq!(
+        f,
+        [
+            app.join("new-app-report.txt").display().to_string(),
+            build.join("new-report.txt").display().to_string(),
+        ],
+        "the old contents are gone after catching up"
+    );
+
+    // While running: replaced once more.
+    fs.remove_dir(&build);
+    journal.push(&build, false);
+    fs.insert_dir(&build, vec![file("third-report.txt")]);
+    journal.push(&build, false);
+    journal.push(build.join("third-report.txt"), false);
+    wait("live replacement", || {
+        found(&svc, "report")
+            .iter()
+            .any(|p| p.ends_with("third-report.txt"))
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !found(&svc, "report")
+            .iter()
+            .any(|p| p.ends_with(r"build\new-report.txt")),
+        "the previous contents are gone live too"
+    );
+    drop(svc);
+}
+
+/// Lost watch events soon after a rebuild schedule one for later instead of being ignored
+/// (until the next daily refresh, changes they hid stayed missing).
+#[test]
+fn lost_watch_events_soon_after_a_rebuild_are_caught_up_later() {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\a",
+        vec![Entry::new("report.docx", EntryKind::File, 1, None, 0)],
+    );
+    let mut o = opts(None);
+    o.refresh_after = Duration::from_hours(24);
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, o, || {});
+    wait("first build", || ready(&svc));
+    // A change the watcher missed, then its overflow, right after the build.
+    fs.add_file(Path::new(r"C:\a"), "missed-report.txt", 1);
+    fs.emit(Path::new(r"C:\"), &WatchEvent::Rescan);
+    wait("caught up once the gap is up", || {
+        found(&svc, "missed-report").len() == 1
+    });
+    assert_eq!(svc.last_rebuild(), Some(Rebuild::WatchOverflow));
+}

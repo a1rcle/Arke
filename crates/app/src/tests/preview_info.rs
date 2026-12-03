@@ -18,9 +18,10 @@ fn long_file() -> Entry {
     .with_created(Some(at))
 }
 
-fn previewed(v: &Explorer) -> bool {
+fn previewed(v: &Explorer, cx: &App) -> bool {
     v.preview
-        .as_ref()
+        .read(cx)
+        .shown()
         .is_some_and(|p| !matches!(p.body, PreviewBody::Loading(_)))
 }
 
@@ -45,17 +46,17 @@ fn narrow_preview_pane_shows_every_detail_in_full(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\p");
     wait_until(cx, &view, "load", loaded(r"C:\p"));
     cx.simulate_resize(gpui::size(px(1200.), px(900.)));
-    crate::prefs::set_preview_width(Some(px(220.)));
+    cx.update(|_, cx| crate::prefs::set_preview_width(Some(px(220.)), cx));
     view.update(cx, |v, cx| {
         v.display.preview_pane = true;
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     cx.run_until_parked();
     assert_eq!(view.update(cx, |v, _| v.fit_for_test()), (true, 220.));
 
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     assert_eq!(
         labels(&rows),
         [
@@ -113,15 +114,15 @@ fn a_short_window_keeps_the_details_on_screen(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(dir));
     let height = px(560.);
     cx.simulate_resize(gpui::size(px(1400.), height));
-    crate::prefs::set_preview_width(Some(px(360.)));
+    cx.update(|_, cx| crate::prefs::set_preview_width(Some(px(360.)), cx));
     view.update(cx, |v, cx| {
         v.display.preview_pane = true;
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     cx.run_until_parked();
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     let last = rows.len() - 1;
     let id: &'static str = Box::leak(format!("pane-info-value-{last}").into_boxed_str());
     let location = bounds(cx, id);
@@ -156,7 +157,7 @@ fn wide_preview_pane_keeps_the_name_beside_the_actions(cx: &mut TestAppContext) 
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     cx.run_until_parked();
     let name = bounds(cx, "pane-name");
     let actions = bounds(cx, "pane-actions");
@@ -165,7 +166,7 @@ fn wide_preview_pane_keeps_the_name_beside_the_actions(cx: &mut TestAppContext) 
         "one line: {name:?} / {actions:?}"
     );
     // No creation time known (the fake listing has none): no empty row for it.
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     assert!(!labels(&rows).contains(&t!("col.created").as_ref()));
 }
 
@@ -198,12 +199,13 @@ fn a_search_hit_reads_its_creation_time(cx: &mut TestAppContext) {
         file("report.txt", 5).with_created(Some(at)),
     );
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "creation time read", |v| {
+    wait_until_app(cx, &view, "creation time read", |v, cx| {
         v.preview
-            .as_ref()
+            .read(cx)
+            .shown()
             .is_some_and(|p| p.entry.created == Some(at))
     });
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     assert!(labels(&rows).contains(&t!("col.created").as_ref()));
 }
 
@@ -218,7 +220,7 @@ fn quick_look_keeps_the_whole_card_for_the_preview(cx: &mut TestAppContext) {
     cx.simulate_resize(gpui::size(px(1600.), px(1000.)));
     cx.simulate_keystrokes("down space");
     assert!(view.update(cx, |v, _| v.quick_look.open));
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     cx.run_until_parked();
     assert!(cx.debug_bounds("ql-info").is_none(), "no details list");
     assert!(cx.debug_bounds("pane-info-value-0").is_none());
@@ -242,9 +244,9 @@ fn a_video_previews_a_frame(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", previewed);
-    assert!(view.update(cx, |v, _| matches!(
-        v.preview.as_ref().map(|p| &p.body),
+    wait_until_app(cx, &view, "previewed", previewed);
+    assert!(view.update(cx, |v, cx| matches!(
+        v.preview.read(cx).shown().map(|p| &p.body),
         Some(PreviewBody::Image { .. })
     )));
     assert!(
@@ -253,7 +255,7 @@ fn a_video_previews_a_frame(cx: &mut TestAppContext) {
             .lock()
             .contains(&PathBuf::from(r"C:\clips\trip.mp4"))
     );
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     // The size shown is the video's own, from its details, not the frame's (#574).
     let dimensions = t!("preview.dimensions").to_string();
     let shown: Vec<&str> = rows
@@ -267,11 +269,12 @@ fn a_video_previews_a_frame(cx: &mut TestAppContext) {
 /// Put a video into the loading state (past the grace period) and keep the real load from
 /// replacing it.
 fn video_loading(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
-    view.update(cx, |v, cx| {
+    let preview = view.read_with(cx, |v, _| v.preview.clone());
+    preview.update(cx, |p, cx| {
         let since = Instant::now()
             .checked_sub(Duration::from_secs(5))
             .expect("an instant in the past");
-        v.show_loading_for_test(
+        p.show_loading_for_test(
             PathBuf::from(r"C:\clips\slow-trip.mp4"),
             Entry::new("slow-trip.mp4", EntryKind::File, 4096, None, 0),
             since,
@@ -306,7 +309,7 @@ fn a_loading_video_shows_the_picture_placeholder_in_the_pane(cx: &mut TestAppCon
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     video_loading(&view, cx);
     let frame = cx.debug_bounds("media-placeholder").expect("placeholder");
     let icon = cx.debug_bounds("media-placeholder-icon").expect("icon");
@@ -321,7 +324,7 @@ fn a_loading_video_shows_the_picture_placeholder_in_quick_look(cx: &mut TestAppC
     let (view, cx) = video_folder(cx);
     cx.simulate_keystrokes("down space");
     assert!(view.update(cx, |v, _| v.quick_look.open));
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     video_loading(&view, cx);
     let stage = cx.debug_bounds("ql-stage").expect("Quick Look is drawn");
     let frame = cx
@@ -361,13 +364,13 @@ fn a_folder_keeps_its_details_beside_its_contents(cx: &mut TestAppContext) {
     fs.hang(r"C:\p\docs");
     cx.simulate_keystrokes("down");
     cx.run_until_parked();
-    assert!(view.update(cx, |v, _| !previewed(v)), "still loading");
+    assert!(view.update(cx, |v, cx| !previewed(v, cx)), "still loading");
     let loading = bounds(cx, "pane-info-value-0");
     fs.release(Path::new(r"C:\p\docs"));
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     cx.run_until_parked();
-    assert!(view.update(cx, |v, _| matches!(
-        v.preview.as_ref().map(|p| &p.body),
+    assert!(view.update(cx, |v, cx| matches!(
+        v.preview.read(cx).shown().map(|p| &p.body),
         Some(PreviewBody::Folder { .. })
     )));
     assert_eq!(bounds(cx, "pane-info-value-0"), loading, "details stay put");

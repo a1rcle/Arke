@@ -62,6 +62,7 @@ fn saved(cx: &mut VisualTestContext) -> ColumnViewWidths {
             .read(cx)
             .settings
             .column_view_widths
+            .clone()
     })
 }
 
@@ -285,7 +286,7 @@ fn fitting_short_names_keeps_the_minimum(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_wide_parent_column_gives_way_in_a_smaller_window(cx: &mut TestAppContext) {
     let (view, cx) = open_columns(cx, vec![file("x.txt", 1)]);
-    crate::prefs::set_view_column_width(ViewColumn::Parent, Some(px(900.)));
+    cx.update(|_, cx| crate::prefs::set_view_column_width(ViewColumn::Parent, Some(px(900.)), cx));
     cx.simulate_resize(gpui::size(px(1000.), px(800.)));
     cx.run_until_parked();
     cx.update(|window, _| window.refresh());
@@ -298,7 +299,7 @@ fn a_wide_parent_column_gives_way_in_a_smaller_window(cx: &mut TestAppContext) {
         name.left() < list.right() - px(40.),
         "room left for the current column: {name:?} in {list:?}"
     );
-    crate::prefs::set_view_column_width(ViewColumn::Parent, None);
+    cx.update(|_, cx| crate::prefs::set_view_column_width(ViewColumn::Parent, None, cx));
 }
 
 /// Parent column drop setup: `C:\m` holds `aaa`, `one` (the current folder, with `x.txt` and
@@ -374,6 +375,59 @@ fn drag_and_drop(
     cx.run_until_parked();
 }
 
+/// A file dragged from the current column and held near the bottom of a long parent column
+/// scrolls that column, so its folders out of view can be dropped on, as the current column
+/// scrolls at its edges.
+#[gpui::test]
+fn a_drag_at_the_parent_columns_edge_scrolls_it(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let mut parents = vec![dir("one")];
+    parents.extend((0..80).map(|i| dir(&format!("zz{i:02}"))));
+    fs.insert_dir(r"C:\m", parents);
+    fs.insert_dir(r"C:\m\one", vec![file("x.txt", 1), file("y.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\m\one");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\m\one"));
+    cx.simulate_resize(gpui::size(px(1800.), px(800.)));
+    cx.dispatch_action(crate::explorer::ViewColumns);
+    wait_until(cx, &view, "parent column", |v| {
+        v.parent_column_names().len() == 81
+    });
+    cx.run_until_parked();
+    let before = view.update(cx, |v, _| v.parent_column_scrolled());
+    assert_eq!(before, Some(px(0.)), "the current folder is first");
+
+    let from = x_txt_row(&view, cx);
+    let column = cx.debug_bounds("parent-column").expect("column drawn");
+    let near_bottom = point(column.center().x, column.bottom() - px(3.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        from + point(px(30.), px(4.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(near_bottom, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        near_bottom + point(px(1.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    assert!(cx.update(|_, cx| cx.has_active_drag()), "the drag started");
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let after = view.update(cx, |v, _| v.parent_column_scrolled());
+    assert!(
+        after.is_some_and(|down| down > px(0.)),
+        "scrolled down: {after:?}"
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(shell.ops().is_empty(), "nothing was dropped");
+}
+
 /// #430: a folder in the parent column takes drops like a folder row in the list: same volume
 /// moves, Ctrl copies, and the current folder (where the items already are) takes none.
 #[gpui::test]
@@ -410,6 +464,39 @@ fn dropping_on_a_parent_column_folder_moves_or_copies_into_it(cx: &mut TestAppCo
     std::thread::sleep(Duration::from_millis(50));
     cx.run_until_parked();
     assert_eq!(shell.ops().len(), 2, "{:?}", shell.ops());
+}
+
+/// #525: an item of the parent column drags like a list row's: let go on the current column's
+/// empty space, a folder there moves into the folder shown, and the drag card names it.
+#[gpui::test]
+fn a_parent_column_row_drags_like_a_list_row(cx: &mut TestAppContext) {
+    let (shell, view, _ws, cx) = drop_columns(cx);
+    let aaa = centre(cx, "parent-row-0");
+    let row = view.update(cx, |v, _| v.row_height());
+    let blank = x_txt_row(&view, cx) + point(px(0.), row * 6.);
+    cx.simulate_mouse_down(aaa, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(
+        aaa + point(px(30.), px(4.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_move(blank, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| cx.has_active_drag()), "the drag started");
+    let carried = cx.update(|_, cx| {
+        crate::explorer::DraggedFiles::from_parent_column(view.downgrade(), 0).paths(cx)
+    });
+    assert_eq!(carried, [PathBuf::from(r"C:\m\aaa")]);
+    cx.simulate_mouse_up(blank, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    wait_shell_in(cx, "the move", || !shell.ops().is_empty());
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Move {
+            sources: vec![PathBuf::from(r"C:\m\aaa")],
+            dest: PathBuf::from(r"C:\m\one"),
+        }]
+    );
 }
 
 /// #430: the empty space of the parent column takes drops for the folder it shows, and so does a
@@ -476,7 +563,7 @@ fn hover_more(
         );
     });
     if wait {
-        cx.executor().advance_clock(crate::spring::DELAY);
+        cx.executor().advance_clock(crate::spring::SPRING_DELAY);
     }
     cx.run_until_parked();
 }
@@ -497,7 +584,7 @@ fn hovering_the_more_button_in_a_drag_lists_levels_to_drop_on(cx: &mut TestAppCo
     start_drag(&view, cx);
     hover_more(&view, cx, levels(), false);
     assert!(!menu_open(&view, cx), "not before the delay");
-    cx.executor().advance_clock(crate::spring::DELAY);
+    cx.executor().advance_clock(crate::spring::SPRING_DELAY);
     cx.run_until_parked();
     assert!(menu_open(&view, cx), "opens after the delay");
     let row = centre(cx, "path-drop-row-0");

@@ -1,5 +1,5 @@
 //! GPUI tests for the command palette (Ctrl+Shift+P) and the Keyboard shortcuts settings
-//! (`commands.rs`, `palette.rs`, `workspace/shortcuts.rs`).
+//! (`commands.rs`, `palette.rs`, `workspace/settings_panel/shortcuts.rs`).
 
 use std::collections::BTreeSet;
 
@@ -56,8 +56,7 @@ fn open_shortcuts(ws: &Entity<Workspace>, cx: &mut VisualTestContext, query: &st
         ws.settings_category_for_test(&t!("settings.shortcuts"), cx);
     });
     cx.run_until_parked();
-    let search = ws
-        .update(cx, |ws, _| ws.shortcuts_search_for_test())
+    let search = read_settings(ws, cx, |p, _| p.shortcuts_search_for_test())
         .expect("the search box should be drawn");
     let focus = search.update(cx, |s, cx| gpui::Focusable::focus_handle(s, cx));
     cx.update(|window, cx| window.focus(&focus, cx));
@@ -80,7 +79,7 @@ fn click_named(cx: &mut VisualTestContext, selector: String) {
 }
 
 fn recording(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<(&'static str, bool)> {
-    ws.update(cx, |ws, _| ws.shortcut_recording_for_test())
+    read_settings(ws, cx, |p, _| p.shortcut_recording_for_test()).flatten()
 }
 
 #[gpui::test]
@@ -318,10 +317,7 @@ fn escape_stops_recording_and_changes_nothing(cx: &mut TestAppContext) {
     assert_eq!(recording(&ws, cx), None);
     assert!(shortcuts(cx).is_empty());
     // Settings is still open: Esc only ended the recording.
-    assert!(
-        ws.update(cx, |ws, _| ws.shortcuts_search_for_test())
-            .is_some()
-    );
+    assert!(read_settings(&ws, cx, |p, _| p.shortcuts_search_for_test()).is_some());
 }
 
 /// How many keys are bound to Go up (Backspace in the list is not one that can be changed).

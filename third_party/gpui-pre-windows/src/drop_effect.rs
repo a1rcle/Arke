@@ -10,13 +10,18 @@
 //! ([`drag_modifiers`]), so `Window::modifiers` is right while the drag and the drop are
 //! handled. The app says what the drop would do with [`set_drop_effect`] while it handles a
 //! drag move, which the cursor then shows, and asks [`drop_allows`] what the source allows.
+//!
+//! A drag with the right button ([`dragged_with_right_button`]) is no modifier, so it isn't in
+//! the modifiers: the app asks for it while the drag and the drop are dispatched, to open its
+//! menu on the drop as File Explorer does (#667). The button is up by the time of the drop, so
+//! the drop goes by what the drag reported while it moved.
 
 use std::cell::Cell;
 
 use gpui::Modifiers;
 use windows::Win32::System::{
     Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE, MK_ALT},
-    SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS},
+    SystemServices::{MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
 };
 
 /// What a drop does to the dragged files.
@@ -53,6 +58,7 @@ const ALL: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPE
 thread_local! {
     static ANSWER: Cell<Answer> = const { Cell::new(Answer::Unanswered) };
     static ALLOWED: Cell<DROPEFFECT> = const { Cell::new(ALL) };
+    static RIGHT_BUTTON: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Says what dropping where the cursor is would do (`None`: nothing), while a drag from another
@@ -66,6 +72,18 @@ pub fn set_drop_effect(effect: Option<DropEffect>) {
 /// copied). True when no drag from another program is under way.
 pub fn drop_allows(effect: DropEffect) -> bool {
     ALLOWED.with(|allowed| allowed.get().0 & effect.flag().0 != 0)
+}
+
+/// Whether the drag from another program under way is made with the right button (#667): the
+/// drop then asks what to do. False when no such drag is under way.
+pub fn dragged_with_right_button() -> bool {
+    RIGHT_BUTTON.with(Cell::get)
+}
+
+/// Notes the button of a drag entering or moving (`keys` is its key state). Not called for the
+/// drop: the button has been released by then, and the drop is the drag the moves reported.
+pub(crate) fn note_button(keys: MODIFIERKEYS_FLAGS) {
+    RIGHT_BUTTON.with(|right| right.set(keys.0 & MK_RBUTTON.0 != 0));
 }
 
 /// The keys of a drag's key state as GPUI's modifiers.
@@ -99,6 +117,7 @@ pub(crate) fn dropping(allowed: DROPEFFECT, dispatch: impl FnOnce()) {
 /// The drag left the window or was dropped: nothing is known of a source any more.
 pub(crate) fn drag_ended() {
     ALLOWED.with(|cell| cell.set(ALL));
+    RIGHT_BUTTON.with(|right| right.set(false));
     ANSWER.with(|answer| answer.set(Answer::Unanswered));
 }
 
@@ -133,6 +152,20 @@ mod tests {
         assert!(keys(MK_ALT).alt);
         // The left button of the drag is no modifier.
         assert_eq!(keys(1), Modifiers::default());
+        // Nor is the right one: it is noted on its own.
+        assert_eq!(keys(MK_RBUTTON.0), Modifiers::default());
+    }
+
+    #[test]
+    fn a_right_button_drag_is_known_until_it_ends() {
+        assert!(!dragged_with_right_button());
+        note_button(MODIFIERKEYS_FLAGS(MK_RBUTTON.0 | MK_SHIFT.0));
+        assert!(dragged_with_right_button());
+        // The drop reports the button released; the drag was still a right drag.
+        dropping(ALL, || assert!(dragged_with_right_button()));
+        assert!(!dragged_with_right_button(), "forgotten after the drop");
+        note_button(MODIFIERKEYS_FLAGS(1));
+        assert!(!dragged_with_right_button(), "the left button");
     }
 
     #[test]

@@ -1500,6 +1500,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 });
                 self.2.set(None);
                 self.report_keys(grfkeystate);
+                // Arke: a right-button drag asks on the drop (#667).
+                crate::drop_effect::note_button(grfkeystate);
                 *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
             } else {
                 *pdweffect = DROPEFFECT_NONE;
@@ -1537,6 +1539,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         // Arke: the keys first, then the move, whose handlers say what a drop would do
         // (`drop_effect.rs`, #609); the cursor shows that.
         self.report_keys(grfkeystate);
+        crate::drop_effect::note_button(grfkeystate);
         unsafe {
             let allowed = *pdweffect;
             *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));

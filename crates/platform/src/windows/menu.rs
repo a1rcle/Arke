@@ -92,6 +92,13 @@ enum Request {
         handler: MenuHandler,
         done: flume::Sender<Result<ShellMenu, PlatformError>>,
     },
+    /// One drag-and-drop handler's menu for `paths` dropped on `folder` (on a thread of its own).
+    QueryDrop {
+        paths: Vec<PathBuf>,
+        folder: PathBuf,
+        handler: MenuHandler,
+        done: flume::Sender<Result<ShellMenu, PlatformError>>,
+    },
     Invoke {
         session: u64,
         id: u32,
@@ -310,16 +317,50 @@ pub fn query_handler(
 ) -> Result<ShellMenu, PlatformError> {
     LATEST_GROUP.fetch_max(group, Ordering::Relaxed);
     release_parts_before(group);
-    let thread =
-        MenuThread::spawn("shell-menu-part", true).ok_or(PlatformError::MenuThreadStart)?;
     let (done, result) = flume::bounded(1);
-    thread.send(Request::QueryHandler {
+    let request = Request::QueryHandler {
         paths: paths.to_vec(),
         background,
         extended,
         handler: handler.clone(),
         done,
-    })?;
+    };
+    read_part(request, &result, group)
+}
+
+/// Reads the menu drag-and-drop handler `handler` (`menu_parts::drop_handlers`) adds for `paths`
+/// let go on `folder`, on a thread of its own, as File Explorer reads it for a drop there with the
+/// right button: an archiver's "Extract here", a link tool's "Drop as hardlink". Its items run in
+/// the folder like any other menu's ([`invoke`]). `group` is Arke's menu asking, as for
+/// [`query_handler`]. Blocks, so call from a background thread.
+pub fn query_drop_handler(
+    paths: &[PathBuf],
+    folder: &Path,
+    handler: &MenuHandler,
+    group: u64,
+) -> Result<ShellMenu, PlatformError> {
+    LATEST_GROUP.fetch_max(group, Ordering::Relaxed);
+    release_parts_before(group);
+    let (done, result) = flume::bounded(1);
+    let request = Request::QueryDrop {
+        paths: paths.to_vec(),
+        folder: folder.to_path_buf(),
+        handler: handler.clone(),
+        done,
+    };
+    read_part(request, &result, group)
+}
+
+/// Sends `request` (a part's menu, answering on `result`) to a menu thread of its own, and keeps
+/// that thread for the menu while Arke's menu `group` is the newest.
+fn read_part(
+    request: Request,
+    result: &flume::Receiver<Result<ShellMenu, PlatformError>>,
+    group: u64,
+) -> Result<ShellMenu, PlatformError> {
+    let thread =
+        MenuThread::spawn("shell-menu-part", true).ok_or(PlatformError::MenuThreadStart)?;
+    thread.send(request)?;
     let menu = result
         .recv()
         .map_err(|_hung_up| PlatformError::MenuThreadNoReply)?;
@@ -542,6 +583,15 @@ fn handle(request: Request, window: HWND) {
                 &paths, background, extended, &handler, window,
             ));
         }
+        Request::QueryDrop {
+            paths,
+            folder,
+            handler,
+            done,
+        } => {
+            CURRENT.with(|c| c.borrow_mut().take());
+            let _ = done.send(build_drop_handler(&paths, &folder, &handler, window));
+        }
         Request::Invoke {
             session,
             id,
@@ -750,7 +800,7 @@ fn build(
         owner,
         pidls,
         menu_directory(paths, background),
-        extended,
+        query_flags(extended),
     )
 }
 
@@ -843,14 +893,14 @@ const fn query_flags(extended: bool) -> u32 {
     }
 }
 
-/// Reads `menu` into a [`Session`] that becomes this thread's current menu. `extended`: Shift
-/// was held, so commands registered to show only then are included, as in File Explorer (#272).
+/// Reads `menu` into a [`Session`] that becomes this thread's current menu, asked for with
+/// `flags` ([`query_flags`] for a context menu).
 fn fill(
     menu: IContextMenu,
     owner: HWND,
     pidls: Pidls,
     directory: Vec<u16>,
-    extended: bool,
+    flags: u32,
 ) -> Result<ShellMenu, PlatformError> {
     // SAFETY: creates an empty popup menu; Session calls DestroyMenu.
     let hmenu = unsafe { CreatePopupMenu() }?;
@@ -863,7 +913,6 @@ fn fill(
         directory,
         lazy: Vec::new(),
     };
-    let flags = query_flags(extended);
     // SAFETY: hmenu is valid; command IDs range over 1..=0x7FFF.
     let hr = unsafe { session.menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, flags) };
     if hr.is_err() {
@@ -923,6 +972,56 @@ fn build_handler(
         let _ = unsafe { ILRemoveLastID(Some(folder_pidl)) };
         Some(items_object(paths, &pidls.0[..paths.len()], owner)?)
     };
+    let menu: IContextMenu = init_extension(handler, folder_pidl, data.as_ref())?.cast()?;
+    // Send To: listed from its folder, not filled by the extension (`one.rs`, #278).
+    if !background && handler.is_send_to() {
+        let label = one::send_to_label(&menu).unwrap_or_else(|| handler.name.clone());
+        return one::send_to(paths, label, owner);
+    }
+    if background {
+        set_background_site(&menu, &paths[0]);
+    }
+    fill(
+        menu,
+        owner,
+        pidls,
+        menu_directory(paths, background),
+        query_flags(extended),
+    )
+}
+
+/// One drag-and-drop handler's menu for `paths` let go on `folder`: created and initialized the
+/// way File Explorer does it for the menu of a drop with the right button (the folder dropped on,
+/// the dropped items as a data object, the key the handler is registered under), then read like
+/// a whole menu. The data object is made here from the paths, so the handler gets the items
+/// whether Arke dragged them or another program did, after that program's drag is over.
+fn build_drop_handler(
+    paths: &[PathBuf],
+    folder: &Path,
+    handler: &MenuHandler,
+    window: HWND,
+) -> Result<ShellMenu, PlatformError> {
+    if paths.is_empty() {
+        return Ok(ShellMenu::default());
+    }
+    // The items first, then the folder; the session keeps them all until the menu goes.
+    let mut all = paths.to_vec();
+    all.push(folder.to_path_buf());
+    let pidls = parse_pidls(&all)?;
+    let folder_pidl = pidls.0[paths.len()];
+    let data: IDataObject = items_object(paths, &pidls.0[..paths.len()], window)?;
+    let menu: IContextMenu = init_extension(handler, folder_pidl, Some(&data))?.cast()?;
+    // A drop menu is asked for with no flags, as the shell's drop target asks for it.
+    fill(menu, window, pidls, wide(folder.as_os_str()), CMF_NORMAL)
+}
+
+/// Creates extension `handler` and initializes it as File Explorer does: with `folder`, `data`
+/// (the items, `None` for a folder's empty space) and the key it is registered under.
+fn init_extension(
+    handler: &MenuHandler,
+    folder: *mut ITEMIDLIST,
+    data: Option<&IDataObject>,
+) -> Result<IShellExtInit, PlatformError> {
     let clsid_text = wide(&handler.clsid);
     // SAFETY: NUL-terminated.
     let clsid = unsafe { CLSIDFromString(PCWSTR(clsid_text.as_ptr())) }?;
@@ -944,33 +1043,14 @@ fn build_handler(
     .is_ok();
     // SAFETY: RegOpenKeyExW just opened this key for us; Owned closes it once.
     let key = opened.then(|| unsafe { Owned::new(key) });
-    // SAFETY: folder_pidl and data are valid for the call; the key only while it is open.
-    let initialized = unsafe {
-        init.Initialize(
-            Some(folder_pidl.cast_const()),
-            data.as_ref(),
-            key.as_deref().copied(),
-        )
-    };
+    // SAFETY: folder and data are valid for the call (the caller holds them); the key only
+    // while it is open.
+    let initialized =
+        unsafe { init.Initialize(Some(folder.cast_const()), data, key.as_deref().copied()) };
     // Closed right away; extensions that keep the key duplicate it.
     drop(key);
     initialized?;
-    let menu: IContextMenu = init.cast()?;
-    // Send To: listed from its folder, not filled by the extension (`one.rs`, #278).
-    if !background && handler.is_send_to() {
-        let label = one::send_to_label(&menu).unwrap_or_else(|| handler.name.clone());
-        return one::send_to(paths, label, owner);
-    }
-    if background {
-        set_background_site(&menu, &paths[0]);
-    }
-    fill(
-        menu,
-        owner,
-        pidls,
-        menu_directory(paths, background),
-        extended,
-    )
+    Ok(init)
 }
 
 /// File Explorer's view is the site of its empty-space menu, and some extensions ask it what the

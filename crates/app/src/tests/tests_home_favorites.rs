@@ -154,7 +154,7 @@ fn home_cards_follow_the_single_click_setting(cx: &mut TestAppContext) {
         assert!(home_open(ws, cx), "Home is open");
     };
 
-    crate::prefs::apply(&Settings::default());
+    cx.update(|_, cx| crate::prefs::apply(&Settings::default(), cx));
     open_home(&ws, cx);
     click(cx, 1);
     assert!(
@@ -170,15 +170,20 @@ fn home_cards_follow_the_single_click_setting(cx: &mut TestAppContext) {
     );
     wait_until(cx, &view, "folder", loaded(r"C:\w\a"));
 
-    crate::prefs::apply(&Settings {
-        single_click: true,
-        ..Settings::default()
+    cx.update(|_, cx| {
+        crate::prefs::apply(
+            &Settings {
+                single_click: true,
+                ..Settings::default()
+            },
+            cx,
+        );
     });
     open_home(&ws, cx);
     click(cx, 1);
     assert!(!home_open(&ws, cx), "single-click mode: one click opens");
     wait_until(cx, &view, "folder", loaded(r"C:\w\a"));
-    crate::prefs::apply(&Settings::default());
+    cx.update(|_, cx| crate::prefs::apply(&Settings::default(), cx));
 }
 
 /// Hiding the sidebar's Favorites section takes Home's favorite cards with it (#539), showing it

@@ -16,18 +16,19 @@ use std::rc::Rc;
 use arke_core::filetype::{FileKind, kind_for_extension};
 use arke_core::format::{format_count, format_size};
 use gpui::{
-    AnimationExt as _, App, ClickEvent, Context, FocusHandle, KeyBinding, ScrollStrategy,
-    SharedString, UniformListScrollHandle, Window, actions, anchored, deferred, div, point,
-    prelude::*, px, uniform_list,
+    App, ClickEvent, Context, FocusHandle, KeyBinding, ScrollStrategy, SharedString,
+    UniformListScrollHandle, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    uniform_list,
 };
 use rust_i18n::t;
 
 use super::Explorer;
 use super::conflicts::{Ask, Choice, Conflict, Side};
 use crate::a11y::A11yExt as _;
+use crate::components::{Button, DialogButtons};
 use crate::scrollbar::ScrollbarDrag;
 use crate::shell::FileOp;
-use crate::theme::{self, UiFont as _};
+use crate::theme;
 
 actions!(
     explorer,
@@ -413,19 +414,24 @@ impl Explorer {
         .track_scroll(&open.scroll)
         .size_full();
         let list_h = row_h() * count.min(ROWS_SHOWN) as f32;
+        // A click with the mouse hands the keyboard back to the dialog, so Enter still runs Go
+        // after picking a choice for all; from the keyboard the button keeps it, as Tab left it.
         let all = |id: &'static str, choice: Choice, label: String| {
-            super::confirm::dialog_button(id, label.into(), false, false)
-                .debug_selector(move || id.to_owned())
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let dialog = open.focus.clone();
+            Button::new(id, label).key_stop().on_click(cx.listener(
+                move |this, event: &ClickEvent, window, cx| {
                     this.choose_all(choice, cx);
-                }))
+                    if !event.is_keyboard() {
+                        dialog.focus(window, cx);
+                    }
+                },
+            ))
         };
-        let dialog = div()
-            .id("conflict-dialog")
-            .a11y(gpui::Role::Dialog, open.title.clone())
-            .aria_description(open.body.clone())
+        let dialog = crate::components::Dialog::new("conflict-dialog", open.title.clone())
+            .message(open.body.clone())
+            .viewport(viewport)
             .key_context(CONTEXT)
-            .track_focus(&open.focus)
+            .focus_scope(&open.focus)
             .on_action(cx.listener(Self::conflict_go))
             .on_action(cx.listener(Self::conflict_cancel))
             .on_action(cx.listener(Self::conflict_up))
@@ -456,35 +462,14 @@ impl Explorer {
             .on_action(cx.listener(|this, _: &ConflictSkipAll, _, cx| {
                 this.choose_all(Choice::Skip, cx);
             }))
+            // Wider than a form: each row has its name, both sides' details and its choices.
             .w(theme::scaled_px(640.))
             .max_w(viewport.width - margin * 2.)
             .max_h(viewport.height - margin * 2.)
-            .p(theme::s_20())
-            .flex()
-            .flex_col()
-            .gap(theme::s_12())
-            .rounded(theme::r_12())
-            .bg(theme::overlay())
-            .shadow(theme::elev_3())
-            .ui_font()
-            .text_size(theme::fs_14())
-            .text_color(theme::text())
-            .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .flex_none()
-                    .text_size(theme::fs_15())
-                    .font_weight(theme::FW_STRONG)
-                    .child(open.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(theme::text_muted())
-                    .child(open.body.clone()),
-            )
-            .child(
-                div()
+                    // Enter on one of these buttons presses it, not Go.
+                    .key_context(crate::components::dialog::BUTTONS_CONTEXT)
                     .flex_none()
                     .flex()
                     .flex_wrap()
@@ -529,67 +514,28 @@ impl Explorer {
                         Rc::clone(&open.scrollbar),
                     )),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap(theme::s_8())
-                    .child(
-                        super::confirm::dialog_button(
-                            "conflict-cancel",
-                            t!("confirm.cancel").into_owned().into(),
-                            false,
-                            false,
-                        )
-                        .debug_selector(|| "conflict-cancel".to_owned())
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
-                                this.conflict_cancel(&ConflictCancel, window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        super::confirm::dialog_button(
-                            "conflict-go",
-                            t!("conflict.go").into_owned().into(),
-                            true,
-                            false,
-                        )
-                        .debug_selector(|| "conflict-go".to_owned())
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| {
-                                this.conflict_go(&ConflictGo, window, cx);
-                            },
-                        )),
+            .buttons(
+                DialogButtons::new(
+                    Button::new("conflict-cancel", t!("confirm.cancel").into_owned()).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.conflict_cancel(&ConflictCancel, window, cx);
+                        }),
                     ),
+                    Button::new("conflict-go", t!("conflict.go").into_owned()).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.conflict_go(&ConflictGo, window, cx);
+                        }),
+                    ),
+                )
+                .flex_none(),
             );
         // The veil covers the whole window and takes every press, hover and wheel turn, so
-        // nothing behind it can be clicked or changed. A click on it does nothing: the choices
-        // made so far are worth keeping.
+        // nothing behind it can be clicked or changed. A press on it does nothing (no
+        // `on_dismiss`): the choices made so far are worth keeping.
         Some(
-            deferred(
-                anchored().position(point(px(0.), px(0.))).child(
-                    div()
-                        .id("conflict-veil")
-                        .occlude()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(theme::veil())
-                        .child(dialog.with_animation(
-                            "conflict-appear",
-                            crate::motion::enter(),
-                            |el, t| crate::motion::slide_in(el, t, 0., 0.),
-                        )),
-                ),
-            )
-            .with_priority(2)
-            .into_any_element(),
+            deferred(anchored().position(point(px(0.), px(0.))).child(dialog))
+                .with_priority(2)
+                .into_any_element(),
         )
     }
 

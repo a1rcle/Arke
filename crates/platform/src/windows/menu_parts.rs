@@ -113,9 +113,34 @@ pub fn handlers(paths: &[PathBuf], background: bool) -> Vec<MenuHandler> {
     } else {
         target_of(first)
     };
+    let mut out = extensions(&class_keys(&target), "ContextMenuHandlers");
+    out.extend(verbs(&target, paths.len()));
+    out
+}
+
+/// The drag-and-drop handlers (`shellex\DragDropHandlers`) of the folder `folder`, whose items
+/// File Explorer adds to the menu of a drop there with the right button: an archiver's "Extract
+/// here", a link tool's "Drop as hardlink". Reads the registry only.
+pub fn drop_handlers(folder: &Path) -> Vec<MenuHandler> {
+    extensions(&drop_keys(folder), "DragDropHandlers")
+}
+
+/// Keys under `HKEY_CLASSES_ROOT` whose drag-and-drop handlers apply to a drop into `folder`.
+fn drop_keys(folder: &Path) -> Vec<String> {
+    let keys: &[&str] = if folder.parent().is_none() {
+        &["Drive", "Folder"]
+    } else {
+        &["Directory", "Folder"]
+    };
+    keys.iter().map(ToString::to_string).collect()
+}
+
+/// The extensions listed under `shellex\<kind>` of each of `keys`, in order, each once; ones an
+/// administrator blocked are left out.
+fn extensions(keys: &[String], kind: &str) -> Vec<MenuHandler> {
     let mut out: Vec<MenuHandler> = Vec::new();
-    for key in class_keys(&target) {
-        let list = format!(r"{key}\shellex\ContextMenuHandlers");
+    for key in keys {
+        let list = format!(r"{key}\shellex\{kind}");
         for entry in reg::subkeys(&list) {
             let clsid = if is_clsid(&entry) {
                 entry.clone()
@@ -142,7 +167,6 @@ pub fn handlers(paths: &[PathBuf], background: bool) -> Vec<MenuHandler> {
             });
         }
     }
-    out.extend(verbs(&target, paths.len()));
     out
 }
 
@@ -360,6 +384,12 @@ mod tests {
             ["Directory", "Folder", "AllFilesystemObjects"]
         );
         assert_eq!(class_keys(&Target::Background), [r"Directory\Background"]);
+    }
+
+    #[test]
+    fn a_drop_reads_the_handlers_of_a_folder_or_a_drive() {
+        assert_eq!(drop_keys(Path::new(r"C:\Users\a")), ["Directory", "Folder"]);
+        assert_eq!(drop_keys(Path::new(r"C:\")), ["Drive", "Folder"]);
     }
 
     /// On this machine: the extensions for a text file include the ones registered for every

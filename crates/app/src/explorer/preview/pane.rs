@@ -1,0 +1,1648 @@
+//! The preview as an entity of its own: what it shows, its reads, Quick Look's zoom and video,
+//! and the side pane it draws. The pane it belongs to (an `Explorer`) keeps its
+//! [`PreviewProps`] current, tells it which item to show ([`PreviewPane::show`]), and does what
+//! it asks through [`PreviewEvent`]s: opening the item, moving to another one, closing Quick Look,
+//! saving the boundary the user dragged.
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use arke_core::Entry;
+use arke_core::archive::{ArchiveListing, archive_kind};
+use arke_core::filetype::{FileKind, file_kind};
+use arke_core::format::{format_size, type_label};
+use arke_core::text::TextEncoding;
+use gpui::{
+    AnyElement, Bounds, ClickEvent, Context, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
+    Point, SharedString, Window, div, img, prelude::*, px,
+};
+use rust_i18n::t;
+
+use super::super::details::DateTexts;
+use super::super::{AppEvent, Services, kind_icon};
+use super::load::{PdfCache, gzip_summary, shows_pixel_size};
+use super::quick_look::media_loading;
+use super::zoom::{DOC_ZOOM_NORMAL, Zoom, fit_rect};
+use super::{LOADING_GRACE, PdfPage, Preview, PreviewBody, SKELETON_PULSE};
+use crate::scrollbar::ScrollbarDrag;
+use crate::splitter::{DragEnd, Splitter};
+use crate::theme;
+
+/// What the preview draws from its pane's state, which the pane keeps current
+/// ([`PreviewPane::set_props`]).
+#[derive(Clone, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors one independent piece of the pane's state; the preview compares them, not a state machine"
+)]
+pub(crate) struct PreviewProps {
+    /// Quick Look is open.
+    pub(crate) look_open: bool,
+    /// Quick Look was dismissed and fades out: the animation id of its ghost.
+    pub(crate) look_leaving: Option<gpui::ElementId>,
+    /// The window's size and scale factor.
+    pub(crate) screen: (gpui::Size<Pixels>, f32),
+    /// Width of the side preview drawn into: the pane's own, or a split tab's shared one.
+    pub(crate) width: Pixels,
+    /// The side preview is the pane's own, with a line along its left edge (a split tab's shared
+    /// one sits on its own paper instead).
+    pub(crate) bordered: bool,
+    /// The list shows search results: the item's folder isn't the one on screen.
+    pub(crate) search_mode: bool,
+    /// What a folder's contents leave out and how they are ordered: the list's own.
+    pub(crate) show_hidden: bool,
+    pub(crate) sort: arke_core::SortSpec,
+    /// The cursor's place in the list and the list's length, for Quick Look's bottom bar.
+    pub(crate) position: (Option<usize>, usize),
+}
+
+/// What the preview asks of the pane it belongs to: the list, navigation and the item's commands
+/// are the pane's. The Explorer subscribes to these.
+pub(crate) enum PreviewEvent {
+    /// Open the item: enter a folder, or open a file with its default app. Quick Look closes
+    /// first when `close_look`.
+    Open {
+        path: PathBuf,
+        is_dir: bool,
+        close_look: bool,
+    },
+    /// Open with: the system's app chooser for `path`.
+    OpenWith(PathBuf),
+    /// Copy the item's path.
+    CopyPath { path: PathBuf, is_dir: bool },
+    /// The item's Properties.
+    Properties { path: PathBuf, is_dir: bool },
+    /// A row of a previewed folder was clicked: enter `dir` and select `name` there.
+    EnterSelecting { dir: PathBuf, name: Arc<str> },
+    /// Quick Look's previous or next button: the item before or after the cursor.
+    Step { forward: bool },
+    /// Quick Look's Close, or a click on the veil around it.
+    CloseLook,
+    /// A press on the boundary under the preview's frame, which goes no further: what a press
+    /// anywhere in the preview does (it leaves the path and filter boxes, and in split view the
+    /// side becomes the active one).
+    Pressed,
+    /// The boundary under the frame was dragged or reset: its share is to be saved.
+    SplitMoved,
+}
+
+/// The preview of one pane: the item on screen, its reads, scrolling, zoom and video. It redraws
+/// on its own when a read lands; its pane redraws it when the props change.
+pub(crate) struct PreviewPane {
+    /// What it draws from its pane's state.
+    pub(super) props: PreviewProps,
+    /// The file system and the shell, which the reads go through.
+    pub(super) services: Services,
+    /// Where background reads send their results: the pane's channel, whose events the pane hands
+    /// on to the preview (`Explorer::preview_result`).
+    pub(super) events_tx: flume::Sender<AppEvent>,
+    /// The item shown, and what was read of it.
+    pub(crate) preview: Option<Preview>,
+    /// The reads, scrolling, zoom and dividers.
+    pub(crate) previewer: Previewer,
+    /// Dates as the details show them (see `details.rs`), kept for the minute they were made in.
+    dates: std::cell::RefCell<DateTexts>,
+    /// Redraws when the display preferences it draws from change: the boundary's place, dates
+    /// and size units.
+    _redraw: Vec<gpui::Subscription>,
+}
+
+impl gpui::EventEmitter<PreviewEvent> for PreviewPane {}
+
+impl PreviewPane {
+    pub(in crate::explorer) fn new(
+        services: Services,
+        events_tx: flume::Sender<AppEvent>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            props: PreviewProps::default(),
+            services,
+            events_tx,
+            preview: None,
+            previewer: Previewer::new(),
+            dates: std::cell::RefCell::default(),
+            _redraw: crate::redraw::follow(crate::redraw::Stores::PREFS, cx),
+        }
+    }
+
+    /// The pane's state the preview draws from changed, or may have: redraws only if it did.
+    pub(in crate::explorer) fn set_props(&mut self, props: PreviewProps, cx: &mut Context<Self>) {
+        if self.props != props {
+            self.props = props;
+            cx.notify();
+        }
+    }
+
+    /// The item on screen, and what was read of it.
+    #[cfg(test)]
+    pub(crate) fn shown(&self) -> Option<&Preview> {
+        self.preview.as_ref()
+    }
+
+    /// A date as the details show it.
+    pub(super) fn date_text(
+        &self,
+        time: Option<std::time::SystemTime>,
+        full: bool,
+    ) -> SharedString {
+        let Some(time) = time else {
+            return SharedString::default();
+        };
+        self.dates
+            .borrow_mut()
+            .text(time, full, self.services.shell.as_ref())
+    }
+
+    /// Nothing to show: the item goes, and with it its pictures on the GPU.
+    pub(in crate::explorer) fn clear(&mut self, cx: &mut Context<Self>) {
+        // Called on every render of a pane with nothing to show: only a preview that goes
+        // redraws, or the pane would be asked to draw again each frame.
+        if self.preview.is_some() {
+            self.set_preview(None, cx);
+            cx.notify();
+        }
+    }
+
+    /// The pane stops showing a preview (a split tab's side that no longer hosts the shared
+    /// one): the read on the way is dropped too, so a late result can't land anywhere.
+    pub(in crate::explorer) fn forget(&mut self, cx: &mut Context<Self>) {
+        self.previewer.drop_read();
+        self.clear(cx);
+    }
+
+    /// Quick Look is closed (and done fading): back to normal zoom, and the item goes unless the
+    /// side preview shows it (`keep`).
+    pub(in crate::explorer) fn after_look(&mut self, keep: bool, cx: &mut Context<Self>) {
+        self.reset_zoom(cx);
+        self.previewer.zoom.doc = DOC_ZOOM_NORMAL;
+        self.previewer.zoom.wheel = 0.;
+        if !keep {
+            self.set_preview(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// The details of the item on screen, for screen readers: its name and details.
+    pub(in crate::explorer) fn a11y_description(&self) -> Option<String> {
+        let preview = self.preview.as_ref()?;
+        let details: Vec<String> = self
+            .preview_details(preview)
+            .into_iter()
+            .map(|(key, value)| format!("{key}: {value}"))
+            .collect();
+        Some(crate::a11y::item_label(&preview.entry.name, &details))
+    }
+
+    /// The boundary under the frame is being dragged.
+    #[cfg(test)]
+    pub(crate) fn split_held(&self) -> bool {
+        self.previewer.dragging()
+    }
+}
+
+/// The preview pane's and Quick Look's own state: the read in flight, the boundary under the
+/// pane's frame, the scroll positions and scrollbars of both, Quick Look's zoom and the PDF pages
+/// kept. Only the preview's modules change it; tests read the scroll handles and the generation.
+pub(crate) struct Previewer {
+    /// Bumped by every read; a result of an older one is dropped when it arrives.
+    pub(crate) generation: u64,
+    pub(super) task: Option<gpui::Task<()>>,
+    /// Quick Look actual-size mode.
+    pub(super) zoom: Zoom,
+    /// Recently rendered PDF pages, so paging back and moving between files is instant.
+    pub(super) pdf_cache: PdfCache,
+    /// The previewed video's or audio file's details, and the read they came from.
+    pub(super) media: Option<(u64, arke_core::media_info::MediaDetails)>,
+    /// The video Quick Look plays (#37), and the sound the next one starts with.
+    pub(super) video: Option<super::video::VideoView>,
+    pub(super) sound: super::video::Sound,
+    /// The video's fullscreen: asked for, and carried out on the window.
+    pub(super) full: super::video::FullScreen,
+    /// Height the pane's frame got at the last layout (less than asked for in a short window), so
+    /// a PDF's pages fit what is shown.
+    pub(super) frame_h: Rc<Cell<Option<Pixels>>>,
+    /// Where the pane's content frame and column were drawn, and the drag of the boundary between
+    /// the frame and the details below it.
+    pub(super) split: Rc<Cell<PaneSplit>>,
+    /// The pane's details, which scroll (with a scrollbar) in a window too short for them.
+    pub(super) info_scroll: (gpui::ScrollHandle, ScrollbarDrag),
+    /// Scroll position and scrollbars of the pane's scrollable content (text, folders, archives);
+    /// the sideways one is for previews wider than their frame (sheets, CSV).
+    pub(crate) scroll: gpui::ScrollHandle,
+    pub(super) scrollbar: ScrollbarDrag,
+    pub(super) hscrollbar: ScrollbarDrag,
+    /// The same for Quick Look.
+    pub(crate) look_scroll: gpui::ScrollHandle,
+    pub(super) look_scrollbar: ScrollbarDrag,
+    pub(super) look_hscrollbar: ScrollbarDrag,
+}
+
+impl Previewer {
+    pub(super) fn new() -> Self {
+        Self {
+            generation: 0,
+            task: None,
+            zoom: Zoom::default(),
+            pdf_cache: PdfCache,
+            media: None,
+            video: None,
+            sound: super::video::Sound::default(),
+            full: super::video::FullScreen::default(),
+            frame_h: Rc::default(),
+            split: Rc::default(),
+            info_scroll: Default::default(),
+            scroll: gpui::ScrollHandle::new(),
+            scrollbar: ScrollbarDrag::default(),
+            hscrollbar: ScrollbarDrag::default(),
+            look_scroll: gpui::ScrollHandle::new(),
+            look_scrollbar: ScrollbarDrag::default(),
+            look_hscrollbar: ScrollbarDrag::default(),
+        }
+    }
+
+    /// Starts a new generation, so results of the reads before it are dropped, and returns it.
+    pub(super) const fn next_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.generation
+    }
+
+    /// Drops the read in flight, and its result should it arrive anyway.
+    pub(super) fn drop_read(&mut self) {
+        self.generation += 1;
+        self.task = None;
+    }
+
+    /// The boundary under the pane's frame is being dragged.
+    #[cfg(test)]
+    pub(super) fn dragging(&self) -> bool {
+        self.split.get().held
+    }
+}
+
+/// Preview pane frame ratio: pane width minus 32 padding, to height
+pub(super) const PANE_IMAGE_RATIO: f32 = 268. / 200.;
+
+/// Where the side preview was drawn at the last layout, and the drag of the boundary between its
+/// content frame and its details. Measured while drawing and read by the drag, which works from
+/// the cursor's position, so it is a `Cell` shared with the drawing callbacks.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PaneSplit {
+    /// Window y of the frame's top edge.
+    pub(super) top: Pixels,
+    /// Height of the whole pane column, padding included.
+    pub(super) column: Pixels,
+    /// How far below the frame's bottom edge the press landed, so the edge doesn't jump to the
+    /// cursor.
+    pub(super) grab: Pixels,
+    /// Dragged or reset but not saved yet (saved when the mouse is released).
+    pub(super) unsaved: bool,
+    /// Pressed on the boundary and not released yet: a drag is under way.
+    pub(super) held: bool,
+}
+/// Pane frame for PDFs: height to width, a little squatter than A4 so details still fit
+pub(super) const PDF_FRAME_RATIO: f32 = 1.3;
+/// The least height the side preview's frame keeps when the window is short (it gives up the rest
+/// so the name and details stay on screen).
+pub(super) fn pane_frame_min_h() -> gpui::Pixels {
+    crate::theme::scaled_px(96.)
+}
+/// The frame height for a picture of `content` pixels (`None`: not a picture): `frame_h`, or less
+/// when the picture fitted to `frame_w` is shorter, but never below the smallest frame.
+pub(super) fn hugged_frame_h(
+    frame_h: gpui::Pixels,
+    frame_w: gpui::Pixels,
+    content: Option<(u32, u32)>,
+) -> gpui::Pixels {
+    match content {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let fitted = frame_w * (h as f32 / w as f32);
+            frame_h.min(fitted).max(pane_frame_min_h().min(frame_h))
+        }
+        _ => frame_h,
+    }
+}
+
+impl PreviewPane {
+    /// Width of the pane's preview frame (the pane minus its padding).
+    pub(super) fn pane_frame_w(&self) -> Pixels {
+        (self.props.width - theme::s_16() * 2.).max(px(1.))
+    }
+
+    /// Height of the pane's frame for a PDF: page-shaped, but leaving room for the details below.
+    pub(super) fn pdf_frame_h(&self, width: Pixels) -> Pixels {
+        (width * PDF_FRAME_RATIO).min(self.props.screen.0.height * 0.55)
+    }
+
+    /// Pixel size of what the body draws as one picture (images, SVG, video thumbnails, a
+    /// single-page PDF); `None` for everything else, which fills its frame.
+    pub(super) const fn content_size(body: &PreviewBody) -> Option<(u32, u32)> {
+        match body {
+            PreviewBody::Image { width, height, .. } => Some((*width, *height)),
+            PreviewBody::Pdf(view) if view.render.pages <= 1 => {
+                Some((view.render.width, view.render.height))
+            }
+            _ => None,
+        }
+    }
+
+    /// Height of the pane's frame for images and text: the image ratio, but in a pane dragged
+    /// wide it stops growing so the name and details stay on screen.
+    pub(super) fn image_frame_h(&self, width: Pixels) -> Pixels {
+        (width / PANE_IMAGE_RATIO).min(self.props.screen.0.height * 0.45)
+    }
+
+    /// The PDF page on screen, centered in `area` (logical pixels): with a hairline edge in the
+    /// pane, `raised` like a sheet on Quick Look's stage.
+    pub(super) fn pdf_page_view(
+        render: &PdfPage,
+        area: gpui::Size<Pixels>,
+        raised: bool,
+    ) -> AnyElement {
+        let fit = fit_rect(
+            Bounds::new(Point::default(), area),
+            render.width,
+            render.height,
+        );
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(fit.size.width)
+                    .h(fit.size.height)
+                    .flex_none()
+                    .rounded(theme::r_4())
+                    .overflow_hidden()
+                    .when(raised, |d| d.shadow(theme::elev_float()))
+                    .when(!raised, |d| d.border_1().border_color(theme::line()))
+                    .child(
+                        img(Arc::clone(&render.image))
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    // ───────────────────────── Rendering ─────────────────────────
+
+    /// Under the preview, like File Explorer's details pane: the kind's icon and the name on the
+    /// left, the item's actions as icon buttons on the right. The row wraps: when the name and the
+    /// actions don't fit side by side (a narrow pane, a long name), the actions move to a line of
+    /// their own and the name gets the whole width, wrapping instead of being cut.
+    pub(super) fn pane_title(preview: &Preview, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(theme::s_12())
+            .gap_y(theme::s_6())
+            .child(
+                // Grows from the name's own width (not `flex_1`'s zero basis), so a name too wide
+                // to sit next to the actions pushes them to the next line.
+                div()
+                    .flex_grow_1()
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(theme::s_12())
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(kind_icon(file_kind(&preview.entry), theme::icon_lg())),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "pane-name".into())
+                            .min_w_0()
+                            .font_weight(theme::FW_STRONG)
+                            .text_size(theme::fs_15())
+                            .child(SharedString::from(
+                                arke_core::tree::leaf(&preview.entry.name).to_owned(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "pane-actions".into())
+                    .ml_auto()
+                    .child(Self::pane_actions(preview, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Open, Open with, Copy path, Properties: what the context menu offers most for one item. Quiet
+    /// on purpose (small, with a light hover), so the preview stays the thing to look at.
+    pub(super) fn pane_actions(preview: &Preview, cx: &mut Context<Self>) -> AnyElement {
+        let is_dir = preview.entry.is_dir_like();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::s_2())
+            .child(quiet_button(
+                "pane-open",
+                crate::assets::Icon::External,
+                true,
+                t!("menu.open"),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(p) = this.preview.as_ref() {
+                        cx.emit(PreviewEvent::Open {
+                            path: p.path.clone(),
+                            is_dir: p.entry.is_dir_like(),
+                            close_look: false,
+                        });
+                    }
+                }),
+            ))
+            .when(!is_dir, |d| {
+                d.child(quiet_button(
+                    "pane-open-with",
+                    crate::assets::Icon::OpenWith,
+                    true,
+                    t!("menu.choose_app"),
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(path) = this.preview.as_ref().map(|p| p.path.clone()) {
+                            cx.emit(PreviewEvent::OpenWith(path));
+                        }
+                    }),
+                ))
+            })
+            .child(quiet_button(
+                "pane-copy-path",
+                crate::assets::Icon::CopyPath,
+                true,
+                t!("menu.copy_path"),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(p) = this.preview.as_ref() {
+                        cx.emit(PreviewEvent::CopyPath {
+                            path: p.path.clone(),
+                            is_dir: p.entry.is_dir_like(),
+                        });
+                    }
+                }),
+            ))
+            .child(quiet_button(
+                "pane-properties",
+                crate::assets::Icon::Info,
+                true,
+                t!("menu.properties"),
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(p) = this.preview.as_ref() {
+                        cx.emit(PreviewEvent::Properties {
+                            path: p.path.clone(),
+                            is_dir: p.entry.is_dir_like(),
+                        });
+                    }
+                }),
+            ))
+            .into_any_element()
+    }
+
+    /// The details as a titled list: label on the left, value on the right, grouped by spacing
+    /// rather than lines. Values wrap instead of being cut, so a narrow pane still shows all of
+    /// them. `raised`: drawn on Quick Look's card, which needs the stronger subtle text.
+    pub(super) fn pane_info(
+        &self,
+        preview: &Preview,
+        raised: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let location = t!("col.location").into_owned();
+        let dates = [
+            (t!("col.created").into_owned(), preview.entry.created),
+            (t!("col.modified").into_owned(), preview.entry.modified),
+        ];
+        let subtle = if raised {
+            theme::text_subtle_raised()
+        } else {
+            theme::text_subtle()
+        };
+        // In search results the item's folder isn't the one on screen: its location goes there.
+        let reveal = self.props.search_mode;
+        let rows = self.preview_details(preview);
+        let label_w = detail_label_w(rows.iter().map(|(key, _)| key.as_str()));
+        div()
+            .flex()
+            .flex_col()
+            .text_size(theme::fs_12())
+            .gap(theme::s_6())
+            .child(
+                div()
+                    .pb(theme::s_2())
+                    .text_color(subtle)
+                    .child(t!("preview.info").into_owned()),
+            )
+            .children(rows.into_iter().enumerate().map(|(ix, (key, value))| {
+                let icon = detail_icon(&key);
+                let link = reveal && key == location;
+                let date = dates
+                    .iter()
+                    .find(|(label, _)| *label == key)
+                    .and_then(|(_, time)| *time);
+                let value = div()
+                    .debug_selector(move || format!("pane-info-value-{ix}"))
+                    .min_w_0()
+                    .text_color(theme::text_muted())
+                    // A path wraps at its separators, so all of it shows.
+                    .map(|d| {
+                        if let Some(time) = date {
+                            // Once: the list's short form, or the full one with "full dates".
+                            d.child(self.date_text(Some(time), crate::prefs::full_dates()))
+                        } else if key == location {
+                            d.child(wrappable_path(&value))
+                        } else {
+                            d.child(value)
+                        }
+                    });
+                // A label column of fixed width with the value right after it, so the eye doesn't
+                // cross the pane to pair them.
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(theme::s_12())
+                    .child(
+                        div()
+                            .w(label_w)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(theme::s_6())
+                            .text_color(subtle)
+                            .children(icon.map(|icon| {
+                                gpui::svg()
+                                    .path(icon.path())
+                                    .size(crate::theme::scaled_px(14.))
+                                    .flex_none()
+                                    .text_color(subtle)
+                            }))
+                            // Wraps inside the column when a label is longer than it was sized
+                            // for, instead of running over the value (#597).
+                            .child(div().flex_1().min_w_0().child(key)),
+                    )
+                    .child(div().flex_1().min_w_0().map(|d| {
+                        if link {
+                            d.child(
+                                value
+                                    .id("pane-location")
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme::text()).underline())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                                        if let Some(path) =
+                                            this.preview.as_ref().map(|p| p.path.clone())
+                                        {
+                                            let _ = this.events_tx.send(AppEvent::RevealPath(path));
+                                        }
+                                    }))
+                                    .tooltip(crate::workspace::tooltip(t!(
+                                        "menu.open_file_location"
+                                    ))),
+                            )
+                        } else {
+                            d.child(value)
+                        }
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn preview_details(&self, preview: &Preview) -> Vec<(String, String)> {
+        let shell = &self.services.shell;
+        let mut rows = vec![(t!("col.type").to_string(), type_label(&preview.entry))];
+        if !preview.entry.is_dir_like() {
+            rows.push((t!("col.size").to_string(), format_size(preview.entry.size)));
+        }
+        if let PreviewBody::Image {
+            width,
+            height,
+            info,
+            ..
+        } = &preview.body
+            && shows_pixel_size(&preview.entry)
+        {
+            rows.push((
+                t!("preview.dimensions").to_string(),
+                format!("{width} × {height}"),
+            ));
+            if let Some(info) = info {
+                for (key, value) in [
+                    ("preview.taken", &info.taken),
+                    ("preview.camera", &info.camera),
+                    ("preview.lens", &info.lens),
+                    ("preview.exposure", &info.exposure),
+                ] {
+                    if let Some(value) = value {
+                        rows.push((t!(key).into_owned(), value.clone()));
+                    }
+                }
+            }
+        }
+        // A video's or audio file's own details (#574), as File Explorer has them.
+        if let Some(media) = self.media_shown() {
+            if let Some((width, height)) = media.resolution() {
+                rows.push((
+                    t!("preview.dimensions").to_string(),
+                    format!("{width} × {height}"),
+                ));
+            }
+            if let Some(ms) = media.duration_ms {
+                rows.push((
+                    t!("preview.duration").to_string(),
+                    arke_core::media_info::format_duration(ms),
+                ));
+            }
+            if let Some(bitrate) = media.bitrate {
+                rows.push((
+                    t!("preview.bitrate").to_string(),
+                    arke_core::media_info::format_bitrate(bitrate),
+                ));
+            }
+        }
+        if let PreviewBody::Gzip(inner)
+        | PreviewBody::Text {
+            inner: Some(inner), ..
+        } = &preview.body
+        {
+            rows.push((t!("preview.gzip_name").to_string(), inner.name.clone()));
+            if let Some(size) = inner.size {
+                rows.push((t!("preview.gzip_size").to_string(), format_size(size)));
+            }
+        }
+        if let PreviewBody::Text { encoding, .. } = &preview.body {
+            rows.push((
+                t!("preview.encoding").to_string(),
+                match encoding {
+                    TextEncoding::Legacy => t!("preview.encoding_legacy").into_owned(),
+                    other => other.label().to_owned(),
+                },
+            ));
+        }
+        if let Some(t) = preview.entry.created {
+            rows.push((t!("col.created").to_string(), shell.format_time(t)));
+        }
+        if let Some(t) = preview.entry.modified {
+            rows.push((t!("col.modified").to_string(), shell.format_time(t)));
+        }
+        if let PreviewBody::Pdf(view) = &preview.body {
+            rows.push((
+                t!("preview.pages").to_string(),
+                arke_core::format::format_count(view.render.pages as usize),
+            ));
+        }
+        rows.extend(super::office::details(&preview.body));
+        rows.push((
+            t!("col.location").to_string(),
+            preview
+                .path
+                .parent()
+                .map_or_default(|p| p.display().to_string()),
+        ));
+        rows
+    }
+
+    /// Scrollable content (text, Markdown, folders, archives) gets a scrollbar overlay.
+    pub(super) const fn scrolls(body: &PreviewBody) -> bool {
+        matches!(
+            body,
+            PreviewBody::Text { .. }
+                | PreviewBody::Markdown(_)
+                | PreviewBody::Archive(_)
+                | PreviewBody::Folder { .. }
+                | PreviewBody::Document(_)
+        )
+    }
+
+    /// Text that is a table (CSV, TSV): lines stay whole and the preview scrolls sideways instead
+    /// of wrapping, so the columns stay lined up.
+    pub(super) fn is_table_text(preview: &Preview) -> bool {
+        matches!(preview.body, PreviewBody::Text { .. })
+            && std::path::Path::new(preview.entry.name.as_ref())
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("tsv"))
+    }
+
+    /// Stack scrollable content with its scrollbar on the right.
+    pub(super) fn with_preview_scrollbar(
+        body: AnyElement,
+        scroll: &gpui::ScrollHandle,
+        drag: &crate::scrollbar::ScrollbarDrag,
+    ) -> AnyElement {
+        Self::with_preview_scrollbars(body, scroll, drag, None)
+    }
+
+    /// [`Self::with_preview_scrollbar`], plus a sideways bar along the bottom for content that can
+    /// be wider than its frame.
+    pub(super) fn with_preview_scrollbars(
+        body: AnyElement,
+        scroll: &gpui::ScrollHandle,
+        drag: &crate::scrollbar::ScrollbarDrag,
+        hdrag: Option<&crate::scrollbar::ScrollbarDrag>,
+    ) -> AnyElement {
+        div()
+            .relative()
+            .size_full()
+            .child(body)
+            .child(crate::scrollbar::scrollbar(scroll.clone(), Rc::clone(drag)))
+            .when_some(hdrag, |d, hdrag| {
+                d.child(crate::scrollbar::hscrollbar(
+                    scroll.clone(),
+                    Rc::clone(hdrag),
+                ))
+            })
+            .into_any_element()
+    }
+
+    /// `frame_ratio`: width over height of the frame the body is drawn in.
+    pub(super) fn preview_body(
+        preview: &Preview,
+        scroll: &gpui::ScrollHandle,
+        bars: super::office::SheetBars,
+        frame_ratio: f32,
+    ) -> AnyElement {
+        match &preview.body {
+            // Give the element the frame's aspect ratio; otherwise GPUI sizes by the image's own
+            // ratio and portrait photos overflow (and a frame hugging a wide picture would cut
+            // it off).
+            PreviewBody::Image { image, .. } => img(Arc::clone(image))
+                .size_full()
+                .aspect_ratio(frame_ratio)
+                .object_fit(ObjectFit::Contain)
+                .rounded(theme::r_8())
+                .into_any_element(),
+            PreviewBody::Pdf(view) => img(Arc::clone(&view.render.image))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            PreviewBody::Text { doc, .. } => {
+                super::text::code_view(doc, None, !Self::is_table_text(preview), scroll)
+            }
+            PreviewBody::Archive(listing) => Self::archive_list(listing, scroll),
+            PreviewBody::Gzip(inner) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(theme::s_8())
+                .px(theme::s_12())
+                .text_size(theme::fs_12())
+                .text_color(theme::text_subtle())
+                .child(kind_icon(
+                    file_kind(&preview.entry),
+                    crate::theme::scaled_px(64.),
+                ))
+                .child(div().text_center().child(gzip_summary(inner)))
+                .into_any_element(),
+            PreviewBody::Markdown(text) => div()
+                .id("preview-markdown")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .p(theme::s_12())
+                .map(theme::preview_sheet)
+                .child(super::super::markdown_view::markdown(text, false))
+                .into_any_element(),
+            PreviewBody::Folder { entries, total } => {
+                Self::folder_list(&preview.path, entries, *total, scroll, None)
+            }
+            PreviewBody::Document(doc) => super::office::document_body(doc, false, scroll),
+            PreviewBody::Workbook(view) => {
+                super::office::sheet_grid(view, false, scroll, Some(bars))
+            }
+            PreviewBody::Slides(view) => super::office::slides_pane(view),
+            PreviewBody::Loading(since) if media_loading(&preview.entry) => {
+                media_placeholder(*since, &preview.entry)
+            }
+            PreviewBody::Loading(since) => loading_skeleton(*since),
+            PreviewBody::Cloud => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(theme::s_8())
+                .text_size(theme::fs_12())
+                .text_color(theme::text_subtle())
+                .child(
+                    gpui::svg()
+                        .path(crate::assets::Icon::Cloud.path())
+                        .size(crate::theme::scaled_px(32.))
+                        .text_color(theme::text_subtle()),
+                )
+                .child(t!("preview.cloud").to_string())
+                .into_any_element(),
+            PreviewBody::Unreadable(reason) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(theme::s_8())
+                .px(theme::s_12())
+                .text_size(theme::fs_12())
+                .text_color(theme::text_subtle())
+                .child(kind_icon(
+                    file_kind(&preview.entry),
+                    crate::theme::scaled_px(32.),
+                ))
+                .child(div().text_center().child(reason.clone()))
+                .into_any_element(),
+            PreviewBody::Nothing => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(kind_icon(
+                    file_kind(&preview.entry),
+                    crate::theme::scaled_px(64.),
+                ))
+                .into_any_element(),
+        }
+    }
+
+    /// Folder contents. With `cx` the entries are clickable: enter that folder and select the
+    /// clicked item.
+    pub(super) fn folder_list(
+        dir: &Path,
+        entries: &Arc<Vec<Entry>>,
+        total: usize,
+        scroll: &gpui::ScrollHandle,
+        cx: Option<&mut Context<Self>>,
+    ) -> AnyElement {
+        Self::folder_list_at(dir, entries, total, None, scroll, cx)
+    }
+
+    /// [`folder_list`](Self::folder_list); `zoom` is Quick Look's text scale (`None` in the
+    /// pane, which keeps the text size around it).
+    pub(super) fn folder_list_at(
+        dir: &Path,
+        entries: &Arc<Vec<Entry>>,
+        total: usize,
+        zoom: Option<f32>,
+        scroll: &gpui::ScrollHandle,
+        mut cx: Option<&mut Context<Self>>,
+    ) -> AnyElement {
+        let scale = zoom.unwrap_or(1.);
+        if entries.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme::fs_12())
+                .text_color(theme::text_subtle())
+                .child(t!("list.empty").into_owned())
+                .into_any_element();
+        }
+        let rows: Vec<AnyElement> = entries
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| {
+                let row = div()
+                    .id(("preview-row", ix))
+                    .h((theme::s_24() + theme::s_4()) * scale)
+                    .px(theme::s_8())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .rounded(theme::r_8())
+                    .when(entry.is_hidden(), |d| d.text_color(theme::text_subtle()))
+                    .child(kind_icon(file_kind(entry), theme::icon() * scale))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(Arc::clone(&entry.name))),
+                    );
+                match cx.as_deref_mut() {
+                    Some(cx) => {
+                        let dir = dir.to_path_buf();
+                        let name = Arc::clone(&entry.name);
+                        row.cursor_pointer()
+                            .hover(|s| s.bg(theme::wash()))
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(PreviewEvent::EnterSelecting {
+                                    dir: dir.clone(),
+                                    name: Arc::clone(&name),
+                                });
+                            }))
+                            .into_any_element()
+                    }
+                    None => row.into_any_element(),
+                }
+            })
+            .collect();
+        let more = total.saturating_sub(entries.len());
+        div()
+            .id("preview-folder")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .when_some(zoom, |d, zoom| d.text_size(theme::fs_14() * zoom))
+            .children(rows)
+            .when(more > 0, |d| {
+                d.child(
+                    div()
+                        .px(theme::s_8() * scale)
+                        .py(theme::s_4() * scale)
+                        .text_size(theme::fs_12() * scale)
+                        .text_color(theme::text_subtle())
+                        .child(
+                            t!(
+                                "preview.more_items",
+                                count = arke_core::format::format_count(more)
+                            )
+                            .into_owned(),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Archive contents: dimmed parent folder, name, size.
+    pub(super) fn archive_list(
+        listing: &ArchiveListing,
+        scroll: &gpui::ScrollHandle,
+    ) -> AnyElement {
+        Self::archive_list_at(listing, None, scroll)
+    }
+
+    /// [`archive_list`](Self::archive_list); `zoom` is Quick Look's text scale (`None` in the
+    /// pane, which keeps the text size around it).
+    pub(super) fn archive_list_at(
+        listing: &ArchiveListing,
+        zoom: Option<f32>,
+        scroll: &gpui::ScrollHandle,
+    ) -> AnyElement {
+        let scale = zoom.unwrap_or(1.);
+        let rows: Vec<AnyElement> = listing
+            .items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let (dir, name) = match item.path.rsplit_once('/') {
+                    Some((dir, name)) => (Some(format!("{dir}/")), name.to_owned()),
+                    None => (None, item.path.clone()),
+                };
+                let kind = if item.is_dir {
+                    FileKind::Folder
+                } else {
+                    file_kind(&Entry::new(
+                        name.as_str(),
+                        arke_core::EntryKind::File,
+                        item.size,
+                        None,
+                        0,
+                    ))
+                };
+                div()
+                    .id(("archive-row", ix))
+                    .h((theme::s_24() + theme::s_4()) * scale)
+                    .px(theme::s_8())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(theme::s_8())
+                    .child(kind_icon(kind, theme::icon() * scale))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .children(dir.map(|d| {
+                                div()
+                                    .flex_shrink(1.)
+                                    .min_w_0()
+                                    .text_ellipsis_start()
+                                    .overflow_hidden()
+                                    .text_color(theme::text_subtle())
+                                    .child(d)
+                            }))
+                            .child(div().flex_none().child(name)),
+                    )
+                    .when(!item.is_dir, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(theme::fs_12() * scale)
+                                .text_color(theme::text_subtle())
+                                .child(format_size(item.size)),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        let shown = listing.items.len();
+        let more = (listing.files + listing.dirs).saturating_sub(shown);
+        div()
+            .id("preview-archive")
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .when_some(zoom, |d, zoom| d.text_size(theme::fs_14() * zoom))
+            .children(rows)
+            .when(more > 0 || !listing.complete, |d| {
+                d.child(
+                    div()
+                        .px(theme::s_8() * scale)
+                        .py(theme::s_4() * scale)
+                        .text_size(theme::fs_12() * scale)
+                        .text_color(theme::text_subtle())
+                        .child(if listing.complete {
+                            t!(
+                                "preview.more_items",
+                                count = arke_core::format::format_count(more)
+                            )
+                            .into_owned()
+                        } else {
+                            t!("preview.more_unknown").into_owned()
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn details_grid(rows: Vec<(String, String)>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_6())
+            .children(rows.into_iter().map(|(k, v)| {
+                div()
+                    .flex()
+                    .gap(theme::s_12())
+                    .text_size(theme::fs_12())
+                    .child(
+                        div()
+                            .w(crate::theme::scaled_px(64.))
+                            .flex_none()
+                            .text_color(theme::text_subtle())
+                            .child(k),
+                    )
+                    .child(
+                        // Keep the end of long paths (the levels nearest the file).
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .text_color(theme::text_muted())
+                            .child(v),
+                    )
+            }))
+    }
+
+    /// The frame height from the share the user dragged the boundary to (`None`: automatic, or the
+    /// column isn't measured yet).
+    pub(super) fn dragged_frame_h(&self) -> Option<Pixels> {
+        let share = crate::prefs::preview_split()?;
+        let column = self.previewer.split.get().column;
+        (column > px(0.)).then(|| (column * share).max(pane_frame_min_h()))
+    }
+
+    /// A strip along the bottom of the preview content: drag it to give the content more or less
+    /// of the pane's height (kept as a share of it, app-wide), double click for the automatic
+    /// height again.
+    pub(super) fn preview_split_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Its own row between the frame and the title, taking no height: the negative margin
+        // cancels the column's gap above it. It lies in the gap under the frame, so it never
+        // covers the content's scrollbars at the frame's bottom edge.
+        div()
+            .h_0()
+            .mt(-theme::s_12())
+            .relative()
+            .child(self.preview_split_strip(cx))
+    }
+
+    pub(super) fn preview_split_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let hit = div().absolute().left_0().right_0().top_0().h(theme::s_12());
+        let line = div().absolute().left_0().right_0().top_0().h(px(2.));
+        Splitter::new("preview-split", gpui::CursorStyle::ResizeRow)
+            .dragging(self.previewer.split.get().held)
+            // Where the press landed relative to the frame's bottom edge: the drag then moves the
+            // edge by as much as the cursor moved.
+            .on_start(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                cx.emit(PreviewEvent::Pressed);
+                let mut split = this.previewer.split.get();
+                let bottom = split.top + this.previewer.frame_h.get().unwrap_or_default();
+                split.grab = e.position.y - bottom;
+                split.held = true;
+                this.previewer.split.set(split);
+            }))
+            .on_double_click(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.emit(PreviewEvent::Pressed);
+                crate::prefs::set_preview_split(None, cx);
+                let mut split = this.previewer.split.get();
+                split.unsaved = true;
+                this.previewer.split.set(split);
+                this.save_preview_split(cx);
+            }))
+            .on_drag(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                this.drag_preview_split(e.position.y, cx);
+            }))
+            .on_end(cx.listener(|this, _: &DragEnd, _, cx| {
+                let mut split = this.previewer.split.get();
+                if std::mem::take(&mut split.held) {
+                    this.previewer.split.set(split);
+                    this.save_preview_split(cx);
+                    cx.notify();
+                }
+            }))
+            .render(hit, line)
+    }
+
+    /// The boundary moved during a drag, to `y`: the frame's bottom edge follows the cursor, kept
+    /// as a share of the pane's height within the limits in `prefs`.
+    pub(super) fn drag_preview_split(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let mut split = self.previewer.split.get();
+        if !split.held || split.column <= px(0.) {
+            return;
+        }
+        let height = y - split.grab - split.top;
+        crate::prefs::set_preview_split(Some(f32::from(height) / f32::from(split.column)), cx);
+        split.unsaved = true;
+        self.previewer.split.set(split);
+        cx.notify();
+    }
+
+    /// After dragging the boundary (or resetting it): the window saves the share to settings
+    /// (all windows).
+    pub(super) fn save_preview_split(&mut self, cx: &mut Context<Self>) {
+        let mut split = self.previewer.split.get();
+        if !std::mem::take(&mut split.unsaved) {
+            return;
+        }
+        self.previewer.split.set(split);
+        cx.emit(PreviewEvent::SplitMoved);
+        cx.notify();
+    }
+
+    /// What the side preview shows in `pane` (from [`preview_frame`]): the item, or a note that
+    /// nothing is selected. A multiple selection's summary is the Explorer's.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Layouts for each kind (no selection, archive, folder, other) are kept together for easy comparison"
+    )]
+    fn preview_column(&self, pane: gpui::Div, cx: &mut Context<Self>) -> AnyElement {
+        let Some(preview) = &self.preview else {
+            return pane
+                .items_center()
+                .justify_center()
+                .text_size(theme::fs_12())
+                .text_color(theme::text_subtle())
+                .child(t!("preview.nothing_selected").to_string())
+                .into_any_element();
+        };
+        // Folders and archives: name and summary, the contents filling the column, and the same
+        // details as a file's below. Loading has the same layout, so nothing jumps or disappears
+        // when the contents come in (#290).
+        let contents = match &preview.body {
+            PreviewBody::Archive(_) | PreviewBody::Folder { .. } => true,
+            PreviewBody::Loading(_) => {
+                preview.entry.is_dir_like() || archive_kind(&preview.entry.name).is_some()
+            }
+            _ => false,
+        };
+        if contents {
+            let summary = match &preview.body {
+                PreviewBody::Archive(listing) => archive_summary(listing),
+                PreviewBody::Folder { total, .. } => tn!("info.items", *total).into_owned(),
+                // Keeps the line, so the list doesn't move up and back.
+                _ => "\u{a0}".to_owned(),
+            };
+            let (scroll, drag) = (
+                self.previewer.scroll.clone(),
+                Rc::clone(&self.previewer.scrollbar),
+            );
+            let list = match &preview.body {
+                PreviewBody::Archive(listing) => Self::with_preview_scrollbar(
+                    Self::archive_list(listing, &scroll),
+                    &scroll,
+                    &drag,
+                ),
+                PreviewBody::Folder { entries, total } => Self::with_preview_scrollbar(
+                    Self::folder_list(&preview.path, entries, *total, &scroll, Some(cx)),
+                    &scroll,
+                    &drag,
+                ),
+                PreviewBody::Loading(since) => loading_skeleton(*since),
+                _ => div().into_any_element(),
+            };
+            return pane
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(theme::s_8())
+                        .child(div().flex_none().child(kind_icon(
+                            file_kind(&preview.entry),
+                            crate::theme::scaled_px(20.),
+                        )))
+                        .child(
+                            // Wraps like a file's name, so a narrow pane shows all of it.
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(theme::FW_STRONG)
+                                .text_size(theme::fs_15())
+                                .child(SharedString::from(
+                                    arke_core::tree::leaf(&preview.entry.name).to_owned(),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(theme::fs_12())
+                        .text_color(theme::text_subtle())
+                        .child(summary),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(crate::theme::scaled_px(96.))
+                        .child(list),
+                )
+                .child(self.pane_info_block(preview, cx))
+                .into_any_element();
+        }
+        // The pane's width follows the window or the user's drag, so the frame keeps the image
+        // ratio instead of a fixed height (a fixed 200 px let wide panes push the image over the
+        // name).
+        let frame_w = self.pane_frame_w();
+        // PDFs get a page-shaped frame from the start, so the layout doesn't jump once it renders.
+        let paged = file_kind(&preview.entry) == FileKind::Pdf
+            || super::office::page_shaped(&preview.entry);
+        let auto_h = if paged && !matches!(preview.body, PreviewBody::Cloud) {
+            self.pdf_frame_h(frame_w)
+        } else {
+            self.image_frame_h(frame_w)
+        };
+        // The height the user dragged the boundary to replaces the automatic one.
+        let dragged = self.dragged_frame_h();
+        // A picture with a known shape doesn't get a frame taller than it is at this width, so
+        // the boundary handle sits right under it.
+        let frame_h = hugged_frame_h(
+            dragged.unwrap_or(auto_h),
+            frame_w,
+            Self::content_size(&preview.body),
+        );
+        // The frame takes up to `frame_h` and gives height back in a short window, so the name and
+        // details below it stay on screen. PDF pages fit the height it got (measured at the last
+        // layout; drawn once more when that changes).
+        let shown = gpui::size(
+            frame_w,
+            self.previewer
+                .frame_h
+                .get()
+                .map_or(frame_h, |h| h.clamp(pane_frame_min_h(), frame_h)),
+        );
+        let measured = std::rc::Rc::clone(&self.previewer.frame_h);
+        let frame_split = Rc::clone(&self.previewer.split);
+        let measure = gpui::canvas(
+            move |bounds, _, _| {
+                measured.set(Some(bounds.size.height));
+                let mut split = frame_split.get();
+                split.top = bounds.origin.y;
+                frame_split.set(split);
+            },
+            move |bounds, (), window, _| {
+                if bounds.size.height.clamp(pane_frame_min_h(), frame_h) != shown.height {
+                    window.refresh();
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        // The whole column's height, which the dragged share is of. It is known only after the
+        // first layout and changes with the window: draw again when it differs from the one used.
+        let used_column = self.previewer.split.get().column;
+        let column_split = Rc::clone(&self.previewer.split);
+        let share_set = crate::prefs::preview_split().is_some();
+        let column_measure = gpui::canvas(
+            move |bounds, _, _| {
+                let mut split = column_split.get();
+                split.column = bounds.size.height;
+                column_split.set(split);
+            },
+            move |bounds, (), window, _| {
+                if share_set && bounds.size.height != used_column {
+                    window.refresh();
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        pane.relative()
+            .child(column_measure)
+            .child(
+                div()
+                    .relative()
+                    .min_h(pane_frame_min_h())
+                    .overflow_hidden()
+                    .debug_selector(|| "preview-frame".into())
+                    .map(|d| {
+                        if dragged.is_some() {
+                            // The dragged height, giving way first when the window is too short.
+                            d.h(frame_h).flex_shrink(1.)
+                        } else {
+                            d.flex_1().max_h(frame_h)
+                        }
+                    })
+                    .child(measure)
+                    .child({
+                        if let PreviewBody::Pdf(view) = &preview.body {
+                            if view.render.pages > 1 {
+                                self.pane_pdf_pages(view, shown, cx)
+                            } else {
+                                Self::pdf_page_view(&view.render, shown, false)
+                            }
+                        } else if let PreviewBody::Slides(view) = &preview.body
+                            && view.deck.slides.len() > 1
+                        {
+                            Self::with_preview_scrollbar(
+                                super::office::slides_list(view, frame_w, &self.previewer.scroll),
+                                &self.previewer.scroll,
+                                &self.previewer.scrollbar,
+                            )
+                        } else {
+                            let body = Self::preview_body(
+                                preview,
+                                &self.previewer.scroll,
+                                (
+                                    Rc::clone(&self.previewer.scrollbar),
+                                    Rc::clone(&self.previewer.hscrollbar),
+                                ),
+                                f32::from(shown.width) / f32::from(shown.height).max(1.),
+                            );
+                            if Self::scrolls(&preview.body) {
+                                // A table reaches past the frame sideways: its own bar.
+                                Self::with_preview_scrollbars(
+                                    body,
+                                    &self.previewer.scroll,
+                                    &self.previewer.scrollbar,
+                                    Self::is_table_text(preview)
+                                        .then_some(&self.previewer.hscrollbar),
+                                )
+                            } else {
+                                body
+                            }
+                        }
+                    }),
+            )
+            .child(self.preview_split_handle(cx))
+            .child(div().flex_none().child(Self::pane_title(preview, cx)))
+            .child(self.pane_info_block(preview, cx))
+            .into_any_element()
+    }
+
+    /// The details under the preview. Only in a window too short for the rest: they scroll.
+    pub(super) fn pane_info_block(&self, preview: &Preview, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_shrink(1.)
+            .min_h_0()
+            .child(
+                div()
+                    .id("pane-info-scroll")
+                    .flex_initial()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.previewer.info_scroll.0)
+                    .child(self.pane_info(preview, false, cx)),
+            )
+            .child(crate::scrollbar::scrollbar(
+                self.previewer.info_scroll.0.clone(),
+                Rc::clone(&self.previewer.info_scroll.1),
+            ))
+            .into_any_element()
+    }
+}
+
+/// The side preview draws itself, so a read that lands redraws it and not the pane around it.
+/// Its pane puts the entity where the preview goes (`Explorer::side_preview`) and draws a
+/// multiple selection's summary there instead; Quick Look is the pane's floating layer
+/// ([`PreviewPane::render_quick_look`]).
+impl Render for PreviewPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::redraw::drawing(cx.entity_id());
+        let frame = preview_frame(self.props.width).when(self.props.bordered, |frame| {
+            frame.border_l_1().border_color(theme::line())
+        });
+        self.preview_column(frame, cx)
+    }
+}
+
+/// The side preview's box, `width` wide.
+pub(in crate::explorer) fn preview_frame(width: Pixels) -> gpui::Div {
+    div()
+        .w(width)
+        .flex_none()
+        .h_full()
+        .flex()
+        .flex_col()
+        .gap(theme::s_12())
+        .p(theme::s_16())
+}
+
+/// Width of the label column in the preview pane's Info list: the icon and the longest of
+/// `labels` (a language's long ones, "Fecha de modificación", get the room they need, up to a
+/// cap, past which they wrap), and never less than the column the short ones always had.
+pub(super) fn detail_label_w<'a>(labels: impl Iterator<Item = &'a str>) -> gpui::Pixels {
+    // An estimate by character: wide (CJK) ones take about twice a Latin one's width.
+    let text = labels
+        .map(|label| {
+            label
+                .chars()
+                .map(|c| if c.is_ascii() { 6.4 } else { 12.5 })
+                .sum::<f32>()
+        })
+        .fold(0., f32::max);
+    // The icon and the gap after it.
+    let wanted = text + 20.;
+    crate::theme::scaled_px(wanted.clamp(96., 160.))
+}
+
+/// A path that may wrap after each separator: the line breaker doesn't break after a backslash by
+/// itself, so a zero-width space after every one gives it the place to. Spaces inside names become
+/// no-break spaces, so a name like "Project 2026" isn't split at its space.
+pub(super) fn wrappable_path(path: &str) -> String {
+    path.replace(' ', "\u{a0}").replace('\\', "\\\u{200b}")
+}
+
+/// The small icon in front of a detail in the preview pane's Info list, by the detail's (translated)
+/// label.
+pub(super) fn detail_icon(key: &str) -> Option<crate::assets::Icon> {
+    use crate::assets::Icon;
+    // One icon per row, so no two rows of one item look alike.
+    let icons = [
+        ("col.type", Icon::FileExt),
+        ("col.size", Icon::Drive),
+        ("col.created", Icon::Calendar),
+        ("col.modified", Icon::Clock),
+        ("col.location", Icon::Folder),
+        ("preview.dimensions", Icon::Dimensions),
+        ("preview.duration", Icon::History),
+        ("preview.bitrate", Icon::Bolt),
+        ("preview.taken", Icon::Image),
+        ("preview.camera", Icon::Camera),
+        ("preview.lens", Icon::Lens),
+        ("preview.exposure", Icon::Sun),
+        ("preview.encoding", Icon::Font),
+        ("preview.gzip_name", Icon::FtArchive),
+        ("preview.gzip_size", Icon::Zip),
+        ("preview.pages", Icon::PageLine),
+        ("preview.sheets", Icon::FtSheet),
+        ("preview.slides", Icon::FtSlides),
+    ];
+    icons
+        .into_iter()
+        .find(|(label, _)| t!(*label) == key)
+        .map(|(_, icon)| icon)
+}
+
+/// A small icon button for actions next to content (the preview pane's title row): a quiet
+/// button whose icon lights up on a light wash under the mouse.
+pub(super) fn quiet_button(
+    id: &'static str,
+    icon: crate::assets::Icon,
+    enabled: bool,
+    tip: impl std::fmt::Display,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    use crate::workspace::TooltipBelowExt as _;
+    let tip = SharedString::from(tip.to_string());
+    crate::components::IconButton::new(id, icon, tip.clone())
+        .size(crate::components::IconButtonSize::Medium)
+        .quiet()
+        .disabled(!enabled)
+        .into_div()
+        .when(enabled, |d| d.on_click(on_click))
+        .tooltip_below(tip)
+}
+
+/// "12 files, 3 folders · 4.2 MB unpacked"
+pub(super) fn archive_summary(listing: &ArchiveListing) -> String {
+    let mut text = t!(
+        "preview.archive_summary",
+        files = tn!("preview.files_only", listing.files),
+        dirs = tn!("preview.dirs_only", listing.dirs),
+        size = format_size(listing.size)
+    )
+    .into_owned();
+    if !listing.complete {
+        text.push_str(&t!("preview.archive_partial"));
+    }
+    text
+}
+
+/// Loading: draw nothing for the first moment (most loads finish by then), then a few pulsing gray
+/// bars. Quieter than a "Loading…" line. No pulse when system animations are off.
+pub(super) fn loading_skeleton(since: std::time::Instant) -> AnyElement {
+    const WIDTHS: [f32; 7] = [0.82, 0.64, 0.9, 0.55, 0.74, 0.6, 0.86];
+    if since.elapsed() < LOADING_GRACE {
+        return div().size_full().into_any_element();
+    }
+    let bars = div()
+        .id("preview-skeleton")
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap(theme::s_12())
+        .p(theme::s_8())
+        .children(WIDTHS.iter().map(|w| {
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::s_8())
+                .child(
+                    div()
+                        .size(crate::theme::scaled_px(14.))
+                        .flex_none()
+                        .rounded(theme::r_4())
+                        .bg(theme::wash_strong()),
+                )
+                .child(
+                    div()
+                        .h(crate::theme::scaled_px(10.))
+                        .w(gpui::relative(*w))
+                        .rounded(theme::r_4())
+                        .bg(theme::wash_strong()),
+                )
+        }));
+    pulsing(bars, "preview-skeleton-pulse")
+}
+
+/// Loading a picture or a video frame: draw nothing for the first moment, then a blank pulsing
+/// frame that fills the media area, so the picture replaces it in place. A faint icon of the
+/// kind sits in the middle. No text.
+pub(super) fn media_placeholder(since: std::time::Instant, entry: &Entry) -> AnyElement {
+    if since.elapsed() < LOADING_GRACE {
+        return div().size_full().into_any_element();
+    }
+    let kind = match file_kind(entry) {
+        FileKind::Video => FileKind::Video,
+        FileKind::Image => FileKind::Image,
+        _ => FileKind::Pdf,
+    };
+    let frame = div()
+        .id("media-placeholder")
+        .debug_selector(|| "media-placeholder".into())
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::r_8())
+        .border_1()
+        .border_color(theme::line())
+        .bg(theme::wash())
+        .child(
+            div()
+                .id("media-placeholder-icon")
+                .debug_selector(|| "media-placeholder-icon".into())
+                .opacity(0.45)
+                .child(kind_icon(kind, crate::theme::scaled_px(40.))),
+        );
+    pulsing(frame, "media-placeholder-pulse")
+}
+
+/// `el` pulsing gently while something loads (still with animations off).
+pub(in crate::explorer) fn pulsing<E>(el: E, id: impl Into<gpui::ElementId>) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    if !crate::motion::enabled() {
+        return el.into_any_element();
+    }
+    gpui::AnimationExt::with_animation(
+        el,
+        id,
+        gpui::Animation::new(SKELETON_PULSE).repeat(),
+        |d, t| {
+            // Smooth 0 -> 1 -> 0 wave
+            let pulse = (1. - (t * std::f32::consts::TAU).cos()) / 2.;
+            d.opacity(0.45 + 0.55 * pulse)
+        },
+    )
+    .into_any_element()
+}

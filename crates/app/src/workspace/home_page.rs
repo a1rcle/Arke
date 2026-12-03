@@ -28,6 +28,71 @@ fn sidebar_favorites(places: &[crate::shell::Place], cx: &mut App) -> Vec<Favori
     super::sidebar::favorite_tiles(places, cx)
 }
 
+/// The Home row at the top of the sidebar.
+impl super::sidebar::Sidebar {
+    /// Sidebar Home button. Shows as selected while open; clicking again closes it. `None` while
+    /// Home is hidden (#323): a right click on it offers that.
+    pub(super) fn render_home_button(&self, cx: &App) -> Option<gpui::Stateful<gpui::Div>> {
+        use crate::settings::SidebarSection;
+        if super::sidebar::section_hidden(SidebarSection::Home, cx) {
+            return None;
+        }
+        let open = self.props.home_open;
+        // Lined up with the first row beside it, under the title row both share (#574): the tab
+        // strip with tabs on top, the pane's row of buttons with tabs in the sidebar. Centered
+        // on that row, so its text sits on the same line as the tabs' or the path bar's.
+        let beside = if Workspace::horizontal_tabs(cx) {
+            theme::h_bar()
+        } else {
+            theme::h_ctx()
+        };
+        let lead = ((beside - theme::h_row_side()) / 2.).max(px(0.));
+        let row = div()
+            .id("open-home")
+            .debug_selector(|| "open-home".to_owned())
+            .a11y(gpui::Role::Link, t!("home.title"))
+            .relative()
+            .flex_none()
+            .h(theme::h_row_side())
+            .mt(lead)
+            .mx(theme::s_8())
+            .mb(theme::s_4())
+            .pl(theme::s_8())
+            .flex()
+            .items_center()
+            .gap(theme::s_8())
+            .rounded(theme::r_8())
+            .cursor_pointer()
+            .when(open, |d| d.bg(theme::selection()).text_color(theme::text()))
+            .when(!open, |d| {
+                d.text_color(theme::text_muted())
+                    .hover(|s| s.bg(theme::wash()).text_color(theme::text()))
+            })
+            .child(crate::assets::tinted(Icon::KfHome, theme::icon(), theme::text()))
+            .child(t!("home.title").into_owned())
+            .on_click(self.on_window(move |this, e: &ClickEvent, window, cx| {
+                // Home while it is shown stays: closing it would close the tab that was
+                // opened for it (#581), and File Explorer's Home doesn't toggle either.
+                this.open_home(e.modifiers().control, window, cx);
+            }))
+            // Middle click opens it in a new tab behind.
+            .on_mouse_down(
+                gpui::MouseButton::Middle,
+                self.on_window(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    this.open_page_in_background(super::pages::PageKind::Home, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                self.on_window(|this, e: &gpui::MouseDownEvent, _, cx| {
+                    let items = super::sidebar::section_menu(SidebarSection::Home, cx);
+                    this.open_sidebar_menu(e.position, items, cx);
+                }),
+            );
+        Some(row)
+    }
+}
+
 impl Workspace {
     /// The Home page the active tab shows. Each tab that shows Home has its own page (#530).
     fn home_here(&self) -> Option<&HomeView> {
@@ -171,6 +236,15 @@ impl Workspace {
         }
     }
 
+    /// Esc during a drag: a favorite card being dragged on a Home page goes back with the others
+    /// to where they were.
+    pub(super) fn cancel_home_card_drags(&self, cx: &mut Context<Self>) {
+        for home in &self.pages.homes {
+            home.view
+                .update(cx, super::super::home::HomePage::cancel_card_drag);
+        }
+    }
+
     /// Shows the Home page over the active tab (`new_tab`: the tab was opened for it). The
     /// history is the caller's: this only draws the page.
     pub(super) fn show_home(&mut self, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,7 +256,12 @@ impl Workspace {
             .net_places
             .clone();
         let favorites = sidebar_favorites(&places, cx);
-        let view = cx.new(|cx| HomePage::new(shell, places, favorites, shares, window, cx));
+        let under = crate::spring::Target::Explorer(self.active_view().downgrade());
+        let view = cx.new(|cx| {
+            let mut page = HomePage::new(shell, places, favorites, shares, window, cx);
+            page.set_drop_tab(under);
+            page
+        });
         let events = cx.subscribe_in(&view, window, Self::on_home_event);
         let owner = self.owner_here(new_tab, cx);
         // One page per tab: a page this tab already has is replaced.
@@ -392,7 +471,8 @@ impl Workspace {
         };
         let places = Arc::clone(&self.active_view().read(cx).places);
         let rename = self
-            .sidebar_ui
+            .sidebar
+            .read(cx)
             .place_rename
             .as_ref()
             .map(|r| (r.path.clone(), r.input.clone()));
@@ -450,71 +530,6 @@ impl Workspace {
     #[cfg(test)]
     pub(crate) fn home_recent_shown_for_test(&self, cx: &App) -> Option<bool> {
         Some(self.home_here()?.view.read(cx).recent_shown_for_test())
-    }
-
-    /// Sidebar Home button. Shows as selected while open; clicking again closes it. `None` while
-    /// Home is hidden (#323): a right click on it offers that.
-    pub(super) fn render_home_button(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
-        use crate::settings::SidebarSection;
-        if super::sidebar::section_hidden(SidebarSection::Home, cx) {
-            return None;
-        }
-        let open = self.home_open();
-        // Lined up with the first row beside it, under the title row both share (#574): the tab
-        // strip with tabs on top, the pane's row of buttons with tabs in the sidebar. Centered
-        // on that row, so its text sits on the same line as the tabs' or the path bar's.
-        let beside = if Self::horizontal_tabs(cx) {
-            theme::h_bar()
-        } else {
-            theme::h_ctx()
-        };
-        let lead = ((beside - theme::h_row_side()) / 2.).max(px(0.));
-        let row = div()
-            .id("open-home")
-            .debug_selector(|| "open-home".to_owned())
-            .a11y(gpui::Role::Link, t!("home.title"))
-            .relative()
-            .flex_none()
-            .h(theme::h_row_side())
-            .mt(lead)
-            .mx(theme::s_8())
-            .mb(theme::s_4())
-            .pl(theme::s_8())
-            .flex()
-            .items_center()
-            .gap(theme::s_8())
-            .rounded(theme::r_8())
-            .cursor_pointer()
-            .when(open, |d| d.bg(theme::selection()).text_color(theme::text()))
-            .when(!open, |d| {
-                d.text_color(theme::text_muted())
-                    .hover(|s| s.bg(theme::wash()).text_color(theme::text()))
-            })
-            .child(crate::assets::tinted(Icon::KfHome, theme::icon(), theme::text()))
-            .child(t!("home.title").into_owned())
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                // Home while it is shown stays: closing it would close the tab that was
-                // opened for it (#581), and File Explorer's Home doesn't toggle either.
-                this.open_home(e.modifiers().control, window, cx);
-            }))
-            // Middle click opens it in a new tab behind.
-            .on_mouse_down(
-                gpui::MouseButton::Middle,
-                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
-                    this.open_page_in_background(super::pages::PageKind::Home, window, cx);
-                }),
-            )
-            .on_mouse_down(
-                gpui::MouseButton::Right,
-                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                    let items = super::sidebar::section_menu(SidebarSection::Home, cx);
-                    this.open_sidebar_menu(e.position, items, cx);
-                }),
-            );
-        Some(row)
     }
 
     /// Home page for the content area, or `None` when closed.

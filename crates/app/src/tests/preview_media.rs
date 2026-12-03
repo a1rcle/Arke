@@ -7,16 +7,17 @@ use super::*;
 use crate::explorer::PreviewBody;
 use crate::settings::SettingsStore;
 
-fn previewed(v: &Explorer) -> bool {
+fn previewed(v: &Explorer, cx: &App) -> bool {
     v.preview
-        .as_ref()
+        .read(cx)
+        .shown()
         .is_some_and(|p| !matches!(p.body, PreviewBody::Loading(_)))
 }
 
 /// Shows the side preview pane at a fixed width in a window of the given size.
 fn open_pane(view: &Entity<Explorer>, cx: &mut VisualTestContext, window: (f32, f32)) {
     cx.simulate_resize(gpui::size(px(window.0), px(window.1)));
-    crate::prefs::set_preview_width(Some(px(360.)));
+    cx.update(|_, cx| crate::prefs::set_preview_width(Some(px(360.)), cx));
     // In the settings too: saving anything there (the boundary, say) syncs the pane from them.
     cx.update(|_, cx| {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.preview_pane = true, cx));
@@ -88,8 +89,8 @@ fn grid_view_shows_the_first_page_of_pdfs(cx: &mut TestAppContext) {
     );
 }
 
-fn image_size(v: &Explorer) -> Option<(u32, u32)> {
-    match v.preview.as_ref().map(|p| &p.body) {
+fn image_size(v: &Explorer, cx: &App) -> Option<(u32, u32)> {
+    match v.preview.read(cx).shown().map(|p| &p.body) {
         Some(PreviewBody::Image { width, height, .. }) => Some((*width, *height)),
         _ => None,
     }
@@ -119,19 +120,19 @@ fn svg_files_are_rendered_in_the_preview(cx: &mut TestAppContext) {
 
     // broken.svg: nothing to draw, but the details still list.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "broken", |v| {
-        previewed(v)
+    wait_until_app(cx, &view, "broken", |v, cx| {
+        previewed(v, cx)
             && matches!(
-                v.preview.as_ref().map(|p| &p.body),
+                v.preview.read(cx).shown().map(|p| &p.body),
                 Some(PreviewBody::Nothing)
             )
     });
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "wide svg", |v| {
-        image_size(v) == Some((1600, 800))
+    wait_until_app(cx, &view, "wide svg", |v, cx| {
+        image_size(v, cx) == Some((1600, 800))
     });
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     assert!(
         rows.iter()
             .all(|(label, _)| *label != t!("preview.dimensions")),
@@ -139,8 +140,8 @@ fn svg_files_are_rendered_in_the_preview(cx: &mut TestAppContext) {
     );
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "tall svg", |v| {
-        image_size(v) == Some((800, 1600))
+    wait_until_app(cx, &view, "tall svg", |v, cx| {
+        image_size(v, cx) == Some((800, 1600))
     });
 }
 
@@ -174,8 +175,8 @@ fn the_preview_frame_hugs_a_wide_picture(cx: &mut TestAppContext) {
     };
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "wide svg", |v| {
-        image_size(v) == Some((1600, 800))
+    wait_until_app(cx, &view, "wide svg", |v, cx| {
+        image_size(v, cx) == Some((1600, 800))
     });
     let (frame, handle) = frame_and_handle(cx);
     assert!(
@@ -188,8 +189,8 @@ fn the_preview_frame_hugs_a_wide_picture(cx: &mut TestAppContext) {
     );
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "tall svg", |v| {
-        image_size(v) == Some((800, 1600))
+    wait_until_app(cx, &view, "tall svg", |v, cx| {
+        image_size(v, cx) == Some((800, 1600))
     });
     let (tall_frame, _) = frame_and_handle(cx);
     assert!(
@@ -199,8 +200,8 @@ fn the_preview_frame_hugs_a_wide_picture(cx: &mut TestAppContext) {
 
     // Dragging the boundary far down stops at the picture's height; the share is still saved.
     cx.simulate_keystrokes("up");
-    wait_until(cx, &view, "wide svg again", |v| {
-        image_size(v) == Some((1600, 800))
+    wait_until_app(cx, &view, "wide svg again", |v, cx| {
+        image_size(v, cx) == Some((1600, 800))
     });
     let (_, handle) = frame_and_handle(cx);
     let at = handle.center();
@@ -297,18 +298,25 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\logs"));
     open_pane(&view, cx, (1200., 900.));
     let row = |view: &Entity<Explorer>, cx: &mut VisualTestContext, label: String| {
-        view.update(cx, |v, _| v.preview_info_for_test())
+        view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test())
             .into_iter()
             .find(|(l, _)| *l == label)
             .map(|(_, value)| value)
     };
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "gz text", |v| {
-        v.preview.as_ref().is_some_and(|p| p.body.text().is_some())
+    wait_until_app(cx, &view, "gz text", |v, cx| {
+        v.preview
+            .read(cx)
+            .shown()
+            .is_some_and(|p| p.body.text().is_some())
     });
     assert_eq!(
-        view.update(cx, |v, _| v.preview.as_ref().and_then(|p| p.body.text())),
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .shown()
+            .and_then(|p| p.body.text())),
         Some("id,name\n1,Ann".to_string())
     );
     assert_eq!(
@@ -322,9 +330,9 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
 
     // Not text: the icon, with the name taken from the file, as the header has none.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "gz binary", |v| {
+    wait_until_app(cx, &view, "gz binary", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(PreviewBody::Gzip(_))
         )
     });
@@ -339,10 +347,10 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
 
     // Not gzip at all: nothing to show beyond the usual details.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "damaged gz", |v| {
-        previewed(v)
+    wait_until_app(cx, &view, "damaged gz", |v, cx| {
+        previewed(v, cx)
             && matches!(
-                v.preview.as_ref().map(|p| &p.body),
+                v.preview.read(cx).shown().map(|p| &p.body),
                 Some(PreviewBody::Nothing)
             )
     });
@@ -364,7 +372,7 @@ fn the_preview_boundary_can_be_dragged(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\p"));
     open_pane(&view, cx, (1200., 900.));
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", previewed);
+    wait_until_app(cx, &view, "previewed", previewed);
     // The preview arrived after the last frame: draw until the boundary is on screen.
     settle(cx, "the boundary handle is drawn", |cx| {
         cx.debug_bounds("preview-split").is_some()
@@ -456,10 +464,14 @@ fn the_previous_picture_leaves_the_gpu_atlas(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\art"));
     open_pane(&view, cx, (1200., 900.));
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "a.svg", |v| image_size(v) == Some((1600, 800)));
-    let first = view.update(cx, |v, _| match v.preview.as_ref().map(|p| &p.body) {
-        Some(PreviewBody::Image { image, .. }) => Arc::clone(image),
-        _ => panic!("a picture"),
+    wait_until_app(cx, &view, "a.svg", |v, cx| {
+        image_size(v, cx) == Some((1600, 800))
+    });
+    let first = view.update(cx, |v, cx| {
+        match v.preview.read(cx).shown().map(|p| &p.body) {
+            Some(PreviewBody::Image { image, .. }) => Arc::clone(image),
+            _ => panic!("a picture"),
+        }
     });
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
@@ -468,7 +480,9 @@ fn the_previous_picture_leaves_the_gpu_atlas(cx: &mut TestAppContext) {
         "drawn, so in the atlas"
     );
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "b.svg", |v| image_size(v) == Some((800, 1600)));
+    wait_until_app(cx, &view, "b.svg", |v, cx| {
+        image_size(v, cx) == Some((800, 1600))
+    });
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     assert!(
@@ -495,8 +509,10 @@ fn videos_and_songs_list_their_media_details(cx: &mut TestAppContext) {
     let label = |key: &str| t!(key).to_string();
 
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "the song's cover", |v| image_size(v).is_some());
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    wait_until_app(cx, &view, "the song's cover", |v, cx| {
+        image_size(v, cx).is_some()
+    });
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     assert!(
         rows.iter().all(|(l, _)| *l != label("preview.dimensions")
             && *l != label("preview.duration")
@@ -506,12 +522,14 @@ fn videos_and_songs_list_their_media_details(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("down");
     let duration = label("preview.duration");
-    wait_until(cx, &view, "the video's details", |v| {
-        v.preview_info_for_test()
+    wait_until_app(cx, &view, "the video's details", |v, cx| {
+        v.preview
+            .read(cx)
+            .preview_info_for_test()
             .iter()
             .any(|(l, _)| *l == duration)
     });
-    let rows = view.update(cx, |v, _| v.preview_info_for_test());
+    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
     let value = |key: &str| {
         rows.iter()
             .find(|(l, _)| *l == label(key))
@@ -523,14 +541,18 @@ fn videos_and_songs_list_their_media_details(cx: &mut TestAppContext) {
 
     // Back to the song and to the video again: its details come from the cache.
     cx.simulate_keystrokes("up");
-    wait_until(cx, &view, "the song again", |v| {
-        v.preview_info_for_test()
+    wait_until_app(cx, &view, "the song again", |v, cx| {
+        v.preview
+            .read(cx)
+            .preview_info_for_test()
             .iter()
             .all(|(l, _)| *l != duration)
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "the video's details again", |v| {
-        v.preview_info_for_test()
+    wait_until_app(cx, &view, "the video's details again", |v, cx| {
+        v.preview
+            .read(cx)
+            .preview_info_for_test()
             .iter()
             .any(|(l, _)| *l == duration)
     });

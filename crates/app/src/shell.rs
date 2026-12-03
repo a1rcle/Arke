@@ -25,8 +25,8 @@ pub(crate) use crate::platform::disc::DiscMedia;
 #[cfg(test)]
 pub(crate) use crate::platform::types::Holder;
 pub(crate) use crate::platform::types::{
-    Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, FileDetails, FileOp,
-    FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome, OpProgress, OsError,
+    Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, DragOffers, FileDetails,
+    FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome, OpProgress, OsError,
     PdfRender, PickRequest, Placed, PutBack, RecycledItem, Seen, SettledOp, ShellMenu,
     ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
 };
@@ -797,13 +797,16 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// #326). Arke, now in the background, can't read whether the button is still down, so the
     /// drag drops only once Windows has seen the button down (otherwise it is cancelled), and
     /// coming back over Arke doesn't hand it back (Arke's own drag is over).
+    /// `offers` is what the program the drag ends in may do with them (the drop policy's
+    /// [`crate::explorer::drop_policy::Op::HandOut`]).
     fn drag_out(
         &self,
         paths: &[PathBuf],
+        offers: DragOffers,
         image: Option<&DragImage>,
         after_lost_press: bool,
     ) -> Result<DragOutEnd, ShellError> {
-        let _ = (paths, image, after_lost_press);
+        let _ = (paths, offers, image, after_lost_press);
         Ok(DragOutEnd::Finished)
     }
     /// Whether another program's window is on top of `owner` at the cursor, such as a launcher
@@ -1071,6 +1074,26 @@ pub(crate) trait Shell: Send + Sync + 'static {
     ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
         Err(ShellError::Unsupported)
     }
+    /// The drag-and-drop handlers of the folder `folder` (`shellex\DragDropHandlers`), whose items
+    /// File Explorer adds to the menu of a drop there with the right button. Background thread.
+    fn shell_drop_handlers(
+        &self,
+        _folder: &Path,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        Ok(Vec::new())
+    }
+    /// One drag-and-drop handler's menu for `paths` let go on `folder`, and how long that took.
+    /// `group` is the Arke menu asking, as for [`Shell::shell_menu_handler`]; its items are
+    /// invoked and released the same way. Background thread.
+    fn shell_drop_handler(
+        &self,
+        _paths: &[PathBuf],
+        _folder: &Path,
+        _handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
+        Err(ShellError::Unsupported)
+    }
     /// Puts text on the clipboard ("Copy path"). Background thread.
     fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError>;
     /// Opens in Windows Explorer, selecting the item when `select` is set. Background thread.
@@ -1169,6 +1192,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// it): directly, never through a shell. Returns once it has started. Background thread.
     fn run_program(&self, program: &Path, args: &std::ffi::OsStr) -> Result<(), ShellError> {
         let _ = (program, args);
+        Err(ShellError::Unsupported)
+    }
+    /// Starts `program` (a program, a batch script or a shortcut to one) with `files` as its
+    /// arguments, as File Explorer does for files dropped on it (#458). Returns once it has
+    /// started. Background thread.
+    fn run_with_files(&self, program: &Path, files: &[PathBuf]) -> Result<(), ShellError> {
+        let _ = (program, files);
         Err(ShellError::Unsupported)
     }
     /// Writes one line to the named pipe `pipe` (`\\.\pipe\...`) and closes it, for the external

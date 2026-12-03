@@ -87,21 +87,17 @@ impl ParentElement for Card {
 
 /// The title, as a heading screen readers can jump between.
 fn title_text(title: SharedString) -> impl IntoElement {
-    div()
-        .id(SharedString::from(format!("card-title-{title}")))
-        .a11y(Role::Heading, title.clone())
-        .aria_level(2)
-        .text_size(theme::fs_13())
-        .font_weight(theme::FW_STRONG)
-        .text_color(theme::text_muted())
-        .child(title)
+    theme::type_card_heading(
+        div()
+            .id(SharedString::from(format!("card-title-{title}")))
+            .a11y(Role::Heading, title.clone())
+            .aria_level(2),
+    )
+    .child(title)
 }
 
 fn description_text(description: SharedString) -> impl IntoElement {
-    div()
-        .text_size(theme::fs_12())
-        .text_color(theme::text_subtle())
-        .child(description)
+    theme::type_caption(div()).child(description)
 }
 
 impl RenderOnce for Card {

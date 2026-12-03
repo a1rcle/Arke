@@ -151,7 +151,13 @@ fn the_sort_flyout_works_in_icons_view(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::Details);
     // The default columns, Size among them (the workspace applies them in the app).
     cx.update(|_, cx| {
-        crate::prefs::apply(&crate::settings::SettingsStore::global(cx).read(cx).settings);
+        crate::prefs::apply(
+            &crate::settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .clone(),
+            cx,
+        );
     });
     let size = view
         .update(cx, |v, _| v.header_for_test())

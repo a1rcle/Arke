@@ -28,15 +28,19 @@ use arke_core::NavKind;
 use arke_core::entry::Entry;
 use arke_core::filetype::FileKind;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, KeyBinding, MouseDownEvent,
-    Pixels, SharedString, Window, actions, anchored, canvas, deferred, div, point, prelude::*, px,
-    svg,
+    AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle,
+    KeyBinding, MouseDownEvent, Pixels, SharedString, Window, actions, anchored, canvas, deferred,
+    div, point, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
-use super::{AppEvent, Explorer, ExplorerEvent, kind_icon, spawn_thread};
+use super::drop_policy::{Role, Target as DropTarget};
+use super::{
+    AppEvent, DropPlace, Explorer, ExplorerEvent, Look, TakesDrops as _, kind_icon, spawn_thread,
+};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::components::MenuRow;
 use crate::text_input::TextInput;
 use crate::theme::{self, UiFont as _};
 
@@ -1299,20 +1303,16 @@ impl Explorer {
             .enumerate()
             .filter_map(|(ix, item)| {
                 let dest = item.path()?.to_path_buf();
-                let row = menu_row(
-                    ("path-drop-row", ix),
-                    item.name.clone(),
-                    kind_icon(FileKind::Folder, theme::icon()),
-                    None,
-                    false,
-                    false,
-                )
-                .debug_selector(move || format!("path-drop-row-{ix}"));
+                let row = MenuRow::new(("path-drop-row", ix), item.name.clone())
+                    .icon_element(kind_icon(FileKind::Folder, theme::icon()))
+                    .selector(format!("path-drop-row-{ix}"))
+                    .into_div();
                 Some(super::columns::accept_drops(
                     row,
                     dest,
+                    super::drop_policy::Role::Levels,
                     true,
-                    target.clone(),
+                    &target,
                 ))
             });
         Some(
@@ -1365,22 +1365,19 @@ impl Explorer {
                             .bg(theme::line())
                             .into_any_element()
                     });
-                    let row = menu_row(
-                        ("path-popup-row", ix),
-                        item.name.clone(),
-                        icon,
-                        item.detail.clone(),
-                        popup.keyboard && popup.highlighted == Some(ix),
-                        current,
-                    )
-                    .on_click(crate::popup::listener_in(
-                        owner,
-                        cx,
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.popup_go(ix, window, cx);
-                        },
-                    ))
-                    .into_any_element();
+                    let row = MenuRow::new(("path-popup-row", ix), item.name.clone())
+                        .icon_element(icon)
+                        .when_some(item.detail.clone(), MenuRow::detail)
+                        .highlighted(popup.keyboard && popup.highlighted == Some(ix))
+                        .bold(current)
+                        .on_click(crate::popup::listener_in(
+                            owner,
+                            cx,
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.popup_go(ix, window, cx);
+                            },
+                        ))
+                        .into_any_element();
                     line.into_iter().chain([row])
                 })),
                 )
@@ -1393,19 +1390,27 @@ impl Explorer {
                 .into_any_element(),
         };
         let roots = popup.menu == Menu::Roots;
-        Some(crate::motion::appear(
-            menu_panel("path-popup")
-                .aria_label(if roots {
-                    t!("a11y.roots")
-                } else {
-                    t!("a11y.subfolders")
-                })
-                .w(if roots { roots_popup_w() } else { popup_w() })
-                .child(body),
-            "path-popup-appear",
-            0.,
-            -crate::motion::NUDGE,
-        ))
+        let panel = menu_panel("path-popup")
+            .aria_label(if roots {
+                t!("a11y.roots")
+            } else {
+                t!("a11y.subfolders")
+            })
+            .w(if roots { roots_popup_w() } else { popup_w() })
+            .child(body);
+        // A menu: a short fade where it is, as the context menus.
+        if !crate::motion::enabled() {
+            return Some(panel.into_any_element());
+        }
+        Some(
+            panel
+                .with_animation(
+                    "path-popup-appear",
+                    crate::motion::menu_enter(),
+                    crate::motion::fade_in,
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_suggestions(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1453,9 +1458,12 @@ impl Explorer {
 
 /// The collapsed "…": click to list the hidden levels and jump to one.
 fn more_piece(i: usize, hidden: Vec<(String, PathBuf)>, cx: &mut Context<Explorer>) -> AnyElement {
-    let spring_key = "crumb-more".to_string();
-    let spring_bar = crate::spring::bar(&spring_key, cx);
-    let me = cx.entity().downgrade();
+    // A drag held here lists the levels as drop targets, as the drop policy says (`spring.rs`).
+    let place = DropPlace::new(DropTarget::MoreLevels, Explorer::drop_tab(cx))
+        .key("crumb-more")
+        .levels(hidden.clone())
+        .look(Look::Not);
+    let spring_bar = place.spring_bar(cx);
     div()
         .id(("crumb-more", i))
         .debug_selector(|| "crumb-more".to_owned())
@@ -1468,20 +1476,7 @@ fn more_piece(i: usize, hidden: Vec<(String, PathBuf)>, cx: &mut Context<Explore
         .text_color(theme::text_subtle())
         .hover(|s| s.bg(theme::wash_strong()).text_color(theme::text()))
         .child("…")
-        // A drag held here lists the levels as drop targets (see `spring.rs`).
-        .on_drag_move({
-            let levels = hidden.clone();
-            move |e: &gpui::DragMoveEvent<super::DraggedFiles>, window, cx| {
-                crate::spring::hover(
-                    spring_key.clone(),
-                    crate::spring::Action::Levels(levels.clone()),
-                    crate::spring::Target::Explorer(me.clone()),
-                    e,
-                    window,
-                    cx,
-                );
-            }
-        })
+        .drop_target(place)
         .children(spring_bar)
         .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
             cx.stop_propagation();
@@ -1623,10 +1618,15 @@ fn crumb_piece(
     is_last: bool,
     cx: &mut Context<Explorer>,
 ) -> AnyElement {
-    // Hovering here during a drag opens it after a delay (see `spring.rs`).
-    let spring_key = format!("crumb:{}", target.display());
-    let spring_bar = crate::spring::bar(&spring_key, cx);
-    let me = cx.entity().downgrade();
+    // Takes drops into its folder, and a drag resting on it opens it (all but the last, which is
+    // open), as the drop policy says.
+    let place = DropPlace::folder(
+        target.as_path(),
+        Role::Crumb { current: is_last },
+        Explorer::drop_tab(cx),
+    )
+    .key(format!("crumb:{}", target.display()));
+    let spring_bar = place.spring_bar(cx);
     div()
         .id(("crumb", i))
         .a11y_lazy(gpui::Role::Link, || label.clone())
@@ -1646,42 +1646,7 @@ fn crumb_piece(
         })
         .when(!is_last, |d| d.text_color(theme::text_muted()))
         .hover(|s| s.bg(theme::wash_strong()).text_color(theme::text()))
-        .can_drop({
-            let check = target.clone();
-            move |value, _, cx| super::accepts_drop(value, &check, cx)
-        })
-        .drag_over::<super::DraggedFiles>(|s, _, _, _| s.bg(theme::signal_wash()))
-        .on_drag_move({
-            let dest = target.clone();
-            move |e: &gpui::DragMoveEvent<super::DraggedFiles>, window, cx| {
-                super::report_drop_target(&dest, e, cx);
-                // No need to open the current folder again.
-                if !is_last {
-                    crate::spring::hover(
-                        spring_key.clone(),
-                        crate::spring::Action::Open(dest.clone()),
-                        crate::spring::Target::Explorer(me.clone()),
-                        e,
-                        window,
-                        cx,
-                    );
-                }
-            }
-        })
-        // A favorite dragged out of the sidebar and let go on a folder stays a favorite (#16):
-        // the folder reports itself so the sidebar can tell.
-        .on_drag_move({
-            let dest = target.clone();
-            move |e: &gpui::DragMoveEvent<crate::workspace::DraggedPin>, _, cx| {
-                super::report_drop_target(&dest, e, cx);
-            }
-        })
-        .on_drop({
-            let dest = target.clone();
-            move |dragged: &super::DraggedFiles, window, cx| {
-                super::drop_into(dragged, dest.clone(), window, cx);
-            }
-        })
+        .drop_target(place)
         .child(label)
         .children(spring_bar)
         // The folder's own menu, not the bar's (copy address, edit, ...) (#257).
@@ -1801,34 +1766,18 @@ fn chevron(
     open: bool,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .a11y_button(label)
-        .aria_expanded(open)
-        .flex_none()
-        .size(theme::s_20())
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::r_4())
-        .cursor_pointer()
-        .when(open, |d| d.bg(theme::wash_strong()))
-        .hover(|s| s.bg(theme::wash_strong()))
-        .child(
-            svg()
-                .path(Icon::ChevronRight.path())
-                .size(theme::icon_sm())
-                .text_color(if open {
-                    theme::text()
-                } else {
-                    theme::text_subtle()
-                })
-                .with_transformation(gpui::Transformation::rotate(gpui::radians(if open {
-                    std::f32::consts::FRAC_PI_2
-                } else {
-                    0.
-                }))),
-        )
+    // A small icon button that stays pressed while its menu is open, its › turned down.
+    crate::components::IconButton::new(id, Icon::ChevronRight, label)
+        .size(crate::components::IconButtonSize::Small)
+        .icon_color(theme::text_subtle())
+        .selected(open)
+        .expanded(open)
+        .turn(if open {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.
+        })
+        .into_div()
 }
 
 fn menu_panel(id: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -1853,59 +1802,11 @@ fn folder_row(
     highlighted: bool,
     current: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    menu_row(
-        id,
-        name,
-        kind_icon(FileKind::Folder, theme::icon()),
-        None,
-        highlighted,
-        current,
-    )
-}
-
-/// A menu row: icon, name (in bold when `current`) and muted `detail` at the end.
-fn menu_row(
-    id: impl Into<gpui::ElementId>,
-    name: String,
-    icon: AnyElement,
-    detail: Option<String>,
-    highlighted: bool,
-    current: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::MenuItem, || name.clone())
-        .when(
-            highlighted,
-            gpui::StatefulInteractiveElement::aria_active_descendant,
-        )
-        .h(theme::s_32())
-        .mx(theme::s_4())
-        .px(theme::s_8())
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(theme::s_8())
-        .rounded(theme::r_8())
-        .cursor_pointer()
-        .when(highlighted, |d| d.bg(theme::wash_strong()))
-        .when(!highlighted, |d| d.hover(|s| s.bg(theme::wash())))
-        .child(icon)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(current, |d| d.font_weight(theme::FW_STRONG))
-                .child(SharedString::from(name)),
-        )
-        .children(detail.map(|detail| {
-            div()
-                .flex_none()
-                .text_size(theme::fs_12())
-                .text_color(theme::text_subtle())
-                .child(detail)
-        }))
+    MenuRow::new(id, name)
+        .icon_element(kind_icon(FileKind::Folder, theme::icon()))
+        .highlighted(highlighted)
+        .bold(current)
+        .into_div()
 }
 
 /// The row of `current` in `items`, if it is there.

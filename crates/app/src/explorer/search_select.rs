@@ -148,7 +148,8 @@ impl Explorer {
         }
     }
 
-    /// Left press on hit `ix`, as in a folder's list (`press_selection` in `explorer.rs`).
+    /// Left press on hit `ix`, as in a folder's list (`press_selection` in
+    /// `explorer/selection.rs`).
     pub(super) fn search_press(&mut self, ix: usize, m: Modifiers, click_count: usize) {
         self.similar.unfocus();
         self.press.narrow_to = None;
@@ -156,7 +157,13 @@ impl Explorer {
             return;
         };
         self.adopt_implicit(&keys);
-        if super::press_selection(&mut self.search_pick.selection, &keys, ix, m, click_count) {
+        if super::selection::press_selection(
+            &mut self.search_pick.selection,
+            &keys,
+            ix,
+            m,
+            click_count,
+        ) {
             self.press.narrow_to = Some(ix);
         }
         self.search.cursor = Some(ix);

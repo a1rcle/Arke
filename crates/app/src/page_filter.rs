@@ -101,6 +101,9 @@ pub(crate) struct SearchBox {
     /// (another language).
     placeholder: SharedString,
     _input: Subscription,
+    /// The box draws what its page says (the scope, the placeholder), so it redraws when the
+    /// page does. Set once the page exists: the page makes its box while it is being made.
+    _page: Option<Subscription>,
 }
 
 impl EventEmitter<SearchBoxEvent> for SearchBox {}
@@ -114,6 +117,16 @@ impl SearchBox {
     ) -> Self {
         let input = cx.new(|cx| TextInput::new(SharedString::default(), cx));
         let events = cx.subscribe_in(&input, window, Self::on_input);
+        let watched = page.clone();
+        #[expect(
+            clippy::used_underscore_binding,
+            reason = "the subscription is only kept so it lives as long as the box"
+        )]
+        cx.defer_in(window, move |this: &mut Self, _, cx| {
+            if let Some(page) = watched.upgrade() {
+                this._page = Some(cx.observe(&page, |_, _, cx| cx.notify()));
+            }
+        });
         let labels = Box::new(move |cx: &App| {
             let entity = page.upgrade()?;
             let page = entity.read(cx);
@@ -130,6 +143,7 @@ impl SearchBox {
             labels,
             placeholder: SharedString::default(),
             _input: events,
+            _page: None,
         }
     }
 

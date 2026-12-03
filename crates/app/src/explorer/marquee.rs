@@ -38,7 +38,7 @@ pub(crate) type ListBounds = Rc<Cell<Bounds<Pixels>>>;
 
 impl Explorer {
     /// The list the marquee is over: the search results, or the folder's.
-    const fn marquee_list(&self) -> &UniformListScrollHandle {
+    pub(super) const fn marquee_list(&self) -> &UniformListScrollHandle {
         if self.search.mode {
             &self.search.scroll
         } else {

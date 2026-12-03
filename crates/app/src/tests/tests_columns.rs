@@ -12,13 +12,15 @@ fn change_settings(cx: &mut VisualTestContext, f: impl FnOnce(&mut crate::settin
     cx.update(|_, cx| {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx));
         // The workspace applies list prefs on settings changes; these tests have no workspace.
-        crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings);
+        crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings.clone(), cx);
     });
     cx.run_until_parked();
 }
 
 fn apply_prefs(cx: &mut VisualTestContext) {
-    cx.update(|_, cx| crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings));
+    cx.update(|_, cx| {
+        crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings.clone(), cx);
+    });
     cx.run_until_parked();
 }
 
@@ -588,7 +590,7 @@ fn widening_a_column_past_the_pane_scrolls_the_columns(cx: &mut TestAppContext) 
 
     // Back to a width that fits: nothing left to scroll, everything back in line.
     view.update(cx, |_, cx| {
-        crate::prefs::set_width(Col::Name, None);
+        crate::prefs::set_width(Col::Name, None, cx);
         cx.notify();
     });
     cx.run_until_parked();

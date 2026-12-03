@@ -18,7 +18,8 @@ use gpui::{
 use rust_i18n::t;
 
 use super::super::{AppEvent, spawn_thread};
-use super::{Explorer, PdfPage, PdfView, PreviewBody};
+use super::pane::PreviewPane;
+use super::{PdfPage, PdfView, PreviewBody};
 use crate::shell::Shell;
 use crate::theme;
 
@@ -168,7 +169,7 @@ fn render_page(shell: &dyn Shell, path: &Path, page: u32, target: (u32, u32)) ->
     }
 }
 
-impl Explorer {
+impl PreviewPane {
     /// The pane's frame on a PDF with several pages: the pages, scrolled through, with the page
     /// in the middle of the frame named at the bottom.
     pub(super) fn pane_pdf_pages(
@@ -253,7 +254,7 @@ impl Explorer {
         slot: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let scale = self.measured.screen.1;
+        let scale = self.props.screen.1;
         let target = (device(width, scale), device(slot, scale));
         let generation = self.previewer.generation;
         let shell = Arc::clone(&self.services.shell);
@@ -339,7 +340,7 @@ impl Explorer {
                         if failed {
                             sheet.into_any_element()
                         } else {
-                            super::pulsing(
+                            super::pane::pulsing(
                                 sheet,
                                 gpui::ElementId::NamedInteger(
                                     "pane-pdf-wait".into(),

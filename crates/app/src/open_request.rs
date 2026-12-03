@@ -1,0 +1,469 @@
+//! What other programs ask Arke to show: folders taken over from File Explorer, a second
+//! `arke.exe`, "Show in folder", the global hotkey and `--search`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arke_core::takeover::Target;
+use gpui::App;
+
+use crate::app_windows::{
+    Asked, bring_to_front, home_folder, last_window, open_explorer_window, open_in_front,
+};
+use crate::bench::Bench;
+use crate::cli::Args;
+use crate::explorer::Services;
+use crate::instance::{OpenRequest, Request};
+use crate::workspace::Workspace;
+use crate::{explorer, instance, platform, settings};
+
+pub(crate) fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Convert another process's launch time to an `Instant` here, so measurements start at launch.
+fn instant_from_unix_ms(launched_unix_ms: u64) -> Instant {
+    let ago = Duration::from_millis(unix_ms_now().saturating_sub(launched_unix_ms));
+    let now = Instant::now();
+    now.checked_sub(ago).unwrap_or(now)
+}
+
+/// Answers one request of "Open folders in Arke" ([`open_taken_over`]). A network folder the early
+/// path took without looking ([`platform::takeover::OpenRequest::unchecked`]) is looked at off the
+/// UI thread first ([`open_unchecked`]) and answered once that is done; requests after it don't
+/// wait for it.
+pub(crate) fn answer_taken_over(
+    cx: &mut App,
+    services: &Services,
+    request: platform::takeover::OpenRequest,
+) {
+    if !request.unchecked {
+        let opened = open_taken_over(cx, services, &request);
+        let _ = request.reply.send(opened);
+        return;
+    }
+    let services = services.clone();
+    cx.spawn(async move |cx| {
+        let opened = open_unchecked(cx, &services, &request).await;
+        let _ = request.reply.send(opened);
+    })
+    .detach();
+}
+
+/// [`open_taken_over`] for a network folder nobody looked at (#285): it is looked at on a thread
+/// of its own, since the server may take seconds to answer. Opens nothing and answers `false` when
+/// it is not a folder (missing, a file, the server unreachable, credentials needed): File Explorer
+/// then gets it back and shows its own prompt or error. Also opens nothing once nobody waits for
+/// the answer: the takeover thread gave it back to File Explorer already.
+async fn open_unchecked(
+    cx: &mut gpui::AsyncApp,
+    services: &Services,
+    request: &platform::takeover::OpenRequest,
+) -> bool {
+    let Target::Folder(folder) = &request.target else {
+        return cx.update(|cx| open_taken_over(cx, services, request));
+    };
+    let started = Instant::now();
+    let (tx, rx) = flume::bounded(1);
+    let (fs, path) = (Arc::clone(&services.fs), folder.clone());
+    explorer::spawn_thread("takeover-check", move || {
+        let _ = tx.send(fs.stat(&path).map(|entry| entry.is_dir_like()));
+    });
+    let why = match rx.recv_async().await {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("not a folder".to_owned()),
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(_) => Some("the check did not finish".to_owned()),
+    };
+    let ms = started.elapsed().as_millis();
+    if let Some(why) = why {
+        log::info!(
+            "takeover: network folder {} given back to File Explorer after {ms} ms: {why}",
+            folder.display()
+        );
+        return false;
+    }
+    if request.reply.is_disconnected() {
+        log::info!(
+            "takeover: network folder {} found after {ms} ms, too late: File Explorer has it",
+            folder.display()
+        );
+        return false;
+    }
+    log::debug!(
+        "takeover: network folder {} found after {ms} ms",
+        folder.display()
+    );
+    cx.update(|cx| open_taken_over(cx, services, request))
+}
+
+/// Opens a window showing what an Explorer window showed. Answers whether Arke has a window.
+///
+/// The early path (#285) ends File Explorer's launcher before it opens a window, and the tab it
+/// opens here is marked (`Workspace::mark_early`). If that launcher had handed the folder over
+/// already, the window comes anyway and arrives here from the watcher like any other: while the
+/// marked tab still shows that folder, it comes forward with the window's selection instead of a
+/// second tab or window. The same happens for any other window on it then; nothing is closed
+/// without Arke showing it.
+pub(crate) fn open_taken_over(
+    cx: &mut App,
+    services: &Services,
+    request: &platform::takeover::OpenRequest,
+) -> bool {
+    let explorer_thread = Some(request.explorer_thread);
+    if !request.early && merge_into_early_tab(cx, &request.target, &request.select, explorer_thread)
+    {
+        return true;
+    }
+    let Some(window) = open_target_in(
+        cx,
+        services,
+        request.target.clone(),
+        &request.select,
+        explorer_thread,
+        None,
+    ) else {
+        return false;
+    };
+    if request.early {
+        let _ = window.update(cx, |workspace, _, cx| {
+            workspace.mark_early(&request.target, cx);
+        });
+    }
+    true
+}
+
+/// A File Explorer window on `target` while a tab the early path opened still shows it (see
+/// [`open_taken_over`]): that tab comes forward, in whichever window it is, with `select` selected,
+/// and its mark is used up. With several, the newest mark wins: two quick launches of the same
+/// folder each get their own tab, and the window the second couldn't keep away goes to the
+/// second's. False when there is no such tab (closed, gone elsewhere, or used already).
+fn merge_into_early_tab(
+    cx: &mut App,
+    target: &Target,
+    select: &[String],
+    explorer_thread: Option<u32>,
+) -> bool {
+    let select: Vec<Arc<str>> = select.iter().map(|n| Arc::from(n.as_str())).collect();
+    let newest = {
+        let app: &App = cx;
+        app.windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<Workspace>())
+            .filter_map(|w| Some((w, w.read(app).ok()?.early_mark(target, app)?)))
+            .max_by_key(|&(_, mark)| mark)
+    };
+    let Some((handle, _)) = newest else {
+        return false;
+    };
+    let merged = handle.update(cx, |workspace, window, cx| {
+        let merged = workspace.merge_early(target, select, window, cx);
+        if merged {
+            bring_to_front(window, explorer_thread);
+        }
+        merged
+    });
+    if !matches!(merged, Ok(true)) {
+        return false;
+    }
+    log::info!("takeover: shown in the tab opened early for {target:?}");
+    cx.activate(true);
+    true
+}
+
+/// Shows a folder, Home or the Recycle Bin (with `select` selected) and brings it to the front: in
+/// single window mode as a tab in the window used last (`tab_host`), otherwise in a new window.
+/// `explorer_thread` is the thread of the Explorer window being replaced, if any.
+pub(crate) fn open_target(
+    cx: &mut App,
+    services: &Services,
+    target: Target,
+    select: &[String],
+    explorer_thread: Option<u32>,
+) -> bool {
+    open_target_timed(cx, services, target, select, explorer_thread, None)
+}
+
+/// [`open_target`]; a window it opens for a request that arrived at `received` is timed from then
+/// in the log.
+fn open_target_timed(
+    cx: &mut App,
+    services: &Services,
+    target: Target,
+    select: &[String],
+    explorer_thread: Option<u32>,
+    received: Option<Instant>,
+) -> bool {
+    open_target_in(cx, services, target, select, explorer_thread, received).is_some()
+}
+
+/// [`open_target_timed`], giving the window `target` now shows in (its active tab).
+fn open_target_in(
+    cx: &mut App,
+    services: &Services,
+    target: Target,
+    select: &[String],
+    explorer_thread: Option<u32>,
+    received: Option<Instant>,
+) -> Option<gpui::WindowHandle<Workspace>> {
+    let select: Vec<Arc<str>> = select.iter().map(|n| Arc::from(n.as_str())).collect();
+    if let Some(host) = tab_host(cx)
+        && show_in_tab(cx, host, target.clone(), select.clone(), explorer_thread)
+    {
+        return Some(host);
+    }
+    // Win+E (File Explorer's Home) with no window open: Arke starting, as "New windows open to"
+    // says (the last session, say).
+    let asked =
+        (target != Target::Home || last_window(cx).is_some()).then_some(Asked { target, select });
+    let window = open_explorer_window(cx, services, asked, None, Instant::now(), received)?;
+    let shown = window.update(cx, |_, window, _| {
+        bring_to_front(window, explorer_thread);
+    });
+    if shown.is_ok() {
+        cx.activate(true);
+    }
+    shown.is_ok().then_some(window)
+}
+
+/// The window a folder from another program, Win+E or Arke started again open in as a tab: the
+/// one used last, else the newest. `None` (open a window) when no window is open or single window
+/// mode is off.
+fn tab_host(cx: &mut App) -> Option<gpui::WindowHandle<Workspace>> {
+    if !settings::SettingsStore::global(cx)
+        .read(cx)
+        .settings
+        .single_window
+    {
+        return None;
+    }
+    last_window(cx)
+}
+
+/// Shows `target` as a tab in `host` and brings it to the front; `false` if the window is gone.
+fn show_in_tab(
+    cx: &mut App,
+    host: gpui::WindowHandle<Workspace>,
+    target: Target,
+    select: Vec<Arc<str>>,
+    explorer_thread: Option<u32>,
+) -> bool {
+    let shown = host.update(cx, |workspace, window, cx| {
+        workspace.open_external(target, select, window, cx);
+        bring_to_front(window, explorer_thread);
+    });
+    if shown.is_ok() {
+        cx.activate(true);
+    }
+    shown.is_ok()
+}
+
+/// Arke asked to open with no folder (Win+E, Arke started again): in single window mode a tab in
+/// the window used last, on what "New windows open to" says ([`fresh_tab`]); otherwise a window
+/// started like Arke itself.
+pub(crate) fn open_fresh(cx: &mut App, services: &Services, received: Instant) -> bool {
+    if let Some(host) = tab_host(cx) {
+        let target = {
+            let s = &settings::SettingsStore::global(cx).read(cx).settings;
+            fresh_tab(s.start_location, s.recent.first().cloned(), home_folder())
+        };
+        if show_in_tab(cx, host, target, Vec::new(), None) {
+            return true;
+        }
+    }
+    open_in_front(cx, services, None, None, received, received)
+}
+
+/// What a tab opened with no folder shows, after "New windows open to": the last tabs are open
+/// already, so that one shows Home, as a second window does (#178).
+fn fresh_tab(start: settings::StartLocation, last: Option<PathBuf>, home: PathBuf) -> Target {
+    use settings::StartLocation;
+    match start {
+        StartLocation::HomePage | StartLocation::LastSession => Target::Home,
+        StartLocation::Home => Target::Folder(home),
+        StartLocation::LastFolder => Target::Folder(last.unwrap_or(home)),
+    }
+}
+
+/// A request from another `arke.exe` (or the shell through it) to open something.
+pub(crate) fn handle_open(
+    cx: &mut App,
+    services: &Services,
+    open: OpenRequest,
+    received: Instant,
+) -> bool {
+    let started_at = instant_from_unix_ms(open.launched_unix_ms);
+    let bench = open.bench.map(|mode| Bench::new(mode, open.bench_out));
+    // The sender was just started by the user or the shell and passed on its foreground right
+    // (instance.rs), which `bring_to_front` makes use of.
+    if let Some(page) = open.page {
+        open_target(cx, services, page.target(), &[], None)
+    } else if bench.is_some() || open.new_window {
+        open_in_front(cx, services, open.path, bench, started_at, received)
+    } else if let Some(path) = open.path {
+        // A folder handed over by the shell or another program (#11).
+        open_target_timed(
+            cx,
+            services,
+            Target::Folder(path),
+            &[],
+            None,
+            Some(received),
+        )
+    } else {
+        open_fresh(cx, services, received)
+    }
+}
+
+/// `arke.exe --search <text>` reaching the resident Arke: a window of its own that searches the
+/// whole computer, brought to the front.
+pub(crate) fn handle_search(
+    cx: &mut App,
+    services: &Services,
+    text: String,
+    received: Instant,
+) -> bool {
+    let Some(handle) =
+        open_explorer_window(cx, services, None, None, Instant::now(), Some(received))
+    else {
+        return false;
+    };
+    let _ = handle.update(cx, |workspace, window, cx| {
+        bring_to_front(window, None);
+        workspace.search_computer(text, window, cx);
+    });
+    cx.activate(true);
+    true
+}
+
+/// The global hotkey (#293): the window used last comes forward with the cursor in "Search this
+/// PC" (what is typed there stays); with no window (Arke in the background) a window of its own
+/// opens for it.
+pub(crate) fn bring_forward_to_search(cx: &mut App, services: &Services) {
+    if let Some(host) = last_window(cx) {
+        let shown = host.update(cx, |workspace, window, cx| {
+            bring_to_front(window, None);
+            workspace.focus_computer_search(window, cx);
+        });
+        if shown.is_ok() {
+            cx.activate(true);
+            return;
+        }
+    }
+    handle_search(cx, services, String::new(), Instant::now());
+}
+
+/// Starts a whole computer search for `text` in the window used last.
+pub(crate) fn search_computer(cx: &mut App, text: String) {
+    if let Some(host) = last_window(cx) {
+        let _ = host.update(cx, |workspace, window, cx| {
+            workspace.search_computer(text, window, cx);
+        });
+    }
+}
+
+/// "Show in folder" while Arke is the folder handler: a stand-in shell window for the folder that
+/// collects what the caller selects (`platform/src/windows/openinfolder.rs`) and forwards it to the running Arke.
+pub(crate) fn shell_window(args: &Args) -> Option<platform::takeover::ShowInFolder> {
+    let folder = args.path.as_ref().filter(|p| p.is_absolute())?;
+    // `--new-window` is Arke's own "Open in new window": no caller selects anything.
+    if args.background
+        || args.quit
+        || args.new_window
+        || args.page.is_some()
+        || args.bench.is_some()
+        || std::env::var_os("ARKE_NO_SHELL_WINDOW").is_some()
+    {
+        return None;
+    }
+    // What the shell or the calling program passed, to tell "Show in folder" callers apart.
+    log::info!(
+        "opened with {:?}",
+        std::env::args_os().skip(1).collect::<Vec<_>>()
+    );
+    platform::takeover::catch_show_in_folder(folder.clone(), |folder, items| {
+        let count = items.len();
+        let outcome = instance::send(&Request::Select { folder, items }, instance::CLIENT_TIMEOUT);
+        log::info!("shell window: {count} selected items forwarded: {outcome:?}");
+    })
+}
+
+/// Selects `items` in the newest window that shows (or is loading) their folder, or opens one.
+pub(crate) fn select_items(
+    cx: &mut App,
+    services: &Services,
+    folder: &Path,
+    items: &[PathBuf],
+) -> bool {
+    let full: Vec<String> = items
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let names = arke_core::takeover::selected_names(folder, &full);
+    if names.is_empty() {
+        return false;
+    }
+    let shown: Vec<Arc<str>> = names.iter().map(|n| Arc::from(n.as_str())).collect();
+    for handle in cx.windows().into_iter().rev() {
+        let Some(workspace) = handle.downcast::<Workspace>() else {
+            continue;
+        };
+        let done = workspace.update(cx, |workspace, _, cx| {
+            workspace.active_view().update(cx, |view, cx| {
+                view.select_in_folder(folder, shown.clone(), cx)
+            })
+        });
+        if matches!(done, Ok(true)) {
+            log::info!(
+                "selected {} items in the window showing {}",
+                shown.len(),
+                folder.display()
+            );
+            return true;
+        }
+    }
+    open_target(
+        cx,
+        services,
+        Target::Folder(folder.to_path_buf()),
+        &names,
+        None,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Win+E or Arke started again with a window open: the tab goes where "New windows open to"
+    /// says, Home when that is the last tabs (they are open already).
+    #[test]
+    fn a_tab_with_no_folder_follows_the_startup_setting() {
+        use settings::StartLocation;
+        let home = || PathBuf::from(r"C:\Users\me");
+        let last = Some(PathBuf::from(r"C:\last"));
+        assert_eq!(
+            fresh_tab(StartLocation::HomePage, last.clone(), home()),
+            Target::Home
+        );
+        assert_eq!(
+            fresh_tab(StartLocation::LastSession, last.clone(), home()),
+            Target::Home
+        );
+        assert_eq!(
+            fresh_tab(StartLocation::Home, last.clone(), home()),
+            Target::Folder(home())
+        );
+        assert_eq!(
+            fresh_tab(StartLocation::LastFolder, last, home()),
+            Target::Folder(PathBuf::from(r"C:\last"))
+        );
+        assert_eq!(
+            fresh_tab(StartLocation::LastFolder, None, home()),
+            Target::Folder(home())
+        );
+    }
+}

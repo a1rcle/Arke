@@ -6,19 +6,29 @@ use gpui::{Modifiers, MouseButton, point, px};
 use super::*;
 use crate::settings::{LastTabAction, Settings, SettingsStore};
 
-fn single_click(on: bool) {
-    crate::prefs::apply(&Settings {
-        single_click: on,
-        ..Settings::default()
+fn single_click(on: bool, cx: &TestAppContext) {
+    cx.update(|cx| {
+        crate::prefs::apply(
+            &Settings {
+                single_click: on,
+                ..Settings::default()
+            },
+            cx,
+        );
     });
 }
 
 /// Single-click mode with pointing not selecting (#46: Windows 11's File Explorer).
-fn single_click_without_pointing() {
-    crate::prefs::apply(&Settings {
-        single_click: true,
-        point_to_select: false,
-        ..Settings::default()
+fn single_click_without_pointing(cx: &TestAppContext) {
+    cx.update(|cx| {
+        crate::prefs::apply(
+            &Settings {
+                single_click: true,
+                point_to_select: false,
+                ..Settings::default()
+            },
+            cx,
+        );
     });
 }
 
@@ -72,12 +82,12 @@ fn resting_on_an_item_selects_it_in_single_click_mode(cx: &mut TestAppContext) {
     let selected = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
 
     // Off: nothing happens.
-    single_click(false);
+    single_click(false, cx);
     cx.simulate_mouse_move(over(1.), None, Modifiers::none());
     rest(cx);
     assert!(selected(cx).is_empty());
 
-    single_click(true);
+    single_click(true, cx);
     // Not yet: the hover time hasn't passed.
     cx.simulate_mouse_move(over(1.), None, Modifiers::none());
     cx.run_until_parked();
@@ -102,11 +112,11 @@ fn resting_on_an_item_selects_it_in_single_click_mode(cx: &mut TestAppContext) {
     assert_eq!(selected(cx), ["c.txt"]);
 
     // Pointing set not to select (#46): resting only hovers.
-    single_click_without_pointing();
+    single_click_without_pointing(cx);
     cx.simulate_mouse_move(over(0.), None, Modifiers::none());
     rest(cx);
     assert_eq!(selected(cx), ["c.txt"]);
-    single_click(false);
+    single_click(false, cx);
 }
 
 /// Home hides the recent files when Windows' "Show recently used files" is off, and doesn't read

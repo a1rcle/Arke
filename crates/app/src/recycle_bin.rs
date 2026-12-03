@@ -44,7 +44,7 @@ use crate::page_filter::{FilterItems, FilterPage, FilterTarget, ItemFilter, Sear
 use crate::scrollbar::ScrollbarDrag;
 use crate::shell::WindowRef;
 use crate::shell::{OpOutcome, OpProgress, RecycledItem, Shell, ShellError};
-use crate::theme;
+use crate::theme::{self, UiFont as _};
 
 /// Permanent delete's name in the operation center and its toast (locale key)
 const PURGE_VERB: &str = "op.delete_permanently";
@@ -66,9 +66,6 @@ const CONTEXT: &str = "RecycleBin";
 /// Hide the original location column below this window width
 fn from_column_from() -> gpui::Pixels {
     crate::theme::scaled_px(980.)
-}
-fn menu_w() -> gpui::Pixels {
-    crate::theme::scaled_px(220.)
 }
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -165,6 +162,8 @@ pub(crate) struct RecycleBin {
     scroll: UniformListScrollHandle,
     scrollbar_drag: ScrollbarDrag,
     ask: Option<Ask>,
+    /// A cancelled confirmation fading out.
+    ask_closing: Option<crate::motion::Leaving<Ask>>,
     /// The open context menu: where it was opened, and the window it is drawn in (`popup.rs`).
     menu: Option<(Point<Pixels>, crate::popup::Single)>,
     notice: Option<SharedString>,
@@ -183,6 +182,8 @@ pub(crate) struct RecycleBin {
     /// Redraws the progress toast as the operation center polls the job, and follows a restore or
     /// permanent delete starting and ending (also one started by an earlier page); the search box.
     _subscriptions: [Subscription; 3],
+    /// Redraws when the Modified and Size columns' widths, the dates or the size units change.
+    _redraw: Vec<Subscription>,
 }
 
 /// The restore or permanent delete running now, with its progress. Kept by the operation rather
@@ -319,6 +320,7 @@ impl RecycleBin {
             scroll: UniformListScrollHandle::new(),
             scrollbar_drag: ScrollbarDrag::default(),
             ask: None,
+            ask_closing: None,
             menu: None,
             notice: None,
             failure: None,
@@ -328,6 +330,7 @@ impl RecycleBin {
             shown: None,
             revision: 0,
             _subscriptions: [ops, running, searched],
+            _redraw: crate::redraw::follow(crate::redraw::Stores::PREFS, cx),
         };
         this.reload(cx);
         this
@@ -654,7 +657,9 @@ impl RecycleBin {
 
     /// Esc unwinds one level at a time (dialog -> menu -> selection -> filter -> leave the page).
     fn close(&mut self, cx: &mut Context<Self>) {
-        if self.ask.take().is_some() || self.menu.take().is_some() {
+        if self.ask.is_some() {
+            self.dismiss_ask(cx);
+        } else if self.menu.take().is_some() {
             cx.notify();
         } else if !self.selected.is_empty() {
             self.selected.clear();
@@ -892,6 +897,7 @@ impl RecycleBin {
 
 impl Render for RecycleBin {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::redraw::drawing(cx.entity_id());
         let wide = window.viewport_size().width >= from_column_from();
         let body = if let Some(error) = self.error.clone().filter(|_| self.items.is_empty()) {
             message(Icon::Trash, error, None)
@@ -1360,48 +1366,46 @@ impl RecycleBin {
 
     /// The context menu's rows, drawn in its own window.
     fn menu_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::components::MenuRow;
         let one = self.selected.len() == 1;
+        // A menu like the file list's: its surface, rows and motion.
         div()
             .id("recycle-menu")
             .role(gpui::Role::Menu)
             .occlude()
-            .w(menu_w())
-            .p(theme::s_4())
+            .w(theme::menu_min_w())
+            .py(theme::menu_inset())
             .flex()
             .flex_col()
-            .gap(theme::s_2())
-            .rounded(theme::r_8())
+            .rounded(theme::r_12())
             .bg(theme::overlay())
             .shadow(theme::elev_menu())
+            .ui_font()
+            .text_size(theme::fs_14())
+            .text_color(theme::text())
             .child(
-                menu_row(
-                    "recycle-menu-restore",
-                    Icon::Restore,
-                    t!("recycle.restore"),
-                    false,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_chosen(cx))),
+                MenuRow::new("recycle-menu-restore", t!("recycle.restore").into_owned())
+                    .icon(Icon::Restore)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.restore_chosen(cx))),
             )
             .when(one, |d| {
                 d.child(
-                    menu_row(
-                        "recycle-menu-origin",
-                        Icon::Open,
-                        t!("recycle.open_from"),
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_origin(cx))),
+                    MenuRow::new("recycle-menu-origin", t!("recycle.open_from").into_owned())
+                        .icon(Icon::Open)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_origin(cx))),
                 )
             })
             .child(
                 div()
                     .h(px(1.))
-                    .mx(theme::s_4())
-                    .my(theme::s_2())
+                    .mx(theme::s_12())
+                    .my(theme::s_4())
                     .bg(theme::line()),
             )
             .child(
-                menu_row("recycle-menu-purge", Icon::Trash, t!("recycle.purge"), true)
+                MenuRow::new("recycle-menu-purge", t!("recycle.purge").into_owned())
+                    .icon(Icon::Trash)
+                    .danger(true)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_purge_chosen(cx))),
             )
             .with_animation(
@@ -1412,82 +1416,50 @@ impl RecycleBin {
             .into_any_element()
     }
 
-    /// Confirmation dialog over the page: Enter confirms, Esc or clicking outside cancels.
+    /// Confirmation dialog over the page: Enter confirms, Esc or clicking outside cancels (and it
+    /// fades out).
     fn render_ask(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ask = self.ask.as_ref()?;
+        use crate::components::{Button, Dialog, DialogButtons};
+        let (ask, leaving) = match (&self.ask, &self.ask_closing) {
+            (Some(ask), _) => (ask, None),
+            (None, Some(ghost)) => (&ghost.value, Some(ghost.id("recycle-ask-leave"))),
+            (None, None) => return None,
+        };
         let (title, body, ok) = ask.text();
         let danger = ask.job == Job::Purge;
         Some(
             deferred(
-                div()
-                    .id("recycle-veil")
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::veil())
-                    .occlude()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.ask = None;
-                        cx.notify();
+                Dialog::new("recycle-ask", title)
+                    .alert(true)
+                    .message(body)
+                    .leaving(leaving)
+                    .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.dismiss_ask(cx);
                     }))
-                    .child(
-                        div()
-                            .id("recycle-ask")
-                            .a11y(gpui::Role::AlertDialog, title.clone())
-                            .w(crate::theme::scaled_px(420.))
-                            .p(theme::s_20())
-                            .flex()
-                            .flex_col()
-                            .gap(theme::s_12())
-                            .rounded(theme::r_12())
-                            .bg(theme::overlay())
-                            .shadow(theme::elev_3())
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .text_size(theme::fs_15())
-                                    .font_weight(theme::FW_STRONG)
-                                    .child(title),
-                            )
-                            .child(div().text_color(theme::text_muted()).child(body))
-                            .child(
-                                div()
-                                    .pt(theme::s_8())
-                                    .flex()
-                                    .justify_end()
-                                    .gap(theme::s_8())
-                                    .child(
-                                        dialog_button(
-                                            "recycle-ask-cancel",
-                                            t!("confirm.cancel").into_owned().into(),
-                                            false,
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.ask = None;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        dialog_button("recycle-ask-ok", ok.into(), true, danger)
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| this.confirm(cx),
-                                            )),
-                                    ),
+                    .buttons(
+                        DialogButtons::new(
+                            Button::new("recycle-ask-cancel", t!("confirm.cancel").into_owned())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dismiss_ask(cx);
+                                })),
+                            Button::new("recycle-ask-ok", ok).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.confirm(cx)),
                             ),
-                    )
-                    // The veil and the dialog fade in together.
-                    .with_animation("recycle-ask-appear", crate::motion::enter(), |el, t| {
-                        crate::motion::slide_in(el, t, 0., 0.)
-                    }),
+                        )
+                        .danger(danger),
+                    ),
             )
             .with_priority(3)
             .into_any_element(),
         )
+    }
+
+    /// Cancels the open confirmation: it fades out.
+    fn dismiss_ask(&mut self, cx: &mut Context<Self>) {
+        if let Some(ask) = self.ask.take() {
+            crate::motion::Leaving::start(self, ask, |this| &mut this.ask_closing, cx);
+        }
+        cx.notify();
     }
 }
 
@@ -1591,8 +1563,8 @@ fn message(icon: Icon, title: SharedString, hint: Option<SharedString>) -> AnyEl
         .child(
             svg()
                 .path(icon.path())
-                .size(crate::theme::scaled_px(40.))
-                .text_color(theme::text_disabled()),
+                .size(theme::icon_empty())
+                .text_color(theme::text_subtle()),
         )
         .child(
             div()
@@ -1627,60 +1599,6 @@ fn command(
             ButtonVariant::Quiet
         })
         .disabled(!enabled)
-        .into_div()
-}
-
-fn menu_row(
-    id: &'static str,
-    icon: Icon,
-    label: impl std::fmt::Display,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let color = if danger {
-        theme::danger()
-    } else {
-        theme::text()
-    };
-    div()
-        .id(id)
-        .a11y_lazy(gpui::Role::MenuItem, || label.to_string())
-        .h(theme::h_ctl())
-        .px(theme::s_8())
-        .flex()
-        .items_center()
-        .gap(theme::s_8())
-        .rounded(theme::r_4())
-        .cursor_pointer()
-        .text_color(color)
-        .hover(|s| s.bg(theme::wash_strong()))
-        .child(
-            svg()
-                .path(icon.path())
-                .size(theme::icon())
-                .text_color(if danger {
-                    theme::danger()
-                } else {
-                    theme::text_muted()
-                }),
-        )
-        .child(label.to_string())
-}
-
-fn dialog_button(
-    id: &'static str,
-    label: SharedString,
-    primary: bool,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    use crate::components::{Button, ButtonSize, ButtonVariant};
-    let variant = match (primary, danger) {
-        (true, true) => ButtonVariant::Danger,
-        (true, false) => ButtonVariant::Primary,
-        (false, _) => ButtonVariant::Standard,
-    };
-    Button::new(id, label)
-        .variant(variant)
-        .size(ButtonSize::Regular)
         .into_div()
 }
 

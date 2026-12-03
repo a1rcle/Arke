@@ -7,10 +7,15 @@ use super::*;
 use crate::press_guard::is_double_click;
 use crate::settings::Settings;
 
-fn single_click(on: bool) {
-    crate::prefs::apply(&Settings {
-        single_click: on,
-        ..Settings::default()
+fn single_click(on: bool, cx: &TestAppContext) {
+    cx.update(|cx| {
+        crate::prefs::apply(
+            &Settings {
+                single_click: on,
+                ..Settings::default()
+            },
+            cx,
+        );
     });
 }
 
@@ -53,7 +58,7 @@ fn only_even_counts_from_two_are_double_clicks() {
 /// on whatever is under the cursor in the new folder) opens nothing, the 4th is a double-click.
 #[gpui::test]
 fn a_run_of_clicks_opens_on_the_even_ones_only(cx: &mut TestAppContext) {
-    single_click(false);
+    single_click(false, cx);
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![dir("one")]);
     fs.insert_dir(r"C:\t\one", vec![dir("inner")]);
@@ -84,7 +89,7 @@ fn a_run_of_clicks_opens_on_the_even_ones_only(cx: &mut TestAppContext) {
 /// Ctrl+double-click opens a new tab on the 2nd and the 4th click of a run, not on the 3rd.
 #[gpui::test]
 fn ctrl_double_click_opens_a_tab_on_even_counts_only(cx: &mut TestAppContext) {
-    single_click(false);
+    single_click(false, cx);
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![dir("a"), dir("b"), dir("c")]);
     for name in ["a", "b", "c"] {
@@ -129,7 +134,7 @@ fn store_single_click(cx: &mut VisualTestContext) {
     use crate::settings::SettingsStore;
     cx.update(|_, cx| {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.single_click = true, cx));
-        crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings);
+        crate::prefs::apply(&SettingsStore::global(cx).read(cx).settings.clone(), cx);
     });
 }
 
@@ -162,13 +167,13 @@ fn single_click_mode_opens_on_every_click_of_a_run(cx: &mut TestAppContext) {
     wait_until(cx, &view, "2: b", loaded(r"C:\t\a\b"));
     click(cx, at, Modifiers::none(), 3);
     wait_until(cx, &view, "3: c", loaded(r"C:\t\a\b\c"));
-    single_click(false);
+    single_click(false, cx);
 }
 
 /// Double-click mode: of a run of four clicks, the 2nd and the 4th open, two levels (#425).
 #[gpui::test]
 fn double_click_mode_opens_on_even_counts_in_nested_folders(cx: &mut TestAppContext) {
-    single_click(false);
+    single_click(false, cx);
     let (ws, cx) = setup_workspace(cx, nested_fs(), r"C:\t");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\t"));
@@ -216,14 +221,14 @@ fn single_click_mode_launches_a_file_once_per_run(cx: &mut TestAppContext) {
         opened,
         [PathBuf::from(r"C:\t\f.txt"), PathBuf::from(r"C:\t\g.txt")]
     );
-    single_click(false);
+    single_click(false, cx);
 }
 
 /// Middle click on a folder opens it in a background tab; with Ctrl it opens and switches to it
 /// (#591).
 #[gpui::test]
 fn ctrl_middle_click_opens_a_folder_tab_in_front(cx: &mut TestAppContext) {
-    single_click(false);
+    single_click(false, cx);
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![dir("a"), dir("b")]);
     for name in ["a", "b"] {

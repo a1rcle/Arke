@@ -49,6 +49,8 @@ pub(crate) struct WhatsNewPage {
     guide: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// Redraws when the update's download moves on, and when the guide is done (its entry goes).
+    _redraw: Vec<gpui::Subscription>,
 }
 
 pub(crate) enum WhatsNewEvent {
@@ -113,6 +115,10 @@ impl WhatsNewPage {
             guide,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            _redraw: crate::redraw::follow(
+                crate::redraw::Stores::UPDATE | crate::redraw::Stores::SETTINGS,
+                cx,
+            ),
         }
     }
 
@@ -415,7 +421,12 @@ fn render_block(line: usize, block: &Block) -> AnyElement {
 }
 
 impl Render for WhatsNewPage {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the page's layout, read top to bottom"
+    )]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::redraw::drawing(cx.entity_id());
         let (title, subtitle) = self.heading();
         let sections = self.sections_shown(cx);
         let changelog = format!(
@@ -476,9 +487,13 @@ impl Render for WhatsNewPage {
                                             .flex_col()
                                             .gap(theme::s_4())
                                             .child(
+                                                // The page's title, as Settings' is: a heading
+                                                // screen readers can jump to.
                                                 div()
-                                                    .text_size(theme::fs_24())
-                                                    .font_weight(theme::FW_STRONG)
+                                                    .id("whats-new-title")
+                                                    .a11y(gpui::Role::Heading, title.clone())
+                                                    .aria_level(1)
+                                                    .map(theme::type_page_title)
                                                     .child(title),
                                             )
                                             .children(subtitle.map(|s| {
@@ -502,31 +517,23 @@ impl Render for WhatsNewPage {
                                     .when(matches!(self.mode, Mode::Updated { .. }), |d| {
                                         d.child(t!("whats_new.reopen").into_owned())
                                     })
-                                    .child(link(
-                                        "whats-new-changelog",
-                                        t!("whats_new.changelog"),
-                                        changelog,
-                                    )),
+                                    .child(
+                                        crate::components::Link::new(
+                                            "whats-new-changelog",
+                                            t!("whats_new.changelog").into_owned(),
+                                        )
+                                        .key_stop()
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                super::update_page::open_url(&changelog, cx);
+                                            },
+                                        ),
+                                    ),
                             )
                             .child(div().flex().child(star_line())),
                     ),
             )
     }
-}
-
-fn link(id: &'static str, label: std::borrow::Cow<'static, str>, url: String) -> AnyElement {
-    let name = label.to_string();
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .a11y(gpui::Role::Link, name)
-        .key_stop()
-        .cursor_pointer()
-        .text_color(theme::signal())
-        .hover(Styled::underline)
-        .child(label.into_owned())
-        .on_click(move |_, _, cx| super::update_page::open_url(&url, cx))
-        .into_any_element()
 }
 
 /// The page's last line: if Arke is useful, a star on GitHub helps other people find it. Small

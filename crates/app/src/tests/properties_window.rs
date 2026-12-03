@@ -699,10 +699,15 @@ fn properties_windows(cx: &mut VisualTestContext) -> Vec<gpui::WindowHandle<Prop
         .collect()
 }
 
-fn set_single_click(on: bool) {
-    crate::prefs::apply(&crate::settings::Settings {
-        single_click: on,
-        ..crate::settings::Settings::default()
+fn set_single_click(on: bool, cx: &TestAppContext) {
+    cx.update(|cx| {
+        crate::prefs::apply(
+            &crate::settings::Settings {
+                single_click: on,
+                ..crate::settings::Settings::default()
+            },
+            cx,
+        );
     });
 }
 
@@ -714,7 +719,7 @@ fn alt_click_opens_the_window_in_single_click_mode(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\p");
     wait_until(cx, &view, "the folder", loaded(r"C:\p"));
-    set_single_click(true);
+    set_single_click(true, cx);
     let row = cx
         .debug_bounds("name:a.txt")
         .expect("the row is drawn")
@@ -725,7 +730,7 @@ fn alt_click_opens_the_window_in_single_click_mode(cx: &mut TestAppContext) {
     };
     press_release(cx, row, alt, 1);
     let windows = properties_windows(cx);
-    set_single_click(false);
+    set_single_click(false, cx);
     assert_eq!(windows.len(), 1, "the Properties window");
     let shown = windows[0].read_with(cx, |p, _| p.path_for_test()).unwrap();
     assert_eq!(shown, Some(PathBuf::from(r"C:\p\a.txt")));
@@ -741,7 +746,7 @@ fn alt_double_click_opens_one_window_in_single_click_mode(cx: &mut TestAppContex
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\p");
     wait_until(cx, &view, "the folder", loaded(r"C:\p"));
-    set_single_click(true);
+    set_single_click(true, cx);
     let row = cx
         .debug_bounds("name:a.txt")
         .expect("the row is drawn")
@@ -753,7 +758,7 @@ fn alt_double_click_opens_one_window_in_single_click_mode(cx: &mut TestAppContex
     press_release(cx, row, alt, 1);
     press_release(cx, row, alt, 2);
     let count = properties_windows(cx).len();
-    set_single_click(false);
+    set_single_click(false, cx);
     assert_eq!(count, 1, "one Properties window");
     assert!(shell.opened.lock().is_empty(), "not opened");
 }
@@ -765,14 +770,14 @@ fn plain_click_still_opens_in_single_click_mode(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\p");
     wait_until(cx, &view, "the folder", loaded(r"C:\p"));
-    set_single_click(true);
+    set_single_click(true, cx);
     let row = cx
         .debug_bounds("name:a.txt")
         .expect("the row is drawn")
         .center();
     press_release(cx, row, Modifiers::default(), 1);
     let windows = properties_windows(cx).len();
-    set_single_click(false);
+    set_single_click(false, cx);
     assert_eq!(windows, 0, "no Properties window");
     wait_shell_in(cx, "a.txt opened", || !shell.opened.lock().is_empty());
 }

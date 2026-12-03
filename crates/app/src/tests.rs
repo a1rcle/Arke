@@ -113,6 +113,7 @@ mod network;
 mod path_bar;
 mod preview_pane;
 mod recycle_bin;
+mod redraw;
 mod rename;
 mod search;
 mod settings_page;
@@ -343,6 +344,14 @@ struct FakeShell {
     purge_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Files handed to Windows drag and drop (dragged into other apps).
     dragged_out: Mutex<Vec<Vec<PathBuf>>>,
+    /// Programs started with files dropped on them (program, files).
+    programs_run: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
+    /// Drag-and-drop handlers of every folder and their menus (sessions from 200).
+    drop_handlers: Mutex<Vec<(crate::shell::MenuHandler, Vec<crate::shell::ShellMenuEntry>)>>,
+    /// Drag-and-drop handlers' menus read (dropped paths, folder).
+    drop_menus_read: Mutex<Vec<(Vec<PathBuf>, PathBuf)>>,
+    /// What each of those drags offered the program it ended in.
+    dragged_out_offers: Mutex<Vec<crate::shell::DragOffers>>,
     /// Network connect requests sent by Arke's dialog.
     net_connects: Mutex<Vec<crate::shell::NetConnect>>,
     /// Network drives that were disconnected.
@@ -756,10 +765,12 @@ impl Shell for FakeShell {
     fn drag_out(
         &self,
         paths: &[PathBuf],
+        offers: crate::shell::DragOffers,
         image: Option<&crate::shell::DragImage>,
         after_lost_press: bool,
     ) -> Result<crate::shell::DragOutEnd, ShellError> {
         self.dragged_out.lock().push(paths.to_vec());
+        self.dragged_out_offers.lock().push(offers);
         self.dragged_out_after_lost_press
             .lock()
             .push(after_lost_press);
@@ -1251,6 +1262,57 @@ impl Shell for FakeShell {
             .map(|(_, target, dir)| (target.clone(), *dir))
     }
 
+    fn shell_drop_handlers(
+        &self,
+        _folder: &Path,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        Ok(self
+            .drop_handlers
+            .lock()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect())
+    }
+
+    fn shell_drop_handler(
+        &self,
+        paths: &[PathBuf],
+        folder: &Path,
+        handler: &crate::shell::MenuHandler,
+        _group: u64,
+    ) -> Result<(crate::shell::ShellMenu, Duration), ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        let handlers = self.drop_handlers.lock();
+        let at = handlers
+            .iter()
+            .position(|(h, _)| h == handler)
+            .ok_or(ShellError::Unsupported)?;
+        self.drop_menus_read
+            .lock()
+            .push((paths.to_vec(), folder.to_path_buf()));
+        Ok((
+            crate::shell::ShellMenu {
+                session: 200 + at as u64,
+                entries: handlers[at].1.clone(),
+                partial: false,
+                filling: Vec::new(),
+            },
+            Duration::from_millis(5),
+        ))
+    }
+
+    fn run_with_files(&self, program: &Path, files: &[PathBuf]) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "a program started on the UI thread"
+        );
+        self.programs_run
+            .lock()
+            .push((program.to_path_buf(), files.to_vec()));
+        Ok(())
+    }
+
     fn create_shortcuts(
         &self,
         sources: &[PathBuf],
@@ -1680,6 +1742,25 @@ fn wait_until(
     }
 }
 
+/// Like [`wait_until`] for a predicate that reads more than the pane: its preview is an entity of
+/// its own, read through `cx`.
+fn wait_until_app(
+    cx: &mut VisualTestContext,
+    view: &Entity<Explorer>,
+    what: &str,
+    pred: impl Fn(&Explorer, &App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if view.update(cx, |v, cx| pred(v, cx)) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Like [`wait_until`] for work that streams its results on a timer (content search): the test
 /// clock only moves when asked, so a slow reader thread would leave the stream waiting forever.
 fn wait_until_ticking(
@@ -1793,7 +1874,7 @@ fn setup_workspace_services(
     // The locale is process-wide. Tests run in English, the default, so expected text built
     // with t!() before this call still matches.
     rust_i18n::set_locale("en");
-    crate::text_input::set_edit_labels(crate::edit_label);
+    crate::text_input::set_edit_labels(crate::cli::edit_label);
     cx.executor().allow_parking();
     cx.update(|cx| {
         crate::commands::init(&crate::settings::SettingsStore::global(cx), cx);
@@ -2105,6 +2186,32 @@ fn read_locale_keys(
     }
 }
 
+/// Reads the Settings page's own state (it is a view of its own); `None` while it is closed.
+fn read_settings<R>(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(&crate::workspace::SettingsPanel, &App) -> R,
+) -> Option<R> {
+    let panel = ws.read_with(cx, |ws, _| ws.settings_panel_for_test())?;
+    Some(panel.read_with(cx, f))
+}
+
+/// Acts on the Settings page, which must be open.
+fn update_settings<R>(
+    ws: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    f: impl FnOnce(
+        &mut crate::workspace::SettingsPanel,
+        &mut gpui::Window,
+        &mut gpui::Context<crate::workspace::SettingsPanel>,
+    ) -> R,
+) -> R {
+    let panel = ws
+        .read_with(cx, |ws, _| ws.settings_panel_for_test())
+        .expect("Settings should be open");
+    panel.update_in(cx, f)
+}
+
 fn settings(cx: &mut VisualTestContext) -> crate::settings::Settings {
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx)
@@ -2187,6 +2294,7 @@ fn saved_tab(path: &str, home: bool) -> crate::settings::SessionTab {
         synced: false,
         home,
         page: None,
+        other: serde_json::Map::new(),
     }
 }
 

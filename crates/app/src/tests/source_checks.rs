@@ -88,8 +88,11 @@ fn ui_text_comes_from_locales() {
             if name == "tests.rs" {
                 continue;
             }
-            // Test code may spell out the text it expects; its keys must still exist.
-            let test_code = name.starts_with("tests/");
+            // Test code may spell out the text it expects; its keys must still exist. That
+            // includes a module's own `tests.rs` and `tests/` folder.
+            let test_code = name.starts_with("tests/")
+                || name.ends_with("/tests.rs")
+                || name.contains("/tests/");
             let source = std::fs::read_to_string(&path).unwrap();
             let lines: Vec<&str> = source.lines().collect();
             let mut in_dev_macro = false;
@@ -267,6 +270,238 @@ fn code_stays_in_its_layer() {
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
+/// The controls that stay local ("file function"), each with why it isn't a component.
+const STAYS_LOCAL: &[&str] = &[
+    // The list's check boxes show only on hover or while something is checked, inside the
+    // row's own hit area (the row takes the click); Checkbox draws a box that is always there.
+    "explorer/checks.rs item_checkbox",
+    "explorer/checks.rs header_checkbox",
+    // Groups of components laid out for one bar (the context bar's chip and toggles, the
+    // folder's and the selection's buttons): the controls inside are Button, Toggle and
+    // IconButton.
+    "explorer/compare.rs render_compare_chip",
+    "explorer/compare.rs render_dual_toggles",
+    "explorer/view/context_bar.rs render_folder_buttons",
+    "explorer/view/context_bar.rs add_selection_buttons",
+    // Shorthands for `view::buttons::ghost_button_inked`, which draws an IconButton.
+    "explorer/view/buttons.rs ghost_button",
+    "explorer/view/buttons.rs ghost_button_turned",
+    "explorer/view/buttons.rs ghost_button_signal",
+    // The context menu's rows carry access-key underlines, a pin that shows on hover, and
+    // submenus that open after a pause; MenuRow is the same look without them.
+    "explorer/menu/render.rs pin_button",
+    "explorer/menu/render.rs render_menu_row",
+    // The top bar's operations button: a progress ring while something runs, a check when
+    // it is done, a dot when something finished out of sight.
+    "explorer/op_view.rs button",
+    // Shorthands for `op_view::text_button`, which draws a subtle Button.
+    "explorer/op_view.rs failures_toggle",
+    "explorer/op_view.rs clear_button",
+    "explorer/op_view.rs cancel_button",
+    "explorer/op_view.rs retry_button",
+    "explorer/op_view.rs elevate_button",
+    "explorer/op_view.rs undo_button",
+    "explorer/op_view.rs redo_button",
+    "explorer/op_view.rs pause_button",
+    // Names the › for screen readers and hands it to `chevron`, which draws an IconButton.
+    "explorer/path_bar.rs chevron_button",
+    // A slide of a presentation, not a control.
+    "explorer/preview/office.rs slide_card",
+    "explorer/preview/office.rs slide_card_at",
+    // The video player's controls are drawn on the video, in its own colors (the video
+    // tokens), whatever the theme.
+    "explorer/preview/video.rs player_button",
+    // Quick Look's zoom readouts are pills floating over the preview (R_FULL, overlay),
+    // a number that resets the zoom when clicked.
+    "explorer/preview/quick_look.rs doc_zoom_chip",
+    "explorer/preview/quick_look.rs zoom_chip",
+    // The search box's scope: a part of the text box, not a button beside it.
+    "explorer/scope.rs render_scope_chip",
+    "page_filter.rs scope_chip",
+    // A list of failures in a toast, not a card component.
+    "explorer/view/toasts.rs failure_list_card",
+    // The other pane's button carries that pane's accent edge (signal_line and signal_wash)
+    // to say which pane it acts on.
+    "explorer/view/context_bar.rs peer_button",
+    // The window's buttons: the system takes their clicks (for maximize's snap layouts),
+    // and maximized they reach the screen's edge and corner (`caption.rs`).
+    "explorer/view/buttons.rs caption_buttons",
+    // Home's cards are tiles you open, drag and reorder: their own surface and sizes.
+    "home.rs card_label",
+    "home.rs card_actions",
+    "home.rs quick_card",
+    "home.rs place_card",
+    // Radio choices in a row, the chosen one filled with the accent (drive letters,
+    // protocol): no component has that look.
+    "net_dialog.rs chip",
+    // Properties' cards report their height for the window's two-column layout, and their
+    // rows are aligned label and value columns.
+    "properties/cards.rs card",
+    "properties/cards.rs general_card",
+    "properties/cards.rs time_card",
+    "properties/cards.rs security_card",
+    "properties/cards.rs space_card",
+    "properties/cards.rs space_card_counting",
+    // Navigation rows at the sidebar's foot (Home, Settings): a sidebar row's look, with the
+    // current place's selection.
+    "workspace/home_page.rs render_home_button",
+    "workspace/settings_panel.rs render_settings_button",
+    // The collapsed sidebar's rail: square buttons the rail's width, named on hover.
+    "workspace/rail.rs rail_button",
+    "workspace/rail.rs sidebar_toggle",
+    // Settings sections and rows built from the components (Card, Switch, Button and the
+    // dropdown); `card` and `wrapping_card` are a settings row, not the Card component.
+    "workspace/report_page.rs report_card",
+    "workspace/settings_panel/files.rs single_click_card",
+    "workspace/settings_panel/appearance.rs tabs_card",
+    "workspace/settings_panel/files.rs preview_card",
+    "workspace/settings_panel/rows.rs card",
+    "workspace/settings_panel/rows.rs wrapping_card",
+    "workspace/settings_panel/appearance.rs font_card",
+    "workspace/settings_panel/sorting.rs folder_views_card",
+    "workspace/settings_panel/search_page.rs everything_card",
+    "workspace/settings_panel/search_page.rs search_history_card",
+    "workspace/update_page.rs update_card",
+    // Columns as toggled chips filled with the accent: no component has that look.
+    "workspace/settings_panel/sorting.rs column_toggles",
+    // Shorthands for `switch_with`, which draws the Switch component.
+    "workspace/settings_panel/rows.rs switch",
+    "workspace/settings_panel/rows.rs flyout_switch",
+    // The dragged tab beside the pointer: a drag preview, not a control.
+    "workspace/tabghost.rs ghost_chip",
+    // As tall as the tab strip and narrower than any IconButton (24 by 32).
+    "workspace/tabstrip.rs strip_scroll_button",
+    // The bubble every tooltip draws in: a tooltip, not a control.
+    "workspace/tooltips.rs tooltip_card",
+    // The first-run card in the window's corner, and its keys.
+    "workspace/welcome.rs welcome_card",
+    "workspace/welcome.rs card_keys",
+];
+/// What drawing through a component looks like in a function's body.
+const COMPONENTS: &[&str] = &[
+    "components::",
+    "Button::new",
+    "IconButton::new",
+    "Toggle::new",
+    "Switch::",
+    "Checkbox::new",
+    "Card::new",
+    "MenuRow::new",
+    "Keycap::new",
+    "Segmented::new",
+    "segment(",
+    "Link::new",
+    "Dropdown::new",
+    "DropdownOption::new",
+    "Dialog::new",
+];
+/// The words of a control's name.
+const WORDS: &[&str] = &[
+    "button",
+    "btn",
+    "toggle",
+    "switch",
+    "checkbox",
+    "card",
+    "chip",
+    "menu_row",
+    "dialog_button",
+    "keycap",
+    "segment",
+];
+/// What a function that draws returns.
+const ELEMENTS: &[&str] = &["Div", "AnyElement", "IntoElement", "Stateful", "Svg"];
+
+/// Controls come from `arke_ui::components` (`docs/design.md`): a function in the app named like
+/// a control (`...button`, `...toggle`, `...switch`, `...checkbox`, `...card`, `...chip`,
+/// `...menu_row`, `...dialog_button`, `...keycap`, `...segment`) that returns an element draws
+/// one of the components, or is listed in `STAYS_LOCAL` with the reason it stays local. A new
+/// local copy of a control fails here; so does a listed one that is gone (take it off the list).
+/// Test code (`tests.rs`, `tests/`, a trailing `mod tests`) is exempt.
+#[test]
+fn controls_come_from_the_components() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut problems = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, path) in rust_sources(&dir) {
+        if name == "tests.rs" || name.starts_with("tests/") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = source.lines().collect();
+        for (no, line) in lines.iter().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("#[cfg(")
+                && code.contains("test")
+                && lines
+                    .get(no + 1)
+                    .is_some_and(|l| l.trim_start().starts_with("mod "))
+            {
+                break;
+            }
+            let Some(function) = control_fn_name(code, WORDS) else {
+                continue;
+            };
+            // The signature runs to the line that opens the body.
+            let opens = (no..lines.len())
+                .find(|&i| lines[i].trim_end().ends_with('{') || lines[i].trim_end().ends_with(';'))
+                .unwrap_or(no);
+            let signature = lines[no..=opens].join(" ");
+            let returns = signature.split_once("->").map_or("", |(_, r)| r);
+            if !ELEMENTS.iter().any(|e| returns.contains(e)) {
+                continue;
+            }
+            let entry = format!("{name} {function}");
+            if STAYS_LOCAL.contains(&entry.as_str()) {
+                seen.insert(entry);
+                continue;
+            }
+            // The body ends at the closing brace at the function's indentation.
+            let indent = line.len() - code.len();
+            let closes = (opens + 1..lines.len())
+                .find(|&i| {
+                    lines[i].trim() == "}" && lines[i].len() - lines[i].trim_start().len() == indent
+                })
+                .unwrap_or(lines.len());
+            let body = lines[opens + 1..closes].join("\n");
+            if !COMPONENTS.iter().any(|c| body.contains(c)) {
+                problems.push(format!(
+                    "app/{name}:{} {function}: draw it with arke_ui::components, or list it in \
+                     STAYS_LOCAL with the reason it stays local",
+                    no + 1
+                ));
+            }
+        }
+    }
+    for entry in STAYS_LOCAL {
+        if !seen.contains(*entry) {
+            problems.push(format!(
+                "{entry}: listed as staying local, but there is no such control: take it off the \
+                 list"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// The name of the function `code` (a line, indentation removed) declares, when it is named like
+/// a control: one of `words` in it.
+fn control_fn_name<'a>(code: &'a str, words: &[&str]) -> Option<&'a str> {
+    if code.starts_with("//") {
+        return None;
+    }
+    let at = code.find("fn ")?;
+    // `fn` as a word: at the start, or after `pub(crate) `, `const ` and the like.
+    if at > 0 && !code[..at].ends_with(' ') {
+        return None;
+    }
+    let rest = &code[at + 3..];
+    let end = rest.find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))?;
+    let name = &rest[..end];
+    let declares = rest[end..].starts_with(['(', '<']);
+    (declares && words.iter().any(|w| name.contains(w))).then_some(name)
+}
+
 /// Arke's code isn't written for one third party: no source, tests included, names a particular
 /// sync client or office suite, let alone checks for one by name (a sync provider's name, a
 /// ProgID). What a fix does for one program it does for every program that behaves the same way
@@ -332,4 +567,817 @@ fn names_windows_crate(code: &str) -> bool {
             }
         })
     })
+}
+
+/// Every place that takes file drags does what the drop policy (`explorer/drop_policy.rs`) says,
+/// through the one helper in `explorer/dnd.rs` (`TakesDrops::drop_target`): a place describes
+/// itself there and nothing else. So outside those two files (and `explorer/dnd/`), no code:
+/// 1. takes a file drag in a drop handler (`on_drop` with `DraggedFiles` or `ExternalPaths`);
+/// 2. decides whether a place takes a drag (`can_drop`);
+/// 3. highlights a place for a file drag (`drag_over` or `group_drag_over` of `DraggedFiles` or
+///    `ExternalPaths`);
+/// 4. calls a decider the policy replaced, by its old name.
+///
+/// Drops of the drags that carry no files (tabs, favorites, Home cards, menu rows reordering)
+/// stay their places' own: they are reorders, not drops of files. There is no other exception.
+#[test]
+fn every_file_drop_asks_the_drop_policy() {
+    const DROP_CODE: &[&str] = &["app/explorer/dnd.rs", "app/explorer/drop_policy.rs"];
+    const FILE_DRAGS: [&str; 2] = ["DraggedFiles", "ExternalPaths"];
+    // The per-surface decisions `decide()` replaced.
+    const REPLACED: &[&str] = &[
+        "drop_is_move(",
+        "drop_links(",
+        "external_effect(",
+        "accepts_drop(",
+        "report_drop_target(",
+        "report_external_target(",
+        "drop_external_into(",
+        "drop_into(",
+        "drop_files_to_pin(",
+        "drop_external_to_pin(",
+        "pindrop::inserting(",
+        "drop_target_at(",
+    ];
+    let mut problems = Vec::new();
+    for (name, path) in workspace_sources() {
+        // This file spells out the patterns it looks for.
+        if name == "app/tests/source_checks.rs"
+            || DROP_CODE.contains(&name.as_str())
+            || name.starts_with("app/explorer/dnd/")
+        {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = source.lines().collect();
+        let code_of = |line: &str| line.split("//").next().unwrap_or(line).to_owned();
+        for (no, line) in lines.iter().enumerate() {
+            let code = code_of(line);
+            let mut problem = |why: &str| {
+                problems.push(format!("{name}:{} {why}: {}", no + 1, line.trim()));
+            };
+            if code.contains(".can_drop(") {
+                problem("can_drop: describe the place to dnd's drop_target instead");
+            }
+            for drag in FILE_DRAGS {
+                if code.contains(&format!("drag_over::<{drag}>"))
+                    || code.contains(&format!("drag_over::<gpui::{drag}>"))
+                {
+                    problem("a file drag's highlight: the drop policy's, through drop_target");
+                }
+                // A drop handler names what it takes as its closure's argument's type, on the
+                // line of `on_drop` or one of the two after it.
+                let handler = code.contains(&format!("on_drop::<{drag}>"))
+                    || (code.contains("on_drop(")
+                        && lines[no..(no + 3).min(lines.len())].iter().any(|l| {
+                            let l = code_of(l);
+                            l.contains(&format!(": &{drag}"))
+                                || l.contains(&format!(": &gpui::{drag}"))
+                                || l.contains(&format!(": &crate::explorer::{drag}"))
+                        }));
+                if handler {
+                    problem("a drop of files: the drop policy's, through drop_target");
+                }
+            }
+            for old in REPLACED {
+                let called = code.match_indices(old).any(|(at, _)| {
+                    // Not the end of a longer name (`drop_for_test(`).
+                    code[..at]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+                });
+                if called {
+                    problem("a decider the drop policy replaced");
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// What views draw from, besides their own state, has to tell them when it changes: with view
+/// caching a view is drawn again only when it was notified (`redraw.rs`). Statics that can change
+/// at run time are the easiest way around that, so each one is listed here with why it is safe:
+/// not drawn, or drawn and changed only in ways that redraw what shows it. Keys are
+/// `path NAME`; a key covers every static of that name in the file.
+const SHARED_STATE: &[(&str, &str)] = &[
+    (
+        "api.rs WINDOWS",
+        "what the integration API reports of each window; never drawn",
+    ),
+    ("brand.rs LARGE", "the logo, decoded once; never changes"),
+    ("brand.rs SMALL", "the logo, decoded once; never changes"),
+    (
+        "caption.rs CLOSE_EDGE_HOVERED",
+        "drawn by Close; a change refreshes the window (`caption.rs`)",
+    ),
+    ("crashlog.rs LOG_PATH", "where the crash log goes; set once"),
+    (
+        "crashlog.rs QUEUE",
+        "the crash log writer's queue; never drawn",
+    ),
+    (
+        "explorer.rs CLAIMED",
+        "cold-start timing logged once; never drawn",
+    ),
+    (
+        "explorer.rs PROCESS_START",
+        "process start time for timing logs; set once",
+    ),
+    (
+        "explorer/columns.rs NEXT_LISTING",
+        "id counter; never drawn",
+    ),
+    ("explorer/dnd.rs DRAG_ID", "id counter; never drawn"),
+    ("explorer/dnd/hold.rs NEXT", "id counter; never drawn"),
+    ("explorer/menu/archive.rs NEXT", "id counter; never drawn"),
+    ("explorer/menu.rs NEXT_MENU", "id counter; never drawn"),
+    ("explorer/menu.rs NEXT_REQUEST", "id counter; never drawn"),
+    ("explorer/path_bar.rs NEXT", "id counter; never drawn"),
+    (
+        "explorer/preview/load.rs MEDIA_DETAILS",
+        "cache of read media details; results reach the preview through its load events",
+    ),
+    (
+        "explorer/preview/load.rs PDF_PAGES",
+        "cache of rendered PDF pages; results reach the preview through its load events",
+    ),
+    (
+        "explorer/preview/video.rs NEXT_RING",
+        "id counter; never drawn",
+    ),
+    (
+        "explorer/toolbar.rs ROW",
+        "the toolbar row being drawn, filled and read within one draw",
+    ),
+    ("external.rs NEXT", "id counter for list files; never drawn"),
+    ("external.rs SID", "the user's SID, read once; never drawn"),
+    ("frame_probe.rs PROBE", "frame timing log; never drawn"),
+    (
+        "global_search.rs FOLDERS",
+        "known folders for ranking, read once",
+    ),
+    (
+        "global_search.rs LOCAL_SERVICE",
+        "index handle for background searches; views draw the GlobalSearch store",
+    ),
+    (
+        "global_search.rs NET_SERVICES",
+        "index handles for background searches; views draw the GlobalSearch store",
+    ),
+    (
+        "media.rs CACHE",
+        "thumbnail cache; loads reach the views through the media store's events",
+    ),
+    (
+        "media.rs NO_PREVIEW",
+        "design files without a thumbnail; read when loading, not while drawing",
+    ),
+    (
+        "media.rs PER_FILE_ICONS",
+        "icon lookup cache; an answer calls the probe's `changed`, which redraws",
+    ),
+    (
+        "media.rs PROBE",
+        "the icon probe thread's queue; never drawn",
+    ),
+    (
+        "menu_order.rs RANKS",
+        "memo of the ranks of the stored order, which comes from the settings",
+    ),
+    (
+        "menu_pin_looks.rs LOOKS",
+        "pinned commands' last look, read when a menu is built; known gap: Settings' menu \
+         preview doesn't follow it",
+    ),
+    (
+        "menu_pin_looks.rs SAVING",
+        "a write in progress; never drawn",
+    ),
+    (
+        "op_queue.rs QUEUE",
+        "file operation queues; views draw the OpCenter global",
+    ),
+    (
+        "platform/windows.rs IDENTITY",
+        "the taskbar identity, read once",
+    ),
+    ("platform/windows.rs LAST", "log-once guard; never drawn"),
+    ("platform/windows.rs LOGGED", "log-once guard; never drawn"),
+    (
+        "platform/windows.rs UNELEVATED",
+        "whether Arke runs elevated, read once",
+    ),
+    (
+        "platform/windows/dialog_jump.rs G_TAKEN",
+        "keyboard hook Ctrl+G suppression flag; never drawn",
+    ),
+    (
+        "platform/windows/dialog_jump.rs TRACKER",
+        "WinEvent focus tracker for file dialog jump; never drawn",
+    ),
+    (
+        "platform/windows/dialog_jump.rs WORKER_TX",
+        "dialog path injection worker queue; never drawn",
+    ),
+    (
+        "platform/windows/folder_com.rs LAST_CALL_MS",
+        "COM server idle timer; never drawn",
+    ),
+    (
+        "platform/windows/folder_com.rs QUEUE",
+        "COM server worker's queue; never drawn",
+    ),
+    (
+        "platform/windows/folder_com.rs START",
+        "COM server start time; never drawn",
+    ),
+    (
+        "platform/windows/remote_clip.rs FORMATS",
+        "clipboard format ids, registered once",
+    ),
+    (
+        "platform/windows/remote_clip.rs HOST",
+        "clipboard stream thread's queue; never drawn",
+    ),
+    (
+        "platform/windows/remote_clip.rs OLE",
+        "OLE started on the clipboard thread; never drawn",
+    ),
+    (
+        "platform/windows/remote_clip.rs ON_CLIPBOARD",
+        "Arke's data object on the clipboard; never drawn",
+    ),
+    (
+        "platform/windows/remote_clip.rs PLACED",
+        "clipboard ownership check; never drawn",
+    ),
+    (
+        "prefs.rs FULL_DATES",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs ORDER",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs POINT_TO_SELECT",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs PREVIEW_SPLIT",
+        "display preference: set only through its setter, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs PREVIEW_W",
+        "display preference: set only through its setter, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_ATTRIBUTES",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_CREATED",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_EXTENSION",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_LINK_TARGET",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_MODIFIED",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_SIZE",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SHOW_TYPE",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs SINGLE_CLICK",
+        "display preference: set only in prefs::apply, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs VIEW_COLUMN_W",
+        "display preference: set only through its setter, which bumps prefs::Revision",
+    ),
+    (
+        "prefs.rs WIDTHS",
+        "display preference: set only through its setter, which bumps prefs::Revision",
+    ),
+    (
+        "remote_shell.rs CHANGED",
+        "queue of folders changed remotely; never drawn",
+    ),
+    (
+        "remote_shell.rs NEXT",
+        "id counter for staging folders; never drawn",
+    ),
+    (
+        "remote_shell.rs PHONES",
+        "phones last read; the sidebar reloads its places when a new list is in",
+    ),
+    (
+        "resident.rs RESIDENT",
+        "whether this process stays in the background; never drawn",
+    ),
+    (
+        "shell_host.rs ASKED",
+        "shell helper process: request watcher; never drawn",
+    ),
+    (
+        "shell_host.rs FORCED_OFF",
+        "shell helper process: turned off, read once",
+    ),
+    (
+        "shell_host.rs HOST",
+        "shell helper process handle; never drawn",
+    ),
+    (
+        "shell_host.rs LOW",
+        "shell helper process: memory priority; never drawn",
+    ),
+    (
+        "shell_host.rs NEXT",
+        "shell helper process: the spare's handle; never drawn",
+    ),
+    (
+        "shell_host.rs NEXT_GENERATION",
+        "shell helper process: id counter; never drawn",
+    ),
+    (
+        "shell_host.rs NEXT_ID",
+        "shell helper process: id counter; never drawn",
+    ),
+    (
+        "shell_host.rs RETIRED",
+        "shell helper process: the last one's handle; never drawn",
+    ),
+    (
+        "shell_host.rs SPARE_STARTING",
+        "shell helper process: a spare starting; never drawn",
+    ),
+    (
+        "shell_host.rs SPAWN_FAILED",
+        "shell helper process: retry back-off; never drawn",
+    ),
+    (
+        "shell_host.rs STATE",
+        "shell helper process: who serves menus; never drawn",
+    ),
+    (
+        "thumb_host.rs PDF_NEXT",
+        "thumbnail helper process: which to wait for; never drawn",
+    ),
+    (
+        "thumb_host.rs PDF_STATES",
+        "thumbnail helper process handles; never drawn",
+    ),
+    (
+        "thumb_host.rs STATE",
+        "thumbnail helper process handle; never drawn",
+    ),
+    ("update.rs FOUND", "how Arke was installed, read once"),
+    (
+        "update.rs JUST_UPDATED",
+        "this process is the new version; read at startup",
+    ),
+    (
+        "update.rs SETUP_RUNNING",
+        "an installer is running; read on a click, never drawn",
+    ),
+    (
+        "update_quiet.rs HEAD_START",
+        "started at sign-in; read at startup, never drawn",
+    ),
+    (
+        "update_quiet.rs QUIT_REASON",
+        "why the process quits; never drawn",
+    ),
+    (
+        "update_quiet.rs RESIDENT",
+        "whether this process stays in the background; never drawn",
+    ),
+    (
+        "update_quiet.rs WRITABLE",
+        "whether the install folder is writable, read once",
+    ),
+    (
+        "update_route.rs CURRENT",
+        "the update route, kept in step with the settings, which Settings follows",
+    ),
+    (
+        "update_route.rs LAST",
+        "the last update request's route, shown after UpdateState::set, which notifies",
+    ),
+    (
+        "video_host.rs BLOCKED_UNTIL",
+        "video helper process: retry back-off; never drawn",
+    ),
+    (
+        "video_host.rs NEXT_SESSION",
+        "video helper process: id counter; never drawn",
+    ),
+    (
+        "video_host.rs SPARE",
+        "video helper process handle; never drawn",
+    ),
+    (
+        "workspace/requests.rs EARLY_MARKS",
+        "order of tabs opened early; never drawn",
+    ),
+    (
+        "workspace/tooltips.rs MENU_OPEN",
+        "read when a tooltip is about to show, not while a view draws",
+    ),
+    (
+        "workspace.rs PIN_FLASH",
+        "set with the settings change the sidebar follows; the flash then animates itself",
+    ),
+    (
+        "workspace.rs PIN_FLASH_SERIAL",
+        "set with the settings change the sidebar follows; the flash then animates itself",
+    ),
+    (
+        "workspace/menuprefs.rs ORIGIN",
+        "a menu row drag's starting order, read on Esc; never drawn",
+    ),
+    (
+        "workspace/menuprefs.rs REORDER",
+        "a menu row drag in Settings; GPUI refreshes the window on every move of a drag",
+    ),
+    (
+        "workspace/menuprefs.rs ROW_W",
+        "a menu row drag in Settings; GPUI refreshes the window on every move of a drag",
+    ),
+    (
+        "workspace/settings_panel/search.rs BUILD",
+        "the Settings search's rows, filled and read within one draw",
+    ),
+    (
+        "workspace/settings_panel/search.rs ENGLISH",
+        "cache of English UI text per language; never changes for one language",
+    ),
+    (
+        "workspace/settings_panel/search.rs REVEAL",
+        "set by the Settings page's own handlers, which notify it",
+    ),
+    ("workspace/tabdrag.rs NEXT", "id counter; never drawn"),
+    (
+        "workspace/tabghost.rs SHOWN",
+        "a tab drag; GPUI refreshes the window on every move of a drag",
+    ),
+];
+
+/// Every static in the app's code outside tests that can change at run time (interior
+/// mutability, `static mut`, or in a `thread_local!`) is listed in [`SHARED_STATE`] with why it is
+/// safe for views that are drawn only when notified. A new one fails here until it is listed;
+/// so does a listed one that is gone (take it off the list).
+#[test]
+fn shared_state_is_listed() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut problems = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, path) in rust_sources(&dir) {
+        if name == "tests.rs" || name.starts_with("tests/") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        for (line, static_name) in mutable_statics(&source) {
+            let entry = format!("{name} {static_name}");
+            if SHARED_STATE.iter().any(|(listed, _)| *listed == entry) {
+                seen.insert(entry);
+            } else {
+                problems.push(format!(
+                    "app/{name}:{line} static {static_name} can change while the app runs. If a \
+                     view draws from it, keep it in a store or a global instead, changed through \
+                     cx so that it notifies, and have the view follow it (redraw::follow); if no \
+                     view draws from it, list \"{entry}\" in SHARED_STATE with the reason"
+                ));
+            }
+        }
+    }
+    for (entry, _) in SHARED_STATE {
+        if !seen.contains(*entry) {
+            problems.push(format!(
+                "{entry}: listed in SHARED_STATE, but there is no such static: take it off \
+                 the list"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// GPUI globals no view follows, each with why: not drawn, or drawn only when the window is
+/// refreshed anyway. Keys are `path Type`.
+const NOT_DRAWN: &[(&str, &str)] = &[
+    (
+        "commands.rs Applied",
+        "the shortcuts last applied; read when the settings change",
+    ),
+    (
+        "explorer/dnd.rs DraggingOutside",
+        "set and removed with a window refresh (`Workspace`'s hand-off to Windows)",
+    ),
+    (
+        "explorer/dnd.rs DropHover",
+        "a drag; GPUI refreshes the window on every move of a drag",
+    ),
+    (
+        "explorer/dnd.rs EdgeScrolling",
+        "an edge scroll running; never drawn",
+    ),
+    (
+        "explorer/dnd.rs ListDragStart",
+        "what a list drag carries; read by the drop",
+    ),
+    (
+        "explorer/dnd.rs PendingDragOut",
+        "what a drag hands to Windows; never drawn",
+    ),
+    (
+        "explorer/dnd.rs RightDrag",
+        "a drag; GPUI refreshes the window on every move of a drag",
+    ),
+    (
+        "explorer/sizes.rs SizeCache",
+        "folder sizes; results reach the lists through their own events",
+    ),
+    (
+        "folder_views.rs GlobalFolderViews",
+        "holds the FolderViewStore entity, which views follow",
+    ),
+    (
+        "global_search.rs GlobalSearchHandle",
+        "holds the GlobalSearch entity, which views follow",
+    ),
+    (
+        "media.rs GlobalMedia",
+        "holds the media store entity, which views observe",
+    ),
+    (
+        "op_center.rs ToastDelays",
+        "progress toast delays; each one's timer notifies its view",
+    ),
+    (
+        "quick_access.rs State",
+        "when Quick Access was last read; never drawn",
+    ),
+    (
+        "saved_workspaces.rs GlobalWorkspaces",
+        "holds the WorkspaceStore entity, which views follow",
+    ),
+    (
+        "search_history.rs GlobalHistory",
+        "holds the SearchHistory entity, which views follow",
+    ),
+    (
+        "session.rs OpenWindows",
+        "the session's windows, for saving; never drawn",
+    ),
+    (
+        "settings.rs GlobalSettings",
+        "holds the SettingsStore entity, which views follow",
+    ),
+    (
+        "shelf.rs GlobalShelf",
+        "holds the ShelfStore entity, which views follow",
+    ),
+    (
+        "spring.rs SpringState",
+        "a change that shows refreshes the window; the rest happens during a drag",
+    ),
+    (
+        "touch_hold.rs TouchPress",
+        "a press comes from a finger; read when a drag starts",
+    ),
+    (
+        "update_quiet.rs HostGlobal",
+        "the updater's system access; never drawn",
+    ),
+    (
+        "workspace.rs LastActiveWindow",
+        "where folders from other programs open; never drawn",
+    ),
+    (
+        "workspace/pindrop.rs PinDrop",
+        "a drag; GPUI refreshes the window on every move, and the folder check refreshes too",
+    ),
+    (
+        "workspace/welcome.rs Guide",
+        "the card writes its window and focus here while it draws, so observing it would redraw          forever; the guide's buttons refresh every window themselves",
+    ),
+    (
+        "workspace/whats_new_page.rs StartupDone",
+        "What's new was decided on at startup; never drawn",
+    ),
+];
+
+/// Every GPUI global in the app's code outside tests (`impl Global for T`) is followed by the
+/// views that draw from it (`observe_global::<T>`, mostly through `redraw::follow`), or listed in
+/// [`NOT_DRAWN`] with why it needn't be. Changes to a global notify its observers only when made
+/// through `cx` (`set_global`, `update_global`, `global_mut`), never through interior mutability.
+#[test]
+fn drawn_globals_are_observed() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // (file, type, line) of each global, and (file, path) of each type observed.
+    let mut globals = Vec::new();
+    let mut observed = Vec::new();
+    for (name, path) in rust_sources(&dir) {
+        if name == "tests.rs" || name.starts_with("tests/") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        for (no, line, _) in non_test_lines(&source) {
+            let code = line.trim();
+            if let Some(global) = global_impl(code) {
+                globals.push((name.clone(), global, no + 1));
+            }
+            let mut rest = code;
+            while let Some(at) = rest.find("observe_global::<") {
+                rest = &rest[at + "observe_global::<".len()..];
+                let observed_path: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':')
+                    .collect();
+                observed.push((name.clone(), observed_path));
+            }
+        }
+    }
+    // The module a file is, as a path would name it last (`workspace/welcome.rs`: `welcome`).
+    let module = |file: &str| {
+        file.trim_end_matches(".rs")
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let mut problems = Vec::new();
+    for (file, global, line) in &globals {
+        let namesakes = globals.iter().filter(|(_, g, _)| g == global).count();
+        let is_observed = observed.iter().any(|(at, observed_path)| {
+            let mut segments = observed_path.rsplit("::");
+            if segments.next() != Some(global.as_str()) {
+                return false;
+            }
+            let prefix: Vec<&str> = segments.collect();
+            // Two globals of one name: the path names the module, or the type is in scope.
+            namesakes == 1
+                || if prefix.is_empty() {
+                    at == file
+                } else {
+                    prefix.contains(&module(file.as_str()).as_str())
+                }
+        });
+        let entry = format!("{file} {global}");
+        let listed = NOT_DRAWN.iter().any(|(listed, _)| *listed == entry);
+        if is_observed && listed {
+            problems.push(format!(
+                "app/{file}:{line} {global} is observed now: take \"{entry}\" off NOT_DRAWN"
+            ));
+        } else if !is_observed && !listed {
+            problems.push(format!(
+                "app/{file}:{line} global {global} isn't observed. If a view draws from it, have \
+                 the view follow it (redraw::follow, or cx.observe_global::<{global}>) and change \
+                 it only through cx.set_global or cx.update_global; if no view draws from it, \
+                 list \"{entry}\" in NOT_DRAWN with the reason"
+            ));
+        }
+    }
+    for (entry, _) in NOT_DRAWN {
+        if !globals
+            .iter()
+            .any(|(file, global, _)| *entry == format!("{file} {global}"))
+        {
+            problems.push(format!(
+                "{entry}: listed in NOT_DRAWN, but there is no such global: take it off the list"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+/// The type `code` (a trimmed line) makes a GPUI global: `impl Global for T` or
+/// `impl gpui::Global for T`.
+fn global_impl(code: &str) -> Option<String> {
+    let rest = code.strip_prefix("impl ")?;
+    let rest = rest.strip_prefix("gpui::").unwrap_or(rest);
+    let rest = rest.strip_prefix("Global for ")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether the attribute on `code` (a trimmed line) keeps the item after it to test builds.
+fn is_test_attr(code: &str) -> bool {
+    code.starts_with("#[test]")
+        || (code.starts_with("#[cfg(") && code.contains("test") && !code.contains("not(test)"))
+}
+
+/// The lines of `source` that are code outside tests: no comment lines, no `#[test]` or
+/// `#[cfg(test)]` items (test modules included). Each with its index and whether it is inside a
+/// `thread_local!`. Leans on rustfmt's layout: an item's closing brace is at the item's own
+/// indentation.
+fn non_test_lines(source: &str) -> Vec<(usize, &str, bool)> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut found = Vec::new();
+    let mut test_item_next = false;
+    // The test item being passed over: its indentation, and whether its body has opened.
+    let mut skipping: Option<(usize, bool)> = None;
+    // The indentation of the `thread_local!` the lines are in.
+    let mut thread_local: Option<usize> = None;
+    for (no, line) in source.lines().enumerate() {
+        let code = line.trim();
+        if let Some((at, opened)) = skipping {
+            let opened = opened || (indent(line) == at && code.ends_with('{'));
+            let done = if opened {
+                indent(line) == at && code.starts_with('}')
+            } else {
+                code.ends_with(';')
+            };
+            skipping = (!done).then_some((at, opened));
+            continue;
+        }
+        if code.is_empty() || code.starts_with("//") {
+            continue;
+        }
+        if is_test_attr(code) {
+            test_item_next = true;
+            continue;
+        }
+        if code.starts_with("#[") {
+            continue;
+        }
+        if test_item_next {
+            test_item_next = false;
+            // A one-line item (`mod tests;`, `fn f() {}`) ends here.
+            if !(code.ends_with(';') || code.ends_with('}')) {
+                skipping = Some((indent(line), code.ends_with('{')));
+            }
+            continue;
+        }
+        if thread_local.is_some_and(|at| indent(line) == at && code.starts_with('}')) {
+            thread_local = None;
+            continue;
+        }
+        if code.starts_with("thread_local!") {
+            thread_local = Some(indent(line));
+        }
+        found.push((no, line, thread_local.is_some()));
+    }
+    found
+}
+
+/// The statics `source` declares outside tests that can change while the app runs: with
+/// interior mutability, `static mut`, or in a `thread_local!`. Each with its line number.
+fn mutable_statics(source: &str) -> Vec<(usize, String)> {
+    const INTERIOR: &[&str] = &[
+        "Atomic", "Mutex", "RwLock", "OnceLock", "LazyLock", "OnceCell", "Cell<", "Condvar",
+    ];
+    let lines: Vec<&str> = source.lines().collect();
+    let mut found = Vec::new();
+    for (no, line, in_thread_local) in non_test_lines(source) {
+        let code = line.trim();
+        let code = ["pub(crate) ", "pub(super) ", "pub "]
+            .iter()
+            .find_map(|vis| code.strip_prefix(*vis))
+            .unwrap_or(code);
+        let Some(rest) = code.strip_prefix("static ") else {
+            continue;
+        };
+        let (rest, is_mut) = rest
+            .strip_prefix("mut ")
+            .map_or((rest, false), |rest| (rest, true));
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        // The type runs to the `=` (or the `;`), over a few lines when it is long.
+        let mut declaration = String::new();
+        for l in &lines[no..] {
+            declaration.push(' ');
+            declaration.push_str(l.trim());
+            if l.contains('=') || l.contains(';') {
+                break;
+            }
+        }
+        let ty = declaration.split('=').next().unwrap();
+        if is_mut || in_thread_local || INTERIOR.iter().any(|t| ty.contains(*t)) {
+            found.push((no + 1, name));
+        }
+    }
+    found
 }

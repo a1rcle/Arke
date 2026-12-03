@@ -1113,6 +1113,7 @@ impl Shell for RemoteShell {
     fn drag_out(
         &self,
         paths: &[PathBuf],
+        offers: crate::shell::DragOffers,
         image: Option<&DragImage>,
         after_lost_press: bool,
     ) -> Result<DragOutEnd, ShellError> {
@@ -1120,7 +1121,7 @@ impl Shell for RemoteShell {
         if paths.iter().any(|p| remote(p).is_some()) {
             return Ok(DragOutEnd::Finished);
         }
-        self.inner.drag_out(paths, image, after_lost_press)
+        self.inner.drag_out(paths, offers, image, after_lost_press)
     }
     fn drag_out_remote(
         &self,
@@ -1352,6 +1353,27 @@ impl Shell for RemoteShell {
         self.inner
             .shell_menu_handler(paths, background, extended, handler, group)
     }
+    fn shell_drop_handlers(
+        &self,
+        folder: &Path,
+    ) -> Result<Vec<crate::shell::MenuHandler>, ShellError> {
+        if remote(folder).is_some() {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.shell_drop_handlers(folder)
+    }
+    fn shell_drop_handler(
+        &self,
+        paths: &[PathBuf],
+        folder: &Path,
+        handler: &crate::shell::MenuHandler,
+        group: u64,
+    ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
+        if remote(folder).is_some() || paths.iter().any(|p| remote(p).is_some()) {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.shell_drop_handler(paths, folder, handler, group)
+    }
     fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError> {
         self.inner.set_clipboard_text(text)
     }
@@ -1476,6 +1498,12 @@ impl Shell for RemoteShell {
     }
     fn run_program(&self, program: &Path, args: &std::ffi::OsStr) -> Result<(), ShellError> {
         self.inner.run_program(program, args)
+    }
+    fn run_with_files(&self, program: &Path, files: &[PathBuf]) -> Result<(), ShellError> {
+        if remote(program).is_some() || files.iter().any(|f| remote(f).is_some()) {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.run_with_files(program, files)
     }
     fn write_pipe(&self, pipe: &str, line: &str) -> Result<(), ShellError> {
         self.inner.write_pipe(pipe, line)

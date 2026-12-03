@@ -104,8 +104,8 @@ fn shows(cx: &mut VisualTestContext, label: &str) -> bool {
 }
 
 fn expanded(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &str) -> bool {
-    ws.update(cx, |ws, _| {
-        ws.tree_for_test().is_open(Path::new(path), false)
+    ws.update(cx, |ws, cx| {
+        ws.sidebar().read(cx).tree().is_open(Path::new(path), false)
     })
 }
 
@@ -177,8 +177,13 @@ fn double_clicking_a_tree_row_expands_it(cx: &mut TestAppContext) {
     assert!(expanded(&ws, cx, r"C:\"), "a double-click expands it");
     let deadline = Instant::now() + Duration::from_secs(20);
     while ws
-        .update(cx, |ws, _| {
-            ws.tree_for_test().children(&drive).cloned().flatten()
+        .update(cx, |ws, cx| {
+            ws.sidebar()
+                .read(cx)
+                .tree()
+                .children(&drive)
+                .cloned()
+                .flatten()
         })
         .is_none()
     {
@@ -321,7 +326,7 @@ fn the_current_folder_is_scrolled_into_view(cx: &mut TestAppContext) {
         row.top() >= frame.top() - gpui::px(1.) && row.bottom() <= frame.bottom() + gpui::px(1.)
     });
     assert!(
-        ws.update(cx, |ws, _| ws.places_overflow_for_test()) > gpui::px(0.),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) > gpui::px(0.),
         "the places had to scroll"
     );
 }
@@ -362,11 +367,11 @@ fn inside_a_favorite_the_sidebar_scrolls_to_the_folder(cx: &mut TestAppContext) 
         refresh(cx);
     }
     assert!(
-        ws.update(cx, |ws, _| ws.places_overflow_for_test()) > gpui::px(0.),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) > gpui::px(0.),
         "the places overflow"
     );
     assert!(
-        ws.update(cx, |ws, _| ws.places_offset_for_test()) < gpui::px(0.),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_offset()) < gpui::px(0.),
         "the sidebar scrolled"
     );
     settle(cx, "deep is in view", |cx| {
@@ -449,14 +454,14 @@ fn open_space_menu(cx: &mut VisualTestContext) {
 fn follow_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (usize, bool) {
     let label = t!("sidebar.follow_folder").into_owned();
     let labels = ws
-        .update(cx, |ws, _| ws.history_menu_labels_for_test())
+        .update(cx, |ws, _| ws.menu_labels())
         .expect("a menu is open");
     let ix = labels
         .iter()
         .position(|l| *l == label)
         .unwrap_or_else(|| panic!("no {label:?} in {labels:?}"));
     let checks = ws
-        .update(cx, |ws, _| ws.open_menu_checks_for_test())
+        .update(cx, |ws, _| ws.menu_checks())
         .expect("a menu is open");
     (ix, checks[ix])
 }
@@ -522,8 +527,8 @@ fn turning_following_off_from_the_menu_leaves_the_tree(cx: &mut TestAppContext) 
 }
 
 fn favorite_expanded(ws: &Entity<Workspace>, cx: &mut VisualTestContext, path: &str) -> bool {
-    ws.update(cx, |ws, _| {
-        ws.tree_for_test().is_open(Path::new(path), true)
+    ws.update(cx, |ws, cx| {
+        ws.sidebar().read(cx).tree().is_open(Path::new(path), true)
     })
 }
 
@@ -563,7 +568,7 @@ fn a_favorite_that_is_the_current_folder_is_selected_as_it_is(cx: &mut TestAppCo
     assert!(!expanded(&ws, cx, r"C:\work"));
     assert!(!favorite_expanded(&ws, cx, r"C:\work\reports"));
     assert!(
-        ws.update(cx, |ws, _| ws.favorite_selected_for_test()),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).favorite_selected()),
         "the favorite's row is the selected one"
     );
 }
@@ -583,12 +588,12 @@ fn unpinning_the_current_folder_follows_it(cx: &mut TestAppContext) {
     }
     assert!(!expanded(&ws, cx, r"C:\work"), "a favorite: nothing opens");
     // Frames at a favorite schedule nothing: there is nothing to follow.
-    let scheduled = ws.update(cx, |ws, _| ws.follows_scheduled_for_test());
+    let scheduled = ws.update(cx, |ws, cx| ws.sidebar().read(cx).follows_scheduled());
     for _ in 0..5 {
         refresh(cx);
     }
     assert_eq!(
-        ws.update(cx, |ws, _| ws.follows_scheduled_for_test()),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).follows_scheduled()),
         scheduled
     );
 

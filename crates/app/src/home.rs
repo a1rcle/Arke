@@ -32,8 +32,9 @@ use arke_core::format::format_size;
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::explorer::drop_policy::Role;
 use crate::explorer::scope::Scope;
-use crate::explorer::{kind_icon, spawn_thread};
+use crate::explorer::{DropPlace, TakesDrops as _, kind_icon, spawn_thread};
 use crate::page_filter::{FilterPage, FilterTarget, SearchBox, SearchBoxEvent};
 use crate::press_guard::is_double_click;
 use crate::settings::{SettingsStore, SidebarSection};
@@ -372,9 +373,8 @@ impl Render for CardPreview {
             .justify_center()
             .gap(theme::s_8() * lift)
             .rounded(theme::r_8() * lift)
-            .bg(theme::frame_solid())
-            .border_1()
-            .border_color(theme::line())
+            // A drag preview: the overlay, lifted, no border.
+            .bg(theme::overlay())
             .shadow(theme::elev_float())
             .ui_font()
             .text_size(theme::fs_13() * lift)
@@ -466,6 +466,14 @@ pub(crate) struct HomePage {
     /// The search box in the page's title row (#559).
     search: Entity<SearchBox>,
     _search: gpui::Subscription,
+    /// Redraws when the settings change: the sections shown (favorites, network, the Recycle
+    /// Bin) follow the sidebar's.
+    _redraw: Vec<gpui::Subscription>,
+    /// The tab the page covers, which runs drops on the favorite cards and their countdowns.
+    drop_tab: Option<crate::spring::Target>,
+    /// The favorites' order when a card drag started: the drag reorders them live, and Esc puts
+    /// them back. Dropped when the drag ends.
+    cards_origin: Option<Vec<PathBuf>>,
 }
 
 impl EventEmitter<HomeEvent> for HomePage {}
@@ -616,9 +624,32 @@ impl HomePage {
             reveal: Rc::new(Cell::new(false)),
             search,
             _search: searched,
+            _redraw: crate::redraw::follow(crate::redraw::Stores::SETTINGS, cx),
+            drop_tab: None,
+            cards_origin: None,
         };
         this.reload(cx);
         this
+    }
+
+    /// Esc during a card drag: the favorites go back to the order they had when it started.
+    pub(crate) fn cancel_card_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.cards_origin.take() else {
+            return;
+        };
+        self.cards.moving();
+        self.favorites
+            .sort_by_key(|(p, ..)| origin.iter().position(|o| o == p).unwrap_or(usize::MAX));
+        for (to, path) in origin.into_iter().enumerate() {
+            cx.emit(HomeEvent::MoveFavorite { path, to });
+        }
+        cx.notify();
+    }
+
+    /// The tab the page covers: files dropped on a favorite card are moved or copied by its
+    /// list, and a drag resting on a card opens the folder in it.
+    pub(crate) fn set_drop_tab(&mut self, tab: crate::spring::Target) {
+        self.drop_tab = Some(tab);
     }
 
     /// Typing in Home's box hands the text on to the tab's search (the workspace does that);
@@ -887,7 +918,7 @@ impl HomePage {
                                 .size(theme::icon_sm())
                                 .text_color(theme::text_muted()),
                         )
-                        .tooltip(crate::explorer::tooltip(t!("home.reveal").into_owned()))
+                        .tooltip(crate::workspace::tooltip(t!("home.reveal").into_owned()))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             cx.emit(HomeEvent::Reveal(reveal.clone()));
@@ -1083,7 +1114,16 @@ impl HomePage {
                     })
                     .child(label.to_owned()),
             )
-            .tooltip(crate::explorer::tooltip(label.to_owned()));
+            .tooltip(crate::workspace::tooltip(label.to_owned()));
+        // Files dropped on a card go into its folder, as on any folder (the drop policy).
+        let card = match &self.drop_tab {
+            Some(tab) => {
+                let place = DropPlace::folder(path, Role::HomeCard, tab.clone())
+                    .key(format!("home-card:{}", path.display()));
+                card.children(place.spring_bar(cx)).drop_target(place)
+            }
+            None => card,
+        };
         let menu_path = path.to_path_buf();
         let card = Self::card_actions(
             card,
@@ -1136,6 +1176,8 @@ impl HomePage {
             .child(self.cards.item(key.clone(), card.into_any_element()))
             .on_drag(drag, move |card, grab, _, cx| {
                 let _ = home.update(cx, |home, cx| {
+                    let origin = home.favorites.iter().map(|(p, ..)| p.clone()).collect();
+                    home.cards_origin = Some(origin);
                     home.cards.lift(card.path.clone(), grab);
                     cx.notify();
                 });
@@ -1151,6 +1193,7 @@ impl HomePage {
             ))
             // Let go over the cards: it glides from under the pointer into its cell.
             .on_drop(cx.listener(|this, card: &DraggedCard, window, cx| {
+                this.cards_origin = None;
                 this.cards
                     .settle(card.path.clone(), window.mouse_position(), CARD_LIFT);
                 this.cards.end();
@@ -1540,9 +1583,13 @@ impl Render for HomePage {
         reason = "Sections in reading order: title, quick access, drives, network, recent"
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::redraw::drawing(cx.entity_id());
         // A card drag that ended without a drop on a card (empty space, Esc): forgotten, so a
         // later drag of something else doesn't hide that card.
         self.cards.frame(cx.has_active_drag());
+        if !cx.has_active_drag() {
+            self.cards_origin = None;
+        }
         // The cards record themselves again as they are drawn.
         let (was_focused, was_ring) = (self.focused, self.ring);
         self.focused = self.focus.is_focused(window);

@@ -214,6 +214,9 @@ fn every_control_is_named(cx: &mut TestAppContext) {
 #[gpui::test]
 fn f6_names_each_area(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
+    // The tree shows "w" once its parents are read on a background thread; F6 before that has
+    // only the drive to start on.
+    tree_with_here(cx);
     let mut stops = Vec::new();
     for _ in 0..5 {
         stops.push(focused(&tree(cx)));

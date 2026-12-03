@@ -10,20 +10,22 @@
 //! - Tabs, window placement and recent folders are per machine. They are not exported and survive an import.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, SharedString, Window, div, prelude::*, svg,
+    AnyElement, App, ClickEvent, Context, Entity, SharedString, WeakEntity, Window, div,
+    prelude::*, svg,
 };
 use rust_i18n::t;
 
-use super::Workspace;
+use super::{Browse, SettingsEvent, SettingsPanel};
 use crate::assets::Icon;
 use crate::settings::{BackupError, Settings, SettingsStore};
 use crate::shell::{KnownFolder, PlaceKind};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
+use crate::workspace::Workspace;
 
 /// What the last backup action did, shown in the card.
 pub(super) enum BackupNote {
@@ -53,7 +55,7 @@ impl Workspace {
             })
             .map(|p| p.path.clone());
         let Some(folder) = folder else {
-            self.set_backup_note(BackupNote::Failed(t!("backup.no_folder").into_owned()), cx);
+            self.note_backup(BackupNote::Failed(t!("backup.no_folder").into_owned()), cx);
             return;
         };
         let settings = SettingsStore::global(cx).read(cx).settings.clone();
@@ -91,65 +93,97 @@ impl Workspace {
                         BackupNote::Failed(t!("backup.export_failed", error = e).into_owned())
                     }
                 };
-                this.set_backup_note(note, cx);
+                this.note_backup(note, cx);
             });
         })
         .detach();
     }
 
-    /// Imports from `path` on a background thread after checking it is an Arke settings file.
-    /// On success applies it and keeps the previous settings.
-    pub(super) fn import_settings(path: PathBuf, cx: &mut Context<Self>) {
-        let name = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let (tx, rx) = flume::bounded::<Result<Settings, BackupError>>(1);
-        crate::explorer::spawn_thread("settings-import", move || {
-            let result = std::fs::read(&path)
-                .map_err(|source| match source.kind() {
-                    std::io::ErrorKind::NotFound => BackupError::Missing { path: path.clone() },
-                    _ => BackupError::Read {
-                        path: path.clone(),
-                        source,
-                    },
-                })
-                .and_then(|bytes| crate::settings::parse_export(&bytes));
-            let _ = tx.send(result);
+    /// Shows `note` in the backup card, while Settings is open.
+    fn note_backup(&self, note: BackupNote, cx: &mut Context<Self>) {
+        if let Some(page) = &self.pages.settings {
+            page.panel
+                .update(cx, |panel, cx| panel.set_backup_note(note, cx));
+        }
+    }
+
+    /// Context menu "Import Arke settings" on a `.json`: opens Settings > About and imports it.
+    pub(in crate::workspace) fn import_settings_from_menu(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(&super::OpenSettings, window, cx);
+        let panel = self.pages.settings.as_ref().map(|page| {
+            page.panel.update(cx, |panel, cx| {
+                panel.category = super::ABOUT;
+                panel.expanded.insert("backup");
+                cx.notify();
+            });
+            page.panel.downgrade()
         });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv_async().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let note = match result {
-                    Ok(imported) => {
-                        let store = SettingsStore::global(cx);
-                        let before = store.read(cx).settings.clone();
-                        store.update(cx, |s, cx| {
-                            s.update(|st| *st = st.imported(imported), cx);
-                        });
-                        BackupNote::Imported {
-                            name,
-                            before: Box::new(before),
-                        }
-                    }
-                    Err(e) => BackupNote::Failed(
-                        t!("backup.import_failed", name = name, error = e).into_owned(),
-                    ),
-                };
-                this.set_backup_note(note, cx);
-            });
-        })
-        .detach();
+        import_settings(path, panel, cx);
     }
+}
 
-    /// Undo: restores the pre-import settings, keeping the current tabs, window placement and recent folders.
-    fn undo_import(&mut self, cx: &mut Context<Self>) {
-        let Some(page) = &mut self.pages.settings else {
+/// Imports from `path` on a background thread after checking it is an Arke settings file.
+/// On success applies it and keeps the previous settings; `panel` notes how it went.
+pub(super) fn import_settings(
+    path: PathBuf,
+    panel: Option<WeakEntity<SettingsPanel>>,
+    cx: &mut App,
+) {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let (tx, rx) = flume::bounded::<Result<Settings, BackupError>>(1);
+    crate::explorer::spawn_thread("settings-import", move || {
+        let result = std::fs::read(&path)
+            .map_err(|source| match source.kind() {
+                std::io::ErrorKind::NotFound => BackupError::Missing { path: path.clone() },
+                _ => BackupError::Read {
+                    path: path.clone(),
+                    source,
+                },
+            })
+            .and_then(|bytes| crate::settings::parse_export(&bytes));
+        let _ = tx.send(result);
+    });
+    cx.spawn(async move |cx| {
+        let Ok(result) = rx.recv_async().await else {
             return;
         };
-        let Some(BackupNote::Imported { before, .. }) = page.backup.take() else {
+        cx.update(|cx| {
+            let note = match result {
+                Ok(imported) => {
+                    let store = SettingsStore::global(cx);
+                    let before = store.read(cx).settings.clone();
+                    store.update(cx, |s, cx| {
+                        s.update(|st| *st = st.imported(imported), cx);
+                    });
+                    BackupNote::Imported {
+                        name,
+                        before: Box::new(before),
+                    }
+                }
+                Err(e) => BackupNote::Failed(
+                    t!("backup.import_failed", name = name, error = e).into_owned(),
+                ),
+            };
+            if let Some(panel) = panel {
+                let _ = panel.update(cx, |panel, cx| panel.set_backup_note(note, cx));
+            }
+        });
+    })
+    .detach();
+}
+
+impl SettingsPanel {
+    /// Undo: restores the pre-import settings, keeping the current tabs, window placement and recent folders.
+    fn undo_import(&mut self, cx: &mut Context<Self>) {
+        let Some(BackupNote::Imported { before, .. }) = self.backup.take() else {
             return;
         };
         SettingsStore::global(cx).update(cx, |s, cx| {
@@ -159,39 +193,9 @@ impl Workspace {
     }
 
     fn set_backup_note(&mut self, note: BackupNote, cx: &mut Context<Self>) {
-        if let Some(page) = &mut self.pages.settings {
-            page.backup = Some(note);
-            page.expanded.insert("backup");
-        }
+        self.backup = Some(note);
+        self.expanded.insert("backup");
         cx.notify();
-    }
-
-    /// Closes Settings, opens Downloads in the active tab and selects the exported file.
-    fn reveal_export(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return;
-        };
-        self.close_settings(&super::CloseSettings, window, cx);
-        let name = std::sync::Arc::from(name.to_string_lossy().as_ref());
-        let dir = dir.to_path_buf();
-        self.active_view().clone().update(cx, |v, cx| {
-            v.navigate_selecting(dir, arke_core::NavKind::New, Some(name), cx);
-        });
-    }
-
-    /// Context menu "Import Arke settings" on a `.json`: opens Settings > About and imports it.
-    pub(super) fn import_settings_from_menu(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_settings(&super::OpenSettings, window, cx);
-        if let Some(page) = &mut self.pages.settings {
-            page.category = super::settings_panel::ABOUT;
-            page.expanded.insert("backup");
-        }
-        Self::import_settings(path, cx);
     }
 
     /// Import path field. Enter imports (quotes from Explorer's "Copy as path" are stripped), Esc cancels.
@@ -210,12 +214,10 @@ impl Workspace {
             let text = text.trim().trim_matches('"').trim().to_string();
             if !text.is_empty() {
                 input.update(cx, |input, cx| input.set_text("", cx));
-                Self::import_settings(PathBuf::from(text), cx);
+                import_settings(PathBuf::from(text), Some(cx.entity().downgrade()), cx);
             }
         }
-        if let Some(page) = &self.pages.settings {
-            window.focus(&page.focus, cx);
-        }
+        window.focus(&self.focus, cx);
     }
 }
 
@@ -224,10 +226,16 @@ impl Workspace {
     pub(crate) fn export_settings_for_test(&mut self, cx: &mut Context<Self>) {
         self.export_settings(cx);
     }
+}
 
+#[cfg(test)]
+impl SettingsPanel {
+    #[expect(
+        clippy::unused_self,
+        reason = "tests reach every settings hook through the panel entity"
+    )]
     pub(crate) fn import_settings_for_test(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let _ = self;
-        Self::import_settings(path, cx);
+        import_settings(path, Some(cx.entity().downgrade()), cx);
     }
 
     pub(crate) fn undo_import_for_test(&mut self, cx: &mut Context<Self>) {
@@ -236,7 +244,7 @@ impl Workspace {
 
     /// Text of the result line in the card.
     pub(crate) fn backup_note_for_test(&self) -> Option<String> {
-        let note = self.pages.settings.as_ref()?.backup.as_ref()?;
+        let note = self.backup.as_ref()?;
         Some(match note {
             BackupNote::Exported(path) => {
                 t!("backup.exported", path = path.display().to_string()).into_owned()
@@ -262,7 +270,7 @@ pub(super) fn backup_body(
     note: Option<&BackupNote>,
     input: &Entity<TextInput>,
     window: &Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let field = crate::components::field(input, window, cx)
         .flex_1()
@@ -278,9 +286,7 @@ pub(super) fn backup_body(
                 "backup-export",
                 t!("backup.export"),
                 true,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.export_settings(cx);
-                }),
+                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SettingsEvent::Export)),
             ),
         ))
         .child(
@@ -302,12 +308,8 @@ pub(super) fn backup_body(
                             "backup-browse",
                             t!("settings.browse"),
                             false,
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.browse(
-                                    super::settings_panel::Browse::ImportSettings,
-                                    window,
-                                    cx,
-                                );
+                            cx.listener(|_, _: &ClickEvent, _, cx| {
+                                cx.emit(SettingsEvent::Browse(Browse::ImportSettings));
                             }),
                         )),
                 ),
@@ -331,7 +333,7 @@ fn section_text(title: Cow<'static, str>, desc: Cow<'static, str>) -> AnyElement
         .flex()
         .flex_col()
         .gap(theme::s_2())
-        .child(div().text_size(theme::fs_13()).child(title.into_owned()))
+        .child(div().text_size(theme::fs_14()).child(title.into_owned()))
         .child(
             div()
                 .text_size(theme::fs_12())
@@ -360,7 +362,7 @@ fn button(
 }
 
 /// Result line: what happened, plus follow-up actions (reveal, undo).
-fn note_line(note: &BackupNote, cx: &mut Context<Workspace>) -> AnyElement {
+fn note_line(note: &BackupNote, cx: &mut Context<SettingsPanel>) -> AnyElement {
     let (icon, color, text, action): (Icon, gpui::Rgba, String, Option<AnyElement>) = match note {
         BackupNote::Exported(path) => {
             let path = path.clone();
@@ -372,8 +374,8 @@ fn note_line(note: &BackupNote, cx: &mut Context<Workspace>) -> AnyElement {
                     "backup-reveal",
                     t!("backup.reveal"),
                     false,
-                    cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.reveal_export(&path, window, cx);
+                    cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(SettingsEvent::Reveal(path.clone()));
                     }),
                 )),
             )

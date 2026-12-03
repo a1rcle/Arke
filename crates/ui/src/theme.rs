@@ -96,6 +96,11 @@ pub fn set_backdrop(image: Option<(std::path::PathBuf, f32)>) -> bool {
 /// The weight of emphasized text: headings, the selected item's name.
 pub const FW_STRONG: FontWeight = FontWeight::SEMIBOLD;
 
+/// Monospace text in the interface: a host key's fingerprint, a text file's preview, the log in
+/// a report. Windows Terminal and Visual Studio install it; DirectWrite falls back to another
+/// monospace font where it is missing.
+pub const MONO_FONT: &str = "Cascadia Mono";
+
 // --- Interface scale ---
 
 /// Interface scale in percent (80..=150), applied on top of the Windows DPI scale.
@@ -137,12 +142,16 @@ macro_rules! scaled {
 // Tiny marks beside other text only (a menu button's access key, counts and sort numbers);
 // everything else reads at 12 px or more, key labels too (`components::Keycap`).
 scaled!(fs_11, 11.);
-// Secondary text: dates, types, sizes, captions, hints.
+// Secondary text: dates, types, sizes, captions, hints; a panel's labels.
 scaled!(fs_12, 12.);
+// Dense body: card headings, Properties' labels, the corner cards' text.
 scaled!(fs_13, 13.);
-// Body: list names, menu items, sidebar items, section headings (WinUI's body size).
+// Body: list names, menu items, sidebar items, a nav group's heading, settings rows, dialog text
+// (WinUI's body size).
 scaled!(fs_14, 14.);
+// A dialog's title and a page's section headings, semibold.
 scaled!(fs_15, 15.);
+// A window's or a hero's title (Properties, About), semibold.
 scaled!(fs_20, 20.);
 // Page titles (Home, Settings), semibold.
 scaled!(fs_24, 24.);
@@ -428,11 +437,11 @@ scaled!(icon_sm, 12.);
 
 // --- Radii: outer - padding = inner ---
 
-// Badges, kbd, thumbnails.
+// Controls up to 24 px (subtle buttons, small icon buttons, chips), badges, keycaps, thumbnails.
 scaled!(r_4, 4.);
-// Buttons, rows, inputs, menu items.
+// Controls from 26 to 32 px (buttons, text boxes), rows, menu rows, cards.
 scaled!(r_8, 8.);
-// Cards, menus, dialogs.
+// Floating surfaces: menus, dropdown lists, flyouts, dialogs, toasts.
 scaled!(r_12, 12.);
 /// Pills, progress bars.
 pub const R_FULL: Pixels = px(999.);
@@ -440,6 +449,122 @@ pub const R_FULL: Pixels = px(999.);
 /// (1.618): the rename box in a compact row. Still above the UI fonts' ascent plus descent
 /// (about 1.33 for Segoe UI and the CJK fallbacks), so nothing is cut off.
 pub const LH_TIGHT: f32 = 1.35;
+
+// --- Surfaces' sizes ---
+
+// A dialog that asks a question or for one thing (a confirmation, a password).
+scaled!(dialog_w, 420.);
+// A dialog with a form or a list (signing in to a server, the workspaces, removing Arke).
+scaled!(dialog_w_wide, 520.);
+
+/// The room around a dialog's content; its button bar's space above ([`s_8`]) and the dialog's
+/// gap add up to it.
+pub fn dialog_pad() -> Pixels {
+    s_20()
+}
+
+/// Between the parts of a dialog (title, message, fields, buttons).
+pub fn dialog_gap() -> Pixels {
+    s_12()
+}
+
+// The narrowest a menu or a dropdown's list gets.
+scaled!(menu_min_w, 240.);
+
+/// How far a menu's or a dropdown list's rows sit in from its sides, and its padding above the
+/// first row and below the last: the panel's [`r_12`] less this is the rows' [`r_8`].
+pub fn menu_inset() -> Pixels {
+    s_4()
+}
+
+/// Between a control and its tooltip below it (buttons in a horizontal bar).
+pub fn tooltip_gap() -> Pixels {
+    s_8()
+}
+
+/// How far below the pointer a tooltip at the pointer starts: the height of the standard arrow
+/// pointer, which Arke's interface scale doesn't change.
+pub const POINTER_CLEARANCE: Pixels = px(20.);
+
+// An empty list's or panel's icon (an empty folder, nothing found), drawn in `text_subtle`.
+scaled!(icon_empty, 32.);
+
+// --- Type roles ---
+//
+// What a text is, rather than its size: a heading or a caption takes its role, so the same role
+// reads the same on every page. Each sets the size, the weight and the color on the caller's
+// element.
+
+/// A page's title (Home, Settings, What's new): 24 px semibold.
+pub fn type_page_title<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_24())
+        .font_weight(FW_STRONG)
+        .text_color(text())
+}
+
+/// A window's or a hero's title (Properties, About's "Arke"): 20 px semibold.
+pub fn type_window_title<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_20())
+        .font_weight(FW_STRONG)
+        .text_color(text())
+}
+
+/// A dialog's title: 15 px semibold.
+pub fn type_dialog_title<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_15())
+        .font_weight(FW_STRONG)
+        .text_color(text())
+}
+
+/// A heading over a page's sections (Home's groups): 15 px semibold, the text color.
+pub fn type_page_section<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_15())
+        .font_weight(FW_STRONG)
+        .text_color(text())
+}
+
+/// A group's heading in navigation (the sidebar's sections, the list's group headers): 14 px
+/// semibold, the text color.
+pub fn type_nav_group<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_14())
+        .font_weight(FW_STRONG)
+        .text_color(text())
+}
+
+/// A heading over a card (Settings, Properties): 13 px semibold, muted.
+pub fn type_card_heading<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_13())
+        .font_weight(FW_STRONG)
+        .text_color(text_muted())
+}
+
+/// A label over a part of a panel or a dialog (the search panel's sections, the onboarding's
+/// steps, the saved workspaces): 12 px semibold, muted.
+pub fn type_panel_label<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_12())
+        .font_weight(FW_STRONG)
+        .text_color(text_muted())
+}
+
+/// Dense body text: 13 px (Properties' labels, the corner cards' text, a report's check rows).
+pub fn type_dense<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_13())
+}
+
+/// A caption or a hint under something: 12 px, subtle.
+pub fn type_caption<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_12()).text_color(text_subtle())
+}
+
+/// A detail beside something (a date, a size, where a menu row's folder is): 12 px, muted.
+pub fn type_detail<E: gpui::Styled>(el: E) -> E {
+    el.text_size(fs_12()).text_color(text_muted())
+}
+
+/// Monospace text in the interface ([`MONO_FONT`]): 12 px.
+pub fn type_mono<E: gpui::Styled>(el: E) -> E {
+    el.font_family(MONO_FONT).text_size(fs_12())
+}
 
 // --- Raw layer ---
 
@@ -1291,7 +1416,7 @@ pub fn dark_text() -> Rgba {
 pub fn text_muted() -> Rgba {
     alpha(p().ink, p().a_muted)
 }
-/// Tertiary (>= 4.5:1): column headers, section labels, shortcut hints.
+/// Tertiary (>= 4.5:1): column headers, captions and hints, shortcut hints, empty states' icons.
 pub fn text_subtle() -> Rgba {
     alpha(p().ink, p().a_subtle)
 }
@@ -1321,7 +1446,8 @@ pub(crate) fn placeholder() -> Hsla {
 pub fn line() -> Rgba {
     alpha(p().ink, p().a_line)
 }
-/// Lines that must be seen: a text box's border, a focused control's edge.
+/// Lines that must be seen: an outlined button's edge, an unchecked check box. A text box's edge
+/// is the hairline [`line`] at rest and [`signal_line`] while it has the focus.
 pub fn line_strong() -> Rgba {
     alpha(p().ink, p().a_line_strong)
 }
@@ -1831,6 +1957,15 @@ fn to_oklch(color: Rgba) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inner corners follow the outer ones: a menu's rows, inset from its sides, round off with
+    /// it; and a dialog's button bar, with the space above it, keeps the dialog's padding.
+    #[test]
+    fn surfaces_nest_their_radii_and_spacing() {
+        assert_eq!(r_12() - menu_inset(), r_8());
+        assert_eq!(s_8() + dialog_gap(), dialog_pad());
+        assert!(dialog_w() < dialog_w_wide());
+    }
 
     /// Colored place icons read as graphics (3:1) on the sidebar and the paper in both themes,
     /// and no two places share a color.

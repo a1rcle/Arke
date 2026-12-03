@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui::{App, Context, Subscription, Window};
 
 use super::{Startup, Workspace};
-use crate::settings::SettingsStore;
+use crate::settings::{KeepsUnknownKeys, SettingsStore};
 
 /// What a window saves of itself: its tabs in the session, again only when they change, and its
 /// place, once moving or resizing settles.
@@ -68,6 +68,7 @@ impl Workspace {
                 home: self.tab_has_home(ix),
                 page: self.tab_page(ix),
                 panes,
+                other: serde_json::Map::new(),
             });
         }
         let workspace =
@@ -76,11 +77,13 @@ impl Workspace {
                 .map(|s| crate::settings::SessionWorkspace {
                     name: s.name().to_owned(),
                     tabs: shown_tabs,
+                    other: serde_json::Map::new(),
                 });
         crate::settings::Session {
             active: self.active.min(tabs.len().saturating_sub(1)),
             tabs,
             workspace,
+            other: serde_json::Map::new(),
         }
     }
 
@@ -192,7 +195,14 @@ impl Workspace {
                 .await;
             cx.update(|cx| {
                 SettingsStore::global(cx).update(cx, |s, cx| {
-                    s.update(|st| st.window = Some(place), cx);
+                    s.update(
+                        |st| {
+                            let mut place = place.clone();
+                            place.keep_unknown_keys_of(st.window.as_ref());
+                            st.window = Some(place);
+                        },
+                        cx,
+                    );
                 });
                 crate::session::save_place(id, place, cx);
             });
@@ -212,5 +222,6 @@ fn window_place(window: &Window) -> crate::settings::WindowPlace {
         width: f32::from(bounds.size.width),
         height: f32::from(bounds.size.height),
         maximized,
+        other: serde_json::Map::new(),
     }
 }

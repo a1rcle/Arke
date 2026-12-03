@@ -29,16 +29,16 @@ fn numbered(count: usize) -> String {
 }
 
 /// Lines in the text preview, and whether the whole file is indexed.
-fn text_state(v: &Explorer) -> Option<(usize, bool)> {
-    match &v.preview.as_ref()?.body {
+fn text_state(v: &Explorer, cx: &App) -> Option<(usize, bool)> {
+    match &v.preview.read(cx).shown()?.body {
         PreviewBody::Text { doc, .. } => Some((doc.count(), doc.indexed_for_test())),
         _ => None,
     }
 }
 
 /// Line `ix` of the text preview, once read.
-fn line_text(v: &Explorer, ix: usize) -> Option<String> {
-    match &v.preview.as_ref()?.body {
+fn line_text(v: &Explorer, cx: &App, ix: usize) -> Option<String> {
+    match &v.preview.read(cx).shown()?.body {
         PreviewBody::Text { doc, .. } => doc.line_for_test(ix),
         _ => None,
     }
@@ -58,7 +58,7 @@ fn previewed<'a>(
     wait_until(cx, &view, "load", loaded(dir));
     show_preview_pane(cx);
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "the head", |v| text_state(v).is_some());
+    wait_until_app(cx, &view, "the head", |v, cx| text_state(v, cx).is_some());
     cx.run_until_parked();
     (view, cx)
 }
@@ -74,8 +74,12 @@ fn rows_of_a_frame(cx: &mut VisualTestContext, view: &Entity<Explorer>) -> usize
 /// Scrolls the pane's text to its end.
 fn scroll_to_end(cx: &mut VisualTestContext, view: &Entity<Explorer>) {
     view.update(cx, |v, cx| {
-        let max = v.previewer.scroll.max_offset();
-        v.previewer.scroll.set_offset(point(px(0.), -max.y));
+        let max = v.preview.read(cx).previewer.scroll.max_offset();
+        v.preview
+            .read(cx)
+            .previewer
+            .scroll
+            .set_offset(point(px(0.), -max.y));
         cx.notify();
     });
     cx.run_until_parked();
@@ -85,16 +89,16 @@ fn scroll_to_end(cx: &mut VisualTestContext, view: &Entity<Explorer>) {
 /// line `last` to be read.
 fn reach_the_end(cx: &mut VisualTestContext, view: &Entity<Explorer>, count: usize, last: &str) {
     scroll_to_end(cx, view);
-    wait_until(cx, view, "the index", |v| {
-        text_state(v) == Some((count, true))
+    wait_until_app(cx, view, "the index", |v, cx| {
+        text_state(v, cx) == Some((count, true))
     });
     // The frame after the index has the whole file's height to scroll to.
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     scroll_to_end(cx, view);
     let want = last.to_owned();
-    wait_until(cx, view, "the last line", move |v| {
-        line_text(v, count - 1).as_deref() == Some(want.as_str())
+    wait_until_app(cx, view, "the last line", move |v, cx| {
+        line_text(v, cx, count - 1).as_deref() == Some(want.as_str())
     });
     cx.run_until_parked();
 }
@@ -128,7 +132,7 @@ fn a_large_log_lays_out_only_the_lines_on_screen(cx: &mut TestAppContext) {
     const LINES: usize = 200_000;
     let (view, cx) = previewed(cx, r"C:\big", "app.log", numbered(LINES));
     // Only the head is read until the view comes near its end.
-    let (head, indexed) = view.update(cx, |v, _| text_state(v)).expect("text");
+    let (head, indexed) = view.update(cx, |v, cx| text_state(v, cx)).expect("text");
     assert!(!indexed);
     assert!(head > 1000 && head < LINES, "{head} lines in the head");
     let built = rows_of_a_frame(cx, &view);
@@ -148,12 +152,16 @@ fn a_large_log_lays_out_only_the_lines_on_screen(cx: &mut TestAppContext) {
     );
     // A line from the middle of the file, read when scrolled to.
     view.update(cx, |v, cx| {
-        let max = v.previewer.scroll.max_offset();
-        v.previewer.scroll.set_offset(point(px(0.), -max.y / 2.));
+        let max = v.preview.read(cx).previewer.scroll.max_offset();
+        v.preview
+            .read(cx)
+            .previewer
+            .scroll
+            .set_offset(point(px(0.), -max.y / 2.));
         cx.notify();
     });
-    wait_until(cx, &view, "the middle", |v| {
-        line_text(v, LINES / 2).as_deref() == Some("line 0100000")
+    wait_until_app(cx, &view, "the middle", |v, cx| {
+        line_text(v, cx, LINES / 2).as_deref() == Some("line 0100000")
     });
 }
 
@@ -179,7 +187,7 @@ fn a_large_table_reaches_its_last_row_unwrapped(cx: &mut TestAppContext) {
         last.size.height, before.size.height,
         "the long row is one line"
     );
-    let max = view.update(cx, |v, _| v.previewer.scroll.max_offset());
+    let max = view.update(cx, |v, cx| v.preview.read(cx).previewer.scroll.max_offset());
     assert!(max.x > px(0.), "the long row scrolls sideways: {max:?}");
 }
 
@@ -206,7 +214,7 @@ fn long_lines_wrap_in_a_large_text(cx: &mut TestAppContext) {
         wrapped.size.height > short.size.height * 2.5,
         "the long line wraps: {wrapped:?} vs {short:?}"
     );
-    let max = view.update(cx, |v, _| v.previewer.scroll.max_offset());
+    let max = view.update(cx, |v, cx| v.preview.read(cx).previewer.scroll.max_offset());
     assert_eq!(max.x, px(0.), "nothing scrolls sideways");
     let built = rows_of_a_frame(cx, &view);
     assert!(built > 0 && built < ON_SCREEN_MAX, "{built} rows");

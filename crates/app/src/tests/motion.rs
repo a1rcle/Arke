@@ -107,20 +107,24 @@ fn quick_look_fades_out_and_keeps_its_item_until_then(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("home space");
     cx.run_until_parked();
-    assert!(view.update(cx, |v, _| v.quick_look.open && v.preview.is_some()));
+    assert!(view.update(cx, |v, cx| v.quick_look.open
+        && v.preview.read(cx).shown().is_some()));
     cx.simulate_keystrokes("escape");
-    let (open, ghost, item) = view.update(cx, |v, _| {
+    let (open, ghost, item) = view.update(cx, |v, cx| {
         (
             v.quick_look.open,
             v.quick_look.closing.is_some(),
-            v.preview.is_some(),
+            v.preview.read(cx).shown().is_some(),
         )
     });
     assert!(!open && ghost, "closed, fading out");
     assert!(item, "the ghost still has its item");
     after_exit(cx);
-    let (ghost, item) = view.update(cx, |v, _| {
-        (v.quick_look.closing.is_some(), v.preview.is_some())
+    let (ghost, item) = view.update(cx, |v, cx| {
+        (
+            v.quick_look.closing.is_some(),
+            v.preview.read(cx).shown().is_some(),
+        )
     });
     assert!(!ghost && !item, "both gone after the fade");
 
@@ -131,7 +135,8 @@ fn quick_look_fades_out_and_keeps_its_item_until_then(cx: &mut TestAppContext) {
     assert!(open && !ghost, "reopened: no ghost under it");
     after_exit(cx);
     assert!(
-        view.update(cx, |v, _| v.quick_look.open && v.preview.is_some()),
+        view.update(cx, |v, cx| v.quick_look.open
+            && v.preview.read(cx).shown().is_some()),
         "the late cleanup leaves an open Quick Look alone"
     );
 }

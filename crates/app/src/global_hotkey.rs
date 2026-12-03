@@ -51,9 +51,10 @@ impl Backend for SystemBackend {
     }
 }
 
-/// The key registered now (its stored spelling) and why a key that was asked for isn't.
+/// The key registered now (its stored spelling) and why a key that was asked for isn't. Changed
+/// through `cx.global_mut`, which tells the settings page that draws it.
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     chord: Option<String>,
     registration: Option<Box<dyn Any>>,
     failed: Option<(String, HotkeyError)>,
@@ -126,7 +127,6 @@ fn sync(
     state.failed = None;
     state.chord.clone_from(&wanted);
     let Some(wanted) = wanted else {
-        cx.refresh_windows();
         return;
     };
     let result = Chord::parse(&wanted)
@@ -144,8 +144,8 @@ fn sync(
             state.failed = Some((wanted, err));
         }
     }
-    // The settings row says why, if the page is open.
-    cx.refresh_windows();
+    // `global_mut` tells the settings page, which says why when the key isn't registered
+    // (`redraw::Stores::HOTKEY`).
 }
 
 #[cfg(test)]

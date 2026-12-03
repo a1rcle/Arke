@@ -106,6 +106,12 @@ pub(crate) use super::windows::{clipboard_thread, drop_thread};
 // a drag move is handled), and whether the drag's source allows an effect (true with no such drag)
 #[cfg(windows)]
 pub(crate) use super::windows::{drop_allows, show_drop_effect};
+// Drags from other programs: whether the one under way is made with the right button, whose drop
+// asks what to do (false with no such drag)
+#[cfg(windows)]
+pub(crate) use super::windows::dropped_with_right_button;
+#[cfg(all(windows, test))]
+pub(crate) use super::windows::set_right_button_drop;
 // Tests: what the cursor of a drag from another program last showed
 #[cfg(all(windows, test))]
 pub(crate) use super::windows::take_shown_drop_effect;

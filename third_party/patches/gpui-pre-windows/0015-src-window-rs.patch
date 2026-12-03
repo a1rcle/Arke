@@ -1,7 +1,7 @@
 Arke's changes to src/window.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
 
 diff --git a/src/window.rs b/src/window.rs
-index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c50453d44da3 100644
+index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901853aac84 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -50,11 +50,17 @@ pub struct WindowsWindowState {
@@ -666,13 +666,15 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
                  let mut cursor_position = cursor_position;
                  ScreenToClient(self.0.hwnd, &mut cursor_position)
                      .ok()
-@@ -1203,9 +1498,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1203,9 +1498,14 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                      ),
                      paths: ExternalPaths(paths),
                  });
 -                self.handle_drag_drop(input);
 +                self.2.set(None);
 +                self.report_keys(grfkeystate);
++                // Arke: a right-button drag asks on the drop (#667).
++                crate::drop_effect::note_button(grfkeystate);
 +                *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
              } else {
                  *pdweffect = DROPEFFECT_NONE;
@@ -680,7 +682,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
              }
              self.0
                  .drop_target_helper
-@@ -1217,17 +1515,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1217,17 +1517,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
  
      fn DragOver(
          &self,
@@ -701,7 +703,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
              ScreenToClient(self.0.hwnd, &mut cursor_position)
                  .ok()
                  .log_err();
-@@ -1240,7 +1534,17 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1240,7 +1536,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                  scale_factor,
              ),
          });
@@ -709,6 +711,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
 +        // Arke: the keys first, then the move, whose handlers say what a drop would do
 +        // (`drop_effect.rs`, #609); the cursor shows that.
 +        self.report_keys(grfkeystate);
++        crate::drop_effect::note_button(grfkeystate);
 +        unsafe {
 +            let allowed = *pdweffect;
 +            *pdweffect = crate::drop_effect::ask(allowed, || self.handle_drag_drop(input));
@@ -720,7 +723,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
  
          Ok(())
      }
-@@ -1251,6 +1555,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1251,6 +1558,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
          }
          let input = PlatformInput::FileDrop(FileDropEvent::Exited);
          self.handle_drag_drop(input);
@@ -729,7 +732,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
  
          Ok(())
      }
-@@ -1258,13 +1564,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1258,13 +1567,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
      fn Drop(
          &self,
          pdataobj: windows::core::Ref<IDataObject>,
@@ -749,7 +752,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
              *pdweffect = DROPEFFECT_COPY;
              self.0
                  .drop_target_helper
-@@ -1275,14 +1586,42 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1275,14 +1589,42 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                  .log_err();
          }
          let scale_factor = self.0.state.scale_factor.get();
@@ -799,7 +802,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
  
          Ok(())
      }
-@@ -1423,24 +1762,132 @@ enum WindowOpenState {
+@@ -1423,24 +1765,132 @@ enum WindowOpenState {
      Windowed,
  }
  
@@ -943,7 +946,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
  unsafe extern "system" fn window_procedure(
      hwnd: HWND,
      msg: u32,
-@@ -1465,6 +1912,21 @@ unsafe extern "system" fn window_procedure(
+@@ -1465,6 +1915,21 @@ unsafe extern "system" fn window_procedure(
          };
      }
  
@@ -965,7 +968,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
      let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsWindowInner>;
      if ptr.is_null() {
          return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-@@ -1487,6 +1949,72 @@ unsafe extern "system" fn window_procedure(
+@@ -1487,6 +1952,72 @@ unsafe extern "system" fn window_procedure(
      result
  }
  
@@ -1038,7 +1041,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
  pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
      if hwnd.is_invalid() {
          return None;
-@@ -1517,7 +2045,7 @@ fn get_module_handle() -> HMODULE {
+@@ -1517,7 +2048,7 @@ fn get_module_handle() -> HMODULE {
  
  fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
      let window_handle = window.hwnd;
@@ -1047,7 +1050,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..7b74dc772862d80f0712a7932c94c504
      // The lifetime of `IDropTarget` is handled by Windows, it won't release until
      // we call `RevokeDragDrop`.
      // So, it's safe to drop it here.
-@@ -1574,6 +2102,56 @@ fn calculate_client_rect(
+@@ -1574,6 +2105,56 @@ fn calculate_client_rect(
      }
  }
  

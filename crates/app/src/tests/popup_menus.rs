@@ -291,7 +291,7 @@ fn the_tab_menu_opens_in_a_window_of_its_own(cx: &mut TestAppContext) {
     ws.update(cx, |ws, cx| ws.open_tab_menu_for_test(0, cx));
     cx.run_until_parked();
     let popup = ws
-        .update(cx, |ws, _| ws.sidebar_menu_window_for_test())
+        .update(cx, |ws, _| ws.menu_window())
         .expect("the menu has a window");
     assert_eq!(popups(cx), [popup]);
     press(cx, point(px(600.), px(400.)));
@@ -347,17 +347,14 @@ fn open_language_dropdown_scrolled(
         ..gpui::ScrollEvent::default()
     });
     cx.run_until_parked();
-    let scrolled = ws
-        .update(cx, |ws, _| ws.settings_scroll_for_test())
-        .unwrap()
-        .0;
+    let scrolled = read_settings(ws, cx, |p, _| p.scroll_for_test()).unwrap().0;
     assert!(scrolled < px(-100.), "the page scrolled: {scrolled:?}");
     let button = cx.debug_bounds("language").expect("Language drawn");
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
     let control = cx.update(|window, _| crate::popup::rect_to_screen(window, button));
-    let placed = ws
-        .update(cx, |ws, _| ws.settings_dropdown_placed_for_test())
+    let placed = read_settings(ws, cx, |p, _| p.dropdown_placed_for_test())
+        .flatten()
         .expect("the list is placed");
     (control, placed)
 }
@@ -394,8 +391,8 @@ fn a_dropdown_that_slides_in_rests_where_it_was_placed(cx: &mut TestAppContext) 
         let _ = popup.update(cx, |_, window, _| window.refresh());
     });
     cx.run_until_parked();
-    let drawn = ws
-        .update(cx, |ws, _| ws.settings_dropdown_drawn_for_test())
+    let drawn = read_settings(&ws, cx, |p, _| p.dropdown_drawn_for_test())
+        .flatten()
         .expect("the list is drawn");
     crate::motion::force_for_test(false);
     assert_eq!(drawn, placed, "{control:?}");
@@ -410,7 +407,8 @@ fn a_settings_dropdown_opened_with_the_mouse_shows_no_keyboard_cursor(cx: &mut T
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
     let _ = open_language_dropdown_scrolled(&ws, cx);
     let cursor = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.settings_dropdown_cursor_for_test())
+        read_settings(&ws, cx, |p, _| p.dropdown_cursor_for_test())
+            .flatten()
             .expect("open")
     };
     // The current choice is "Follow system", the first row.
@@ -568,8 +566,8 @@ fn a_dropdown_across_two_monitors_takes_the_monitor_of_its_aligned_edge(cx: &mut
     let button = cx.debug_bounds("language").expect("Language drawn");
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
-    let placed = ws
-        .update(cx, |ws, _| ws.settings_dropdown_placed_for_test())
+    let placed = read_settings(&ws, cx, |p, _| p.dropdown_placed_for_test())
+        .flatten()
         .expect("the list is placed");
     assert!(
         placed.left >= seam,

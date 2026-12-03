@@ -1464,13 +1464,42 @@ impl Explorer {
         if targets.is_empty() {
             return;
         }
-        // Servers have no Recycle Bin: deleting there is permanent, so it always asks.
-        let recycle = recycle && !targets.iter().any(|(p, _)| arke_core::remote::is_remote(p));
         let cursor = self.current_cursor().unwrap_or(0);
         let (paths, names): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
+        let reselect = (!self.search.mode).then_some((names, cursor));
+        self.delete_paths(paths, recycle, reselect, window, cx);
+    }
+
+    /// Files let go on the Recycle Bin (`dnd.rs`): recycled, or deleted permanently, asking first
+    /// as the Delete key does.
+    pub(crate) fn delete_dropped(
+        &mut self,
+        paths: Vec<PathBuf>,
+        recycle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        self.delete_paths(paths, recycle, None, window, cx);
+    }
+
+    /// Recycles or deletes `paths`; `reselect` is the selection's names and the cursor, for the
+    /// list to select what takes their place.
+    fn delete_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        recycle: bool,
+        reselect: Option<(Vec<Arc<str>>, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Servers have no Recycle Bin: deleting there is permanent, so it always asks.
+        let recycle = recycle && !paths.iter().any(|p| arke_core::remote::is_remote(p));
         let follow = OpFollowUp {
             dest: self.current_path().map(PathBuf::from),
-            deleted: (!self.search.mode).then_some((names, cursor)),
+            deleted: reselect,
             announce: recycle.then_some(Announce::Recycled(paths.len())),
             ..OpFollowUp::default()
         };

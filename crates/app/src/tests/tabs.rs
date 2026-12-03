@@ -544,6 +544,7 @@ fn the_workspace_name_comes_back_with_the_session(cx: &mut TestAppContext) {
         synced: false,
         home: false,
         page: None,
+        other: serde_json::Map::new(),
     };
     cx.update(|cx| {
         WorkspaceStore::global(cx).update(cx, |s, cx| {
@@ -561,7 +562,9 @@ fn the_workspace_name_comes_back_with_the_session(cx: &mut TestAppContext) {
         workspace: Some(SessionWorkspace {
             name: "Work".to_owned(),
             tabs: vec![0, 2],
+            other: serde_json::Map::new(),
         }),
+        other: serde_json::Map::new(),
     };
     let services = Services {
         fs,
@@ -589,6 +592,7 @@ fn the_workspace_name_comes_back_with_the_session(cx: &mut TestAppContext) {
             Some(SessionWorkspace {
                 name: "Work".to_owned(),
                 tabs: vec![0, 2],
+                other: serde_json::Map::new(),
             }),
             "saved again with the same tabs"
         );
@@ -869,8 +873,8 @@ fn unsplitting_from_the_right_keeps_the_left_side_first(cx: &mut TestAppContext)
 }
 
 /// The item the preview shows.
-fn previewing(v: &Explorer) -> Option<String> {
-    v.preview.as_ref().map(|p| p.entry.name.to_string())
+fn previewing(v: &Explorer, cx: &App) -> Option<String> {
+    v.preview.read(cx).shown().map(|p| p.entry.name.to_string())
 }
 
 /// A split tab has one preview, at its right end, showing the active side's item: switching
@@ -921,8 +925,8 @@ fn split_tab_shares_one_preview_that_follows_the_active_side(cx: &mut TestAppCon
 
     // The split opened on the right: its selection is previewed.
     right.update(cx, |e, cx| e.select_index(0, cx));
-    wait_until(cx, &right, "right previewed", |v| {
-        previewing(v).as_deref() == Some("right.txt")
+    wait_until_app(cx, &right, "right previewed", |v, cx| {
+        previewing(v, cx).as_deref() == Some("right.txt")
     });
     assert!(right.update(cx, |v, _| v.pane.preview_host.is_some()));
     assert!(left.update(cx, |v, _| v.pane.preview_host.is_none()));
@@ -932,19 +936,19 @@ fn split_tab_shares_one_preview_that_follows_the_active_side(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(ws.update(cx, |ws, _| ws.active_pane()), 0);
     left.update(cx, |e, cx| e.select_index(0, cx));
-    wait_until(cx, &left, "left previewed", |v| {
-        previewing(v).as_deref() == Some("left.txt")
+    wait_until_app(cx, &left, "left previewed", |v, cx| {
+        previewing(v, cx).as_deref() == Some("left.txt")
     });
     assert!(left.update(cx, |v, _| v.pane.preview_host.is_some()));
     assert!(right.update(cx, |v, _| v.pane.preview_host.is_none()));
-    assert_eq!(right.update(cx, |v, _| previewing(v)), None);
+    assert_eq!(right.update(cx, |v, cx| previewing(v, cx)), None);
 
     // And back by clicking into the right side.
     right.update(cx, |_, cx| cx.emit(ExplorerEvent::Activated));
-    wait_until(cx, &right, "right previewed again", |v| {
-        previewing(v).as_deref() == Some("right.txt")
+    wait_until_app(cx, &right, "right previewed again", |v, cx| {
+        previewing(v, cx).as_deref() == Some("right.txt")
     });
-    assert_eq!(left.update(cx, |v, _| previewing(v)), None);
+    assert_eq!(left.update(cx, |v, cx| previewing(v, cx)), None);
 
     // Unsplit: the kept pane draws its own preview again.
     right.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
@@ -958,7 +962,7 @@ fn split_tab_shares_one_preview_that_follows_the_active_side(cx: &mut TestAppCon
         "own preview again"
     );
     assert_eq!(
-        right.update(cx, |v, _| previewing(v)).as_deref(),
+        right.update(cx, |v, cx| previewing(v, cx)).as_deref(),
         Some("right.txt")
     );
 }
@@ -2045,7 +2049,7 @@ fn ctrl_b_slides_the_sidebar(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:"));
     let width = |cx: &mut VisualTestContext| cx.debug_bounds("sidebar-column").unwrap().size.width;
     let expanded =
-        |cx: &mut VisualTestContext| ws.update(cx, |ws, _| ws.sidebar_expand_serial_for_test());
+        |cx: &mut VisualTestContext| ws.update(cx, |ws, cx| ws.sidebar().read(cx).expand_serial());
 
     cx.simulate_keystrokes("ctrl-b");
     cx.run_until_parked();
@@ -2187,7 +2191,8 @@ fn the_collapsed_sidebar_opens_while_the_pointer_rests_on_it(cx: &mut TestAppCon
     change(cx, |st| st.sidebar_collapsed = true);
     assert!(!settings(cx).sidebar_peek, "off by default");
     change(cx, |st| st.sidebar_peek = true);
-    let peek = |cx: &mut VisualTestContext| ws.update(cx, |ws, _| ws.peek_for_test());
+    let peek =
+        |cx: &mut VisualTestContext| ws.update(cx, |ws, cx| ws.sidebar().read(cx).peek_open());
     let rail = cx.debug_bounds("sidebar-rail").unwrap().center();
     let content = gpui::point(crate::theme::sidebar_full_width() + gpui::px(200.), rail.y);
     let none = gpui::Modifiers::none();
@@ -2345,7 +2350,7 @@ fn tab_shown(cx: &mut VisualTestContext, ix: usize) -> bool {
 fn many_tabs_leave_the_places_alone(cx: &mut TestAppContext) {
     let (ws, cx) = sidebar_with_tabs(cx, 20, 1000.);
     // Less than a pixel: rounding, not squeezed.
-    assert!(ws.update(cx, |ws, _| ws.places_overflow_for_test()) < gpui::px(1.));
+    assert!(ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) < gpui::px(1.));
     assert!(tab_shown(cx, 0) && tab_shown(cx, 2), "the first tabs show");
     assert!(!tab_shown(cx, 19), "the rest scroll");
 }
@@ -2354,7 +2359,7 @@ fn many_tabs_leave_the_places_alone(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_short_window_keeps_three_tabs_then_shrinks_the_places(cx: &mut TestAppContext) {
     let (ws, cx) = sidebar_with_tabs(cx, 20, 520.);
-    assert!(ws.update(cx, |ws, _| ws.places_overflow_for_test()) > gpui::px(0.));
+    assert!(ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) > gpui::px(0.));
     for ix in 0..3 {
         assert!(tab_shown(cx, ix), "tab {ix} shows");
     }
@@ -2365,7 +2370,7 @@ fn a_short_window_keeps_three_tabs_then_shrinks_the_places(cx: &mut TestAppConte
 fn few_tabs_and_room_to_spare_scroll_nothing(cx: &mut TestAppContext) {
     let (ws, cx) = sidebar_with_tabs(cx, 3, 1000.);
     // Less than a pixel: rounding, not squeezed.
-    assert!(ws.update(cx, |ws, _| ws.places_overflow_for_test()) < gpui::px(1.));
+    assert!(ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) < gpui::px(1.));
     for ix in 0..3 {
         assert!(tab_shown(cx, ix), "tab {ix} shows");
     }
@@ -2429,7 +2434,7 @@ fn open_history_menu(
         ws.open_history_menu_for_test(view, back, gpui::point(gpui::px(100.), gpui::px(40.)), cx);
     });
     cx.run_until_parked();
-    ws.update(cx, |ws, _| ws.history_menu_labels_for_test())
+    ws.update(cx, |ws, _| ws.menu_labels())
 }
 
 fn pick_menu_row(ws: &Entity<Workspace>, cx: &mut VisualTestContext, ix: usize) {
@@ -2474,7 +2479,7 @@ fn history_menu_jumps_back_and_keeps_forward_consistent(cx: &mut TestAppContext)
     wait_until(cx, &view, "b", loaded(r"C:\b"));
     assert_eq!(at(cx), Some(p(r"C:\b")));
     assert_eq!(
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test()),
+        ws.update(cx, |ws, _| ws.menu_labels()),
         None,
         "choosing closes the menu"
     );
@@ -2887,7 +2892,7 @@ fn a_history_menu_row_goes_to_its_folder_after_the_history_moved(cx: &mut TestAp
         Some(vec!["b".into(), "src".into(), "src".into()])
     );
     assert_eq!(
-        ws.update(cx, |ws, _| ws.menu_details_for_test()),
+        ws.update(cx, |ws, _| ws.menu_details()),
         Some(vec![r"C:\".into(), r"C:\two".into(), r"C:\one".into()])
     );
     // C:\two\src, two steps back when the menu opened.
@@ -2895,10 +2900,7 @@ fn a_history_menu_row_goes_to_its_folder_after_the_history_moved(cx: &mut TestAp
 
     // Meanwhile the pane gets somewhere (a folder that was loading): its menu closes.
     go(&view, cx, r"C:\e");
-    assert_eq!(
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test()),
-        None
-    );
+    assert_eq!(ws.update(cx, |ws, _| ws.menu_labels()), None);
     ws.update_in(cx, |ws, window, cx| {
         ws.run_menu_row_for_test(row, window, cx);
     });
@@ -3104,10 +3106,7 @@ fn a_key_closes_the_menu_with_nothing_focused(cx: &mut TestAppContext) {
     cx.update(gpui::Window::blur);
     cx.simulate_keystrokes("x");
     cx.run_until_parked();
-    assert_eq!(
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test()),
-        None
-    );
+    assert_eq!(ws.update(cx, |ws, _| ws.menu_labels()), None);
 }
 
 /// Keys close the open menu (its rows name tabs and folders a key may move), and so does a tab
@@ -3122,10 +3121,7 @@ fn menus_close_on_keys_and_when_the_tabs_change(cx: &mut TestAppContext) {
     assert!(open_history_menu(&ws, &view, cx, true).is_some());
     cx.simulate_keystrokes("backspace");
     cx.run_until_parked();
-    assert_eq!(
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test()),
-        None
-    );
+    assert_eq!(ws.update(cx, |ws, _| ws.menu_labels()), None);
 
     open_tabs(&ws, cx, &[r"C:\c"]);
     // The tab menu of the second tab, then a tab closes before a row is chosen.
@@ -3133,10 +3129,7 @@ fn menus_close_on_keys_and_when_the_tabs_change(cx: &mut TestAppContext) {
     assert!(ws.update(cx, |ws, _| ws.menu_row_for_test(0)).is_some());
     ws.update_in(cx, |ws, window, cx| ws.close_tab(0, window, cx));
     cx.run_until_parked();
-    assert_eq!(
-        ws.update(cx, |ws, _| ws.history_menu_labels_for_test()),
-        None
-    );
+    assert_eq!(ws.update(cx, |ws, _| ws.menu_labels()), None);
     assert!(
         ws.update(cx, |ws, _| ws.menu_row_for_test(0)).is_none(),
         "no stale row to choose"
@@ -3346,6 +3339,7 @@ fn saved_workspaces_match_pinned_tabs_in_any_spelling(cx: &mut TestAppContext) {
         synced: false,
         home: false,
         page: None,
+        other: serde_json::Map::new(),
     };
     let tabs = vec![tab(r"c:\work\", true), tab(r"C:\x", false)];
     cx.update(|_, cx| {
@@ -3466,11 +3460,13 @@ fn restored_pinned_tabs_are_locked(cx: &mut TestAppContext) {
         synced: false,
         home: false,
         page: None,
+        other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
         tabs: vec![tab(r"C:\p", true), tab(r"C:\q", false)],
         active: 0,
+        other: serde_json::Map::new(),
     };
     let services = Services {
         fs,
@@ -3750,11 +3746,13 @@ fn session_restore_brings_back_several_home_tabs(cx: &mut TestAppContext) {
         synced: false,
         home,
         page: None,
+        other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
         tabs: vec![tab(r"C:\p", true), tab(r"C:\q", true), tab(r"C:\r", false)],
         active: 0,
+        other: serde_json::Map::new(),
     };
     let services = Services {
         fs,
@@ -3807,6 +3805,7 @@ fn session_restore_brings_back_settings_and_recycle_bin_tabs(cx: &mut TestAppCon
         synced: false,
         home: false,
         page,
+        other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
@@ -3817,6 +3816,7 @@ fn session_restore_brings_back_settings_and_recycle_bin_tabs(cx: &mut TestAppCon
             tab(r"C:\r", None),
         ],
         active: 1,
+        other: serde_json::Map::new(),
     };
     let services = Services {
         fs,
@@ -4015,7 +4015,7 @@ fn the_active_tab_highlight_travels_to_the_new_tab(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(active(&ws, cx), 0, "the switch itself is at once");
     let from = ws
-        .update(cx, |ws, _| ws.tab_glide_for_test())
+        .update(cx, |ws, cx| ws.sidebar().read(cx).tab_glide())
         .expect("the highlight travels");
     assert!(
         (from.top() - was.top()).abs() < gpui::px(0.5)
@@ -4029,7 +4029,7 @@ fn the_active_tab_highlight_travels_to_the_new_tab(cx: &mut TestAppContext) {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     assert_eq!(
-        ws.update(cx, |ws, _| ws.tab_glide_for_test()),
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).tab_glide()),
         None,
         "animations off: it is simply there"
     );

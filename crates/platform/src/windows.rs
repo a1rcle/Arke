@@ -36,6 +36,7 @@ pub mod pdf;
 pub mod picker;
 pub(crate) mod power;
 pub mod process;
+pub mod program_drop;
 pub(crate) mod purge;
 pub mod quick_access;
 pub mod recycle;

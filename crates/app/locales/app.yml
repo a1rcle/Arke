@@ -3716,6 +3716,30 @@ settings.confirm_recycle_desc:
   es: La eliminación permanente siempre requiere confirmación
   pt-BR: A exclusão permanente sempre exige confirmação
   ja: 完全に削除する場合は常に確認します
+settings.drag_default:
+  en: "Dragging files with no key held"
+  zh-TW: "不按任何鍵拖曳檔案時"
+  zh-CN: "不按任何键拖动文件时"
+  de: Dateien ohne gedrückte Taste ziehen
+  es: Arrastrar archivos sin pulsar ninguna tecla
+  pt-BR: Arrastar arquivos sem pressionar nenhuma tecla
+  ja: キーを押さずにファイルをドラッグしたとき
+settings.drag_default_explorer:
+  en: "Move on the same drive, copy to another"
+  zh-TW: "同一磁碟內移動，到其他磁碟則複製"
+  zh-CN: "同一驱动器内移动，到其他驱动器则复制"
+  de: Auf demselben Laufwerk verschieben, auf ein anderes kopieren
+  es: Mover en la misma unidad, copiar a otra
+  pt-BR: Mover na mesma unidade, copiar para outra
+  ja: 同じドライブでは移動、別のドライブにはコピー
+settings.drag_default_copy:
+  en: "Always copy"
+  zh-TW: "一律複製"
+  zh-CN: "始终复制"
+  de: Immer kopieren
+  es: Copiar siempre
+  pt-BR: Sempre copiar
+  ja: 常にコピー
 settings.warn_extension:
   en: "Warn when changing a file extension"
   zh-TW: "變更副檔名時先提醒"
@@ -7618,6 +7642,14 @@ dnd.no_target:
   es: Arrastre sobre una carpeta
   pt-BR: Arraste para uma pasta
   ja: フォルダーの上にドラッグしてください
+dnd.open_with:
+  en: Open with %{dest}
+  zh-TW: 以「%{dest}」開啟
+  zh-CN: 用“%{dest}”打开
+  de: Mit %{dest} öffnen
+  es: Abrir con %{dest}
+  pt-BR: Abrir com %{dest}
+  ja: "%{dest} で開く"
 
 # ─── Preview
 ctx.preview:
@@ -10946,7 +10978,7 @@ settings.everything_rebuild:
 
 # ─── Access keys of Arke's own context menus: the letter only, in every language. The key is the
 # first such letter in the matching menu.* label (the key names are in the access_tests of
-# explorer/menu.rs); Chinese and Japanese write it after the text, as "(C)". "-" is no key.
+# explorer/menu/access.rs); Chinese and Japanese write it after the text, as "(C)". "-" is no key.
 # Within one menu level every letter must differ (a unit test checks it for each language).
 access.open:
   en: "O"
@@ -11388,6 +11420,22 @@ access.drop_shortcut:
   es: "C"
   pt-BR: "A"
   ja: "S"
+access.drop_recycle:
+  en: "R"
+  zh-TW: "R"
+  zh-CN: "R"
+  de: "P"
+  es: "P"
+  pt-BR: "L"
+  ja: "R"
+access.drop_delete:
+  en: "D"
+  zh-TW: "D"
+  zh-CN: "D"
+  de: "E"
+  es: "E"
+  pt-BR: "E"
+  ja: "D"
 access.drop_cancel:
   en: "A"
   zh-TW: "A"

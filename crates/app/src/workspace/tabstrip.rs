@@ -33,6 +33,19 @@ pub(super) fn close_room() -> Pixels {
     theme::s_20() + theme::s_4()
 }
 
+/// The strip's own state, apart from the sidebar's: tabs on top don't draw the sidebar's tab list.
+#[derive(Default)]
+pub(super) struct Strip {
+    /// The strip, which scrolls sideways when the tabs don't fit.
+    pub(super) scroll: ScrollHandle,
+    /// The tab last scrolled into view there (the active one, once each time it changes), and
+    /// the strip's width then.
+    pub(super) revealed: std::cell::Cell<Option<(usize, Pixels)>>,
+    /// The tab on top the pointer rests on (its place), as the strip was last laid out: its
+    /// close button shows and takes its room from the title.
+    pub(super) hovered: Rc<std::cell::Cell<Option<usize>>>,
+}
+
 /// Whether the tabs overflow the strip and which ways it can scroll, as last laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct StripEdges {
@@ -110,7 +123,7 @@ fn hovered_tab(scroll: &ScrollHandle, window: &Window, cx: &App) -> Option<usize
 impl Workspace {
     /// A press on the scroll button at one end of the strip.
     fn scroll_strip(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let scroll = &self.sidebar_ui.strip_scroll;
+        let scroll = &self.strip.scroll;
         let view = scroll.bounds();
         let items: Vec<(Pixels, Pixels)> = (0..scroll.children_count())
             .filter_map(|ix| scroll.bounds_for_item(ix))
@@ -185,8 +198,8 @@ impl Workspace {
     /// drawn from. It settles at once: neither depends on what it changes (a hovered tab's title
     /// gives way inside the tab, which keeps its width).
     pub(super) fn strip_watch(&self, drawn: StripEdges) -> AnyElement {
-        let scroll = self.sidebar_ui.strip_scroll.clone();
-        let hovered = Rc::clone(&self.sidebar_ui.strip_hovered);
+        let scroll = self.strip.scroll.clone();
+        let hovered = Rc::clone(&self.strip.hovered);
         let drawn_hover = hovered.get();
         canvas(
             move |_, window, cx| {
@@ -208,7 +221,7 @@ impl Workspace {
     /// Whether tab `ix` on top shows its close button: it is the active tab, or the pointer rests
     /// on it.
     pub(super) fn strip_close_shown(&self, ix: usize) -> bool {
-        ix == self.active || self.sidebar_ui.strip_hovered.get() == Some(ix)
+        ix == self.active || self.strip.hovered.get() == Some(ix)
     }
 }
 
@@ -216,17 +229,17 @@ impl Workspace {
 impl Workspace {
     /// The strip's scroll offset (0 or less).
     pub(crate) fn strip_offset_for_test(&self) -> Pixels {
-        self.sidebar_ui.strip_scroll.offset().x
+        self.strip.scroll.offset().x
     }
 
     /// The strip's largest scroll offset.
     pub(crate) fn strip_max_offset_for_test(&self) -> Pixels {
-        self.sidebar_ui.strip_scroll.max_offset().x
+        self.strip.scroll.max_offset().x
     }
 
     /// Whether the strip's back and forward buttons work.
     pub(crate) fn strip_edges_for_test(&self) -> (bool, bool) {
-        let edges = StripEdges::of(&self.sidebar_ui.strip_scroll);
+        let edges = StripEdges::of(&self.strip.scroll);
         (edges.back, edges.forward)
     }
 }

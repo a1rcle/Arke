@@ -21,7 +21,7 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use super::{LAST_TOGGLE, Workspace};
+use super::SettingsPanel;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::text_input::{InputEvent, TextInput};
@@ -67,10 +67,10 @@ pub(super) struct Search {
 
 impl Search {
     /// An empty box, Tab stops at it.
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsPanel>) -> Self {
         let input =
             cx.new(|cx| TextInput::new(t!("settings.find_setting").to_string(), cx).key_stop());
-        let subscription = cx.subscribe_in(&input, window, Workspace::on_settings_search);
+        let subscription = cx.subscribe_in(&input, window, SettingsPanel::on_settings_search);
         Self {
             input,
             _input: subscription,
@@ -102,13 +102,15 @@ impl Search {
     }
 
     /// A page was picked from the categories: the box empties (the page shows) and a hit's row
-    /// is no longer lit.
-    pub(super) fn left(&mut self, cx: &mut App) {
-        self.flash = None;
+    /// is no longer lit. Whether that changed what the page shows.
+    pub(super) fn left(&mut self, cx: &mut App) -> bool {
+        let lit = self.flash.take().is_some();
         self.cursor = 0;
-        if !self.input.read(cx).text().is_empty() {
+        let typed = !self.input.read(cx).text().is_empty();
+        if typed {
             self.input.update(cx, |i, cx| i.set_text("", cx));
         }
+        lit || typed
     }
 
     /// The hits for `query` among `rows` (from [`finish`]) and the page names (`pages`, in
@@ -119,7 +121,7 @@ impl Search {
         rows: Vec<Row>,
         pages: &[(SharedString, Icon)],
         focused: bool,
-        cx: &mut Context<Workspace>,
+        cx: &mut Context<SettingsPanel>,
     ) -> AnyElement {
         let mut all: Vec<Row> = pages
             .iter()
@@ -202,10 +204,6 @@ pub(super) fn note(title: &str, desc: Option<&str>) -> Option<usize> {
 }
 
 /// A row made on the current page was dropped before it was shown.
-#[expect(
-    dead_code,
-    reason = "kept for callers that conditionally drop a recorded settings row"
-)]
 pub(super) fn forget(title: &str) {
     BUILD.with_borrow_mut(|b| {
         let page = b.page;
@@ -351,7 +349,7 @@ fn results_list(
     hits: &[Row],
     pages: &[(SharedString, Icon)],
     cursor: Option<usize>,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let page_name = |page: usize| pages.get(page).map_or_default(|(t, _)| t.clone());
     let announce = cursor
@@ -402,7 +400,7 @@ fn hit_row(
     icon: Icon,
     page_name: SharedString,
     on: bool,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let title = hit.title.clone();
     let spoken = (title.clone(), page_name.clone());
@@ -445,7 +443,7 @@ fn hit_row(
 pub(super) fn search_box(
     search: &Search,
     window: &Window,
-    cx: &mut Context<Workspace>,
+    cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
     let focused = search.input.focus_handle(cx).is_focused(window);
     let typed = !search.input.read(cx).text().is_empty();
@@ -477,7 +475,7 @@ pub(super) fn search_box(
 }
 
 /// The × in the box: empties it, the cursor stays in it.
-fn clear_button(cx: &mut Context<Workspace>) -> impl IntoElement {
+fn clear_button(cx: &mut Context<SettingsPanel>) -> impl IntoElement {
     crate::components::IconButton::new(
         "settings-search-clear",
         Icon::Close,
@@ -486,18 +484,15 @@ fn clear_button(cx: &mut Context<Workspace>) -> impl IntoElement {
     .size(crate::components::IconButtonSize::Small)
     .into_div()
     .on_click(cx.listener(|this, _, window, cx| {
-        let Some(page) = &mut this.pages.settings else {
-            return;
-        };
-        let input = page.search.input.clone();
-        page.search.cursor = 0;
+        let input = this.search.input.clone();
+        this.search.cursor = 0;
         input.update(cx, |i, cx| i.set_text("", cx));
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }))
 }
 
-impl Workspace {
+impl SettingsPanel {
     /// Typing in the search box shows the hits; Enter goes to the one under the cursor; Esc
     /// empties the box, and in an empty box gives the focus back to the page.
     fn on_settings_search(
@@ -507,25 +502,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(page) = &mut self.pages.settings else {
-            return;
-        };
         match event {
             InputEvent::Changed => {
-                page.search.cursor = 0;
-                page.search.flash = None;
+                self.search.cursor = 0;
+                self.search.flash = None;
                 // The hits start at the top, whatever the page was scrolled to.
-                page.scroll.set_offset(point(px(0.), px(0.)));
+                self.scroll.set_offset(point(px(0.), px(0.)));
             }
             InputEvent::Confirm => {
-                let cursor = page.search.cursor;
+                let cursor = self.search.cursor;
                 self.settings_search_go(cursor, window, cx);
                 return;
             }
             InputEvent::Cancel => {
-                page.search.cursor = 0;
+                self.search.cursor = 0;
                 if input.read(cx).text().is_empty() {
-                    window.focus(&page.focus, cx);
+                    window.focus(&self.focus, cx);
                 } else {
                     input.update(cx, |i, cx| i.set_text("", cx));
                 }
@@ -542,15 +534,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(page) = &self.pages.settings else {
-            return;
-        };
         // Not from under the "Remove Arke" dialog.
         #[cfg(windows)]
-        if page.uninstall.is_some() {
+        if self.uninstall.is_some() {
             return;
         }
-        let input = page.search.input.clone();
+        let input = self.search.input.clone();
         window.focus(&input.focus_handle(cx), cx);
         input.update(cx, TextInput::select_all_text);
         cx.notify();
@@ -564,17 +553,14 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(page) = &mut self.pages.settings else {
-            return false;
-        };
-        if !page.search.input.focus_handle(cx).is_focused(window)
-            || page.search.query(cx).is_empty()
+        if !self.search.input.focus_handle(cx).is_focused(window)
+            || self.search.query(cx).is_empty()
         {
             return false;
         }
-        let last = page.search.hits.borrow().len().saturating_sub(1);
-        let at = page.search.cursor.min(last);
-        page.search.cursor = if down {
+        let last = self.search.hits.borrow().len().saturating_sub(1);
+        let at = self.search.cursor.min(last);
+        self.search.cursor = if down {
             (at + 1).min(last)
         } else {
             at.saturating_sub(1)
@@ -591,58 +577,52 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(page) = &mut self.pages.settings else {
+        let Some(hit) = self.search.hits.borrow().get(ix).cloned() else {
             return;
         };
-        let Some(hit) = page.search.hits.borrow().get(ix).cloned() else {
-            return;
-        };
-        page.category = hit.page;
-        page.dropdown = None;
-        LAST_TOGGLE.set(None);
-        page.scroll.set_offset(point(px(0.), px(0.)));
-        page.search.jumps += 1;
-        page.search.flash = (!hit.whole_page).then(|| Flash {
+        self.category = hit.page;
+        self.dropdown = None;
+        crate::components::Switch::settle();
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.search.jumps += 1;
+        self.search.flash = (!hit.whole_page).then(|| Flash {
             page: hit.page,
             title: hit.title.clone(),
-            serial: page.search.jumps,
+            serial: self.search.jumps,
         });
-        REVEAL.set(page.search.flash.is_some());
-        page.search.cursor = 0;
-        page.search.hits.borrow_mut().clear();
-        let input = page.search.input.clone();
-        let focus = page.focus.clone();
+        REVEAL.set(self.search.flash.is_some());
+        self.search.cursor = 0;
+        self.search.hits.borrow_mut().clear();
+        let input = self.search.input.clone();
+        let focus = self.focus.clone();
         input.update(cx, |i, cx| i.set_text("", cx));
         window.focus(&focus, cx);
         cx.notify();
     }
 
     #[cfg(test)]
-    pub(crate) fn settings_search_for_test(&self) -> Option<Entity<TextInput>> {
-        self.pages.settings.as_ref().map(|p| p.search.input.clone())
+    pub(crate) fn search_for_test(&self) -> Entity<TextInput> {
+        self.search.input.clone()
     }
 
     /// The hits as last drawn: each one's page and title.
     #[cfg(test)]
-    pub(crate) fn settings_search_hits_for_test(&self) -> Vec<(usize, String)> {
-        self.pages.settings.as_ref().map_or_default(|p| {
-            p.search
-                .hits
-                .borrow()
-                .iter()
-                .map(|r| (r.page, r.title.to_string()))
-                .collect()
-        })
+    pub(crate) fn search_hits_for_test(&self) -> Vec<(usize, String)> {
+        self.search
+            .hits
+            .borrow()
+            .iter()
+            .map(|r| (r.page, r.title.to_string()))
+            .collect()
     }
 
     /// The page shown and the row a hit lit there, if any.
     #[cfg(test)]
-    pub(crate) fn settings_search_target_for_test(&self) -> Option<(usize, Option<String>)> {
-        let page = self.pages.settings.as_ref()?;
-        Some((
-            page.category,
-            page.search.flash.as_ref().map(|f| f.title.to_string()),
-        ))
+    pub(crate) fn search_target_for_test(&self) -> (usize, Option<String>) {
+        (
+            self.category,
+            self.search.flash.as_ref().map(|f| f.title.to_string()),
+        )
     }
 }
 

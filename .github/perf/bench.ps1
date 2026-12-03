@@ -8,6 +8,9 @@
 # - startup benchmark (`arke <folder> --bench startup`, opens a window): first frame and first
 #   full listing of the same folder, and the peak working set sampled while it ran. A runner
 #   without a usable display or GPU can't open it; that is reported, not failed.
+# - scroll benchmark (`arke <folder> --bench scroll`, opens a window): scrolls the same folder to the
+#   bottom, 40 rows a frame, with the frame log on (`ARKE_FRAME_LOG`). The median and 90th
+#   percentile of each scroll frame's CPU time, from the window's render to the end of its paint.
 # - The two builds run alternately (the order flips every round) so drift on the runner hits both
 #   alike, after one discarded warm-up run each. The medians are compared.
 # - A median that is worse than the base by more than the threshold (and by more than a minimum
@@ -86,12 +89,40 @@ function Invoke-Window([string] $exe) {
     return $r
 }
 
+# `arke <folder> --bench scroll` with the frame log on. The log has one line per frame; the last
+# items / 40 of them are the scroll (the ones before open the window and list the folder).
+function Invoke-Scroll([string] $exe) {
+    $out = Join-Path $temp ("scroll-" + [guid]::NewGuid() + '.txt')
+    $log = Join-Path $temp ("frames-" + [guid]::NewGuid() + '.tsv')
+    $r = @{}
+    try {
+        $env:ARKE_FRAME_LOG = $log
+        $p = Start-Process -FilePath $exe -ArgumentList @($folder, '--bench', 'scroll', '--bench-out', $out, '--no-resident') -PassThru
+        if (-not $p.WaitForExit(180000)) { $p.Kill() }
+        $scrollFrames = [int][math]::Floor(100000 / 40)
+        if (Test-Path $log) {
+            $cpu = @(Get-Content $log | Select-Object -Skip 1 | ForEach-Object { [double](($_ -split "`t")[2]) })
+            if ($cpu.Count -gt $scrollFrames) {
+                $sorted = @($cpu[($cpu.Count - $scrollFrames)..($cpu.Count - 1)] | Sort-Object)
+                $r['frame_cpu_ms'] = Get-Median $sorted
+                $r['frame_cpu_p90_ms'] = $sorted[[int][math]::Floor(0.9 * ($sorted.Count - 1))]
+            }
+        }
+    } catch {
+        Write-Host "scroll benchmark did not run: $_"
+    } finally {
+        Remove-Item Env:ARKE_FRAME_LOG -ErrorAction SilentlyContinue
+    }
+    Remove-Item $out, $log -ErrorAction SilentlyContinue
+    return $r
+}
+
 # Warm-up, then $Runs rounds with the order flipping each round. Returns @{ base = @{metric=[samples]}; head = ... }.
-function Measure-Pair([scriptblock] $run) {
+function Measure-Pair([scriptblock] $run, [int] $rounds = $Runs) {
     $samples = @{ base = @{}; head = @{} }
     $null = & $run $Base
     $null = & $run $Head
-    for ($i = 0; $i -lt $Runs; $i++) {
+    for ($i = 0; $i -lt $rounds; $i++) {
         $order = if ($i % 2 -eq 0) { @('base', 'head') } else { @('head', 'base') }
         foreach ($side in $order) {
             $exe = if ($side -eq 'base') { $Base } else { $Head }
@@ -159,6 +190,24 @@ if ($window.head.Count -eq 0) {
         , @('peak_mb', 'peak working set', 'MB')
     )
 }
+
+# Each run scrolls 2,500 frames, so fewer rounds than the others.
+$scroll = Measure-Pair { param($exe) Invoke-Scroll $exe } 3
+if ($scroll.head.Count -eq 0) {
+    Add-Content -Path $summary -Value @('### Scrolling (window)', '', 'The scroll benchmark could not run on this runner. Not compared.', '')
+} else {
+    # Frame times are a few milliseconds: any worsening above the percentage counts.
+    $savedMin = $MinMs
+    $MinMs = 0.5
+    Add-Table 'scrolling the 100k folder (CPU per frame)' $scroll @(
+        , @('frame_cpu_ms', 'median frame', 'ms')
+        , @('frame_cpu_p90_ms', '90th percentile frame', 'ms')
+    )
+    $MinMs = $savedMin
+}
+
+# The same tables in the log, where they can be read without opening the run's page.
+Get-Content -Path $summary | Write-Host
 
 foreach ($line in $regressions) { Write-Host "::warning title=Performance::$line" }
 if ($regressions.Count -gt 0) {

@@ -1,6 +1,7 @@
 //! GPUI tests: the preview pane and Quick Look.
 
 use super::*;
+use crate::explorer::{PreviewBody, PreviewData};
 
 /// The preview pane shows the selection, not the keyboard cursor: once nothing is selected
 /// (Esc here), it goes back to its empty state.
@@ -16,21 +17,23 @@ fn preview_pane_empties_when_the_selection_is_cleared(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "a.txt previewed", |v| {
+    wait_until_app(cx, &view, "a.txt previewed", |v, cx| {
         v.preview
-            .as_ref()
+            .read(cx)
+            .shown()
             .is_some_and(|p| p.entry.name.as_ref() == "a.txt")
     });
     cx.simulate_keystrokes("escape");
-    wait_until(cx, &view, "preview cleared", |v| {
-        v.selection.is_empty() && v.preview.is_none()
+    wait_until_app(cx, &view, "preview cleared", |v, cx| {
+        v.selection.is_empty() && v.preview.read(cx).shown().is_none()
     });
     // The cursor is still on a.txt (arrow keys continue from there); selecting it again brings the
     // preview back.
     cx.simulate_keystrokes("ctrl-space");
-    wait_until(cx, &view, "a.txt previewed again", |v| {
+    wait_until_app(cx, &view, "a.txt previewed again", |v, cx| {
         v.preview
-            .as_ref()
+            .read(cx)
+            .shown()
             .is_some_and(|p| p.entry.name.as_ref() == "a.txt")
     });
 }
@@ -51,13 +54,14 @@ fn quick_look_buttons_move_and_open(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\q"));
     cx.simulate_keystrokes("down space");
     let previewing = |name: &'static str| {
-        move |v: &Explorer| {
+        move |v: &Explorer, cx: &App| {
             v.preview
-                .as_ref()
+                .read(cx)
+                .shown()
                 .is_some_and(|p| p.entry.name.as_ref() == name)
         }
     };
-    wait_until(cx, &view, "folder preview", previewing("sub"));
+    wait_until_app(cx, &view, "folder preview", previewing("sub"));
     let click = |cx: &mut VisualTestContext, id: &'static str| {
         cx.run_until_parked();
         let bounds = cx
@@ -67,7 +71,7 @@ fn quick_look_buttons_move_and_open(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     click(cx, "ql-next-item");
-    wait_until(cx, &view, "next item", previewing("a.txt"));
+    wait_until_app(cx, &view, "next item", previewing("a.txt"));
     assert!(
         view.update(cx, |v, _| v.quick_look.open),
         "Quick Look stays open"
@@ -75,15 +79,16 @@ fn quick_look_buttons_move_and_open(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.txt"]);
     // Nothing to show: a large icon and an Open button instead of a blank card.
     click(cx, "ql-next-item");
-    wait_until(cx, &view, "binary file", |v| {
+    wait_until_app(cx, &view, "binary file", |v, cx| {
         v.preview
-            .as_ref()
-            .is_some_and(|p| matches!(p.body, crate::explorer::PreviewBody::Nothing))
+            .read(cx)
+            .shown()
+            .is_some_and(|p| matches!(p.body, PreviewBody::Nothing))
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("ql-empty-open").is_some());
     cx.simulate_keystrokes("up up");
-    wait_until(cx, &view, "back on the folder", previewing("sub"));
+    wait_until_app(cx, &view, "back on the folder", previewing("sub"));
     click(cx, "ql-open");
     wait_until(cx, &view, "entered", loaded(r"C:\q\sub"));
     assert!(!view.update(cx, |v, _| v.quick_look.open));
@@ -103,26 +108,25 @@ fn space_opens_quick_look_with_text_preview(cx: &mut TestAppContext) {
     wait_until(cx, &view, "load", loaded(r"C:\q"));
     cx.simulate_keystrokes("down space");
     assert!(view.update(cx, |v, _| v.quick_look.open));
-    wait_until(cx, &view, "text preview", |v| {
+    wait_until_app(cx, &view, "text preview", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(body) if body.text().is_some_and(|t| t.contains("world"))
         )
     });
     // Down to the next item: a binary file has nothing to preview.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "binary file", |v| {
-        v.preview.as_ref().is_some_and(|p| {
-            p.entry.name.as_ref() == "b.bin"
-                && matches!(p.body, crate::explorer::PreviewBody::Nothing)
+    wait_until_app(cx, &view, "binary file", |v, cx| {
+        v.preview.read(cx).shown().is_some_and(|p| {
+            p.entry.name.as_ref() == "b.bin" && matches!(p.body, PreviewBody::Nothing)
         })
     });
     // Markdown gets its own layout.
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "Markdown preview", |v| {
+    wait_until_app(cx, &view, "Markdown preview", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
-            Some(crate::explorer::PreviewBody::Markdown(doc)) if matches!(
+            v.preview.read(cx).shown().map(|p| &p.body),
+            Some(PreviewBody::Markdown(doc)) if matches!(
                 doc.blocks.first(),
                 Some(arke_core::markdown::Block::Heading { level: 1, text }) if text.text == "Title"
             )
@@ -207,4 +211,52 @@ fn quick_look_owns_the_wheel_and_closes_for_good(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.quick_look.open));
     cx.deactivate_window();
     assert!(!view.update(cx, |v, _| v.quick_look.open));
+}
+
+/// A read of the preview lands in the preview alone: it redraws, and the pane around it (its
+/// list, toolbar and status row) isn't asked to.
+#[gpui::test]
+fn a_landing_preview_redraws_only_the_preview(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\p", vec![file("a.txt", 5), file("b.txt", 5)]);
+    fs.set_content(Path::new(r"C:\p\a.txt"), b"hello".to_vec());
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    view.update(cx, |v, cx| {
+        v.display.preview_pane = true;
+        cx.notify();
+    });
+    cx.simulate_keystrokes("down");
+    wait_until_app(cx, &view, "a.txt read", |v, cx| {
+        v.preview.read(cx).shown().is_some_and(|p| {
+            p.entry.name.as_ref() == "a.txt" && matches!(p.body, PreviewBody::Text { .. })
+        })
+    });
+    cx.run_until_parked();
+
+    let preview = view.read_with(cx, |v, _| v.preview.clone());
+    let pane_notified = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+    let preview_notified = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+    let _pane = {
+        let count = std::rc::Rc::clone(&pane_notified);
+        cx.update(|_, cx| cx.observe(&view, move |_, _| count.set(count.get() + 1)))
+    };
+    let _preview = {
+        let count = std::rc::Rc::clone(&preview_notified);
+        cx.update(|_, cx| cx.observe(&preview, move |_, _| count.set(count.get() + 1)))
+    };
+
+    view.update(cx, |v, cx| {
+        v.preview_landed_for_test(PreviewData::Unreadable("gone".into()), cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        preview.read_with(cx, |p, _| p
+            .shown()
+            .is_some_and(|p| matches!(p.body, PreviewBody::Unreadable(_)))),
+        "the read landed"
+    );
+    assert!(preview_notified.get() >= 1, "the preview redrew");
+    assert_eq!(pane_notified.get(), 0, "the pane was asked to redraw");
 }

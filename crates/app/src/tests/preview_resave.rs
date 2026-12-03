@@ -14,13 +14,15 @@ fn note(size: u64, secs: u64) -> Entry {
 }
 
 /// The text the preview shows, once it has loaded.
-fn shown_text(v: &Explorer) -> Option<String> {
-    v.preview.as_ref()?.body.text()
+fn shown_text(v: &Explorer, cx: &App) -> Option<String> {
+    v.preview.read(cx).shown()?.body.text()
 }
 
-fn size_row(v: &Explorer) -> Option<String> {
+fn size_row(v: &Explorer, cx: &App) -> Option<String> {
     let label = t!("col.size").to_string();
-    v.preview_info_for_test()
+    v.preview
+        .read(cx)
+        .preview_info_for_test()
         .into_iter()
         .find_map(|(k, value)| (k == label).then_some(value))
 }
@@ -42,15 +44,15 @@ fn previewed_note<'a>(
         cx.notify();
     });
     cx.simulate_keystrokes("down");
-    wait_until(cx, &view, "previewed", |v| {
-        shown_text(v).is_some_and(|t| t.contains(old))
+    wait_until_app(cx, &view, "previewed", |v, cx| {
+        shown_text(v, cx).is_some_and(|t| t.contains(old))
     });
     (view, cx)
 }
 
 fn wait_text(cx: &mut VisualTestContext, view: &Entity<Explorer>, want: &'static str) {
-    wait_until(cx, view, "the new text", move |v| {
-        shown_text(v).is_some_and(|t| t.contains(want))
+    wait_until_app(cx, view, "the new text", move |v, cx| {
+        shown_text(v, cx).is_some_and(|t| t.contains(want))
     });
 }
 
@@ -59,14 +61,16 @@ fn wait_text(cx: &mut VisualTestContext, view: &Entity<Explorer>, want: &'static
 fn written_in_place_updates_the_preview_and_the_size(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let (view, cx) = previewed_note(cx, &fs, "old");
-    let before = view.update(cx, |v, _| size_row(v));
+    let before = view.update(cx, |v, cx| size_row(v, cx));
     fs.set_content(r"C:\r\note.txt", b"a longer new text".to_vec());
     fs.add_entry(Path::new(r"C:\r"), note(17, 5));
     fs.emit_changed(Path::new(r"C:\r"), &["note.txt"]);
     wait_text(cx, &view, "a longer new text");
-    let after = view.update(cx, |v, _| size_row(v));
+    let after = view.update(cx, |v, cx| size_row(v, cx));
     assert_ne!(before, after);
-    let modified = view.update(cx, |v, _| v.preview.as_ref().and_then(|p| p.entry.modified));
+    let modified = view.update(cx, |v, cx| {
+        v.preview.read(cx).shown().and_then(|p| p.entry.modified)
+    });
     assert_eq!(modified, Some(at(5)));
 }
 
@@ -102,9 +106,9 @@ fn a_save_during_a_slow_load_does_not_keep_the_old_text(cx: &mut TestAppContext)
     });
     cx.simulate_keystrokes("down");
     // The first read is under way; the file is saved now.
-    wait_until(cx, &view, "loading", |v| {
+    wait_until_app(cx, &view, "loading", |v, cx| {
         matches!(
-            v.preview.as_ref().map(|p| &p.body),
+            v.preview.read(cx).shown().map(|p| &p.body),
             Some(PreviewBody::Loading(_))
         )
     });
@@ -116,7 +120,7 @@ fn a_save_during_a_slow_load_does_not_keep_the_old_text(cx: &mut TestAppContext)
     std::thread::sleep(Duration::from_millis(900));
     cx.run_until_parked();
     assert_eq!(
-        view.update(cx, |v, _| shown_text(v)).as_deref(),
+        view.update(cx, |v, cx| shown_text(v, cx)).as_deref(),
         Some("new")
     );
 }
@@ -126,13 +130,16 @@ fn a_save_during_a_slow_load_does_not_keep_the_old_text(cx: &mut TestAppContext)
 fn an_unchanged_entry_keeps_the_preview(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let (view, cx) = previewed_note(cx, &fs, "same");
-    let gen_before = view.update(cx, |v, _| v.previewer.generation);
+    let gen_before = view.update(cx, |v, cx| v.preview.read(cx).previewer.generation);
     fs.emit_changed(Path::new(r"C:\r"), &["note.txt"]);
     std::thread::sleep(Duration::from_millis(400));
     cx.run_until_parked();
-    assert_eq!(view.update(cx, |v, _| v.previewer.generation), gen_before);
     assert_eq!(
-        view.update(cx, |v, _| shown_text(v)).as_deref(),
+        view.update(cx, |v, cx| v.preview.read(cx).previewer.generation),
+        gen_before
+    );
+    assert_eq!(
+        view.update(cx, |v, cx| shown_text(v, cx)).as_deref(),
         Some("same")
     );
 }

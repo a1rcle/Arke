@@ -15,7 +15,7 @@ use crate::assets::Icon;
 use crate::theme::{self, UiFont as _};
 
 /// Code font (the text and code previews use the same).
-const MONO: &str = "Cascadia Mono";
+const MONO: &str = theme::MONO_FONT;
 
 /// One Markdown document. `large` is Quick Look: bigger text and more room between blocks.
 pub(super) fn markdown(doc: &Doc, large: bool) -> AnyElement {
@@ -342,11 +342,12 @@ fn text_run(len: usize, style: Style, weight: FontWeight, tone: Tone) -> TextRun
     }
 }
 
-/// `[x]` / `[ ]` drawn like Arke's check boxes.
+/// `[x]` / `[ ]` drawn like Arke's check boxes (`components::Checkbox`'s box: 16 px, the strong
+/// line's edge).
 fn task_box(done: bool) -> AnyElement {
     div()
-        .mt(crate::theme::scaled_px(3.))
-        .size(crate::theme::scaled_px(14.))
+        .mt(theme::s_2())
+        .size(theme::icon())
         .flex()
         .items_center()
         .justify_center()
@@ -355,12 +356,12 @@ fn task_box(done: bool) -> AnyElement {
         .when(done, |d| {
             d.bg(theme::signal()).border_color(theme::signal())
         })
-        .when(!done, |d| d.border_color(theme::text_subtle()))
+        .when(!done, |d| d.border_color(theme::line_strong()))
         .when(done, |d| {
             d.child(
                 svg()
                     .path(Icon::Check.path())
-                    .size(crate::theme::scaled_px(10.))
+                    .size(theme::icon_sm())
                     .text_color(theme::on_signal()),
             )
         })

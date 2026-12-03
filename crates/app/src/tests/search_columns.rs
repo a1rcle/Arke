@@ -1,6 +1,6 @@
-//! GPUI tests for the search results' columns (`explorer/details.rs`, `explorer/view.rs`): the
-//! Location column's divider (#624) and how it shortens a long path (#625), and the Modified
-//! column cutting its date when narrow (#626).
+//! GPUI tests for the search results' columns (`explorer/details.rs`,
+//! `explorer/view/list.rs`): the Location column's divider (#624) and how it shortens a long path
+//! (#625), and the Modified column cutting its date when narrow (#626).
 
 use gpui::{Modifiers, MouseButton, Pixels, Styled as _, point, px};
 
@@ -29,9 +29,11 @@ fn search<'a>(
     count: usize,
 ) -> (Entity<Explorer>, &'a mut VisualTestContext) {
     // Widths are process-wide; start from the defaults.
-    for col in [Col::Location, Col::Modified, Col::Size] {
-        crate::prefs::set_width(col, None);
-    }
+    cx.update(|cx| {
+        for col in [Col::Location, Col::Modified, Col::Size] {
+            crate::prefs::set_width(col, None, cx);
+        }
+    });
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\s");
     wait_until(cx, &view, "load", loaded(r"C:\s"));
     cx.dispatch_action(FocusSearch);
@@ -108,7 +110,7 @@ fn the_location_column_can_be_resized(cx: &mut TestAppContext) {
     });
     assert_eq!(saved, Some(f32::from(wider).round() as u16));
     drop(view);
-    crate::prefs::set_width(Col::Location, None);
+    cx.update(|_, cx| crate::prefs::set_width(Col::Location, None, cx));
 }
 
 /// A path longer than the column stays inside it and loses its middle, as in Explorer: the
@@ -137,7 +139,7 @@ fn a_long_location_keeps_its_start_and_its_last_folder(cx: &mut TestAppContext) 
         Some(gpui::WhiteSpace::Nowrap)
     ));
     assert!(matches!(style.overflow.x, Some(gpui::Overflow::Hidden)));
-    crate::prefs::set_width(Col::Location, None);
+    cx.update(|_, cx| crate::prefs::set_width(Col::Location, None, cx));
 }
 
 /// Narrowing the Modified column cuts the date inside it; the cell stays the column's width and
@@ -146,7 +148,7 @@ fn a_long_location_keeps_its_start_and_its_last_folder(cx: &mut TestAppContext) 
 fn a_narrow_date_column_clips_its_date(cx: &mut TestAppContext) {
     let (view, cx) = search(cx, deep_fs(), "plan", 1);
     let narrow = px(56.);
-    crate::prefs::set_width(Col::Modified, Some(narrow));
+    cx.update(|_, cx| crate::prefs::set_width(Col::Modified, Some(narrow), cx));
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
 
@@ -170,5 +172,5 @@ fn a_narrow_date_column_clips_its_date(cx: &mut TestAppContext) {
         style.text.text_overflow,
         Some(gpui::TextOverflow::Truncate(_))
     ));
-    crate::prefs::set_width(Col::Modified, None);
+    cx.update(|_, cx| crate::prefs::set_width(Col::Modified, None, cx));
 }

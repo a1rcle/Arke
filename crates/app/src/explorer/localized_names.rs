@@ -175,7 +175,7 @@ impl Explorer {
     pub(crate) fn shown_name_of(&self, entry: &Entry) -> SharedString {
         match &entry.shown {
             Some(shown) => SharedString::from(shown.to_string()),
-            None => super::view::shown_name(entry, self.display.show_extensions),
+            None => super::view::cells::shown_name(entry, self.display.show_extensions),
         }
     }
 }

@@ -2,12 +2,15 @@
 //! widths and their order, the width the preview pane was dragged to, and the column view's
 //! column widths.
 //!
-//! App-wide like theme and accent: changes are stored here and all windows redraw (`theme::look`
-//! bumps). Rows read from here while drawing, so tabs don't each keep a copy.
+//! App-wide like theme and accent: the values are stored here, and rows read them while drawing
+//! (without `cx`), so tabs don't each keep a copy. Every change goes through a setter that takes
+//! `cx` and bumps [`Revision`], which the views drawing columns or the preview follow
+//! (`redraw::Stores::PREFS`): they redraw in every window, also while a column is dragged in
+//! another.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use gpui::{Pixels, px};
+use gpui::{App, Global, Pixels, px};
 use parking_lot::RwLock;
 
 use crate::settings::Settings;
@@ -33,6 +36,21 @@ static PREVIEW_SPLIT: AtomicU32 = AtomicU32::new(0);
 static VIEW_COLUMN_W: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// The columns after Name, left to right.
 static ORDER: RwLock<[Col; Col::MOVABLE.len()]> = RwLock::new(Col::MOVABLE);
+
+/// Changes whenever a preference here does. The views that draw from these follow it
+/// (`redraw::Stores::PREFS`); the values stay in the statics above.
+#[derive(Default)]
+pub(crate) struct Revision(u64);
+
+impl Global for Revision {}
+
+/// Tells the views drawing from these preferences that one changed.
+fn note_change(cx: &mut App) {
+    let next = cx
+        .try_global::<Revision>()
+        .map_or(1, |r| r.0.wrapping_add(1));
+    cx.set_global(Revision(next));
+}
 
 /// Columns in Details view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -220,12 +238,12 @@ pub(crate) fn user_width(col: Col) -> Option<Pixels> {
     }
 }
 
-/// Set a width while dragging (`None` resets); redraws all windows on change. Saving is up to the
-/// caller (on release).
-pub(crate) fn set_width(col: Col, width: Option<Pixels>) {
+/// Set a width while dragging (`None` resets); the lists in every window redraw on change. Saving
+/// is up to the caller (on release).
+pub(crate) fn set_width(col: Col, width: Option<Pixels>, cx: &mut App) {
     let value = width.map_or(0, |w| f32::from(col.clamp(w)).round() as u32);
     if col.slot().swap(value, Ordering::Relaxed) != value {
-        theme::touch();
+        note_change(cx);
     }
 }
 
@@ -244,12 +262,12 @@ pub(crate) fn preview_width() -> Option<Pixels> {
     }
 }
 
-/// Set the preview pane width while dragging (`None` goes back to automatic); redraws all windows
-/// on change. The caller clamps it and saves it on release.
-pub(crate) fn set_preview_width(width: Option<Pixels>) {
+/// Set the preview pane width while dragging (`None` goes back to automatic); every window redraws
+/// it on change. The caller clamps it and saves it on release.
+pub(crate) fn set_preview_width(width: Option<Pixels>, cx: &mut App) {
     let value = width.map_or(0, |w| f32::from(w).round().max(1.) as u32);
     if PREVIEW_W.swap(value, Ordering::Relaxed) != value {
-        theme::touch();
+        note_change(cx);
     }
 }
 
@@ -267,13 +285,13 @@ pub(crate) fn preview_split() -> Option<f32> {
 }
 
 /// Sets the share (0 to 1) while dragging, kept within [`PREVIEW_SPLIT_RANGE`] (`None` goes back
-/// to automatic); redraws all windows on change. Saved on release by the caller.
-pub(crate) fn set_preview_split(share: Option<f32>) {
+/// to automatic); every window redraws it on change. Saved on release by the caller.
+pub(crate) fn set_preview_split(share: Option<f32>, cx: &mut App) {
     let value = share.map_or(0, |s| {
         ((s * 1000.).round().max(0.) as u32).clamp(PREVIEW_SPLIT_RANGE.0, PREVIEW_SPLIT_RANGE.1)
     });
     if PREVIEW_SPLIT.swap(value, Ordering::Relaxed) != value {
-        theme::touch();
+        note_change(cx);
     }
 }
 
@@ -306,12 +324,12 @@ pub(crate) fn view_column_width(col: ViewColumn) -> Option<Pixels> {
     }
 }
 
-/// Set a column view width while dragging or fitting (the caller clamps it); redraws all windows
-/// on change. Saving is up to the caller.
-pub(crate) fn set_view_column_width(col: ViewColumn, width: Option<Pixels>) {
+/// Set a column view width while dragging or fitting (the caller clamps it); every window redraws
+/// it on change. Saving is up to the caller.
+pub(crate) fn set_view_column_width(col: ViewColumn, width: Option<Pixels>, cx: &mut App) {
     let value = width.map_or(0, |w| f32::from(w).round().max(1.) as u32);
     if VIEW_COLUMN_W[col as usize].swap(value, Ordering::Relaxed) != value {
-        theme::touch();
+        note_change(cx);
     }
 }
 
@@ -325,6 +343,7 @@ pub(crate) fn stored_view_column_widths() -> crate::settings::ColumnViewWidths {
     crate::settings::ColumnViewWidths {
         parent: get(ViewColumn::Parent),
         current: get(ViewColumn::Current),
+        other: serde_json::Map::new(),
     }
 }
 
@@ -388,8 +407,8 @@ pub(crate) fn order_keys(order: &[Col]) -> Vec<String> {
     order.iter().map(|c| c.key().to_owned()).collect()
 }
 
-/// Apply settings; redraws all windows on change.
-pub(crate) fn apply(settings: &Settings) {
+/// Apply settings; the views drawing from them redraw on change.
+pub(crate) fn apply(settings: &Settings, cx: &mut App) {
     let mut changed = false;
     for (slot, value) in [
         (&FULL_DATES, settings.full_dates),
@@ -418,7 +437,7 @@ pub(crate) fn apply(settings: &Settings) {
         u32::from(v).clamp(PREVIEW_SPLIT_RANGE.0, PREVIEW_SPLIT_RANGE.1)
     });
     changed |= PREVIEW_SPLIT.swap(split, Ordering::Relaxed) != split;
-    let view_columns = settings.column_view_widths;
+    let view_columns = &settings.column_view_widths;
     for (col, width) in [
         (ViewColumn::Parent, view_columns.parent),
         (ViewColumn::Current, view_columns.current),
@@ -434,7 +453,11 @@ pub(crate) fn apply(settings: &Settings) {
     // Size units are set in core, where the formatting lives.
     changed |= arke_core::format::set_decimal_sizes(settings.decimal_sizes);
     if changed {
+        // Dates and size units show in more views than the ones following these preferences
+        // (Home's drives, Properties): every window repaints in full, as for a new theme
+        // (`Workspace::sync_look`).
         theme::touch();
+        note_change(cx);
     }
 }
 
