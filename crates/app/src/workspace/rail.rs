@@ -17,7 +17,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::sidebar::{Sidebar, SidebarAction, display_name};
-use super::{OpenPalette, ToggleSidebar, TooltipBelowExt as _, Workspace};
+use super::{NewTab, ToggleSidebar, TooltipBelowExt as _, Workspace};
 
 /// The full sidebar opened over the collapsed one: whether it is open, the hover changes that
 /// open and close it after a rest, and the copy fading out once it closed. Only this module reads
@@ -86,6 +86,17 @@ fn rail_button(
     label: &str,
     selected: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    rail_button_tip(id, icon, label, label.to_owned(), selected)
+}
+
+/// One square button of the rail with a custom hover tooltip (e.g. including a shortcut).
+fn rail_button_tip(
+    id: impl Into<ElementId>,
+    icon: AnyElement,
+    label: &str,
+    tip: String,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector({
@@ -105,7 +116,7 @@ fn rail_button(
         .when(selected, |d| d.bg(theme::selection()))
         .when(!selected, |d| d.hover(|s| s.bg(theme::wash())))
         .child(icon)
-        .tooltip(crate::workspace::tooltip(label.to_owned()))
+        .tooltip(crate::workspace::tooltip(tip))
 }
 
 fn icon(icon: Icon, selected: bool) -> AnyElement {
@@ -514,7 +525,7 @@ impl Sidebar {
                 div().w_full().flex_initial().min_h(buttons_h(2.)),
             ))
             .when(!horizontal, |d| {
-                d.children(self.rail_tab_list(tabs, &self.rail_tabs_scroll))
+                d.children(self.rail_tab_list(tabs, &self.rail_tabs_scroll, cx))
             })
             .child(div().flex_1().min_h(theme::s_8()))
             .child(self.rail_settings(settings_open, cx))
@@ -566,7 +577,12 @@ impl Sidebar {
     }
 
     /// The vertical tabs (scrolling on their own) and the New tab button.
-    fn rail_tab_list(&self, tabs: Vec<AnyElement>, scroll: &gpui::ScrollHandle) -> [AnyElement; 3] {
+    fn rail_tab_list(
+        &self,
+        tabs: Vec<AnyElement>,
+        scroll: &gpui::ScrollHandle,
+        cx: &App,
+    ) -> [AnyElement; 3] {
         // Up to two tabs stay in view however short the window gets; one tab keeps only its own
         // height, leaving the rest to the places above.
         let keep = tabs.len().clamp(1, 2) as f32;
@@ -589,16 +605,21 @@ impl Sidebar {
                     .min_h(buttons_h(keep)),
             )
             .into_any_element(),
-            rail_button(
-                "rail-new-tab",
-                icon(Icon::Plus, false),
-                &t!("sidebar.new_tab"),
-                false,
-            )
-            .on_click(self.on_window(|this, _: &ClickEvent, window, cx| {
-                this.open_palette(&OpenPalette, window, cx);
-            }))
-            .into_any_element(),
+            {
+                let (tip, key) = super::tabs::new_tab_tooltip(cx);
+                rail_button_tip(
+                    "rail-new-tab",
+                    icon(Icon::Plus, false),
+                    &t!("sidebar.new_tab"),
+                    tip,
+                    false,
+                )
+                .when_some(key, gpui::StatefulInteractiveElement::aria_keyshortcuts)
+                .on_click(self.on_window(|this, _: &ClickEvent, window, cx| {
+                    this.new_tab(&NewTab, window, cx);
+                }))
+                .into_any_element()
+            },
         ]
     }
 

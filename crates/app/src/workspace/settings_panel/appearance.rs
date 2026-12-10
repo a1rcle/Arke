@@ -230,7 +230,6 @@ fn tabs_card(s: &Settings, ui: &Ui) -> AnyElement {
             choice(
                 "new-tab",
                 &[
-                    (NewTabAction::GoToFolder, t!("settings.new_tab_box")),
                     (NewTabAction::Home, t!("settings.new_tab_home")),
                     (NewTabAction::CurrentFolder, t!("settings.new_tab_here")),
                 ],

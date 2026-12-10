@@ -269,7 +269,7 @@ fn dragging_a_tab_onto_the_pin_zone_pins_it(cx: &mut TestAppContext) {
 }
 
 /// #301: New tab is a "+" in the Tabs heading, so the tabs start right under the heading, in the
-/// row New tab took; the "+" opens Ctrl+T's "go to" as the row did.
+/// row New tab took; clicking "+" opens a new Home tab directly.
 #[gpui::test]
 fn new_tab_sits_in_the_tabs_heading(cx: &mut TestAppContext) {
     use gpui::{Modifiers, MouseButton};
@@ -292,14 +292,47 @@ fn new_tab_sits_in_the_tabs_heading(cx: &mut TestAppContext) {
         "no row between the heading and the tabs: {tab:?} under {header:?}"
     );
 
+    let home = t!("home.title").into_owned();
     assert!(ws.update(cx, |ws, _| ws.palette.open.is_none()));
     cx.simulate_mouse_down(plus.center(), MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_up(plus.center(), MouseButton::Left, Modifiers::none());
     cx.run_until_parked();
-    assert!(
-        ws.update(cx, |ws, _| ws.palette.open.is_some()),
-        "the + opens the go-to box"
-    );
+    ws.update(cx, |ws, _| {
+        assert!(ws.palette.open.is_none());
+        assert_eq!(ws.tab_views().count(), 2);
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.shown_page_for_test(), Some(home));
+    });
+}
+
+#[gpui::test]
+fn new_tab_tooltip_follows_current_shortcut_setting(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\a", 1);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let label = t!("sidebar.new_tab").into_owned();
+
+    // Default shortcut is Ctrl+T.
+    let (tip, key) = cx.update(|_, cx| crate::workspace::new_tab_tooltip(cx));
+    assert_eq!(tip, format!("{label} (Ctrl+T)"));
+    assert_eq!(key.as_deref(), Some("Ctrl+T"));
+
+    // Rebinding new_tab updates the tooltip and aria shortcut.
+    change(cx, |s| {
+        s.shortcuts
+            .insert("new_tab".to_owned(), vec!["ctrl-alt-t".to_owned()]);
+    });
+    let (tip, key) = cx.update(|_, cx| crate::workspace::new_tab_tooltip(cx));
+    assert_eq!(tip, format!("{label} (Ctrl+Alt+T)"));
+    assert_eq!(key.as_deref(), Some("Ctrl+Alt+T"));
+
+    // Clearing the shortcut drops the parenthesized suffix.
+    change(cx, |s| {
+        s.shortcuts.insert("new_tab".to_owned(), Vec::new());
+    });
+    let (tip, key) = cx.update(|_, cx| crate::workspace::new_tab_tooltip(cx));
+    assert_eq!(tip, label);
+    assert_eq!(key, None);
 }
 
 #[gpui::test]
@@ -401,20 +434,6 @@ fn saved_workspaces_save_open_and_show_in_ctrl_t(cx: &mut TestAppContext) {
     ws.update(cx, |ws, cx| {
         assert!(ws.all_paths_for_test(cx).contains(&vec![p(r"C:\x")]));
     });
-
-    // Ctrl+T lists it by name.
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    let palette = ws.update(cx, |ws, _| ws.palette.open.as_ref().map(|(p, _)| p.clone()));
-    let palette = palette.expect("palette open");
-    cx.simulate_input("Work");
-    cx.run_until_parked();
-    let labels = palette.update(cx, |p, _| p.row_labels());
-    assert_eq!(
-        labels.first().map(String::as_str),
-        Some("Work"),
-        "{labels:?}"
-    );
 }
 
 /// The saved workspace a window shows is named beside the tabs (#269): once the tabs are saved
@@ -2660,17 +2679,10 @@ fn opening_a_folder_already_in_a_tab_switches_to_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 0));
 
-    // The sidebar's Open in new tab, and the Go to folder box.
+    // The sidebar's Open in new tab switches to the existing tab.
     ws.update_in(cx, |ws, window, cx| {
         ws.sidebar_open_in_new_tab_for_test(p(r"C:\b"), window, cx);
     });
-    cx.run_until_parked();
-    assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 1));
-    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    cx.simulate_input(r"C:\b");
-    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 1));
 
@@ -2763,33 +2775,41 @@ fn ctrl_t_does_what_settings_say(cx: &mut TestAppContext) {
     let first = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &first, "load", loaded(r"C:\a"));
 
-    // Default: the Go to folder box.
+    // Default: a new tab with Home.
+    let home = t!("home.title").into_owned();
     cx.simulate_keystrokes("ctrl-t");
     cx.run_until_parked();
-    assert!(ws.update(cx, |ws, _| ws.palette.open.is_some()));
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert_eq!(tab_count(&ws, cx), 1);
+    ws.update(cx, |ws, _| {
+        assert!(ws.palette.open.is_none());
+        assert_eq!(ws.tab_views().count(), 2);
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.shown_page_for_test(), Some(home.clone()));
+    });
 
     // A new tab on the current folder, straight away.
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
     change(cx, |s| s.new_tab = NewTabAction::CurrentFolder);
     cx.simulate_keystrokes("ctrl-t");
     cx.run_until_parked();
     ws.update(cx, |ws, cx| {
         assert!(ws.palette.open.is_none());
-        assert_eq!(tab_paths(ws, cx), [Some(p(r"C:\a")), Some(p(r"C:\a"))]);
-        assert_eq!(ws.active, 1);
+        assert_eq!(ws.tab_views().count(), 3);
+        assert_eq!(ws.active, 2);
+        assert_eq!(
+            tab_paths(ws, cx)[2],
+            Some(p(r"C:\a")),
+            "new tab opens on the current folder"
+        );
     });
 
-    // A new tab with Home.
+    // Back to Home.
     change(cx, |s| s.new_tab = NewTabAction::Home);
     cx.simulate_keystrokes("ctrl-t");
     cx.run_until_parked();
-    let home = t!("home.title").into_owned();
     ws.update(cx, |ws, _| {
         assert!(ws.palette.open.is_none());
-        assert_eq!(ws.tab_views().count(), 3);
-        assert_eq!(ws.active, 2);
+        assert_eq!(ws.tab_views().count(), 4);
+        assert_eq!(ws.active, 3);
         assert_eq!(ws.shown_page_for_test(), Some(home));
     });
 }

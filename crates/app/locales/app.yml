@@ -2869,21 +2869,13 @@ settings.one_tab_per_folder:
   pt-BR: Uma guia por pasta
   ja: フォルダーごとに 1 タブ
 settings.new_tab:
-  en: Ctrl+T
-  zh-TW: Ctrl+T
-  zh-CN: Ctrl+T
-  de: Strg+T
-  es: Ctrl+T
-  pt-BR: Ctrl+T
-  ja: Ctrl+T
-settings.new_tab_box:
-  en: Go to folder
-  zh-TW: 前往資料夾
-  zh-CN: 转到文件夹
-  de: Zu Ordner wechseln
-  es: Ir a la carpeta
-  pt-BR: Ir para a pasta
-  ja: フォルダーへ移動
+  en: New tab
+  zh-TW: 新分頁
+  zh-CN: 新建标签页
+  de: Neue Registerkarte
+  es: Nueva pestaña
+  pt-BR: Nova guia
+  ja: 新しいタブ
 settings.new_tab_home:
   en: New tab with Home
   zh-TW: 新分頁開首頁
@@ -7063,87 +7055,23 @@ op.paste:
   pt-BR: Colar
   ja: 貼り付け
 
-# ─── Ctrl+T
+# ─── Command palette (Ctrl+Shift+P)
 palette.placeholder:
-  en: Type a folder or path, or > for commands
-  zh-TW: 輸入資料夾或路徑，輸入 > 搜尋命令
-  zh-CN: 输入文件夹或路径，输入 > 搜索命令
-  de: Ordner oder Pfad eingeben, oder > für Befehle
-  es: Escriba una carpeta o ruta, o > para comandos
-  pt-BR: Digite uma pasta ou caminho, ou > para comandos
-  ja: フォルダーまたはパスを入力、コマンドは > を入力
-palette.current:
-  en: New tab here
-  zh-TW: 在目前的資料夾開新分頁
-  zh-CN: 在当前文件夹打开新标签页
-  de: Neue Registerkarte hier
-  es: Nueva pestaña aquí
-  pt-BR: Nova guia aqui
-  ja: ここで新しいタブ
-palette.typed:
-  en: Go to this path
-  zh-TW: 前往這個路徑
-  zh-CN: 前往此路径
-  de: Zu diesem Pfad wechseln
-  es: Ir a esta ruta
-  pt-BR: Ir para este caminho
-  ja: このパスへ移動
-palette.tab:
-  en: Switch to tab
-  zh-TW: "切換到分頁"
-  zh-CN: 切换到标签页
-  de: Zur Registerkarte wechseln
-  es: Cambiar a la pestaña
-  pt-BR: Alternar para a guia
-  ja: タブに切り替え
-palette.recent:
-  en: Recent
-  zh-TW: 最近
-  zh-CN: 最近
-  de: Zuletzt verwendet
-  es: Recientes
-  pt-BR: Recentes
-  ja: 最近使用
-palette.place:
-  en: Place
-  zh-TW: 常用位置
-  zh-CN: 常用位置
-  de: Ort
-  es: Lugar
-  pt-BR: Local
-  ja: 場所
+  en: Type a command
+  zh-TW: 輸入命令
+  zh-CN: 输入命令
+  de: Befehl eingeben
+  es: Escriba un comando
+  pt-BR: Digite um comando
+  ja: コマンドを入力
 palette.no_match:
-  en: "No matching places; type a full path to go there"
-  zh-TW: "沒有符合的位置；輸入完整路徑可以直接前往"
-  zh-CN: "没有匹配的位置；输入完整路径可直接前往"
-  de: Keine passenden Orte; vollständigen Pfad eingeben, um dorthin zu wechseln
-  es: No hay lugares coincidentes; escriba una ruta completa para ir a ella
-  pt-BR: Nenhum local correspondente; digite um caminho completo para ir até lá
-  ja: 一致する場所がありません。完全なパスを入力して移動できます
-palette.hint_open:
-  en: Open in new tab
-  zh-TW: 開新分頁
-  zh-CN: 打开新标签页
-  de: In neuer Registerkarte öffnen
-  es: Abrir en pestaña nueva
-  pt-BR: Abrir em nova guia
-  ja: 新しいタブで開く
-palette.hint_split:
-  en: "Open side by side"
-  zh-TW: "並排開啟"
-  zh-CN: "并排打开"
-  de: Nebeneinander öffnen
-  es: Abrir en paralelo
-  pt-BR: Abrir lado a lado
-  ja: 並べて開く
-palette.find_files_hint:
-  en: "Find files: search box at the top right (Ctrl+F)"
-  zh-TW: 找檔案：右上角的搜尋框（Ctrl+F）
-  zh-CN: 查找文件：右上角的搜索框（Ctrl+F）
-  de: "Dateien suchen: Suchfeld oben rechts (Strg+F)"
-  es: "Buscar archivos: cuadro de búsqueda arriba a la derecha (Ctrl+F)"
-  pt-BR: "Procurar arquivos: caixa de pesquisa no canto superior direito (Ctrl+F)"
-  ja: "ファイルを探す: 右上の検索ボックス (Ctrl+F)"
+  en: No matching commands
+  zh-TW: 沒有符合的命令
+  zh-CN: 没有匹配的命令
+  de: Keine passenden Befehle
+  es: No hay comandos coincidentes
+  pt-BR: Nenhum comando correspondente
+  ja: 一致するコマンドがありません
 palette.hint_close:
   en: Close
   zh-TW: 關閉
@@ -8457,14 +8385,6 @@ ops.hours_minutes:
   es: "%{h} h %{m} min"
   pt-BR: "%{h} h %{m} min"
   ja: "%{h} 時間 %{m} 分"
-palette.workspace:
-  en: Workspace
-  zh-TW: 工作區
-  zh-CN: 工作区
-  de: Arbeitsbereich
-  es: Espacio de trabajo
-  pt-BR: Espaço de trabalho
-  ja: ワークスペース
 sidebar.pin_tab:
   en: Pin tab
   zh-TW: 釘選分頁
@@ -10455,14 +10375,6 @@ cmd.command_palette:
   es: Mostrar todos los comandos
   pt-BR: Mostrar todos os comandos
   ja: すべてのコマンドを表示
-cmd.go_to_folder:
-  en: Go to folder
-  zh-TW: 前往資料夾
-  zh-CN: 前往文件夹
-  de: Zu Ordner wechseln
-  es: Ir a la carpeta
-  pt-BR: Ir para a pasta
-  ja: フォルダーへ移動
 cmd.new_tab:
   en: New tab
   zh-TW: 新增分頁

@@ -8,7 +8,25 @@ use arke_core::NavKind;
 use gpui::{App, Context, Focusable, KeyDownEvent, Window};
 
 use super::{CloseTab, NewTab, NewWindow, NextTab, PrevTab, ReopenClosedTab, Tab, Workspace, home};
-use crate::settings::SettingsStore;
+use crate::settings::{NewTabAction, SettingsStore};
+
+/// Hover tip and `aria-keyshortcuts` for the "+" new-tab buttons, following the current `new_tab`
+/// shortcut in Settings.
+pub(crate) fn new_tab_tooltip(cx: &App) -> (String, Option<String>) {
+    let label = rust_i18n::t!("sidebar.new_tab").into_owned();
+    let empty = crate::commands::Overrides::new();
+    let store = SettingsStore::try_global(cx);
+    let overrides = store
+        .as_ref()
+        .map_or(&empty, |store| &store.read(cx).settings.shortcuts);
+    let key =
+        crate::commands::find("new_tab").and_then(|c| crate::commands::shown_key(c, overrides));
+    let tip = match &key {
+        Some(key) => format!("{label} ({key})"),
+        None => label,
+    };
+    (tip, key)
+}
 
 /// Closed tabs remembered for Ctrl+Shift+T.
 const CLOSED_TABS_MAX: usize = 20;
@@ -489,11 +507,17 @@ impl Workspace {
             .unwrap_or(0);
     }
 
-    /// Opens a new tab on the current folder without going through Ctrl+T.
+    /// Ctrl+T and the New tab buttons: a new tab with Home or on the current folder, as set in
+    /// settings (#90).
     pub(super) fn new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
-        let path = self.current_dir(cx);
-        let at = self.tabs.len();
-        self.open_tab(path, at, true, window, cx);
+        match SettingsStore::global(cx).read(cx).settings.new_tab {
+            NewTabAction::Home => self.open_home_tab(window, cx),
+            NewTabAction::CurrentFolder => {
+                let path = self.current_dir(cx);
+                let at = self.tabs.len();
+                self.open_tab(path, at, true, window, cx);
+            }
+        }
     }
 
     /// Ctrl+N: opens another window on this tab's folder. On a page (Home, Settings...) there is

@@ -604,19 +604,6 @@ fn search_box_scopes_reach_the_whole_computer(cx: &mut TestAppContext) {
         );
         assert!(v.query.is_empty());
     });
-
-    // Ctrl+T doesn't list files.
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    cx.simulate_input("quarterly");
-    cx.run_until_parked();
-    let labels = ws.update(cx, |ws, cx| {
-        ws.palette.open.as_ref().unwrap().0.read(cx).row_labels()
-    });
-    assert!(
-        !labels.iter().any(|l| l.contains("quarterly-report-2026")),
-        "{labels:?}"
-    );
 }
 
 /// The search panel works from the keyboard: Tab from the box onto the scopes, arrows between

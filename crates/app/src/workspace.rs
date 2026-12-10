@@ -6,7 +6,7 @@
 //! A tab has one or two panes (dual pane, like Arc's split tabs). Each pane is an independent `Explorer`
 //! with its own directory service, history and filter. Only the active tab renders; background tabs keep watching.
 //!
-//! Ctrl+T opens the location palette (`palette.rs`): Enter opens a new tab, Shift+Enter opens a split.
+//! Ctrl+Shift+P opens the command palette (`palette.rs`).
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -73,6 +73,8 @@ pub(crate) use sidebar::{
     DraggedPin, leave_drive_everywhere, reload_places_everywhere, reload_remote_everywhere,
 };
 pub(crate) use tabmove::MovedTab;
+#[cfg(test)]
+pub(crate) use tabs::new_tab_tooltip;
 // Tests check that tooltips stay hidden while a menu is open.
 #[cfg(test)]
 pub(crate) use tooltips::tooltips_hidden;
@@ -96,8 +98,7 @@ actions!(
         OpenTerminal,
         /// Ctrl+N: another Arke window, on the folder of this tab.
         NewWindow,
-        OpenPalette,
-        /// Ctrl+Shift+P: the same box, searching commands.
+        /// Ctrl+Shift+P: the command palette.
         OpenCommandPalette,
         CloseTab,
         NextTab,
@@ -131,7 +132,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     crate::page_filter::bind_keys(cx);
     let ctx = Some("Workspace");
     cx.bind_keys([
-        KeyBinding::new("ctrl-t", OpenPalette, ctx),
+        KeyBinding::new("ctrl-t", NewTab, ctx),
         KeyBinding::new("ctrl-n", NewWindow, ctx),
         KeyBinding::new("ctrl-shift-p", OpenCommandPalette, ctx),
         KeyBinding::new("ctrl-w", CloseTab, ctx),

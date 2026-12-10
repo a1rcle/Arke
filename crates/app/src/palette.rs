@@ -1,22 +1,9 @@
-//! Ctrl+T: "go to" (like Arc's new tab bar).
+//! Ctrl+Shift+P: the command palette (`commands.rs`).
 //!
-//! Candidates are recent folders, known locations and open tabs, fuzzy-matched as paths
-//! (`arke_core::filter::rank_paths`, pure computation). When the query looks like a path (`:`, `\`,
-//! `%`, `~`, ...), the first row is "go to this path". The filesystem is never touched; navigation
-//! handles missing paths.
-//!
-//! Enter opens a new tab (or switches to an already open one); Shift+Enter opens in a split beside
-//! the current tab; Esc closes.
-//!
-//! Finding files (including this PC) is the search box's job (`explorer/scope.rs`); this is
-//! locations only.
-//!
-//! Ctrl+Shift+P opens the same box with ">" typed, which makes it search commands (`commands.rs`)
-//! instead; Enter runs the highlighted one. Deleting the ">" goes back to folders.
+//! Candidates are all runnable commands, fuzzy-matched by name (`arke_core::filter::rank_paths`),
+//! most recently used first. Enter runs the highlighted command; Esc closes.
 
 use rust_i18n::t;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 use arke_core::filter::rank_paths;
 use gpui::{
@@ -26,15 +13,12 @@ use gpui::{
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::shell::Shell;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, UiFont as _};
 
-actions!(palette, [PaletteUp, PaletteDown, PaletteSplit]);
+actions!(palette, [PaletteUp, PaletteDown]);
 
 const CONTEXT: &str = "LocationPalette";
-/// Max rows
-const MAX_ROWS: usize = 8;
 /// Max rows when searching commands
 const COMMAND_ROWS: usize = 10;
 
@@ -43,30 +27,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", PaletteUp, ctx),
         KeyBinding::new("down", PaletteDown, ctx),
-        KeyBinding::new("shift-enter", PaletteSplit, ctx),
     ]);
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
-    Path(PathBuf),
-    /// Switch to an open tab
-    Tab(usize),
-    /// Open a saved workspace by name
-    Workspace(String),
-    /// Run a command (`commands.rs` id)
-    Command(&'static str),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
-    Current,
-    Typed,
-    Tab,
-    Recent,
-    Place,
-    Workspace,
-    Command,
 }
 
 /// A command the palette can run, in the order to list them (recent first).
@@ -79,17 +40,8 @@ pub(crate) struct Command {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Candidate {
-    pub(crate) label: String,
-    /// The location's own icon (Desktop, Downloads, ...); falls back to the source's icon
-    pub(crate) icon: Option<Icon>,
-    pub(crate) target: Target,
-    pub(crate) source: Source,
-}
-
-#[derive(Clone, Debug)]
 pub(crate) enum PaletteEvent {
-    Chosen { target: Target, split: bool },
+    Chosen(&'static str),
     Dismissed,
 }
 
@@ -97,7 +49,8 @@ impl EventEmitter<PaletteEvent> for LocationPalette {}
 
 #[derive(Clone)]
 struct Row {
-    candidate: Candidate,
+    id: &'static str,
+    label: String,
     highlights: Vec<std::ops::Range<usize>>,
     /// Commands: the key that runs it
     shortcut: Option<String>,
@@ -105,42 +58,26 @@ struct Row {
 
 pub(crate) struct LocationPalette {
     input: Entity<TextInput>,
-    current: PathBuf,
-    candidates: Vec<Candidate>,
     commands: Vec<Command>,
-    /// The text starts with ">": rows are commands.
-    command_mode: bool,
-    shell: Arc<dyn Shell>,
     rows: Vec<Row>,
     pub(crate) highlighted: usize,
     _subscriptions: Vec<Subscription>,
 }
 
 impl LocationPalette {
-    pub(crate) fn new(
-        current: PathBuf,
-        candidates: Vec<Candidate>,
-        commands: Vec<Command>,
-        shell: Arc<dyn Shell>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub(crate) fn new(commands: Vec<Command>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new(t!("palette.placeholder").to_string(), cx));
         let subscription =
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::Changed => this.refresh(cx),
-                InputEvent::Confirm => this.choose(false, window, cx),
+                InputEvent::Confirm => this.choose(window, cx),
                 InputEvent::Cancel => cx.emit(PaletteEvent::Dismissed),
             });
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
         let mut this = Self {
             input,
-            current,
-            candidates,
             commands,
-            command_mode: false,
-            shell,
             rows: Vec::new(),
             highlighted: 0,
             _subscriptions: vec![subscription],
@@ -151,16 +88,7 @@ impl LocationPalette {
 
     #[cfg(test)]
     pub(crate) fn row_labels(&self) -> Vec<String> {
-        self.rows
-            .iter()
-            .map(|r| r.candidate.label.clone())
-            .collect()
-    }
-
-    /// Switches to commands: ">" in the box, as if it were typed.
-    pub(crate) fn enter_commands(&mut self, cx: &mut Context<Self>) {
-        self.input.update(cx, |input, cx| input.set_text(">", cx));
-        self.refresh(cx);
+        self.rows.iter().map(|r| r.label.clone()).collect()
     }
 
     /// Tests: the key shown on each row.
@@ -169,13 +97,10 @@ impl LocationPalette {
         self.rows.iter().map(|r| r.shortcut.clone()).collect()
     }
 
-    #[cfg(test)]
-    pub(crate) const fn is_commands(&self) -> bool {
-        self.command_mode
-    }
-
-    /// Rows for the text after ">": commands matching it, the ones run lately first.
-    fn refresh_commands(&mut self, query: &str, cx: &mut Context<Self>) {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).committed_text();
+        let query = query.trim();
+        let query = query.strip_prefix('>').unwrap_or(query).trim();
         let labels: Vec<String> = self.commands.iter().map(|c| c.label.clone()).collect();
         self.rows = rank_paths(&labels, query)
             .into_iter()
@@ -183,12 +108,8 @@ impl LocationPalette {
             .map(|m| {
                 let command = &self.commands[m.index];
                 Row {
-                    candidate: Candidate {
-                        label: command.label.clone(),
-                        icon: None,
-                        target: Target::Command(command.id),
-                        source: Source::Command,
-                    },
+                    id: command.id,
+                    label: command.label.clone(),
                     highlights: m.highlights,
                     shortcut: command.shortcut.clone(),
                 }
@@ -198,64 +119,11 @@ impl LocationPalette {
         cx.notify();
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).committed_text();
-        let query = query.trim();
-        self.command_mode = query.starts_with('>');
-        if let Some(rest) = query.strip_prefix('>') {
-            self.refresh_commands(rest.trim(), cx);
-            return;
-        }
-        let mut rows = Vec::new();
-        if query.is_empty() {
-            rows.push(Row {
-                candidate: Candidate {
-                    label: self.current.display().to_string(),
-                    icon: None,
-                    target: Target::Path(self.current.clone()),
-                    source: Source::Current,
-                },
-                highlights: Vec::new(),
-                shortcut: None,
-            });
-        } else if looks_like_path(query) {
-            let expanded = self.shell.expand_env(query);
-            if let Some(path) = arke_core::path::resolve_input(&self.current, &expanded) {
-                rows.push(Row {
-                    candidate: Candidate {
-                        label: path.display().to_string(),
-                        icon: None,
-                        target: Target::Path(path),
-                        source: Source::Typed,
-                    },
-                    highlights: Vec::new(),
-                    shortcut: None,
-                });
-            }
-        }
-        let labels: Vec<String> = self.candidates.iter().map(|c| c.label.clone()).collect();
-        rows.extend(
-            rank_paths(&labels, query)
-                .into_iter()
-                .map(|m| Row {
-                    candidate: self.candidates[m.index].clone(),
-                    highlights: m.highlights,
-                    shortcut: None,
-                })
-                .take(MAX_ROWS.saturating_sub(rows.len())),
-        );
-        self.rows = rows;
-        self.highlighted = 0;
-        cx.notify();
-    }
-
-    fn choose(&mut self, split: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(self.highlighted) else {
             return;
         };
-        // In a split, "switch to open tab" makes no sense; open the same folder beside it instead.
-        let target = row.candidate.target.clone();
-        cx.emit(PaletteEvent::Chosen { target, split });
+        cx.emit(PaletteEvent::Chosen(row.id));
     }
 
     fn up(&mut self, _: &PaletteUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -268,42 +136,21 @@ impl LocationPalette {
         cx.notify();
     }
 
-    fn split(&mut self, _: &PaletteSplit, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose(true, window, cx);
-    }
-
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
         let on = ix == self.highlighted;
-        let (icon, tag) = match row.candidate.source {
-            Source::Current => (Icon::Plus, t!("palette.current")),
-            Source::Typed => (Icon::ArrowRight, t!("palette.typed")),
-            Source::Tab => (Icon::ViewList, t!("palette.tab")),
-            Source::Recent => (Icon::Refresh, t!("palette.recent")),
-            Source::Place => (Icon::Drive, t!("palette.place")),
-            Source::Workspace => (Icon::Workspaces, t!("palette.workspace")),
-            Source::Command => (Icon::Menu, std::borrow::Cow::Borrowed("")),
-        };
-        // Commands show their key where the others show what kind of place they are.
-        let tag = match &row.shortcut {
-            Some(key) => std::borrow::Cow::Owned(key.clone()),
-            None => tag,
-        };
-        let icon = crate::assets::tinted(
-            row.candidate.icon.unwrap_or(icon),
-            theme::icon(),
-            theme::text_muted(),
-        );
+        let tag = row.shortcut.as_deref().unwrap_or("");
+        let icon = crate::assets::tinted(Icon::Menu, theme::icon(), theme::text_muted());
         let mark = HighlightStyle {
             color: Some(theme::signal().into()),
             font_weight: Some(theme::FW_STRONG),
             ..HighlightStyle::default()
         };
-        let (name, parent) = row_text(row, mark);
+        let name = styled(&row.label, 0..row.label.len(), &row.highlights, mark);
         let height = theme::s_32() + theme::s_4();
         div()
             .id(("palette-row", ix))
             .a11y_lazy(gpui::Role::ListBoxOption, || {
-                crate::a11y::item_label(&row.candidate.label, &[tag.as_ref()])
+                crate::a11y::item_label(&row.label, &[tag])
             })
             .aria_selected(on)
             .aria_position_in_set(ix)
@@ -335,38 +182,23 @@ impl LocationPalette {
                             .truncate()
                             .font_weight(theme::FW_STRONG)
                             .child(name),
-                    )
-                    .children(parent.map(|parent| {
-                        // Parent folder: dimmer than the name and truncated first when space is
-                        // short (keeping the end).
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_start()
-                            .text_size(theme::fs_12())
-                            .text_color(theme::text_subtle())
-                            .child(parent)
-                    })),
+                    ),
             )
             .child(
                 div()
                     .flex_none()
                     .text_size(theme::fs_12())
                     .text_color(theme::text_subtle())
-                    .child(tag.to_string()),
+                    .child(tag.to_owned()),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.highlighted = ix;
-                this.choose(false, window, cx);
+                this.choose(window, cx);
             }))
     }
-}
 
-impl LocationPalette {
-    /// Footer: key hints, plus a pointer to where file search lives.
-    fn render_footer(commands: bool) -> impl IntoElement {
+    /// Footer: key hints.
+    fn render_footer() -> impl IntoElement {
         let hint = |key: &'static str, text: String| {
             div()
                 .flex_none()
@@ -386,64 +218,8 @@ impl LocationPalette {
             .border_color(theme::line())
             .text_size(theme::fs_12())
             .text_color(theme::text_subtle())
-            .child(hint(
-                "Enter",
-                if commands {
-                    t!("palette.hint_run")
-                } else {
-                    t!("palette.hint_open")
-                }
-                .to_string(),
-            ))
-            .when(!commands, |d| {
-                d.child(hint("Shift+Enter", t!("palette.hint_split").to_string()))
-            })
+            .child(hint("Enter", t!("palette.hint_run").to_string()))
             .child(hint("Esc", t!("palette.hint_close").to_string()))
-            // File search is in the search box at the top right.
-            .when(!commands, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_right()
-                        .child(t!("palette.find_files_hint").to_string()),
-                )
-            })
-    }
-}
-
-/// Row text: path split into bold name plus dim parent folder, so the folder is recognizable
-/// without scanning a long path.
-fn row_text(row: &Row, mark: HighlightStyle) -> (StyledText, Option<StyledText>) {
-    let label = &row.candidate.label;
-    if row.candidate.source == Source::Command {
-        return (styled(label, 0..label.len(), &row.highlights, mark), None);
-    }
-    let (name_at, parent_end) = split_label(label);
-    let parent = (parent_end > 0).then(|| {
-        let mut text = label[..parent_end].to_owned();
-        // "C:" back to "C:\"
-        if text.ends_with(':') {
-            text.push(std::path::MAIN_SEPARATOR);
-        }
-        let marks = clip(&row.highlights, 0..parent_end);
-        StyledText::new(SharedString::from(text))
-            .with_highlights(marks.into_iter().map(|r| (r, mark)))
-    });
-    (
-        styled(label, name_at..label.len(), &row.highlights, mark),
-        parent,
-    )
-}
-
-/// Byte offset where the name starts and where the parent ends (separator excluded). Drive roots
-/// (`C:\`) and single-segment text are all name.
-fn split_label(label: &str) -> (usize, usize) {
-    let trimmed = label.trim_end_matches(['\\', '/']);
-    match trimmed.rfind(['\\', '/']) {
-        Some(i) if i + 1 < trimmed.len() => (i + 1, i),
-        _ => (0, 0),
     }
 }
 
@@ -474,17 +250,6 @@ fn styled(
         .with_highlights(marks.into_iter().map(move |r| (r, mark)))
 }
 
-/// Query looks like a path: absolute, env var, home, relative, or containing separators.
-fn looks_like_path(query: &str) -> bool {
-    if arke_core::index_query::has_filter_syntax(query) {
-        return false;
-    }
-    query.contains(':')
-        || query.contains('\\')
-        || query.contains('/')
-        || query.starts_with(['%', '~', '.'])
-}
-
 impl Focusable for LocationPalette {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.read(cx).focus_handle(cx)
@@ -505,12 +270,11 @@ impl Render for LocationPalette {
             .a11y(gpui::Role::Dialog, t!("palette.placeholder"))
             .a11y_announce(|| {
                 let row = self.rows.get(self.highlighted)?;
-                Some(row.candidate.label.clone())
+                Some(row.label.clone())
             })
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
-            .on_action(cx.listener(Self::split))
             .w(crate::theme::scaled_px(640.))
             .flex()
             .flex_col()
@@ -564,26 +328,13 @@ impl Render for LocationPalette {
                     })
                     .children(rows),
             )
-            .child(Self::render_footer(self.command_mode))
+            .child(Self::render_footer())
     }
 }
 
 #[cfg(test)]
 mod label_tests {
-    use super::{clip, split_label};
-
-    #[test]
-    fn splits_paths_into_name_and_parent() {
-        let label = r"C:\Users\alex\Downloads";
-        let (name, parent) = split_label(label);
-        assert_eq!(&label[name..], "Downloads");
-        assert_eq!(&label[..parent], r"C:\Users\alex");
-        // Drive root and trailing separator
-        assert_eq!(split_label(r"C:\"), (0, 0));
-        let label = r"C:\Users\";
-        let (name, parent) = split_label(label);
-        assert_eq!((&label[name..], &label[..parent]), (r"Users\", "C:"));
-    }
+    use super::clip;
 
     #[test]
     fn clips_highlights_to_a_part() {

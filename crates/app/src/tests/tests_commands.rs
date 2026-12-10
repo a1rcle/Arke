@@ -141,7 +141,6 @@ fn ctrl_shift_p_searches_commands_and_enter_runs_one(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-p");
     cx.run_until_parked();
     let palette_entity = palette(&ws, cx);
-    assert!(palette_entity.update(cx, |p, _| p.is_commands()));
     assert_eq!(labels(&ws, cx).len(), 10, "all commands, the first page");
 
     // Fuzzy search by name, with each command's key.
@@ -196,7 +195,7 @@ fn commands_run_in_the_active_pane(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn recent_commands_come_first_and_a_typed_greater_than_switches(cx: &mut TestAppContext) {
+fn recent_commands_come_first(cx: &mut TestAppContext) {
     let (ws, cx) = start(cx);
     cx.simulate_keystrokes("ctrl-shift-p");
     cx.run_until_parked();
@@ -219,29 +218,23 @@ fn recent_commands_come_first_and_a_typed_greater_than_switches(cx: &mut TestApp
         labels(&ws, cx).first(),
         Some(&t!("cmd.refresh").into_owned())
     );
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
 
-    // Ctrl+T is the folder box; ">" in it turns it into the command box, and deleting the ">"
-    // turns it back.
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    assert!(!palette(&ws, cx).update(cx, |p, _| p.is_commands()));
+    // A leading ">" is tolerated and still lists commands.
     cx.simulate_input(">");
     cx.run_until_parked();
-    assert!(palette(&ws, cx).update(cx, |p, _| p.is_commands()));
     assert_eq!(
         labels(&ws, cx).first(),
         Some(&t!("cmd.refresh").into_owned())
     );
     cx.simulate_keystrokes("backspace");
     cx.run_until_parked();
-    assert!(!palette(&ws, cx).update(cx, |p, _| p.is_commands()));
-
-    // Ctrl+Shift+P in the open folder box switches it too.
-    cx.simulate_keystrokes("ctrl-shift-p");
+    assert_eq!(
+        labels(&ws, cx).first(),
+        Some(&t!("cmd.refresh").into_owned())
+    );
+    cx.simulate_keystrokes("escape");
     cx.run_until_parked();
-    assert!(palette(&ws, cx).update(cx, |p, _| p.is_commands()));
+    assert!(ws.update(cx, |ws, _| ws.palette.open.is_none()));
 }
 
 #[gpui::test]
@@ -416,7 +409,7 @@ fn a_key_another_command_has_can_be_swapped(cx: &mut TestAppContext) {
     assert_eq!(recording(&ws, cx), None);
     assert!(shortcuts(cx).is_empty());
 
-    // Swap: Go up takes Ctrl+T and "Go to folder" takes Alt+Up.
+    // Swap: Go up takes Ctrl+T and "New tab" takes Alt+Up.
     click(cx, "shortcut-key-go_up");
     cx.simulate_keystrokes("ctrl-t");
     cx.run_until_parked();
@@ -426,18 +419,24 @@ fn a_key_another_command_has_can_be_swapped(cx: &mut TestAppContext) {
         shortcuts(cx),
         Overrides::from([
             ("go_up".to_owned(), vec!["ctrl-t".to_owned()]),
-            ("go_to_folder".to_owned(), vec!["alt-up".to_owned()]),
+            ("new_tab".to_owned(), vec!["alt-up".to_owned()]),
         ])
     );
 
     // Both work in their new place.
+    let home = t!("home.title").into_owned();
+    let tabs_before = ws.update(cx, |ws, _| ws.tab_views().count());
     cx.simulate_keystrokes("alt-up");
     cx.run_until_parked();
-    assert!(
-        ws.update(cx, |ws, _| ws.palette.open.is_some()),
-        "Alt+Up opens the folder box now"
-    );
-    cx.simulate_keystrokes("escape");
+    ws.update(cx, |ws, _| {
+        assert_eq!(
+            ws.tab_views().count(),
+            tabs_before + 1,
+            "Alt+Up opens a new tab now"
+        );
+        assert_eq!(ws.shown_page_for_test(), Some(home));
+    });
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-t");
     cx.run_until_parked();
@@ -570,7 +569,7 @@ fn only_changes_are_stored_and_a_default_is_not_a_change() {
     // A swap changes both commands; swapping back leaves nothing.
     crate::commands::assign(&mut overrides, "go_up", "ctrl-t", true);
     assert_eq!(overrides["go_up"], ["ctrl-t"]);
-    assert_eq!(overrides["go_to_folder"], ["alt-up"]);
+    assert_eq!(overrides["new_tab"], ["alt-up"]);
     crate::commands::assign(&mut overrides, "go_up", "alt-up", true);
     assert!(overrides.is_empty(), "{overrides:?}");
 

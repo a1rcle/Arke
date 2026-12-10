@@ -122,13 +122,7 @@ pub(crate) static COMMANDS: &[Command] = &[
         ["ctrl-shift-p"],
         crate::workspace::OpenCommandPalette
     ),
-    command!(
-        "go_to_folder",
-        WORKSPACE,
-        ["ctrl-t"],
-        crate::workspace::OpenPalette
-    ),
-    command!("new_tab", WORKSPACE, [], crate::workspace::NewTab),
+    command!("new_tab", WORKSPACE, ["ctrl-t"], crate::workspace::NewTab),
     command!(
         "duplicate_tab",
         WORKSPACE,
@@ -435,7 +429,6 @@ pub(crate) fn find(id: &str) -> Option<&'static Command> {
 /// caller expects; the others leave the foreground alone.
 const MOVES_FOCUS: &[&str] = &[
     "command_palette",
-    "go_to_folder",
     "open_workspaces",
     "open_settings",
     "focus_next_region",

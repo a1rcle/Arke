@@ -100,10 +100,8 @@ fn remembered_view_follows_the_folder_into_new_tabs(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-2");
     assert_eq!(view_mode(&first, cx), ViewMode::Icons);
 
-    // Ctrl+T, Enter: a new tab in the current folder
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    cx.simulate_keystrokes("enter");
+    // Duplicate tab: a new tab in the current folder
+    cx.dispatch_action(crate::workspace::DuplicateTab);
     cx.run_until_parked();
     let second = ws.update(cx, |ws, _| ws.active_view().clone());
     assert_ne!(second.entity_id(), first.entity_id());

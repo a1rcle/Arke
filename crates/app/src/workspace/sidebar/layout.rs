@@ -335,7 +335,7 @@ impl Sidebar {
                                 .map(|label| label.pr(theme::s_8())),
                             ),
                     )
-                    .child(self.new_tab_button())
+                    .child(self.new_tab_button(cx))
                     .child(Workspace::workspaces_button(self.workspace.clone()))
                     .child(tab_layout_button(false)),
             });

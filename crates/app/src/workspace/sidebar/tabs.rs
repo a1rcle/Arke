@@ -99,17 +99,17 @@ impl Workspace {
 }
 
 impl Sidebar {
-    /// "+" in the Tabs heading, beside the workspaces and layout buttons: Ctrl+T's "go to" (#301).
+    /// "+" in the Tabs heading, beside the workspaces and layout buttons (#301).
     /// It used to be a row of its own above the tabs.
-    pub(super) fn new_tab_button(&self) -> Stateful<Div> {
-        let tip = format!("{} (Ctrl+T)", t!("sidebar.new_tab"));
+    pub(super) fn new_tab_button(&self, cx: &App) -> Stateful<Div> {
+        let (tip, key) = super::super::tabs::new_tab_tooltip(cx);
         IconButton::new("new-tab", Icon::Plus, t!("sidebar.new_tab").into_owned())
             .size(IconButtonSize::Compact)
             .icon_color(theme::text_subtle())
             .into_div()
-            .aria_keyshortcuts("Ctrl+T")
+            .when_some(key, gpui::StatefulInteractiveElement::aria_keyshortcuts)
             .on_click(self.on_window(|this, _: &ClickEvent, window, cx| {
-                this.open_palette(&super::super::OpenPalette, window, cx);
+                this.new_tab(&super::super::NewTab, window, cx);
             }))
             .tooltip_below(tip)
     }

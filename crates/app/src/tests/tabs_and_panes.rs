@@ -12,17 +12,14 @@ fn tabs_open_switch_and_close(cx: &mut TestAppContext) {
     let first = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &first, "load", loaded(r"C:\t"));
 
-    // Ctrl+T then Enter: the first item opens a new tab on the current folder.
+    // Ctrl+T opens a new Home tab by default.
+    let home = t!("home.title").into_owned();
     cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     ws.update(cx, |ws, cx| {
         assert_eq!(ws.active, 1);
-        assert_eq!(
-            tab_paths(ws, cx),
-            [Some(PathBuf::from(r"C:\t")), Some(PathBuf::from(r"C:\t"))]
-        );
+        assert_eq!(tab_paths(ws, cx).len(), 2);
+        assert_eq!(ws.shown_page_for_test(), Some(home));
     });
 
     // Back to the first tab; Ctrl+Enter opens two to its right.
@@ -60,68 +57,6 @@ fn tabs_open_switch_and_close(cx: &mut TestAppContext) {
     cx.dispatch_action(NewTab);
     cx.run_until_parked();
     ws.update(cx, |ws, cx| assert_eq!(tab_paths(ws, cx).len(), 3));
-}
-
-#[gpui::test]
-fn ctrl_t_opens_typed_paths_recent_folders_and_splits(cx: &mut TestAppContext) {
-    let fs = FakeFs::new();
-    fs.insert_dir(r"C:\t", vec![dir("one"), dir("two")]);
-    fs.insert_many(r"C:\t\one", 1);
-    fs.insert_many(r"C:\t\two", 2);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
-    let first = ws.update(cx, |ws, _| ws.active_view().clone());
-    wait_until(cx, &first, "load", loaded(r"C:\t"));
-
-    // Full path + Enter opens in a new tab.
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    cx.simulate_input(r"C:\t\one");
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
-    let second = ws.update(cx, |ws, cx| {
-        assert!(
-            ws.palette.open.is_none(),
-            "palette should close after choosing"
-        );
-        assert_eq!(
-            tab_paths(ws, cx),
-            [
-                Some(PathBuf::from(r"C:\t")),
-                Some(PathBuf::from(r"C:\t\one"))
-            ]
-        );
-        ws.active_view().clone()
-    });
-    wait_until(cx, &second, "load", loaded(r"C:\t\one"));
-
-    // Fuzzy match on recent folders: "t" is an open tab, so Enter switches to it.
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        let palette = ws.palette.open.as_ref().unwrap().0.read(cx);
-        // With an empty query the first item is the current folder.
-        assert_eq!(palette.row_labels()[0], r"C:\t\one");
-    });
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(ws.update(cx, |ws, _| ws.palette.open.is_none()));
-
-    // Shift+Enter opens in a split.
-    cx.simulate_keystrokes("ctrl-t");
-    cx.run_until_parked();
-    cx.simulate_input(r"C:\t\two");
-    cx.simulate_keystrokes("shift-enter");
-    cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        let panes = ws.pane_views();
-        assert_eq!(panes.len(), 2, "the same tab should become a split");
-        assert_eq!(ws.active_pane(), 1);
-        assert_eq!(
-            panes[1].read(cx).display_path(),
-            Some(Path::new(r"C:\t\two"))
-        );
-        assert_eq!(tab_paths(ws, cx).len(), 2, "no extra tab should open");
-    });
 }
 
 #[gpui::test]

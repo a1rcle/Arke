@@ -9,9 +9,9 @@ use rust_i18n::t;
 
 use super::tooltips::note_menu_open;
 use super::{
-    CompareFolders, DuplicateTab, OpenPalette, OpenSetupGuide, OpenTerminal, OpenWorkspaces,
-    SelectDifferences, ToggleSyncBrowsing, Workspace, drag_area, sidebar, tabmove, tabstrip,
-    update_page, welcome,
+    CompareFolders, DuplicateTab, NewTab, OpenSetupGuide, OpenTerminal, OpenWorkspaces,
+    SelectDifferences, ToggleSyncBrowsing, TooltipBelowExt as _, Workspace, drag_area, sidebar,
+    tabmove, tabstrip, update_page, welcome,
 };
 use crate::a11y::A11yExt as _;
 use crate::theme::{self, UiFont as _};
@@ -144,7 +144,6 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, _, cx| {
                 this.peek_pointer_moved(e, cx);
             }))
-            .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::open_command_palette))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::close_active))
@@ -436,11 +435,12 @@ impl Workspace {
             .when(edges.overflow, |d| {
                 d.child(Self::strip_scroll_button(true, edges.forward, cx))
             })
-            .child(
+            .child({
+                let (tip, key) = super::tabs::new_tab_tooltip(cx);
                 div()
                     .id("strip-new-tab")
                     .a11y_button(t!("sidebar.new_tab"))
-                    .aria_keyshortcuts("Ctrl+T")
+                    .when_some(key, gpui::StatefulInteractiveElement::aria_keyshortcuts)
                     .size(theme::h_ctl())
                     .flex()
                     .flex_none()
@@ -456,9 +456,10 @@ impl Workspace {
                             .text_color(theme::text_muted()),
                     )
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_palette(&OpenPalette, window, cx);
-                    })),
-            )
+                        this.new_tab(&NewTab, window, cx);
+                    }))
+                    .tooltip_below(tip)
+            })
             .child(
                 drag_area("strip-drag", cx)
                     .flex_1()

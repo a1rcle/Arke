@@ -195,10 +195,8 @@ pub(crate) enum TabLayout {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NewTabAction {
-    /// The "Go to folder" box.
-    #[default]
-    GoToFolder,
     /// A new tab with Home.
+    #[default]
     Home,
     /// A new tab on the current folder, as in File Explorer.
     CurrentFolder,
@@ -3468,7 +3466,7 @@ mod tests {
             dark_shade: DarkShade::Gray,
             density: Density::Comfortable,
             tab_layout: TabLayout::Horizontal,
-            new_tab: NewTabAction::Home,
+            new_tab: NewTabAction::CurrentFolder,
             last_tab: LastTabAction::Home,
             hidden_sections: vec![SidebarSection::Shelf],
             collapsed_sections: vec![SidebarSection::ThisPc],
