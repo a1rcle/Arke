@@ -49,6 +49,7 @@ fn let_time_pass(cx: &mut VisualTestContext, total: Duration) {
 /// Once a folder has loaded and nothing changes, nothing in the window asks for a redraw, so the
 /// platform can stop drawing it (the vsync thread sleeps, see third_party/README.md).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn an_idle_window_asks_for_no_redraws(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -148,6 +149,7 @@ fn the_progress_ring_redraws_at_about_30_fps_and_stops_when_done(cx: &mut TestAp
 /// With no window left, Arke frees its decoded and in-memory thumbnails and goes to background
 /// priority; a new window brings normal priority back.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn closing_the_last_window_frees_thumbnails(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\pics", vec![file("a.png", 100), file("b.png", 100)]);
@@ -179,4 +181,8 @@ fn closing_the_last_window_frees_thumbnails(cx: &mut TestAppContext) {
 
     crate::resident::leave();
     assert!(!crate::resident::is_resident());
+    // A window was asked for and none opened (#933).
+    cx.cx.update(crate::resident::enter_without_window);
+    assert!(crate::resident::is_resident());
+    crate::resident::leave();
 }

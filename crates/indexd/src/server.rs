@@ -306,6 +306,7 @@ impl Server {
         let privacy = Privacy {
             profiles: profiles_dir(),
             mine: client.profile,
+            everything: false,
         };
         // On a version mismatch still send our version so the client knows, then disconnect.
         write_reply(&mut io, &Reply::Hello { version: VERSION })?;
@@ -672,6 +673,7 @@ mod tests {
         let privacy = Privacy {
             profiles: profiles_dir(),
             mine: seen[0].clone(),
+            everything: false,
         };
         assert!(privacy.allows(&home.join(r"Desktop\a.txt")));
 

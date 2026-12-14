@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::path::is_same_or_inside;
+use crate::path::is_within;
 
 /// The kind of failure, from the user's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +32,8 @@ pub enum FailReason {
     BadNameInside,
     /// Not enough free space.
     DiskFull,
+    /// The file is bigger than the destination's file system can hold: over 4 GB on FAT32 (#1015).
+    TooBigForDrive,
     /// The network location can't be reached.
     Offline,
     /// The item no longer exists. Deleting it counts as done.
@@ -46,8 +48,34 @@ pub enum FailReason {
     /// attributes), as on a FAT or exFAT drive, so the copy engine left it out. File Explorer asks
     /// whether to go on without them; Arke keeps the item back and asks too.
     PropertiesLost,
+    /// A Recycle Bin item still refused after waiting a moment (access denied): the shell, the
+    /// indexer or an antivirus scan usually holds a file for a while right after it was recycled,
+    /// so this reads "try again in a moment" rather than "no permission" ([`in_recycle_bin`]).
+    StillBusy,
     /// Anything else; the system message explains it.
     Other,
+}
+
+/// The reason for a failure while emptying the Recycle Bin: access denied there is almost always
+/// something still holding the just-recycled file, so it becomes [`FailReason::StillBusy`]. Every
+/// other reason stays as it is, and access denied elsewhere keeps meaning "no permission".
+#[must_use]
+pub const fn in_recycle_bin(reason: FailReason) -> FailReason {
+    match reason {
+        FailReason::AccessDenied => FailReason::StillBusy,
+        other => other,
+    }
+}
+
+/// Whether a Win32 error is one that often passes by itself within moments (a file just
+/// released by the shell, the indexer or an antivirus scan): access denied, a sharing violation
+/// or a lock violation. Deleting is worth trying again after a short wait.
+#[must_use]
+pub const fn is_transient_win32(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+    )
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -116,6 +144,9 @@ pub const fn from_hresult(hr: i32) -> FailReason {
         0x8027_0036 | 0x8027_0037 | 0x8027_003A => FailReason::NoRecycleBin,
         // COPYENGINE_E_DISK_FULL, _DISK_FULL_CLEAN, _REMOVABLE_FULL
         0x8027_0032 | 0x8027_0033 | 0x8027_000E => FailReason::DiskFull,
+        // COPYENGINE_E_FILE_TOO_LARGE. Not Win32's ERROR_FILE_TOO_LARGE, which is WebDAV's own
+        // limit on downloads.
+        0x8027_000D => FailReason::TooBigForDrive,
         // COPYENGINE_E_NET_DISCONNECT_SRC / _DEST
         0x8027_0025 | 0x8027_0026 => FailReason::Offline,
         // COPYENGINE_E_PATH_NOT_FOUND_SRC
@@ -130,7 +161,15 @@ pub const fn from_hresult(hr: i32) -> FailReason {
 #[must_use]
 pub fn from_io(e: &std::io::Error) -> FailReason {
     if let Some(code) = e.raw_os_error() {
-        return from_win32(code.cast_unsigned());
+        let code = code.cast_unsigned();
+        // A Win32 error as an HRESULT (`0x8007xxxx`), as errors from the `windows` crate carry it:
+        // a folder that can't be listed for lack of permission was "other" (#1218).
+        let code = if code & 0xFFFF_0000 == 0x8007_0000 {
+            code & 0xFFFF
+        } else {
+            code
+        };
+        return from_win32(code);
     }
     match e.kind() {
         std::io::ErrorKind::NotFound => FailReason::Gone,
@@ -149,11 +188,11 @@ pub fn from_io(e: &std::io::Error) -> FailReason {
 pub fn retry_targets(selected: &[PathBuf], failed: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = selected
         .iter()
-        .filter(|s| failed.iter().any(|f| is_same_or_inside(f, s)))
+        .filter(|s| failed.iter().any(|f| is_within(f, s)))
         .cloned()
         .collect();
     for f in failed {
-        if !selected.iter().any(|s| is_same_or_inside(f, s)) && !out.contains(f) {
+        if !selected.iter().any(|s| is_within(f, s)) && !out.contains(f) {
             out.push(f.clone());
         }
     }
@@ -188,6 +227,32 @@ mod tests {
     }
 
     #[test]
+    fn the_bin_calls_access_denied_busy_and_nothing_else() {
+        assert_eq!(
+            in_recycle_bin(FailReason::AccessDenied),
+            FailReason::StillBusy
+        );
+        assert_eq!(in_recycle_bin(FailReason::InUse), FailReason::InUse);
+        assert_eq!(in_recycle_bin(FailReason::ReadOnly), FailReason::ReadOnly);
+        // Elsewhere it still means no permission.
+        assert_eq!(from_win32(5), FailReason::AccessDenied);
+        assert!(is_transient_win32(5) && is_transient_win32(32) && is_transient_win32(33));
+        assert!(!is_transient_win32(2) && !is_transient_win32(19) && !is_transient_win32(206));
+    }
+
+    /// #1218: a Win32 error carried as an HRESULT (the `windows` crate's) has the same reason as
+    /// the error itself.
+    #[test]
+    fn a_win32_error_as_an_hresult_keeps_its_reason() {
+        let io = |code: u32| std::io::Error::from_raw_os_error(code.cast_signed());
+        assert_eq!(from_io(&io(0x8007_0005)), FailReason::AccessDenied);
+        assert_eq!(from_io(&io(5)), FailReason::AccessDenied);
+        assert_eq!(from_io(&io(0x8007_0020)), FailReason::InUse);
+        assert_eq!(from_io(&io(0x8007_0002)), FailReason::Gone);
+        assert_eq!(from_io(&io(0x8000_4005)), FailReason::Other);
+    }
+
+    #[test]
     fn copy_engine_errors_have_reasons() {
         let hr = |v: u32| from_hresult(v.cast_signed());
         assert_eq!(hr(0x8027_0027), FailReason::InUse);
@@ -199,6 +264,8 @@ mod tests {
         assert_eq!(hr(0x8027_0036), FailReason::NoRecycleBin);
         assert_eq!(hr(0x8027_0037), FailReason::NoRecycleBin);
         assert_eq!(hr(0x8027_0023), FailReason::Gone);
+        assert_eq!(hr(0x8027_000D), FailReason::TooBigForDrive);
+        assert_eq!(hr(0x8007_00DF), FailReason::Other);
         // What the destination can't keep (an exFAT drive): streams, extended attributes,
         // properties.
         assert_eq!(hr(0x8027_002D), FailReason::PropertiesLost);
@@ -223,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn retry_picks_the_selected_items_that_hold_failures() {
         let sel = [
             PathBuf::from(r"C:\t\a.txt"),

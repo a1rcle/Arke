@@ -18,21 +18,21 @@
 //!
 //! An item whose rename fails for any reason (in use, access denied, a name Windows refuses, a
 //! path too long) is left to the engine, which reports or asks as it does today. Undo is the same
-//! "put back" list the engine records. Explorer windows are told with `SHCNE_RENAMEITEM` and
-//! `SHCNE_RENAMEFOLDER`, one by one up to [`NOTIFY_EACH_MAX`], else the folders involved once.
+//! "put back" list the engine records. Explorer windows and the desktop are told what moved
+//! ([`shell_notify`](crate::windows::shell_notify)): each item up to its limit, else the folders
+//! involved once.
 //! Same-volume renames move no bytes, so none are counted, as with the engine.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
+use arke_core::path::key;
 use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 use windows::core::HSTRING;
 
 use crate::types::{OpProgress, PutBack};
 
-/// Most renames reported to Explorer one by one; past this the folders are reported once.
-const NOTIFY_EACH_MAX: usize = 64;
 const ATTR_DIRECTORY: u32 = 0x10;
 const ATTR_REPARSE_POINT: u32 = 0x400;
 
@@ -76,11 +76,6 @@ const fn can_rename(facts: Facts) -> bool {
         && facts.name_unique
         && !facts.into_itself
         && !facts.same_folder
-}
-
-/// A path as a set key: either slash, no trailing slash, lowercase (the way Windows compares).
-fn key(path: &Path) -> String {
-    arke_core::path::compare_key(path)
 }
 
 /// Whether one of `sources` is the same as, or inside, another one.
@@ -150,12 +145,16 @@ pub(crate) fn rename(sources: &[PathBuf], dest: &Path, progress: &OpProgress) ->
     let mut names = HashSet::new();
     let mut renamed = Vec::new();
     for source in sources {
+        progress.wait_if_paused();
         if progress.cancel.load(Ordering::Relaxed) {
             out.cancelled = true;
             break;
         }
+        let began = std::time::Instant::now();
         match rename_one(source, dest, &target, &mut parents, &mut names) {
             Some(done) => {
+                // Counted, not logged: the operation's summary line reads the spread.
+                progress.log.files.record(began.elapsed());
                 progress.done.fetch_add(1, Ordering::Relaxed);
                 renamed.push(done);
             }
@@ -163,12 +162,13 @@ pub(crate) fn rename(sources: &[PathBuf], dest: &Path, progress: &OpProgress) ->
         }
     }
     if !renamed.is_empty() {
+        progress.log.ran("fast move");
         log::info!(
             "fast move: {} renamed, {} left to Windows",
             renamed.len(),
             out.rest.len()
         );
-        notify(&renamed, dest);
+        notify(&renamed);
     }
     out.put_back = renamed.iter().filter_map(put_back).collect();
     out
@@ -209,7 +209,7 @@ fn rename_one(
         link: attributes & ATTR_REPARSE_POINT != 0,
         name_free: absent(&target.real.join(name)) && absent(&target.real.join(&stored)),
         name_unique: name_unique && stored_unique,
-        into_itself: arke_core::path::is_same_or_inside(&target.real, &real),
+        into_itself: arke_core::path::is_within(&target.real, &real),
         same_folder: key(&parent_real) == key(&target.real),
     };
     if !can_rename(facts) {
@@ -217,7 +217,7 @@ fn rename_one(
     }
     let to = target.real.join(&stored);
     if let Err(error) = move_one(&real, &to) {
-        log::debug!("fast move: {} left to Windows: {error}", source.display());
+        log::info!("fast move: {} left to Windows: {error}", source.display());
         return None;
     }
     Some(Renamed {
@@ -236,46 +236,18 @@ fn move_one(from: &Path, to: &Path) -> windows::core::Result<()> {
     unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
 }
 
-/// Tells Explorer windows and the desktop about the renames: one by one up to
-/// [`NOTIFY_EACH_MAX`], else the destination and the folders the items came from once each.
-fn notify(renamed: &[Renamed], dest: &Path) {
-    use windows::Win32::UI::Shell::{SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHCNE_UPDATEDIR};
-    if renamed.len() > NOTIFY_EACH_MAX {
-        let mut seen = HashSet::new();
-        send(SHCNE_UPDATEDIR, dest, None);
-        for item in renamed {
-            if let Some(parent) = item.from.parent()
-                && seen.insert(key(parent))
-            {
-                send(SHCNE_UPDATEDIR, parent, None);
-            }
-        }
-        return;
-    }
-    for item in renamed {
-        let event = if item.is_dir {
-            SHCNE_RENAMEFOLDER
-        } else {
-            SHCNE_RENAMEITEM
-        };
-        send(event, &item.from, Some(&item.now));
-    }
-}
-
-/// `SHChangeNotify` for `event` on `path` (and the new path of a rename).
-fn send(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path, new: Option<&Path>) {
-    use arke_core::wide;
-    use windows::Win32::UI::Shell::{SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
-    let (first, second) = (wide(path), new.map(wide));
-    // SAFETY: NUL-terminated paths that outlive the call.
-    unsafe {
-        SHChangeNotify(
-            event,
-            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-            Some(first.as_ptr().cast()),
-            second.as_ref().map(|p| p.as_ptr().cast()),
-        );
-    }
+/// Tells Explorer windows and the desktop about the renames.
+fn notify(renamed: &[Renamed]) {
+    use crate::windows::shell_notify::{Change, tell};
+    let changes: Vec<Change> = renamed
+        .iter()
+        .map(|item| Change::Moved {
+            from: item.from.clone(),
+            to: item.now.clone(),
+            is_dir: item.is_dir,
+        })
+        .collect();
+    tell(&changes);
 }
 
 #[cfg(test)]
@@ -447,6 +419,35 @@ mod tests {
                     parent: sb.0.join("src"),
                     name: "folder".into(),
                 },
+            ]
+        );
+    }
+
+    /// Explorer windows and the desktop are told each item left its folder and arrived in the
+    /// destination, not only that it was renamed (#831).
+    #[test]
+    fn the_shell_is_told_what_moved() {
+        use crate::windows::shell_notify::{Event, Notice, recorded};
+        let sb = Scratch::new("told");
+        let file = sb.file("a.txt", b"a");
+        sb.file(r"folder\b.txt", b"b");
+        let _ = recorded();
+        let (moved, _) = run(&[file.clone(), sb.src("folder")], &sb.dst(""));
+        assert!(moved.rest.is_empty());
+        let notice = |event, path: PathBuf, new: Option<PathBuf>| Notice { event, path, new };
+        assert_eq!(
+            recorded(),
+            [
+                notice(Event::RenameItem, file.clone(), Some(sb.dst("a.txt"))),
+                notice(Event::Delete, file, None),
+                notice(Event::Create, sb.dst("a.txt"), None),
+                notice(
+                    Event::RenameFolder,
+                    sb.src("folder"),
+                    Some(sb.dst("folder"))
+                ),
+                notice(Event::RemoveDir, sb.src("folder"), None),
+                notice(Event::MakeDir, sb.dst("folder"), None),
             ]
         );
     }
@@ -646,7 +647,7 @@ mod tests {
     #[test]
     fn many_items_are_all_renamed() {
         let sb = Scratch::new("many");
-        let sources: Vec<PathBuf> = (0..NOTIFY_EACH_MAX + 6)
+        let sources: Vec<PathBuf> = (0..crate::windows::shell_notify::EACH_MAX + 6)
             .map(|i| sb.file(&format!("f{i:03}.txt"), b"x"))
             .collect();
         let (moved, progress) = run(&sources, &sb.dst(""));

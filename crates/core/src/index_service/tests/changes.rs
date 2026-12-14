@@ -4,6 +4,7 @@ use super::*;
 use crate::fs::WatchEvent;
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn builds_in_background_then_follows_changes() {
     let fs = FakeFs::new();
     let me = Path::new(r"C:\Users\me");
@@ -48,6 +49,7 @@ fn builds_in_background_then_follows_changes() {
 /// added then is found after a restart that loads the saved index as is (fresh enough, no
 /// walk), whether a periodic checkpoint or the one at quit (`save_changes`) has it.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn watched_changes_are_found_after_a_restart() {
     let (dir, cache, _tmp) = temp_cache("watched");
     let me = Path::new(r"C:\Users\me");
@@ -92,6 +94,7 @@ fn watched_changes_are_found_after_a_restart() {
 /// the index has stays gone, and a new folder removed with what it held leaves nothing in
 /// search.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn removals_of_what_the_index_never_had_are_dropped() {
     let fs = FakeFs::new();
     let me = Path::new(r"C:\Users\me");
@@ -150,6 +153,7 @@ fn removals_of_what_the_index_never_had_are_dropped() {
 /// #310: renamed to change only the case, reported under the old spelling (which Windows
 /// still finds). Search shows the name it has now, once.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_case_only_rename_is_found_under_its_new_name() {
     let fs = FakeFs::new();
     let me = Path::new(r"C:\Users\me");
@@ -175,6 +179,7 @@ fn a_case_only_rename_is_found_under_its_new_name() {
 /// but not the old contents, whose records name a parent that no longer exists. None of the
 /// old contents may come back, after catching up or live.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_folder_replaced_at_the_same_path_leaves_nothing_behind() {
     let (_, cache, _tmp) = temp_cache("replaced");
     let me = Path::new(r"C:\Users\me");
@@ -260,6 +265,7 @@ fn a_folder_replaced_at_the_same_path_leaves_nothing_behind() {
 /// Lost watch events soon after a rebuild schedule one for later instead of being ignored
 /// (until the next daily refresh, changes they hid stayed missing).
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn lost_watch_events_soon_after_a_rebuild_are_caught_up_later() {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -277,4 +283,85 @@ fn lost_watch_events_soon_after_a_rebuild_are_caught_up_later() {
         found(&svc, "missed-report").len() == 1
     });
     assert_eq!(svc.last_rebuild(), Some(Rebuild::WatchOverflow));
+}
+
+/// #884: a folder reported changed over and over (a program adding to it every few seconds) is
+/// listed again to find what left it at most once per wait, not on every change; what left is
+/// still found once the wait is over.
+#[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_folder_changing_all_the_time_is_listed_once_per_wait() {
+    let me = Path::new(r"C:\Users\me");
+    let big = me.join("big");
+    let file = |name: &str| Entry::new(name, EntryKind::File, 1, None, 0);
+    let fs = FakeFs::new();
+    fs.insert_dir(me, vec![Entry::new("big", EntryKind::Dir, 0, None, 0)]);
+    fs.insert_dir(&big, vec![file("alpha.txt"), file("beta.txt")]);
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, opts(None), || {});
+    wait("index built", || ready(&svc));
+    let folder_changed = || fs.emit(Path::new(r"C:\"), &WatchEvent::Changed(vec![big.clone()]));
+
+    // Gone without a record of its own: found by listing the folder.
+    fs.remove(&big, "beta.txt");
+    folder_changed();
+    wait("beta gone", || found(&svc, "beta").is_empty());
+
+    // Listed a moment ago (as a folder of a million entries would make it wait): more changes
+    // come, and none lists it before its turn.
+    svc.shared
+        .relist_after
+        .lock()
+        .insert(big.clone(), Instant::now() + Duration::from_secs(1));
+    let calls = fs.read_dir_calls();
+    fs.remove(&big, "alpha.txt");
+    for _ in 0..5 {
+        folder_changed();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(fs.read_dir_calls(), calls, "not listed before its turn");
+    assert_eq!(found(&svc, "alpha").len(), 1, "not yet");
+    wait("alpha gone once its turn came", || {
+        found(&svc, "alpha").is_empty()
+    });
+    assert_eq!(
+        fs.read_dir_calls() - calls,
+        1,
+        "listed once for all the changes"
+    );
+}
+
+/// Linux's tree watch running out of inotify watches: the status says so and the index isn't
+/// current, but nothing is rebuilt for it (a walk would only watch as much again), the folders
+/// still watched keep working, and the next walk watches again and clears it.
+#[test]
+#[cfg_attr(windows, ignore = "written with Unix paths")]
+fn a_partial_watch_is_shown_and_not_rebuilt_for() {
+    let root = Path::new("/data");
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        root,
+        vec![Entry::new("plan.txt", EntryKind::File, 1, None, 0)],
+    );
+    let o = IndexOptions {
+        roots: vec![root.to_path_buf()],
+        refresh_after: Duration::from_hours(24),
+        ..opts(None)
+    };
+    let svc = IndexService::start(Arc::clone(&fs) as Arc<dyn Fs>, o, || {});
+    wait("index built", || ready(&svc));
+    assert!(!svc.status().partial);
+
+    fs.emit(root, &WatchEvent::Partial);
+    wait("shown", || svc.status().partial);
+    fs.add_file(root, "new-plan.txt", 1);
+    fs.emit(root, &WatchEvent::Changed(vec![root.join("new-plan.txt")]));
+    wait("a watched change still arrives", || {
+        found(&svc, "new-plan").len() == 1
+    });
+    assert_eq!(svc.last_rebuild(), Some(Rebuild::NoIndex), "not rebuilt");
+
+    svc.rebuild();
+    wait("watched again by the walk", || {
+        !svc.status().partial && svc.last_rebuild() == Some(Rebuild::Requested)
+    });
 }

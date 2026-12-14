@@ -443,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows folder names ignore case")]
     fn adds_once_in_order() {
         let mut shelf = Shelf::default();
         assert_eq!(

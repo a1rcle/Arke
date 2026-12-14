@@ -18,13 +18,14 @@ fn shown_text(v: &Explorer, cx: &App) -> Option<String> {
     v.preview.read(cx).shown()?.body.text()
 }
 
-fn size_row(v: &Explorer, cx: &App) -> Option<String> {
-    let label = t!("col.size").to_string();
-    v.preview
-        .read(cx)
-        .preview_info_for_test()
-        .into_iter()
-        .find_map(|(k, value)| (k == label).then_some(value))
+/// The Info list's size, as a screen reader reads it.
+fn size_row(cx: &mut VisualTestContext) -> Option<String> {
+    super::preview_info::info_value(cx, &t!("col.size"))
+}
+
+/// `C:\r\note.txt`, joined as the list joins it (on Linux `C:\r` is a folder name of its own).
+fn note_path() -> PathBuf {
+    Path::new(r"C:\r").join("note.txt")
 }
 
 /// `note.txt` in `C:\r`, selected and previewed with `old` as its text.
@@ -35,7 +36,7 @@ fn previewed_note<'a>(
 ) -> (Entity<Explorer>, &'a mut VisualTestContext) {
     let path = Path::new(r"C:\r");
     fs.insert_dir(path, vec![note(old.len() as u64, 0)]);
-    fs.set_content(r"C:\r\note.txt", old.as_bytes().to_vec());
+    fs.set_content(note_path(), old.as_bytes().to_vec());
     let (view, cx) = setup(cx, Arc::clone(fs), Arc::new(FakeShell::default()), r"C:\r");
     wait_until(cx, &view, "load", loaded(r"C:\r"));
     cx.simulate_resize(gpui::size(px(1200.), px(900.)));
@@ -61,12 +62,12 @@ fn wait_text(cx: &mut VisualTestContext, view: &Entity<Explorer>, want: &'static
 fn written_in_place_updates_the_preview_and_the_size(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let (view, cx) = previewed_note(cx, &fs, "old");
-    let before = view.update(cx, |v, cx| size_row(v, cx));
-    fs.set_content(r"C:\r\note.txt", b"a longer new text".to_vec());
+    let before = size_row(cx);
+    fs.set_content(note_path(), b"a longer new text".to_vec());
     fs.add_entry(Path::new(r"C:\r"), note(17, 5));
     fs.emit_changed(Path::new(r"C:\r"), &["note.txt"]);
     wait_text(cx, &view, "a longer new text");
-    let after = view.update(cx, |v, cx| size_row(v, cx));
+    let after = size_row(cx);
     assert_ne!(before, after);
     let modified = view.update(cx, |v, cx| {
         v.preview.read(cx).shown().and_then(|p| p.entry.modified)
@@ -80,7 +81,7 @@ fn written_in_place_updates_the_preview_and_the_size(cx: &mut TestAppContext) {
 fn replaced_with_the_same_size_updates_the_preview(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let (view, cx) = previewed_note(cx, &fs, "aaa");
-    fs.set_content(r"C:\r\note.txt", b"bbb".to_vec());
+    fs.set_content(note_path(), b"bbb".to_vec());
     fs.add_entry(Path::new(r"C:\r"), note(3, 9));
     fs.emit_changed(
         Path::new(r"C:\r"),
@@ -95,8 +96,8 @@ fn a_save_during_a_slow_load_does_not_keep_the_old_text(cx: &mut TestAppContext)
     let fs = FakeFs::new();
     let path = Path::new(r"C:\r");
     fs.insert_dir(path, vec![note(3, 0)]);
-    fs.set_content(r"C:\r\note.txt", b"old".to_vec());
-    fs.set_delay(r"C:\r\note.txt", Duration::from_millis(600));
+    fs.set_content(note_path(), b"old".to_vec());
+    fs.set_delay(note_path(), Duration::from_millis(600));
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::new(FakeShell::default()), r"C:\r");
     wait_until(cx, &view, "load", loaded(r"C:\r"));
     cx.simulate_resize(gpui::size(px(1200.), px(900.)));
@@ -112,7 +113,7 @@ fn a_save_during_a_slow_load_does_not_keep_the_old_text(cx: &mut TestAppContext)
             Some(PreviewBody::Loading(_))
         )
     });
-    fs.set_content(r"C:\r\note.txt", b"new".to_vec());
+    fs.set_content(note_path(), b"new".to_vec());
     fs.add_entry(path, note(3, 4));
     fs.emit_changed(path, &["note.txt"]);
     wait_text(cx, &view, "new");
@@ -173,7 +174,7 @@ fn deleted_then_made_again_is_selected_and_previewed_again(cx: &mut TestAppConte
     fs.remove(dir, "note.txt");
     fs.emit_changed(dir, &["note.txt"]);
     wait_until(cx, &view, "the file gone", |v| names(v).is_empty());
-    fs.set_content(r"C:\r\note.txt", b"made again".to_vec());
+    fs.set_content(note_path(), b"made again".to_vec());
     fs.add_entry(dir, note(10, 7));
     fs.emit_changed(dir, &["note.txt"]);
     wait_text(cx, &view, "made again");

@@ -12,8 +12,8 @@
 
 use super::{
     ArchiveError, ArchiveItem, ArchiveKind, ArchiveListing, ExtractOptions, ExtractProgress,
-    ExtractSummary, SystemReaderError, cancelled, display_name, rar_volumes, safe_relative_path,
-    write_new_file,
+    ExtractSummary, Places, SystemReaderError, Verified, cancelled, display_name, rar_sums,
+    rar_volumes, write_new_file,
 };
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs;
@@ -438,6 +438,12 @@ pub(super) fn extract(
         .map(|m| m.len())
         .sum();
     let mut reader = Reader::open(api, kind, &volumes, opts.decode_legacy)?;
+    // The DLL passes on a file that doesn't match its checksum without a word.
+    let sums = (kind == ArchiveKind::Rar)
+        .then(|| rar_sums::read(&volumes))
+        .flatten();
+    let known = sums.as_ref().map(|sums| |size, crc| sums.has(size, crc));
+    let places = Places::new(dest);
     let mut summary = ExtractSummary::default();
     let mut progress = ExtractProgress {
         total,
@@ -451,7 +457,7 @@ pub(super) fn extract(
             summary.cancelled = true;
             return Ok(summary);
         }
-        let Some(rel) = safe_relative_path(&header.name, opts.decode_legacy) else {
+        let Some(rel) = places.relative(&header.name, opts.decode_legacy) else {
             summary.skipped_unsafe += 1;
             continue;
         };
@@ -473,8 +479,14 @@ pub(super) fn extract(
                     progress.done = position.load(Ordering::Relaxed).min(total);
                     (opts.progress)(progress);
                 };
-                write_new_file(&target, &mut reader, None, &mut on_bytes, opts)?
-                    .count(&mut summary);
+                match &known {
+                    Some(known) => {
+                        let file = Verified::new(&mut reader, known);
+                        write_new_file(&target, file, None, &mut on_bytes, opts)
+                    }
+                    None => write_new_file(&target, &mut reader, None, &mut on_bytes, opts),
+                }?
+                .count(&mut summary);
                 progress.files = summary.files;
             }
             EntryType::Other => summary.skipped_unsafe += 1,

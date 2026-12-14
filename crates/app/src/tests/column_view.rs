@@ -124,6 +124,7 @@ fn text_w(name: &str) -> Pixels {
 /// Dragging the parent column's divider sizes the column, saved on release for every folder;
 /// it never gets narrower than the minimum, and rows right next to it still take clicks.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn dragging_the_parent_divider_sizes_and_saves_it(cx: &mut TestAppContext) {
     let (view, cx) = open_columns(cx, vec![file("x.txt", 1), file("y.txt", 1)]);
     let grab = parent_divider(&view, cx);
@@ -167,6 +168,7 @@ fn dragging_the_parent_divider_sizes_and_saves_it(cx: &mut TestAppContext) {
 /// In the column view the preview's edge is the current column's divider: dragging it sizes
 /// that column (the preview takes the rest) without touching the preview pane's own width.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn dragging_the_preview_edge_sizes_the_current_column(cx: &mut TestAppContext) {
     let (view, cx) = open_columns(cx, vec![file("x.txt", 1)]);
     let width_before = view.update(cx, |v, _| v.list_bounds_for_test()).size.width - px(240.);
@@ -200,19 +202,45 @@ fn dragging_the_preview_edge_sizes_the_current_column(cx: &mut TestAppContext) {
     assert_eq!(saved(cx).current, Some(160));
 }
 
+/// Which of the current column's first `rows` rows show a tooltip (their whole name) when the
+/// pointer rests on them.
+fn name_tips(cx: &mut VisualTestContext, rows: usize) -> Vec<bool> {
+    let rest = |cx: &mut VisualTestContext, at: Point<Pixels>| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(800));
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+    };
+    (0..rows)
+        .map(|ix| {
+            let row: &'static str = format!("row-{ix}").leak();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds(row)
+                .unwrap_or_else(|| panic!("{row} should be drawn"));
+            // Off the rows first, into the column's blank part, so a tooltip shown is this row's.
+            rest(cx, point(bounds.center().x, bounds.bottom() + px(200.)));
+            rest(cx, bounds.center());
+            cx.debug_bounds("tooltip-card").is_some()
+        })
+        .collect()
+}
+
 /// Double-clicking a divider fits its column to the longest name in it, between 160 and 600 px,
 /// and saves it. Names cut off before that get a tooltip with the whole name.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn double_clicking_a_divider_fits_the_column(cx: &mut TestAppContext) {
     let longest = "x".repeat(120);
     let (view, cx) = open_columns(
         cx,
         vec![file("a.txt", 1), file(&format!("{longest}.txt"), 1)],
     );
-    let tips = |view: &Entity<Explorer>, cx: &mut VisualTestContext| {
-        cx.update(|window, cx| view.read(cx).current_name_tips_for_test(window))
-    };
-    assert_eq!(tips(&view, cx), [false, true], "only the cut-off name");
+    assert_eq!(name_tips(cx, 2), [false, true], "only the cut-off name");
 
     // Parent: the border, the list's and the row's padding, the icon and its gap, the name, the
     // folder arrow with its gap, and a little air.
@@ -241,6 +269,7 @@ fn double_clicking_a_divider_fits_the_column(cx: &mut TestAppContext) {
 
 /// A name cut off by a narrow column has a tooltip until the column is fitted to it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_fitted_column_shows_its_names_whole(cx: &mut TestAppContext) {
     let name = "a name of thirty characters ok";
     let (view, cx) = open_columns(cx, vec![file("a.txt", 1), file(name, 1)]);
@@ -251,10 +280,7 @@ fn a_fitted_column_shows_its_names_whole(cx: &mut TestAppContext) {
     drag_by(cx, grab, dx);
     release(cx, point(grab.x + dx, grab.y));
     assert_eq!(saved(cx).current, Some(160));
-    let tips = |view: &Entity<Explorer>, cx: &mut VisualTestContext| {
-        cx.update(|window, cx| view.read(cx).current_name_tips_for_test(window))
-    };
-    assert_eq!(tips(&view, cx), [true, false], "the long name sorts first");
+    assert_eq!(name_tips(cx, 2), [true, false], "the long name sorts first");
     let at = preview_edge(&view, cx);
     double_click(cx, at);
     // The row's chrome: the list's left inset (#448) plus 112 px of right padding, gutter, row
@@ -265,11 +291,12 @@ fn a_fitted_column_shows_its_names_whole(cx: &mut TestAppContext) {
         crate::prefs::view_column_width(ViewColumn::Current),
         Some(want)
     );
-    assert_eq!(tips(&view, cx), [false, false]);
+    assert_eq!(name_tips(cx, 2), [false, false]);
 }
 
 /// Short names fit the column at its minimum.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn fitting_short_names_keeps_the_minimum(cx: &mut TestAppContext) {
     let (view, cx) = open_columns(cx, vec![file("a", 1), file("b", 1)]);
     let at = preview_edge(&view, cx);
@@ -284,6 +311,7 @@ fn fitting_short_names_keeps_the_minimum(cx: &mut TestAppContext) {
 /// The parent column's width is shared by every pane: one made wide in a big window doesn't
 /// squeeze the current folder's column to nothing once the window is smaller.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_wide_parent_column_gives_way_in_a_smaller_window(cx: &mut TestAppContext) {
     let (view, cx) = open_columns(cx, vec![file("x.txt", 1)]);
     cx.update(|_, cx| crate::prefs::set_view_column_width(ViewColumn::Parent, Some(px(900.)), cx));
@@ -379,6 +407,7 @@ fn drag_and_drop(
 /// scrolls that column, so its folders out of view can be dropped on, as the current column
 /// scrolls at its edges.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_drag_at_the_parent_columns_edge_scrolls_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let mut parents = vec![dir("one")];
@@ -431,6 +460,7 @@ fn a_drag_at_the_parent_columns_edge_scrolls_it(cx: &mut TestAppContext) {
 /// #430: a folder in the parent column takes drops like a folder row in the list: same volume
 /// moves, Ctrl copies, and the current folder (where the items already are) takes none.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn dropping_on_a_parent_column_folder_moves_or_copies_into_it(cx: &mut TestAppContext) {
     let (shell, view, _ws, cx) = drop_columns(cx);
     let from = x_txt_row(&view, cx);
@@ -469,6 +499,7 @@ fn dropping_on_a_parent_column_folder_moves_or_copies_into_it(cx: &mut TestAppCo
 /// #525: an item of the parent column drags like a list row's: let go on the current column's
 /// empty space, a folder there moves into the folder shown, and the drag card names it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_parent_column_row_drags_like_a_list_row(cx: &mut TestAppContext) {
     let (shell, view, _ws, cx) = drop_columns(cx);
     let aaa = centre(cx, "parent-row-0");
@@ -502,6 +533,7 @@ fn a_parent_column_row_drags_like_a_list_row(cx: &mut TestAppContext) {
 /// #430: the empty space of the parent column takes drops for the folder it shows, and so does a
 /// file row in it (like the list's background under a file).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn dropping_on_parent_column_empty_space_goes_to_its_folder(cx: &mut TestAppContext) {
     let (shell, view, _ws, cx) = drop_columns(cx);
     let column = cx.debug_bounds("parent-column").expect("column drawn");
@@ -579,6 +611,7 @@ fn menu_open(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> bool {
 /// #430: a drag held on the "…" lists the hidden levels in the pane after the spring delay (not
 /// before), and a drop on a level moves into that folder like a drop on a breadcrumb.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn hovering_the_more_button_in_a_drag_lists_levels_to_drop_on(cx: &mut TestAppContext) {
     let (shell, view, _ws, cx) = drop_columns(cx);
     start_drag(&view, cx);
@@ -686,6 +719,7 @@ fn ops_on_fake_fs(fs: &Arc<FakeFs>, shell: &FakeShell) {
 /// ones too), the current one marked. Clicking another drive goes there and stays in the column
 /// view.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn a_drive_root_lists_the_drives(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\", vec![file("c.txt", 1)]);
@@ -748,6 +782,7 @@ fn a_drive_root_lists_the_drives(cx: &mut TestAppContext) {
 /// A parent folder that can't be listed says why in the column instead of staying empty, and is
 /// listed again on the next navigation.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_failed_parent_listing_shows_why_and_is_retried(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     // `C:\m\one` alone: its parent can't be listed.
@@ -788,6 +823,7 @@ fn a_failed_parent_listing_shows_why_and_is_retried(cx: &mut TestAppContext) {
 
 /// #524 (#430): an item moved into the parent column's folder shows up there.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_drop_into_the_parent_column_shows_up_in_it(cx: &mut TestAppContext) {
     let (fs, shell, view, _ws, cx) = drop_columns_fs(cx);
     ops_on_fake_fs(&fs, &shell);
@@ -804,6 +840,7 @@ fn a_drop_into_the_parent_column_shows_up_in_it(cx: &mut TestAppContext) {
 /// #524: the parent column follows changes other programs make in its folder; leaving the column
 /// view stops watching it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_parent_column_follows_its_watcher(cx: &mut TestAppContext) {
     let (fs, _shell, view, _ws, cx) = drop_columns_fs(cx);
     let parent = Path::new(r"C:\m");
@@ -829,6 +866,7 @@ fn the_parent_column_follows_its_watcher(cx: &mut TestAppContext) {
 
 /// #524: F5 lists the parent column's folder again, picking up what no watcher reported.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn f5_relists_the_parent_column(cx: &mut TestAppContext) {
     let (fs, _shell, view, _ws, cx) = drop_columns_fs(cx);
     fs.add_file(Path::new(r"C:\m"), "quiet.txt", 1);
@@ -845,6 +883,7 @@ fn f5_relists_the_parent_column(cx: &mut TestAppContext) {
 
 /// #524: showing or hiding hidden items, and another sort, apply to the parent column too.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_parent_column_follows_hidden_items_and_the_sort(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let secret = Entry::new("secret", EntryKind::Dir, 0, None, FILE_ATTRIBUTE_HIDDEN);
@@ -912,6 +951,7 @@ fn the_preview_toggle_controls_the_column_views_last_column(cx: &mut TestAppCont
 /// #649: with the preview off, the column view opens with two columns, and Right still enters a
 /// folder (Left goes back up).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_column_view_works_with_two_columns(cx: &mut TestAppContext) {
     let (view, cx) = open_columns_with(cx, vec![dir("inner"), file("x.txt", 1)], false);
     assert!(!view.update(cx, |v, _| v.fit_for_test().0));
@@ -927,6 +967,7 @@ fn the_column_view_works_with_two_columns(cx: &mut TestAppContext) {
 /// #649: the toggle's state is the setting, so it persists and the Preview button (which draws
 /// from the same setting) shows it in the column view as anywhere else.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_preview_button_shows_the_setting_in_column_view(cx: &mut TestAppContext) {
     let (view, cx) = open_columns_with(cx, vec![file("x.txt", 1)], false);
     assert!(!preview_setting(cx));
@@ -937,4 +978,49 @@ fn the_preview_button_shows_the_setting_in_column_view(cx: &mut TestAppContext) 
     set_preview(cx, false);
     assert!(!view.update(cx, |v, _| v.display.preview_pane));
     assert!(cx.debug_bounds("preview-pane").is_none());
+}
+
+/// #797: a rectangle dragged from empty space in the current column selects the rows it reaches
+/// into, in that column only; a press in the parent column starts none.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_column_view_selects_with_a_marquee(cx: &mut TestAppContext) {
+    let (view, cx) = open_columns(
+        cx,
+        vec![
+            file("a.txt", 1),
+            file("b.txt", 1),
+            file("c.txt", 1),
+            file("d.txt", 1),
+        ],
+    );
+    let none = Modifiers::none();
+    let (list, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let parent = cx
+        .debug_bounds("parent-column")
+        .expect("the parent column")
+        .size
+        .width;
+    let top = list.top() + crate::theme::s_4();
+    let x = list.left() + parent + px(120.);
+    // From empty space below the four rows up to the middle of the second one: rows 2 to 4.
+    let start = point(x, top + row * 6.5);
+    let end = point(x + px(30.), top + row * 1.5);
+    cx.simulate_mouse_down(start, MouseButton::Left, none);
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), none);
+    cx.simulate_mouse_up(end, MouseButton::Left, none);
+    let names = view.update(cx, |v, _| selected_names(v));
+    assert_eq!(names.len(), 3, "{names:?}");
+    // The box may reach over the parent column; it still selects only the current one's rows.
+    let across = point(list.left() + px(20.), top + row * 0.5);
+    cx.simulate_mouse_down(start, MouseButton::Left, none);
+    cx.simulate_mouse_move(across, Some(MouseButton::Left), none);
+    cx.simulate_mouse_up(across, MouseButton::Left, none);
+    assert_eq!(view.update(cx, |v, _| selected_names(v)).len(), 4);
+    // A press in the parent column's empty space starts no marquee and clears nothing.
+    let in_parent = point(list.left() + px(20.), top + row * 6.5);
+    cx.simulate_mouse_down(in_parent, MouseButton::Left, none);
+    assert!(!view.update(cx, |v, _| v.marquee_started_for_test()));
+    cx.simulate_mouse_up(in_parent, MouseButton::Left, none);
+    assert_eq!(view.update(cx, |v, _| selected_names(v)).len(), 4);
 }

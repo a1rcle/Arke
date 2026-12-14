@@ -24,6 +24,7 @@ static SHOW_SIZE: AtomicBool = AtomicBool::new(true);
 static SHOW_EXTENSION: AtomicBool = AtomicBool::new(false);
 static SHOW_ATTRIBUTES: AtomicBool = AtomicBool::new(false);
 static SHOW_LINK_TARGET: AtomicBool = AtomicBool::new(false);
+static SHOW_DIMENSIONS: AtomicBool = AtomicBool::new(false);
 static SINGLE_CLICK: AtomicBool = AtomicBool::new(false);
 static POINT_TO_SELECT: AtomicBool = AtomicBool::new(true);
 /// Dragged column widths (px, 0 = default), in [`Col`] order
@@ -32,6 +33,12 @@ static WIDTHS: [AtomicU32; Col::ALL.len()] = [const { AtomicU32::new(0) }; Col::
 static PREVIEW_W: AtomicU32 = AtomicU32::new(0);
 /// Dragged share of the preview pane's height for its content (thousandths, 0 = automatic).
 static PREVIEW_SPLIT: AtomicU32 = AtomicU32::new(0);
+/// The preview pane's details are folded away, so the preview takes their room (#180).
+static PREVIEW_INFO_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// Dragged width of Quick Look's card (px, 0 = automatic, from the window).
+static LOOK_W: AtomicU32 = AtomicU32::new(0);
+/// Dragged height of Quick Look's card (px, 0 = automatic).
+static LOOK_H: AtomicU32 = AtomicU32::new(0);
 /// Column view widths (px, 0 = default), in [`ViewColumn`] order.
 static VIEW_COLUMN_W: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 /// The columns after Name, left to right.
@@ -68,13 +75,15 @@ pub(crate) enum Col {
     Attributes,
     /// Where a symlink or junction points.
     LinkTarget,
+    /// A picture's width and height ("4000 × 3000"), read from its header in the background.
+    Dimensions,
     /// The folder a search hit is in. Only search results have it: it isn't toggled or moved,
     /// but it is sized like the others.
     Location,
 }
 
 impl Col {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Name,
         Self::Modified,
         Self::Created,
@@ -83,18 +92,20 @@ impl Col {
         Self::Extension,
         Self::Attributes,
         Self::LinkTarget,
+        Self::Dimensions,
         Self::Location,
     ];
 
     /// The columns after Name in their default order. Size comes last, where it has always been;
     /// the newer ones sit between Type and Size.
-    pub(crate) const MOVABLE: [Self; 7] = [
+    pub(crate) const MOVABLE: [Self; 8] = [
         Self::Modified,
         Self::Created,
         Self::Type,
         Self::Extension,
         Self::Attributes,
         Self::LinkTarget,
+        Self::Dimensions,
         Self::Size,
     ];
 
@@ -113,6 +124,7 @@ impl Col {
             Self::Extension => "extension",
             Self::Attributes => "attributes",
             Self::LinkTarget => "link_target",
+            Self::Dimensions => "dimensions",
             Self::Location => "location",
         }
     }
@@ -131,14 +143,16 @@ impl Col {
             Self::Type => t!("col.type"),
             Self::Size => t!("col.size"),
             Self::Extension => t!("col.extension"),
-            Self::Attributes => t!("col.attributes"),
+            Self::Attributes => attributes_title(),
             Self::LinkTarget => t!("col.link_target"),
+            Self::Dimensions => t!("col.dimensions"),
             Self::Location => t!("col.location"),
         }
     }
 
     /// The sort order this column's header picks; `None` for Link target (its values are read in
-    /// the background, so there's nothing to sort the listing by yet).
+    /// the background, so there's nothing to sort the listing by yet). Dimensions sorts once every
+    /// picture's header has been read (`explorer/dimensions.rs`).
     pub(crate) const fn sort_column(self) -> Option<arke_core::SortColumn> {
         use arke_core::SortColumn as S;
         Some(match self {
@@ -149,6 +163,7 @@ impl Col {
             Self::Size => S::Size,
             Self::Extension => S::Extension,
             Self::Attributes => S::Attributes,
+            Self::Dimensions => S::Dimensions,
             Self::LinkTarget | Self::Location => return None,
         })
     }
@@ -164,6 +179,7 @@ impl Col {
             Self::Extension => SHOW_EXTENSION.load(Ordering::Relaxed),
             Self::Attributes => SHOW_ATTRIBUTES.load(Ordering::Relaxed),
             Self::LinkTarget => SHOW_LINK_TARGET.load(Ordering::Relaxed),
+            Self::Dimensions => SHOW_DIMENSIONS.load(Ordering::Relaxed),
             Self::Location => false,
         }
     }
@@ -179,6 +195,7 @@ impl Col {
             Self::Extension => settings.show_extension,
             Self::Attributes => settings.show_attributes,
             Self::LinkTarget => settings.show_link_target,
+            Self::Dimensions => settings.show_dimensions,
             Self::Location => false,
         }
     }
@@ -194,6 +211,7 @@ impl Col {
             Self::Extension => &mut settings.show_extension,
             Self::Attributes => &mut settings.show_attributes,
             Self::LinkTarget => &mut settings.show_link_target,
+            Self::Dimensions => &mut settings.show_dimensions,
         })
     }
 
@@ -201,13 +219,17 @@ impl Col {
         match self {
             Self::Name => theme::col_name_max(),
             // Full date-times are longer.
-            Self::Modified | Self::Created if full_dates() => px(180.),
+            // Scaled like every other column: at 150 % a fixed width was too narrow (#1304).
+            Self::Modified | Self::Created if full_dates() => theme::scaled_px(180.),
             Self::Modified | Self::Created => theme::col_modified(),
             Self::Type => theme::col_type(),
             Self::Size => theme::col_size(),
             Self::Extension => theme::col_extension(),
+            // `rwxr-xr-x` is longer than Windows' few letters.
+            Self::Attributes if cfg!(unix) => theme::col_permissions(),
             Self::Attributes => theme::col_attributes(),
             Self::LinkTarget => theme::col_link_target(),
+            Self::Dimensions => theme::col_dimensions(),
             Self::Location => theme::col_location(),
         }
     }
@@ -220,6 +242,123 @@ impl Col {
             _ => (56., 480.),
         };
         width.clamp(px(min), px(max))
+    }
+}
+
+/// The Details columns one folder has of its own (#732, #1020): which are shown, in what order
+/// and how wide. With "Remember view for each folder" on, changing the columns in a folder gives
+/// it these, started from the app-wide ones; a folder without them shows the app-wide ones, which
+/// stay the defaults Settings changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FolderColumns {
+    /// Switched on, by `Col as usize` (Name always is).
+    shown: [bool; Col::ALL.len()],
+    /// The columns after Name, left to right.
+    order: [Col; Col::MOVABLE.len()],
+    /// Widths the user gave, by `Col as usize`, in px (0: the column's default).
+    widths: [u16; Col::ALL.len()],
+}
+
+impl FolderColumns {
+    /// The app-wide columns as they are now: where a folder's own start.
+    pub(crate) fn current() -> Self {
+        Self {
+            shown: Col::ALL.map(Col::shown),
+            order: order(),
+            widths: Col::ALL.map(|col| stored_width(col).unwrap_or(0)),
+        }
+    }
+
+    /// Whether `col` is switched on. Name always is; Location only exists in search results.
+    pub(crate) const fn shown(&self, col: Col) -> bool {
+        match col {
+            Col::Name => true,
+            Col::Location => false,
+            _ => self.shown[col as usize],
+        }
+    }
+
+    /// Switches `col` on or off (Name and Location stay as they are).
+    pub(crate) const fn set_shown(&mut self, col: Col, on: bool) {
+        if !matches!(col, Col::Name | Col::Location) {
+            self.shown[col as usize] = on;
+        }
+    }
+
+    /// The columns after Name, left to right (shown or not).
+    pub(crate) const fn order(&self) -> [Col; Col::MOVABLE.len()] {
+        self.order
+    }
+
+    pub(crate) const fn set_order(&mut self, order: [Col; Col::MOVABLE.len()]) {
+        self.order = order;
+    }
+
+    /// The width the user gave `col` here (`None`: its default).
+    pub(crate) fn user_width(&self, col: Col) -> Option<Pixels> {
+        match self.widths[col as usize] {
+            0 => None,
+            w => Some(px(f32::from(w))),
+        }
+    }
+
+    /// `col`'s width here: the one the user gave it, or its default.
+    pub(crate) fn width(&self, col: Col) -> Pixels {
+        self.user_width(col).unwrap_or_else(|| col.default_width())
+    }
+
+    /// Sizes `col` (`None`: back to its default), within its range.
+    pub(crate) fn set_width(&mut self, col: Col, width: Option<Pixels>) {
+        self.widths[col as usize] = width.map_or(0, |w| {
+            f32::from(col.clamp(w))
+                .round()
+                .clamp(1., f32::from(u16::MAX)) as u16
+        });
+    }
+
+    /// For the folder views file: the keys of the columns shown, the order's keys, and the
+    /// widths given by key.
+    pub(crate) fn to_keys(self) -> (Vec<String>, Vec<String>, Vec<(String, u16)>) {
+        let shown = Col::MOVABLE
+            .into_iter()
+            .filter(|col| self.shown(*col))
+            .map(|col| col.key().to_owned())
+            .collect();
+        let widths = Col::ALL
+            .into_iter()
+            .filter(|col| self.widths[*col as usize] != 0)
+            .map(|col| (col.key().to_owned(), self.widths[col as usize]))
+            .collect();
+        (shown, order_keys(&self.order), widths)
+    }
+
+    /// Back from [`Self::to_keys`]'s form. Unknown keys are ignored; a column the list doesn't
+    /// name is hidden, and the order takes the columns it lacks as [`parse_order`] does.
+    pub(crate) fn from_keys(shown: &[String], order: &[String], widths: &[(String, u16)]) -> Self {
+        let mut out = Self {
+            shown: [false; Col::ALL.len()],
+            order: parse_order(order),
+            widths: [0; Col::ALL.len()],
+        };
+        for col in shown.iter().filter_map(|k| Col::from_key(k)) {
+            out.set_shown(col, true);
+        }
+        for (key, width) in widths {
+            if let Some(col) = Col::from_key(key) {
+                out.set_width(col, (*width != 0).then(|| px(f32::from(*width))));
+            }
+        }
+        out
+    }
+}
+
+/// The Attributes column's name: on Unix it shows the permissions
+/// ([`arke_core::Entry::attributes_shown`]).
+pub(crate) fn attributes_title() -> std::borrow::Cow<'static, str> {
+    if cfg!(unix) {
+        rust_i18n::t!("col.permissions")
+    } else {
+        rust_i18n::t!("col.attributes")
     }
 }
 
@@ -252,6 +391,21 @@ pub(crate) fn stored_width(col: Col) -> Option<u16> {
     u16::try_from(col.slot().load(Ordering::Relaxed))
         .ok()
         .filter(|&w| w != 0)
+}
+
+/// Saves every column's width to settings, which all windows share (after one was dragged, in the
+/// Details view, the search results or the Recycle Bin).
+pub(crate) fn save_widths(cx: &mut App) {
+    crate::settings::SettingsStore::global(cx).update(cx, |store, cx| {
+        store.update(
+            |st| {
+                for col in Col::ALL {
+                    st.column_widths.set(col, stored_width(col));
+                }
+            },
+            cx,
+        );
+    });
 }
 
 /// Width the preview pane was dragged to (`None`: automatic, follows the window).
@@ -295,6 +449,19 @@ pub(crate) fn set_preview_split(share: Option<f32>, cx: &mut App) {
     }
 }
 
+/// Whether the preview pane's details are folded away (#180).
+pub(crate) fn preview_info_hidden() -> bool {
+    PREVIEW_INFO_HIDDEN.load(Ordering::Relaxed)
+}
+
+/// Folds the preview pane's details away or brings them back; every window redraws it. Saved by
+/// the caller.
+pub(crate) fn set_preview_info_hidden(hidden: bool, cx: &mut App) {
+    if PREVIEW_INFO_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden {
+        note_change(cx);
+    }
+}
+
 /// Current share for saving (`None` if automatic).
 pub(crate) fn stored_preview_split() -> Option<u16> {
     u16::try_from(PREVIEW_SPLIT.load(Ordering::Relaxed))
@@ -307,6 +474,38 @@ pub(crate) fn stored_preview_width() -> Option<u16> {
     u16::try_from(PREVIEW_W.load(Ordering::Relaxed))
         .ok()
         .filter(|&w| w != 0)
+}
+
+/// The size the user dragged Quick Look's card to: width and height, each `None` while automatic
+/// (it follows the window).
+pub(crate) fn look_size() -> (Option<Pixels>, Option<Pixels>) {
+    let read = |slot: &AtomicU32| match slot.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(px(v as f32)),
+    };
+    (read(&LOOK_W), read(&LOOK_H))
+}
+
+/// Sets the card's size while dragging (`None`: automatic again); every window redraws it on
+/// change. The caller clamps it and saves it on release.
+pub(crate) fn set_look_size(size: (Option<Pixels>, Option<Pixels>), cx: &mut App) {
+    let value = |v: Option<Pixels>| v.map_or(0, |v| f32::from(v).round().max(1.) as u32);
+    let (w, h) = (value(size.0), value(size.1));
+    let changed = LOOK_W.swap(w, Ordering::Relaxed) != w;
+    let changed = LOOK_H.swap(h, Ordering::Relaxed) != h || changed;
+    if changed {
+        note_change(cx);
+    }
+}
+
+/// Current card size for saving (`None`: automatic).
+pub(crate) fn stored_look_size() -> (Option<u16>, Option<u16>) {
+    let read = |slot: &AtomicU32| {
+        u16::try_from(slot.load(Ordering::Relaxed))
+            .ok()
+            .filter(|&v| v != 0)
+    };
+    (read(&LOOK_W), read(&LOOK_H))
 }
 
 /// The column view's resizable columns (the third one, the preview, takes what they leave).
@@ -419,6 +618,7 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
         (&SHOW_EXTENSION, settings.show_extension),
         (&SHOW_ATTRIBUTES, settings.show_attributes),
         (&SHOW_LINK_TARGET, settings.show_link_target),
+        (&SHOW_DIMENSIONS, settings.show_dimensions),
     ] {
         changed |= slot.swap(value, Ordering::Relaxed) != value;
     }
@@ -437,6 +637,15 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
         u32::from(v).clamp(PREVIEW_SPLIT_RANGE.0, PREVIEW_SPLIT_RANGE.1)
     });
     changed |= PREVIEW_SPLIT.swap(split, Ordering::Relaxed) != split;
+    let info_hidden = settings.preview_info_hidden;
+    changed |= PREVIEW_INFO_HIDDEN.swap(info_hidden, Ordering::Relaxed) != info_hidden;
+    for (slot, value) in [
+        (&LOOK_W, settings.look_width),
+        (&LOOK_H, settings.look_height),
+    ] {
+        let value = value.map_or(0, u32::from);
+        changed |= slot.swap(value, Ordering::Relaxed) != value;
+    }
     let view_columns = &settings.column_view_widths;
     for (col, width) in [
         (ViewColumn::Parent, view_columns.parent),
@@ -452,6 +661,7 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
     }
     // Size units are set in core, where the formatting lives.
     changed |= arke_core::format::set_decimal_sizes(settings.decimal_sizes);
+    changed |= arke_core::format::set_kb_column(settings.kb_sizes);
     if changed {
         // Dates and size units show in more views than the ones following these preferences
         // (Home's drives, Properties): every window repaints in full, as for a new theme
@@ -462,6 +672,22 @@ pub(crate) fn apply(settings: &Settings, cx: &mut App) {
 }
 
 /// Show full date-times for Modified (instead of short forms like "Today 07:49").
+/// The name of the short (`full` false) or full date format, with the time now written that way
+/// as the file list writes it on this PC (D#620: a fixed example didn't match the regional
+/// format).
+pub(crate) fn dates_label(full: bool) -> std::borrow::Cow<'static, str> {
+    use crate::shell::Shell as _;
+    let (shell, now) = (crate::platform::SystemShell, std::time::SystemTime::now());
+    if full {
+        rust_i18n::t!("settings.dates_full", example = shell.format_time(now))
+    } else {
+        rust_i18n::t!(
+            "settings.dates_short",
+            example = shell.format_time_short(now)
+        )
+    }
+}
+
 pub(crate) fn full_dates() -> bool {
     FULL_DATES.load(Ordering::Relaxed)
 }
@@ -525,6 +751,7 @@ mod tests {
                 Col::Extension,
                 Col::Attributes,
                 Col::LinkTarget,
+                Col::Dimensions,
                 Col::Modified,
                 Col::Created,
             ]

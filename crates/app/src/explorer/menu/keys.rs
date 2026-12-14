@@ -20,31 +20,85 @@ const SUBMENU_DELAY: Duration = Duration::from_millis(180);
 const SPAWN_SLACK: i32 = 2;
 
 impl Explorer {
+    /// Up and Down: the next row that can be picked, round the ends.
+    ///
+    /// The icon row (#795) is entered past the end of the rows it is drawn at (#671): at the
+    /// bottom, Down from the last row enters it, and Up from the first row comes round to the
+    /// last row, "More options"; at the top, it is mirrored: Up from the first row enters it, and
+    /// Down from the last row comes round to the first. Either way Down from the icon row goes
+    /// to the first row and Up from it to the last, so from it the keys reach the rows they
+    /// reached before it could be reached.
     fn move_highlight(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.open.as_mut() else {
             return;
         };
-        let selectable: Vec<usize> = menu
-            .level(menu.open.len())
+        let on_top = menu.icon_row_on_top(menu.open.len());
+        let entries = menu.level(menu.open.len());
+        let rows: Vec<usize> = entries
             .iter()
             .enumerate()
             .filter(|(_, e)| e.selectable())
             .map(|(ix, _)| ix)
             .collect();
-        if selectable.is_empty() {
-            return;
-        }
+        // The icon row and its first button that can be pressed.
+        let icons = entries.iter().enumerate().find_map(|(ix, e)| match e {
+            MenuEntry::Actions(items) => items.iter().position(|i| i.enabled).map(|ax| (ix, ax)),
+            _ => None,
+        });
+        let on_icons = icons.is_some_and(|(ix, _)| menu.highlighted == Some(ix));
         let pos = menu
             .highlighted
-            .and_then(|h| selectable.iter().position(|&ix| ix == h));
-        let next = match (pos, forward) {
-            (None, true) => 0,
-            (None, false) => selectable.len() - 1,
-            (Some(p), true) => (p + 1) % selectable.len(),
-            (Some(p), false) => (p + selectable.len() - 1) % selectable.len(),
+            .and_then(|h| rows.iter().position(|&ix| ix == h));
+        let next = match (on_icons, pos, forward) {
+            // From the icon row: Down to the first row, Up to the last.
+            (true, _, true) => rows.first().map(|&ix| (ix, None)),
+            (true, _, false) => rows.last().map(|&ix| (ix, None)),
+            // Down from the last row with the icon row below: into it, if there is one.
+            (false, Some(p), true) if !on_top && p + 1 == rows.len() => icons
+                .map(|(ix, ax)| (ix, Some(ax)))
+                .or_else(|| rows.first().map(|&ix| (ix, None))),
+            // Up from the first row with the icon row above: into it, if there is one.
+            (false, Some(0), false) if on_top => icons
+                .map(|(ix, ax)| (ix, Some(ax)))
+                .or_else(|| rows.last().map(|&ix| (ix, None))),
+            (false, Some(p), true) => Some((rows[(p + 1) % rows.len()], None)),
+            (false, Some(p), false) => Some((rows[(p + rows.len() - 1) % rows.len()], None)),
+            (false, None, true) => rows.first().map(|&ix| (ix, None)),
+            (false, None, false) => rows.last().map(|&ix| (ix, None)),
+        }
+        .or_else(|| icons.map(|(ix, ax)| (ix, Some(ax))));
+        let Some((ix, action)) = next else {
+            return;
         };
-        menu.highlight_by_key(selectable[next]);
+        menu.highlight_by_key(ix);
+        menu.action = action.unwrap_or(0);
         cx.notify();
+    }
+
+    /// Left and Right on the icon row: the button beside, not past its ends. `false` when the
+    /// highlight isn't on the icon row.
+    fn step_action(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.context_menu.open.as_mut() else {
+            return false;
+        };
+        let Some(MenuEntry::Actions(items)) = menu
+            .highlighted
+            .and_then(|h| menu.level(menu.open.len()).get(h))
+        else {
+            return false;
+        };
+        let enabled = |ax: &usize| items.get(*ax).is_some_and(|i| i.enabled);
+        let next = if forward {
+            (menu.action + 1..items.len()).find(enabled)
+        } else {
+            (0..menu.action).rev().find(enabled)
+        };
+        if let Some(ax) = next {
+            menu.action = ax;
+            menu.cues.pressed();
+            cx.notify();
+        }
+        true
     }
 
     /// Home and End: the first or last row that can be picked, as in a Windows menu.
@@ -124,13 +178,20 @@ impl Explorer {
         }
     }
 
-    /// Right: opens the highlighted submenu and selects its first item.
+    /// Right: opens the highlighted submenu and selects its first item; on the icon row, the
+    /// next button.
     pub(super) fn menu_right(&mut self, _: &MenuRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.enter_submenu(cx);
+        if !self.step_action(true, cx) {
+            self.enter_submenu(cx);
+        }
     }
 
-    /// Left: closes the innermost submenu and returns to the row that opened it.
-    pub(super) fn menu_left(&mut self, _: &MenuLeft, _: &mut Window, cx: &mut Context<Self>) {
+    /// Left: closes the innermost submenu and returns to the row that opened it; on the icon row,
+    /// the button before.
+    pub(super) fn menu_left(&mut self, _: &MenuLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_action(false, cx) || self.leave_side_menu(window, cx) {
+            return;
+        }
         if let Some(menu) = self.context_menu.open.as_mut()
             && let Some(ix) = menu.open.pop()
         {
@@ -196,6 +257,7 @@ impl Explorer {
         let command = self.context_menu.open.as_ref().and_then(|m| {
             match m.level(m.open.len()).get(m.highlighted?)? {
                 MenuEntry::Item(i) if i.enabled => Some(i.command),
+                MenuEntry::Actions(_) => m.highlighted_action(),
                 _ => None,
             }
         });
@@ -233,30 +295,31 @@ impl Explorer {
         if let Some(mut menu) = self.context_menu.open.take() {
             menu.hover_task = None;
             menu.watch.clear();
+            self.give_back_keys(&menu, window, cx);
             crate::motion::Leaving::start(self, menu, |this| &mut this.context_menu.closing, cx);
-            window.focus(&self.list_focus, cx);
             cx.notify();
         }
     }
 
     /// Menu closed without a choice: release the background Windows menus too (fire and forget).
     pub(super) fn release_shell_menu(&mut self) {
-        self.release_shell_menus_but(None);
+        for session in self.take_shell_menus_but(None) {
+            self.services.shell.release_shell_menu(session);
+        }
     }
 
-    /// Releases the menu's Windows menus (whole and single extensions) except session `keep`,
-    /// which is about to run a command.
-    pub(super) fn release_shell_menus_but(&mut self, keep: Option<u64>) {
+    /// Takes the menu's Windows menus (whole and single extensions) out of it, to be released,
+    /// except session `keep`, which is about to run a command.
+    pub(super) fn take_shell_menus_but(&mut self, keep: Option<u64>) -> Vec<u64> {
         let Some(menu) = self.context_menu.open.as_mut() else {
-            return;
+            return Vec::new();
         };
         let mut sessions: Vec<u64> = menu.parts.drain(..).map(|(s, _)| s).collect();
         if menu.shell_session.is_some_and(|s| Some(s) != keep) {
             sessions.extend(menu.shell_session.take());
         }
-        for session in sessions.into_iter().filter(|s| Some(*s) != keep) {
-            self.services.shell.release_shell_menu(session);
-        }
+        sessions.retain(|s| Some(*s) != keep);
+        sessions
     }
 
     /// The pointer is at `screen` (physical pixels) over a row. `true` once it has moved from the
@@ -283,6 +346,9 @@ impl Explorer {
         let Some(menu) = self.context_menu.open.as_mut() else {
             return;
         };
+        if let Some(side) = &menu.side {
+            side.entered.set(true);
+        }
         let want: Vec<usize> = menu
             .open
             .iter()

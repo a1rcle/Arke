@@ -20,7 +20,9 @@ use std::sync::Arc;
 use gpui::Context;
 use rust_i18n::t;
 
-use super::windows_menu::{find_pinned, pin_key};
+use super::windows_menu::{
+    classic_labels, find_pinned, is_duplicate_submenu, pin_key, repeats_rows, shell_rows_mut,
+};
 use super::{ContextMenu, MenuEntry, ShellMenuEvent, error_line, placeholder};
 use crate::explorer::{AppEvent, Explorer, spawn_thread};
 use crate::settings::SettingsStore;
@@ -110,9 +112,7 @@ impl ContextMenu {
 
     /// Pinned commands not in the menu yet (`pinned` in pin order).
     fn missing_pins(&self, pinned: &[String]) -> Vec<String> {
-        let Some(MenuEntry::Submenu { children, .. }) =
-            self.shell_slot.and_then(|ix| self.entries.get(ix))
-        else {
+        let Some(children) = self.shell_children() else {
             return Vec::new();
         };
         pinned
@@ -133,9 +133,12 @@ impl ContextMenu {
     fn take_lazy_for_pins(&mut self, wanted: &[String]) -> Vec<(u64, u32)> {
         let mut found: Vec<&mut LazySubmenu> = Vec::new();
         let whole = self.shell_session;
-        if let Some(MenuEntry::Submenu { children, .. }) =
-            self.shell_slot.and_then(|ix| self.entries.get_mut(ix))
-        {
+        if let Some(children) = shell_rows_mut(
+            self.expanded,
+            self.shell_slot,
+            &mut self.entries,
+            &mut self.source,
+        ) {
             lazy_under(children, &mut Vec::new(), wanted, &mut found);
         }
         let mut asks: Vec<(u64, u32)> = found
@@ -233,6 +236,23 @@ fn find(entries: &[MenuEntry], whole: Option<u64>, session: u64, index: u32) -> 
     })
 }
 
+/// Takes away the row at `path` below `entries` (row indexes down to it).
+fn remove_at(entries: &mut Vec<MenuEntry>, path: &[usize]) {
+    match path {
+        [] => {}
+        [ix] => {
+            if *ix < entries.len() {
+                entries.remove(*ix);
+            }
+        }
+        [ix, rest @ ..] => {
+            if let Some(MenuEntry::Submenu { children, .. }) = entries.get_mut(*ix) {
+                remove_at(children, rest);
+            }
+        }
+    }
+}
+
 /// Puts `result` in as the rows of the submenu at `path` below `entries`.
 fn put_filled(
     entries: &mut [MenuEntry],
@@ -274,6 +294,8 @@ impl Explorer {
     /// Row `ix` at `level` is a submenu opening: if Windows fills it only when opened, ask the
     /// menu host to, once.
     pub(super) fn fill_lazy_submenu(&mut self, level: usize, ix: usize) {
+        // Arke's own submenu filled as it opens: a file's "Open with" (#821).
+        self.read_type_apps(level, ix);
         let Some(menu) = self.context_menu.open.as_mut() else {
             return;
         };
@@ -294,6 +316,10 @@ impl Explorer {
         // A submenu pinned up top is the same Windows submenu as the one it was copied from
         // (#88): that one isn't asked again.
         mark_asked(&mut menu.entries, whole, session, index);
+        // Expanded, the rows in the menu are copies of these.
+        if menu.expanded {
+            mark_asked(&mut menu.source, whole, session, index);
+        }
         for (_, entries) in &mut menu.parts {
             mark_asked(entries, None, session, index);
         }
@@ -389,26 +415,67 @@ impl Explorer {
             return;
         };
         let whole = menu.shell_session;
-        let in_whole = match menu.entries.get(slot) {
-            Some(MenuEntry::Submenu { children, .. }) => {
-                find(children, whole, filled.session, filled.index)
-            }
-            _ => None,
-        };
+        let in_whole = menu
+            .shell_children()
+            .and_then(|children| find(children, whole, filled.session, filled.index));
         if let Some(path) = in_whole {
+            // Where it is in the menu: under "More options", or among the main menu's rows.
             let mut open_path = vec![slot];
-            open_path.extend(&path);
+            if menu.expanded {
+                let at = menu
+                    .shell_children()
+                    .and_then(|children| children.get(path[0]))
+                    .and_then(|entry| match entry {
+                        MenuEntry::Submenu { label, .. } => menu.inline_position(label),
+                        _ => None,
+                    });
+                open_path = vec![at.unwrap_or(usize::MAX)];
+                open_path.extend(&path[1..]);
+            } else {
+                open_path.extend(&path);
+            }
             // Left filling and now in with nothing Arke can show (owner-drawn items): it goes,
-            // unless it is open.
-            let nothing = matches!(&filled.result, Ok(rows) if rows.is_empty());
-            if nothing
+            // unless it is open. So does Windows' "New" or "Open with" beside Arke's own, only
+            // told by its rows (#702), and a submenu that only repeats rows beside it (#941:
+            // Bandizip's, still filling in the first menu after Arke starts).
+            let goes = match &filled.result {
+                Ok(rows) if rows.is_empty() => true,
+                Ok(rows) => {
+                    let label = match (path.as_slice(), menu.shell_children()) {
+                        ([ix], Some(children)) => match children.get(*ix) {
+                            Some(MenuEntry::Submenu { label, .. }) => Some(label.to_string()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let pinned = &SettingsStore::global(cx).read(cx).settings.menu_pinned;
+                    let beside = menu.shell_children().map(Vec::as_slice);
+                    let classic = beside.map(classic_labels);
+                    label.is_some_and(|label| {
+                        is_duplicate_submenu(&label, rows, &menu.entries, pinned)
+                            || classic
+                                .is_some_and(|classic| repeats_rows(&label, rows, &classic, pinned))
+                    })
+                }
+                Err(_) => false,
+            };
+            if goes
                 && menu.left_filling.contains(&filled.index)
                 && !menu.open.starts_with(&open_path)
             {
-                menu.remove_row(&open_path);
-            } else if let Some(MenuEntry::Submenu { children, .. }) = menu.entries.get_mut(slot) {
+                if menu.expanded {
+                    // The rows in the menu follow it (`refresh_inline`).
+                    if let Some(source) = menu.shell_children_mut() {
+                        remove_at(source, &path);
+                    }
+                } else {
+                    menu.remove_row(&open_path);
+                }
+            } else if let Some(children) = menu.shell_children_mut() {
                 put_filled(children, &path, filled.result);
             }
+            // The rows in the main menu follow what was read.
+            menu.refresh_inline();
             // Keyboard already went in while it held only "Loading…": select its first item.
             if menu.keyboard && menu.highlighted.is_none() && menu.open == open_path {
                 menu.highlighted = menu

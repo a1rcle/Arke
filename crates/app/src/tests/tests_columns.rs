@@ -57,11 +57,27 @@ fn click_header(
     cx.run_until_parked();
 }
 
+/// Where `col` is among the sort keys (0 is the primary) and its direction, as its header shows
+/// them with its arrow and number.
 fn key(view: &Entity<Explorer>, cx: &mut VisualTestContext, col: Col) -> Option<(usize, bool)> {
-    view.update(cx, |v, _| v.header_for_test())
+    let column = col.sort_column()?;
+    view.update(cx, |v, _| v.sort.key_of(column))
+}
+
+/// The Details header as a screen reader reads it: its column headers' names, left to right.
+pub(super) fn header_read(cx: &mut VisualTestContext) -> Vec<String> {
+    screen::connect(cx);
+    screen::Screen::read(cx)
+        .in_order()
         .into_iter()
-        .find(|(c, _)| *c == col)
-        .and_then(|(_, k)| k)
+        .filter(|n| n.role() == "ColumnHeader")
+        .map(|n| n.label().to_owned())
+        .collect()
+}
+
+/// The names `cols`' headers have.
+pub(super) fn header_names(cols: &[Col]) -> Vec<String> {
+    cols.iter().map(|c| c.label().into_owned()).collect()
 }
 
 /// Plain click sorts by one column; Shift+click adds the next key (and flips it when clicked
@@ -115,6 +131,12 @@ fn shift_click_adds_sort_keys(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| v.sort.key_count()), 1);
 }
 
+/// Without folder views remembered, the columns are app-wide: what the tests below change is
+/// saved in settings (with them, the folder's own, see `tests/folder_views.rs`).
+fn app_wide_columns(cx: &mut VisualTestContext) {
+    change_settings(cx, |st| st.remember_folder_views = false);
+}
+
 /// Dragging a header onto another moves it there, saved in settings.
 #[gpui::test]
 fn dragging_a_header_reorders_columns(cx: &mut TestAppContext) {
@@ -122,16 +144,11 @@ fn dragging_a_header_reorders_columns(cx: &mut TestAppContext) {
     fs.insert_dir(r"C:\r", vec![file("a.txt", 1)]);
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\r");
     wait_until(cx, &view, "load", loaded(r"C:\r"));
+    app_wide_columns(cx);
     apply_prefs(cx);
-    let shown = |view: &Entity<Explorer>, cx: &mut VisualTestContext| -> Vec<Col> {
-        view.update(cx, |v, _| v.header_for_test())
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect()
-    };
     assert_eq!(
-        shown(&view, cx),
-        [Col::Name, Col::Modified, Col::Type, Col::Size]
+        header_read(cx),
+        header_names(&[Col::Name, Col::Modified, Col::Type, Col::Size])
     );
     let from = header_x(&view, cx, Col::Size);
     let to = header_x(&view, cx, Col::Modified);
@@ -146,8 +163,8 @@ fn dragging_a_header_reorders_columns(cx: &mut TestAppContext) {
     cx.run_until_parked();
     apply_prefs(cx);
     assert_eq!(
-        shown(&view, cx),
-        [Col::Name, Col::Size, Col::Modified, Col::Type]
+        header_read(cx),
+        header_names(&[Col::Name, Col::Size, Col::Modified, Col::Type])
     );
     let order = cx.update(|_, cx| {
         SettingsStore::global(cx)
@@ -175,6 +192,7 @@ fn header_menu_toggles_columns(cx: &mut TestAppContext) {
     );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\h");
     wait_until(cx, &view, "load", loaded(r"C:\h"));
+    app_wide_columns(cx);
     apply_prefs(cx);
     cx.update(|window, cx| {
         view.update(cx, |v, cx| {
@@ -204,21 +222,16 @@ fn header_menu_toggles_columns(cx: &mut TestAppContext) {
     apply_prefs(cx);
     assert!(cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.show_attributes));
     change_settings(cx, |st| st.show_extension = true);
-    let cols: Vec<Col> = view
-        .update(cx, |v, _| v.header_for_test())
-        .into_iter()
-        .map(|(c, _)| c)
-        .collect();
     assert_eq!(
-        cols,
-        [
+        header_read(cx),
+        header_names(&[
             Col::Name,
             Col::Modified,
             Col::Type,
             Col::Extension,
             Col::Attributes,
             Col::Size
-        ]
+        ])
     );
     // Attributes sort by their letters.
     click_header(&view, cx, Col::Attributes, Modifiers::none());
@@ -262,6 +275,7 @@ fn a_right_edge_divider_sizes_its_own_column(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\w");
     wait_until(cx, &view, "load", loaded(r"C:\w"));
     cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+    app_wide_columns(cx);
     apply_prefs(cx);
     let before = columns(&view, cx);
     let size = |cols: &[(Col, Pixels, Pixels)]| cols.iter().find(|c| c.0 == Col::Size).copied();
@@ -311,6 +325,7 @@ fn double_clicking_a_divider_fits_the_column(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\f");
     wait_until(cx, &view, "load", loaded(r"C:\f"));
     cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+    app_wide_columns(cx);
     apply_prefs(cx);
     let double_click = |view: &Entity<Explorer>, cx: &mut VisualTestContext, col: Col| {
         let (x, y) = divider_x(view, cx, col);
@@ -350,6 +365,141 @@ fn double_clicking_a_divider_fits_the_column(cx: &mut TestAppContext) {
     );
 }
 
+/// Ctrl+numpad plus (the `FitColumns` action, also the header menu's "Size all columns to fit")
+/// fits every shown column at once, like a double-click on each divider, and saves the widths; in
+/// the grid view it does nothing.
+#[gpui::test]
+fn fitting_all_columns_at_once(cx: &mut TestAppContext) {
+    let long = "a-rather-long-file-name-to-fit-the-column-to.txt";
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\f", vec![file(long, 1), file("b.txt", 2)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\f");
+    wait_until(cx, &view, "load", loaded(r"C:\f"));
+    cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+    app_wide_columns(cx);
+    apply_prefs(cx);
+    cx.dispatch_action(crate::explorer::FitColumns);
+    cx.run_until_parked();
+    let chars = f32::from(u16::try_from(long.len()).unwrap());
+    let want =
+        (crate::theme::icon() + crate::theme::s_12() + px(chars * 14. * 0.6) + px(4.)).ceil();
+    let all = columns(&view, cx);
+    assert_eq!(all[0].2, want, "Name fits its longest name");
+    assert_eq!(saved_width(cx, Col::Name), Some(f32::from(want) as u16));
+    for col in [Col::Modified, Col::Type, Col::Size] {
+        let fitted = crate::prefs::width(col);
+        assert_eq!(
+            saved_width(cx, col).map(|w| px(f32::from(w))),
+            Some(fitted),
+            "{col:?} is saved as fitted"
+        );
+    }
+    assert!(
+        crate::prefs::width(Col::Type) < crate::theme::col_type(),
+        "Type is narrower than its default"
+    );
+    // The same from the header's menu, after sizing a column by hand.
+    drag_divider(&view, cx, Col::Type, px(80.));
+    assert!(crate::prefs::width(Col::Type) > crate::theme::col_type());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_header_menu(point(px(300.), px(60.)), window, cx);
+        });
+    });
+    let labels = menu_labels(&view, cx).unwrap();
+    assert!(
+        labels.contains(&t!("menu.fit_columns").into_owned()),
+        "{labels:?}"
+    );
+    run_command(&view, cx, MenuCommand::FitColumns);
+    assert!(crate::prefs::width(Col::Type) < crate::theme::col_type());
+    // No Details header, nothing to fit.
+    drag_divider(&view, cx, Col::Type, px(80.));
+    let wide = crate::prefs::width(Col::Type);
+    cx.dispatch_action(crate::explorer::ViewIcons);
+    cx.run_until_parked();
+    cx.dispatch_action(crate::explorer::FitColumns);
+    cx.run_until_parked();
+    assert_eq!(crate::prefs::width(Col::Type), wide);
+}
+
+/// #1398: the header's menu starts, as File Explorer's, with "Size column to fit" for the column
+/// right-clicked and "Size all columns to fit", then a separator. The first sizes only that
+/// column; past the last column there is none, and it is greyed.
+#[gpui::test]
+fn the_header_menu_sizes_the_column_clicked(cx: &mut TestAppContext) {
+    use crate::explorer::MenuEntryForTest as MenuEntry;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\f", vec![file("a.txt", 1), file("b.txt", 2)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\f");
+    wait_until(cx, &view, "load", loaded(r"C:\f"));
+    cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+    app_wide_columns(cx);
+    apply_prefs(cx);
+    cx.run_until_parked();
+    // The first three rows, as (label, enabled) and a separator as "-".
+    let top = |view: &Entity<Explorer>, cx: &mut VisualTestContext, x: Pixels| {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_header_menu(point(x, px(60.)), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            let menu = v
+                .context_menu
+                .open
+                .as_ref()
+                .expect("the header's menu is open");
+            let rows: Vec<(String, bool, Option<MenuCommand>)> = menu
+                .entries
+                .iter()
+                .take(3)
+                .map(|e| match e {
+                    MenuEntry::Item(i) => (i.label.to_string(), i.enabled, Some(i.command)),
+                    _ => ("-".to_owned(), false, None),
+                })
+                .collect();
+            rows
+        })
+    };
+    let cells = columns(&view, cx);
+    let (_, type_left, type_width) = *cells
+        .iter()
+        .find(|(col, ..)| *col == Col::Type)
+        .expect("Type is shown");
+    let rows = top(&view, cx, type_left + type_width / 2.);
+    assert_eq!(
+        rows,
+        [
+            (
+                t!("menu.fit_column").into_owned(),
+                true,
+                Some(MenuCommand::FitColumn(Col::Type))
+            ),
+            (
+                t!("menu.fit_columns").into_owned(),
+                true,
+                Some(MenuCommand::FitColumns)
+            ),
+            ("-".to_owned(), false, None),
+        ]
+    );
+    // Only the column clicked changes.
+    drag_divider(&view, cx, Col::Type, px(80.));
+    drag_divider(&view, cx, Col::Modified, px(60.));
+    let modified = crate::prefs::width(Col::Modified);
+    run_command(&view, cx, MenuCommand::FitColumn(Col::Type));
+    assert!(crate::prefs::width(Col::Type) < crate::theme::col_type());
+    assert_eq!(crate::prefs::width(Col::Modified), modified);
+    // Past the last column: nothing to size.
+    let (_, last_left, last_width) = *cells.last().expect("columns");
+    let rows = top(&view, cx, last_left + last_width + px(200.));
+    assert_eq!(rows[0].0, t!("menu.fit_column").into_owned());
+    assert!(!rows[0].1, "greyed past the last column");
+    assert!(rows[1].1, "all columns can still be sized");
+}
+
 /// Painted bounds of `selector`, which must be drawn.
 fn drawn(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
     cx.debug_bounds(selector)
@@ -385,6 +535,7 @@ fn columns_fit_beside_the_preview_pane(cx: &mut TestAppContext) {
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\p"));
     change_settings(cx, |st| {
+        st.remember_folder_views = false;
         st.preview_pane = true;
         st.preview_width = Some(336);
         st.show_created = true;
@@ -434,10 +585,19 @@ fn columns_fit_beside_the_preview_pane(cx: &mut TestAppContext) {
     assert_eq!(saved_width(cx, Col::Size), Some(115));
     assert_eq!(columns(&view, cx)[0].2, crate::theme::col_name());
 
-    // Wider still: Name stays at its minimum, and the list scrolls to its last column.
+    // Wider still: the preview pane stops where the columns would no longer fit (#1006), so
+    // Name stays at its minimum and the list doesn't scroll.
     drag_preview_edge(cx, px(-150.));
     assert_eq!(columns(&view, cx)[0].2, crate::theme::col_name());
     assert_eq!(hand_sized(cx), widths);
+    assert!(scroll_max(cx) < px(0.5), "the preview gave way: no scroll");
+    // A narrower window: the preview narrows to its minimum before the list shrinks.
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |v, _| v.fit_for_test()),
+        (true, f32::from(crate::theme::scaled_px(220.)))
+    );
     assert!(scroll_max(cx) > px(0.), "too wide for the list: it scrolls");
     let list = view.update(cx, |v, _| v.list_bounds_for_test());
     cx.simulate_event(gpui::ScrollEvent {
@@ -452,6 +612,7 @@ fn columns_fit_beside_the_preview_pane(cx: &mut TestAppContext) {
 /// Links get their target in the Link target column (read in the background) and "Go to link
 /// target", which opens the target's folder with the target selected.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn link_target_column_and_go_to_target(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -473,13 +634,22 @@ fn link_target_column_and_go_to_target(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\l");
     wait_until(cx, &view, "load", loaded(r"C:\l"));
     change_settings(cx, |st| st.show_link_target = true);
-    wait_until(cx, &view, "link target read", |v| {
-        v.link_target_for_test("proj").as_deref() == Some(r"D:\code\proj")
+    // The column's text is read with its row, as a screen reader reads the other columns.
+    let row_read = |cx: &mut VisualTestContext, name: &str| -> Option<String> {
+        screen::connect(cx);
+        let start = format!("{name}, ");
+        screen::Screen::read(cx)
+            .with_role("ListBoxOption")
+            .map(|n| n.label().to_owned())
+            .find(|label| label == name || label.starts_with(&start))
+    };
+    wait_screen(cx, "link target read", |cx| {
+        row_read(cx, "proj").is_some_and(|row| row.ends_with(r", D:\code\proj"))
     });
-    assert_eq!(
-        view.update(cx, |v, _| v.link_target_for_test("note.txt")),
-        None,
-        "unreadable links show nothing"
+    let note = row_read(cx, "note.txt").expect("note.txt's row is listed");
+    assert!(
+        !note.contains(r":\"),
+        "unreadable links show nothing: {note}"
     );
 
     let row = |v: &Explorer, name: &str| names(v).iter().position(|n| n == name);
@@ -503,6 +673,102 @@ fn link_target_column_and_go_to_target(cx: &mut TestAppContext) {
     });
 }
 
+/// A folder of pictures at `dir`: each of `shapes` is a PNG of that width and height, named in
+/// order `a.png`, `b.png`..., plus a text file. Unique paths per test: the header cache is shared.
+fn dimensions_fs(dir: &str, shapes: &[(u32, u32)]) -> Arc<FakeFs> {
+    let fs = FakeFs::new();
+    let mut entries = vec![file("note.txt", 5)];
+    for (i, &(w, h)) in shapes.iter().enumerate() {
+        let name = format!(
+            "{}.png",
+            char::from(b'a' + u8::try_from(i).expect("few shapes"))
+        );
+        let bytes = png_bytes(w, h);
+        entries.push(file(&name, bytes.len() as u64));
+        fs.set_content(format!(r"{dir}\{name}"), bytes);
+    }
+    fs.insert_dir(dir, entries);
+    fs
+}
+
+/// #151: the Dimensions column is off by default, and a folder shown without it reads no picture
+/// header. Turned on, a picture's row shows its width and height once its header is read in the
+/// background (the screen reader reads them with the row), and a text file shows nothing. Turned
+/// off again, the column goes.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn dimensions_column_shows_picture_sizes_once_read(cx: &mut TestAppContext) {
+    let dir = r"C:\dim151a";
+    let (view, cx) = setup(
+        cx,
+        dimensions_fs(dir, &[(400, 300), (50, 20)]),
+        Arc::new(FakeShell::default()),
+        dir,
+    );
+    wait_until(cx, &view, "load", loaded(dir));
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        view.update(cx, |v, _| v.dimension_reads_for_test()),
+        0,
+        "no header is read while the column is off"
+    );
+    let columns = view.update(cx, |v, _| v.header_columns_for_test());
+    assert!(columns.iter().all(|(c, ..)| *c != Col::Dimensions));
+
+    change_settings(cx, |st| st.show_dimensions = true);
+    let row_read = |cx: &mut VisualTestContext, name: &str| -> Option<String> {
+        screen::connect(cx);
+        let start = format!("{name}, ");
+        screen::Screen::read(cx)
+            .with_role("ListBoxOption")
+            .map(|n| n.label().to_owned())
+            .find(|label| label == name || label.starts_with(&start))
+    };
+    wait_screen(cx, "sizes read", |cx| {
+        row_read(cx, "a.png").is_some_and(|row| row.ends_with(", 400 \u{d7} 300"))
+            && row_read(cx, "b.png").is_some_and(|row| row.ends_with(", 50 \u{d7} 20"))
+    });
+    let note = row_read(cx, "note.txt").expect("note.txt's row is listed");
+    assert!(!note.contains('\u{d7}'), "a text file has no size: {note}");
+    assert_eq!(
+        view.update(cx, |v, _| v.dimension_reads_for_test()),
+        2,
+        "only the two pictures were asked for"
+    );
+
+    change_settings(cx, |st| st.show_dimensions = false);
+    let columns = view.update(cx, |v, _| v.header_columns_for_test());
+    assert!(columns.iter().all(|(c, ..)| *c != Col::Dimensions));
+}
+
+/// #151: a click on the Dimensions header sorts by pixel count, largest first (not by width or
+/// by file size), once every picture's header is read.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn dimensions_column_sorts_by_pixel_count(cx: &mut TestAppContext) {
+    let dir = r"C:\dim151b";
+    // 90 000, 40 000 and 100 000 pixels: by width b comes first, by pixels c does.
+    let (view, cx) = setup(
+        cx,
+        dimensions_fs(dir, &[(300, 300), (400, 100), (100, 1000)]),
+        Arc::new(FakeShell::default()),
+        dir,
+    );
+    wait_until(cx, &view, "load", loaded(dir));
+    change_settings(cx, |st| st.show_dimensions = true);
+    click_header(&view, cx, Col::Dimensions, Modifiers::none());
+    wait_until(cx, &view, "sorted by pixels", |v| {
+        names(v) == ["c.png", "a.png", "b.png", "note.txt"]
+    });
+    click_header(&view, cx, Col::Dimensions, Modifiers::none());
+    wait_until(cx, &view, "sorted the other way", |v| {
+        names(v) == ["note.txt", "b.png", "a.png", "c.png"]
+    });
+}
+
 /// #454: widening a column past the pane keeps every column reachable. The list gets a sideways
 /// scroll range (and its scrollbar), the header and the rows move together, and scrolling to the
 /// end brings the last column into view. Narrowing the column again leaves nothing to scroll.
@@ -513,6 +779,7 @@ fn widening_a_column_past_the_pane_scrolls_the_columns(cx: &mut TestAppContext) 
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\h");
     cx.simulate_resize(gpui::size(px(900.), px(600.)));
     wait_until(cx, &view, "load", loaded(r"C:\h"));
+    app_wide_columns(cx);
     apply_prefs(cx);
     let scroll_max =
         |cx: &mut VisualTestContext| view.update(cx, |v, _| v.list_scroll_max_for_test().x);

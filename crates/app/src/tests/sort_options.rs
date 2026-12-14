@@ -47,11 +47,7 @@ fn open_sort_submenu(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
         .position(|l| *l == sort_by)
         .unwrap_or_else(|| panic!("no Sort by in {labels:?}"));
     assert_eq!(labels[ix - 1], format!("{} ›", t!("menu.view")));
-    view.update(cx, |v, _| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(ix);
-        }
-    });
+    super::popup_menus::highlight_row(cx, &t!("settings.sort_by"));
     cx.simulate_keystrokes("right");
 }
 
@@ -159,12 +155,16 @@ fn the_sort_flyout_works_in_icons_view(cx: &mut TestAppContext) {
             cx,
         );
     });
-    let size = view
-        .update(cx, |v, _| v.header_for_test())
-        .into_iter()
-        .find(|(col, _)| *col == crate::prefs::Col::Size)
-        .and_then(|(_, key)| key);
-    assert_eq!(size, Some((0, false)), "the Size header shows the sort");
+    let size = crate::prefs::Col::Size;
+    assert!(
+        super::tests_columns::header_read(cx).contains(&size.label().into_owned()),
+        "the Size header is shown"
+    );
+    assert_eq!(
+        view.update(cx, |v, _| v.sort.key_of(arke_core::SortColumn::Size)),
+        Some((0, false)),
+        "the Size header shows the sort"
+    );
 }
 
 /// The empty-area menu has "Sort by" after "View", with the same choices and checks; picking one
@@ -190,10 +190,17 @@ fn the_background_menu_sorts_the_list(cx: &mut TestAppContext) {
                 t!("col.size").into_owned(),
                 t!("col.created").into_owned(),
                 t!("col.extension").into_owned(),
-                t!("col.attributes").into_owned(),
+                crate::prefs::attributes_title().into_owned(),
+                t!("col.dimensions").into_owned(),
                 "—".to_owned(),
                 t!("settings.ascending").into_owned(),
                 t!("settings.descending").into_owned(),
+                "—".to_owned(),
+                t!("settings.folders_first").into_owned(),
+                t!("settings.folders_always_first").into_owned(),
+                t!("settings.folders_mixed").into_owned(),
+                "—".to_owned(),
+                format!("{} ›", t!("menu.group_by")),
             ]
         ))
     );
@@ -201,7 +208,8 @@ fn the_background_menu_sorts_the_list(cx: &mut TestAppContext) {
         submenu_checks(&view, cx),
         [
             t!("col.name").into_owned(),
-            t!("settings.ascending").into_owned()
+            t!("settings.ascending").into_owned(),
+            t!("settings.folders_first").into_owned()
         ]
     );
     // Name, Date modified, Type, Size.
@@ -224,7 +232,145 @@ fn the_background_menu_sorts_the_list(cx: &mut TestAppContext) {
         submenu_checks(&view, cx),
         [
             t!("col.size").into_owned(),
-            t!("settings.ascending").into_owned()
+            t!("settings.ascending").into_owned(),
+            t!("settings.folders_first").into_owned()
         ]
     );
+}
+
+fn folder_with_dirs(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\g",
+        vec![
+            file("b.txt", 5),
+            dir("zeta"),
+            file("a.jpg", 9),
+            file("c.txt", 1),
+        ],
+    );
+    fs.insert_dir(r"C:\g\zeta", vec![file("inner.txt", 1)]);
+    fs.insert_dir(r"C:\other", vec![file("x.txt", 1), dir("sub")]);
+    fs.insert_dir(r"C:\other\sub", vec![]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
+    wait_until(cx, &view, "load", loaded(r"C:\g"));
+    (view, cx)
+}
+
+/// #402: the flyout's "Group by" groups by another column than the sort's: the groups follow
+/// that column and the sort orders each. Picked for this folder only (#478), and remembered.
+#[gpui::test]
+fn the_sort_flyout_groups_by_another_column(cx: &mut TestAppContext) {
+    let (view, cx) = folder_with_dirs(cx);
+    click(cx, "sort-options");
+    for id in [
+        "group-off",
+        "group-by-sort",
+        "group-by-type",
+        "folders-own-group",
+    ] {
+        assert_drawn(cx, id);
+    }
+    click(cx, "group-by-type");
+    // By Type (the folder's group first), each by name.
+    wait_until(cx, &view, "grouped by type", |v| {
+        names(v) == ["zeta", "a.jpg", "b.txt", "c.txt"]
+    });
+    let grouping = view.update(cx, |v, _| v.group_choice());
+    assert!(grouping.on && grouping.by == Some(SortColumn::Type));
+    assert_eq!(
+        view.update(cx, |v, _| (v.sort.column, v.sort.ascending)),
+        (SortColumn::Name, true),
+        "the sort stays"
+    );
+    let headers = view.update(cx, |v, _| {
+        v.groups().map_or_default(|g| {
+            g.rows
+                .iter()
+                .filter(|r| matches!(r, crate::explorer::groups::Row::Header { .. }))
+                .count()
+        })
+    });
+    assert_eq!(headers, 3, "folder, JPEG and text groups");
+    let remembered = cx.update(|_, cx| {
+        FolderViewStore::global(cx)
+            .read(cx)
+            .peek(Path::new(r"C:\g"))
+    });
+    assert_eq!(
+        remembered.and_then(|v| v.picked.group),
+        Some(grouping),
+        "remembered for the folder"
+    );
+    cx.simulate_keystrokes("escape");
+
+    // Another folder isn't grouped: the setting is still off.
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"C:\other"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "other", loaded(r"C:\other"));
+    assert!(!view.update(cx, |v, _| v.group_choice().on));
+    assert!(view.update(cx, |v, _| v.groups().is_none()));
+    // Back: grouped by type again.
+    cx.simulate_keystrokes("alt-left");
+    wait_until(cx, &view, "back", loaded(r"C:\g"));
+    wait_until(cx, &view, "grouped by type again", |v| {
+        names(v) == ["zeta", "a.jpg", "b.txt", "c.txt"]
+    });
+}
+
+/// #309: where folders go is picked per folder in the flyout and remembered; the setting stays
+/// the default of the other folders.
+#[gpui::test]
+fn folder_order_is_picked_per_folder(cx: &mut TestAppContext) {
+    let (view, cx) = folder_with_dirs(cx);
+    assert_eq!(
+        view.update(cx, |v, _| names(v)),
+        ["zeta", "a.jpg", "b.txt", "c.txt"]
+    );
+    click(cx, "sort-options");
+    click(cx, "folder-order-mixed");
+    wait_until(cx, &view, "mixed with files", |v| {
+        names(v) == ["a.jpg", "b.txt", "c.txt", "zeta"]
+    });
+    let remembered = cx.update(|_, cx| {
+        FolderViewStore::global(cx)
+            .read(cx)
+            .peek(Path::new(r"C:\g"))
+    });
+    assert_eq!(
+        remembered.and_then(|v| v.picked.folders),
+        Some(crate::settings::FolderOrder::Mixed)
+    );
+    cx.simulate_keystrokes("escape");
+    // A new default reaches other folders, not this one.
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| st.folders = crate::settings::FolderOrder::AlwaysFirst,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        view.update(cx, |v, _| v.sort.mixed),
+        "this folder keeps its own"
+    );
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"C:\other"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "other", loaded(r"C:\other"));
+    assert_eq!(
+        view.update(cx, |v, _| (v.sort.mixed, v.sort.always_first)),
+        (false, true),
+        "another folder takes the new default"
+    );
+}
+
+/// `id` is drawn (the flyout is open), without clicking it.
+fn assert_drawn(cx: &mut VisualTestContext, id: &'static str) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(id).is_some(), "{id} in the flyout");
 }

@@ -99,7 +99,7 @@ impl Overlay {
         for path in self.added.keys() {
             let mut up = path.parent();
             while let Some(dir) = up {
-                if !holding.insert(dir.to_string_lossy().to_lowercase()) {
+                if !holding.insert(crate::path::key(dir)) {
                     break;
                 }
                 up = dir.parent();
@@ -107,7 +107,7 @@ impl Overlay {
         }
         self.removed
             .keys()
-            .filter(|p| !holding.contains(&p.to_string_lossy().to_lowercase()))
+            .filter(|p| !holding.contains(&crate::path::key(p)))
             .cloned()
             .collect()
     }

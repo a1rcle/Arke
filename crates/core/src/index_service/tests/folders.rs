@@ -22,6 +22,7 @@ fn items(svc: &IndexService) -> Option<usize> {
 /// (until a rewalk after watching again), and not for a saved index loaded at startup
 /// before the rewalk that catches up on changes made meanwhile.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn items_come_from_the_index_only_while_it_is_current() {
     let (_, cache, _tmp) = temp_cache("current");
     let fs = share_fs();
@@ -75,6 +76,7 @@ fn a_truncated_index_is_not_used_for_items() {
 /// only the folders the index doesn't enter and finds what a walk finds. Once the index
 /// isn't known to be current, the search walks, and still finds it all.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_search_below_a_local_drive_takes_the_index() {
     use crate::index::ItemSink;
     use crate::search::{SearchResults, SearchService, TreeSource};
@@ -140,6 +142,7 @@ fn a_search_below_a_local_drive_takes_the_index() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn folder_sizes_come_from_the_index_only_when_journaled_and_live() {
     let (_, cache, _tmp) = temp_cache("sizes");
     let me = Path::new(r"C:\Users\me");
@@ -183,6 +186,7 @@ fn folder_sizes_come_from_the_index_only_when_journaled_and_live() {
 /// be read, Bob's can't: "at least"), one inside them is walked instead. An index built by a
 /// walk has what could be read already and counts it once.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn hidden_profiles_count_from_the_index() {
     use crate::dirsize::Profiles;
     use crate::journal::{LISTED_ROOT, Listed};
@@ -270,6 +274,7 @@ fn hidden_profiles_count_from_the_index() {
 /// a full walk, the running totals grow while that goes on (starting from the index's part),
 /// a count with nothing skipped doesn't report, and cancelling gives up.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn usage_below_walks_skipped_folders_together_and_reports() {
     let (_, cache, _tmp) = temp_cache("unindexed");
     let fs = FakeFs::new();
@@ -356,6 +361,7 @@ fn usage_below_walks_skipped_folders_together_and_reports() {
 /// on, until it changes again; a restart that resumes from a checkpoint still knows it
 /// changed.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn skipped_build_folders_count_from_the_listing_and_follow_changes() {
     let (dir, cache, _tmp) = temp_cache("skipped-totals");
     let fs = FakeFs::new();

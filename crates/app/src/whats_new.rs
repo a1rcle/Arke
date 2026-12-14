@@ -5,25 +5,114 @@
 //! RC or nightly build also carries its pending changesets (`build.rs`), since its changes aren't in
 //! the changelogs yet.
 //!
-//! The first time a stable or RC build runs after an update, the page opens once
-//! (`Settings::whats_new_seen` remembers the version). Not on a first install, not for nightly
-//! builds (they come daily) or dev builds, and not when Settings › About turns it off. The page
-//! is in `workspace/whats_new_page.rs`.
+//! The first time a stable or RC build runs after an update, Arke says so once
+//! (`Settings::whats_new_seen` remembers the version): an update that brings highlights (the new
+//! version's, or those of a feature release it went past) opens the page, one without (a fix
+//! release) only shows a notice that opens it, and so does a version whose
+//! page was already read before restarting into it (`Settings::whats_new_previewed`). Not on a
+//! first install, not for nightly builds (they come daily) or dev builds, and not when Settings ›
+//! About turns it off. The page is in `workspace/whats_new_page.rs`.
+//!
+//! A version's highlights are cards at the top of the page, each with a picture: a WebP for
+//! the light theme and one for the dark, built into the exe for the last version that has
+//! highlights (`build.rs`, [`media`]).
+
+use std::borrow::Cow;
 
 use arke_notes as notes;
 
-pub(crate) use notes::{Block, Release};
+pub(crate) use notes::{Block, Highlight, Release};
 
 use crate::build_info::{self, Channel};
 
-const CHANGELOGS: [(&str, &str); 3] = [
-    ("en", include_str!("../../../CHANGELOG.md")),
-    ("zh-TW", include_str!("../../../CHANGELOG.zh-TW.md")),
-    ("zh-CN", include_str!("../../../CHANGELOG.zh-CN.md")),
+/// The changelogs by language, packed (`texts.rs`).
+const CHANGELOGS: [(&str, &[u8]); 3] = [
+    (
+        "en",
+        include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.md.z")),
+    ),
+    (
+        "zh-TW",
+        include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.zh-TW.md.z")),
+    ),
+    (
+        "zh-CN",
+        include_bytes!(concat!(env!("OUT_DIR"), "/CHANGELOG.zh-CN.md.z")),
+    ),
 ];
 
 /// Changesets of an RC or nightly build, separated by U+001E lines; empty otherwise.
 const PENDING: &str = include_str!(concat!(env!("OUT_DIR"), "/pending_changesets.txt"));
+
+/// A highlight's picture built into the exe: `(name, light WebP, dark WebP)`.
+type BuiltMedia = (&'static str, Option<&'static [u8]>, Option<&'static [u8]>);
+
+/// The highlights' pictures built into the exe.
+const MEDIA: &[BuiltMedia] = include!(concat!(env!("OUT_DIR"), "/whats_new_media.rs"));
+
+/// A highlight's picture, a WebP for each theme.
+#[derive(Clone)]
+pub(crate) struct Media {
+    light: Cow<'static, [u8]>,
+    dark: Cow<'static, [u8]>,
+}
+
+impl Media {
+    /// The dark theme's picture, or the light theme's.
+    pub(crate) fn of(&self, dark: bool) -> Cow<'static, [u8]> {
+        if dark {
+            self.dark.clone()
+        } else {
+            self.light.clone()
+        }
+    }
+}
+
+/// The picture named `name`, if this build has it.
+pub(crate) fn media(name: &str) -> Option<Media> {
+    #[cfg(test)]
+    {
+        let set = TEST_MEDIA
+            .lock()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, m)| m.clone());
+        if set.is_some() {
+            return set;
+        }
+    }
+    let (_, light, dark) = MEDIA.iter().find(|(n, ..)| *n == name)?;
+    // `cargo xtask version` refuses a picture without both.
+    Some(Media {
+        light: Cow::Borrowed((*light)?),
+        dark: Cow::Borrowed((*dark)?),
+    })
+}
+
+#[cfg(test)]
+static TEST_MEDIA: parking_lot::Mutex<Vec<(String, Media)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Tests: a picture named `name` (a build has only those of its own version).
+#[cfg(test)]
+pub(crate) fn set_media_for_test(name: &str, light: Vec<u8>, dark: Vec<u8>) {
+    TEST_MEDIA.lock().push((
+        name.to_owned(),
+        Media {
+            light: Cow::Owned(light),
+            dark: Cow::Owned(dark),
+        },
+    ));
+}
+
+/// Tests: the changelog every language reads, in place of the ones built in.
+#[cfg(test)]
+static TEST_CHANGELOG_BUILT_IN: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// Tests: makes `md` the changelog in every language, as if built in (`None`: the real ones).
+#[cfg(test)]
+pub(crate) fn set_changelog_for_test(md: Option<&str>) {
+    *TEST_CHANGELOG_BUILT_IN.lock() = md.map(str::to_owned);
+}
 
 /// Language of the notes for the current UI language.
 pub(crate) fn notes_lang() -> &'static str {
@@ -36,11 +125,18 @@ pub(crate) fn notes_lang() -> &'static str {
 
 /// Released versions in `lang`, newest first.
 pub(crate) fn releases(lang: &str) -> Vec<Release> {
-    let text = CHANGELOGS
+    #[cfg(test)]
+    {
+        let set = TEST_CHANGELOG_BUILT_IN.lock().clone();
+        if let Some(md) = set {
+            return notes::parse_changelog(&md);
+        }
+    }
+    let packed = CHANGELOGS
         .iter()
         .find(|(l, _)| *l == lang)
-        .map_or(CHANGELOGS[0].1, |(_, t)| t);
-    notes::parse_changelog(text)
+        .map_or(CHANGELOGS[0].1, |(_, packed)| packed);
+    notes::parse_changelog(&crate::texts::unpack(packed))
 }
 
 /// This build's own changes when it is an RC or nightly (`None` for stable and dev builds).
@@ -172,6 +268,90 @@ pub(crate) enum Startup {
     Record,
     /// Show what changed since the version Arke remembers (if any), then remember this one.
     Show,
+    /// As [`Self::Show`], but only a notice that opens the page: see [`show_as`].
+    Notice,
+}
+
+/// How to show an update [`on_startup`] says to show: the page itself when it brings
+/// highlights ([`highlights_since`]), unless its page was `previewed` (read from the update's
+/// notice before restarting into it); otherwise a notice that opens it.
+pub(crate) const fn show_as(highlights: bool, previewed: bool) -> Startup {
+    if highlights && !previewed {
+        Startup::Show
+    } else {
+        Startup::Notice
+    }
+}
+
+/// Whether a version since `seen` up to `current` (this build's own changes included) has
+/// highlights: the page that update opens shows them, even when the newest version, a fix
+/// release, has none (0.11 to 0.12.1, past 0.12.0). Reads the changelog: only after an update.
+pub(crate) fn highlights_since(seen: Option<&str>, current: &str) -> bool {
+    let all = releases("en");
+    let span: Vec<Release> = this_build("en")
+        .into_iter()
+        .chain(since(&all, seen, current))
+        .collect();
+    first_highlighted(&span).is_some()
+}
+
+/// Where in `releases` (newest first) the newest one with highlights is.
+pub(crate) fn first_highlighted<'a>(
+    releases: impl IntoIterator<Item = &'a Release>,
+) -> Option<usize> {
+    releases.into_iter().position(highlighted)
+}
+
+/// Whether `release`'s notes have a highlights' section.
+pub(crate) fn highlighted(release: &Release) -> bool {
+    release
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::Heading(h) if notes::is_highlights_heading(h)))
+}
+
+/// A version's notes for the page: its highlights and the blocks the list shows (without the
+/// highlights' section; under the cards, without what they already say either).
+pub(crate) fn split(blocks: &[Block]) -> (Vec<Highlight>, Vec<Block>) {
+    notes::split_highlights(blocks)
+}
+
+/// `rest` without what `highlights` already say (see [`split`]).
+pub(crate) fn others(rest: &[Block], highlights: &[Highlight]) -> Vec<Block> {
+    notes::without_highlighted(rest, highlights)
+}
+
+/// A highlight's text as its card says it: without the issue numbers at its end ("(#1, #2) (#3)"),
+/// which the changelog keeps.
+pub(crate) fn card_text(text: &str) -> String {
+    let text = notes::plain(text);
+    let mut kept = text.trim_end();
+    while let Some(inside) = kept.strip_suffix(')')
+        && let Some((before, numbers)) = inside.rsplit_once('(')
+        && numbers.starts_with('#')
+    {
+        kept = before.trim_end();
+    }
+    kept.to_owned()
+}
+
+/// How many items are under each heading of `blocks`, in order, for the folded list's header
+/// ("Features 6 · Fixes 24"); items before any heading aren't counted.
+pub(crate) fn counts(blocks: &[Block]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for block in blocks {
+        match block {
+            Block::Heading(h) => out.push((notes::plain(h), 0)),
+            Block::Item(_) => {
+                if let Some((_, n)) = out.last_mut() {
+                    *n += 1;
+                }
+            }
+            Block::Text(_) => {}
+        }
+    }
+    out.retain(|(_, n)| *n > 0);
+    out
 }
 
 /// Decides [`Startup`] for this run.
@@ -315,6 +495,76 @@ mod tests {
             ]
         );
         assert_eq!(pending_release("", "0.4.0", "en"), None);
+    }
+
+    #[test]
+    fn only_a_version_with_highlights_opens_the_page() {
+        assert_eq!(show_as(true, false), Startup::Show);
+        assert_eq!(show_as(false, false), Startup::Notice, "a fix release");
+        assert_eq!(
+            show_as(true, true),
+            Startup::Notice,
+            "already read before restarting"
+        );
+        assert_eq!(show_as(false, true), Startup::Notice);
+    }
+
+    #[test]
+    fn a_versions_highlights_come_apart_from_its_list() {
+        let md = "# Changelog\n\n## 0.12.0 (2026-12-10)\n\n### Highlights\n\n- **Cards**: Cards on the page <!-- media: cards -->\n\n### Features\n\n- Cards on the page\n- Another\n\n### Fixes\n\n- A\n- B\n\n## 0.11.2 (2026-12-04)\n\n### Fixes\n\n- C\n";
+        let all = notes::parse_changelog(md);
+        assert!(highlighted(&all[0]) && !highlighted(&all[1]));
+        assert_eq!(first_highlighted(&all), Some(0));
+        assert_eq!(first_highlighted(&all[1..]), None);
+        // A fix release after the feature release it was updated past: that one's cards.
+        assert_eq!(first_highlighted([&all[1], &all[0]]), Some(1));
+        let (highlights, rest) = split(&all[0].blocks);
+        assert_eq!(
+            highlights,
+            [Highlight {
+                title: "Cards".into(),
+                text: "Cards on the page".into(),
+                media: Some("cards".into()),
+            }]
+        );
+        let pair = |h: &str, n: usize| (h.to_owned(), n);
+        assert_eq!(counts(&rest), [pair("Features", 2), pair("Fixes", 2)]);
+        assert_eq!(
+            counts(&others(&rest, &highlights)),
+            [pair("Features", 1), pair("Fixes", 2)],
+            "the other features and fixes"
+        );
+        // An older version: its list as before.
+        let (none, list) = split(&all[1].blocks);
+        assert!(none.is_empty());
+        assert_eq!(list, all[1].blocks);
+    }
+
+    #[test]
+    fn an_rc_carries_its_highlights() {
+        let pending = "---\ndefault: minor\nhighlight: 1\nmedia: cards\n---\n\n# Cards\nCards on the page\n\u{0a}\u{1e}\n---\ndefault: patch\n---\n\nA fix\n";
+        let r = pending_release(pending, "0.12.0-rc.1", "en").unwrap();
+        assert!(highlighted(&r));
+        let (highlights, _) = split(&r.blocks);
+        assert_eq!(highlights[0].title, "Cards");
+        assert_eq!(highlights[0].media.as_deref(), Some("cards"));
+    }
+
+    #[test]
+    fn pictures_are_found_by_name() {
+        assert!(media("no-such-picture").is_none());
+        set_media_for_test("cards", vec![1], vec![2, 3]);
+        let found = media("cards").unwrap();
+        assert_eq!(*found.of(false), [1]);
+        assert_eq!(*found.of(true), [2, 3]);
+    }
+
+    #[test]
+    fn a_card_leaves_out_the_issue_numbers() {
+        assert_eq!(card_text("Pick one (#388)"), "Pick one");
+        assert_eq!(card_text("Pick one. (#1, #2) (#3)"), "Pick one.");
+        assert_eq!(card_text("As in #5 (or so)"), "As in #5 (or so)");
+        assert_eq!(card_text("(#1)"), "");
     }
 
     #[test]

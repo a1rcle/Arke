@@ -1,7 +1,7 @@
 Arke's changes to src/elements/div.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
 
 diff --git a/src/elements/div.rs b/src/elements/div.rs
-index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a072535262ca6e 100644
+index 754a975419427990e514dfdd4c53cf0b95bb6125..f6a517d7f96b77d5fd48fc546f2800e49f1a38f7 100644
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
 @@ -49,7 +49,6 @@ type StackSafe<T> = stacksafe::StackSafe<T>;
@@ -33,10 +33,38 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
  }
  
  /// A trait for elements that want to use the standard GPUI interactivity features
-@@ -1420,6 +1433,22 @@ pub trait StatefulInteractiveElement: InteractiveElement {
+@@ -1400,6 +1413,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
          self
      }
  
++    /// Arke: the access key that activates this element while its menu (or dialog) is open,
++    /// such as the underlined letter of a menu item (maps to AccessKit's `access_key`, UI
++    /// Automation's `AccessKey`). Like [`Self::aria_keyshortcuts`], it only tells assistive
++    /// technology; it doesn't bind the key.
++    fn aria_access_key(mut self, key: impl Into<SharedString>) -> Self {
++        self.interactivity().aria.access_key = Some(key.into());
++        self
++    }
++
+     /// Report this element as the focused node in the accessibility tree,
+     /// overriding the element that holds real keyboard focus — but only while
+     /// one of its ancestors actually holds focus.
+@@ -1420,6 +1442,34 @@ pub trait StatefulInteractiveElement: InteractiveElement {
+         self
+     }
+ 
++    /// Arke: reports this element as the focused node in the accessibility tree while it is
++    /// drawn, wherever the keyboard focus is in the window (as long as something has it). For an
++    /// overlay whose keys stay with the element below it on purpose, such as a preview that
++    /// follows a list's cursor: a screen reader reads the overlay instead of what it covers, and
++    /// goes back to the element with the keys once it is gone. Wins over
++    /// [`Self::aria_active_descendant`]; the element drawn last wins. Needs a
++    /// [`role`][Self::role] (and an id) to produce a node.
++    fn a11y_focus_override(mut self) -> Self {
++        self.interactivity().a11y_focus_override = true;
++        self
++    }
++
 +    /// Arke: names this element's accessibility node `key` for the rest of the frame, so elements
 +    /// drawn after it can be put under it with [`Self::a11y_parent`].
 +    fn a11y_key(mut self, key: impl Into<SharedString>) -> Self {
@@ -56,7 +84,16 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
      /// Contribute synthetic accessibility nodes — nodes that don't correspond
      /// to any element — as children of this element's a11y node. For example,
      /// text runs describing an editor's text content.
-@@ -2233,6 +2262,8 @@ pub struct Interactivity {
+@@ -2198,6 +2248,8 @@ pub(crate) struct AriaProperties {
+     pub(crate) label: Option<SharedString>,
+     pub(crate) description: Option<SharedString>,
+     pub(crate) keyshortcuts: Option<SharedString>,
++    /// Arke: see [`StatefulInteractiveElement::aria_access_key`].
++    pub(crate) access_key: Option<SharedString>,
+     pub(crate) selected: Option<bool>,
+     pub(crate) expanded: Option<bool>,
+     pub(crate) toggled: Option<accesskit::Toggled>,
+@@ -2233,6 +2285,8 @@ pub struct Interactivity {
      pub(crate) key_context: Option<KeyContext>,
      pub(crate) focusable: bool,
      pub(crate) tracked_focus_handle: Option<FocusHandle>,
@@ -65,10 +102,12 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
      pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
      pub(crate) scroll_anchor: Option<ScrollAnchor>,
      pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-@@ -2285,6 +2316,10 @@ pub struct Interactivity {
+@@ -2285,6 +2339,12 @@ pub struct Interactivity {
          Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
      pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
      pub(crate) report_active_descendant_focus: bool,
++    /// Arke: see [`StatefulInteractiveElement::a11y_focus_override`].
++    pub(crate) a11y_focus_override: bool,
 +    /// Arke: see [`StatefulInteractiveElement::a11y_key`].
 +    pub(crate) a11y_key: Option<SharedString>,
 +    /// Arke: see [`StatefulInteractiveElement::a11y_parent`].
@@ -76,7 +115,7 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
      pub(crate) override_role: Option<accesskit::Role>,
      pub(crate) aria: AriaProperties,
  
-@@ -2433,6 +2468,11 @@ impl Interactivity {
+@@ -2433,6 +2493,11 @@ impl Interactivity {
                          .note_focus_without_node(focus_handle.id, "it has no element id");
                  }
              }
@@ -88,10 +127,20 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
          }
  
          if self.report_active_descendant_focus && window.a11y.is_active() {
-@@ -2442,6 +2482,20 @@ impl Interactivity {
+@@ -2442,6 +2507,30 @@ impl Interactivity {
                      .set_active_descendant(global_id.accesskit_node_id());
              }
          }
++
++        // Arke: an overlay read as focused while the keys stay below it (`a11y_focus_override`).
++        if self.a11y_focus_override
++            && window.a11y.is_active()
++            && let Some(global_id) = global_id
++        {
++            window
++                .a11y
++                .set_focus_override(global_id.accesskit_node_id());
++        }
 +
 +        // Arke: names this element's node and moves it under another (`a11y_key`, `a11y_parent`).
 +        if (self.a11y_key.is_some() || self.a11y_parent.is_some())
@@ -109,7 +158,7 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
          window.with_optional_element_state::<InteractiveElementState, _>(
              global_id,
              |element_state, window| {
-@@ -2661,6 +2715,8 @@ impl Interactivity {
+@@ -2661,6 +2750,8 @@ impl Interactivity {
                                          if let Some(focus_handle) = &self.tracked_focus_handle {
                                              window.next_frame.tab_stops.insert(focus_handle);
                                          }
@@ -118,7 +167,7 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
                                          if let Some(hitbox) = hitbox {
                                              #[cfg(debug_assertions)]
                                              self.paint_debug_info(
-@@ -2701,15 +2757,29 @@ impl Interactivity {
+@@ -2701,15 +2792,29 @@ impl Interactivity {
  
                                          if window.a11y.is_active() {
                                              if let Some(global_id) = global_id {
@@ -157,7 +206,7 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
                                                  }
                                              }
                                          }
-@@ -2857,6 +2927,30 @@ impl Interactivity {
+@@ -2857,6 +2962,30 @@ impl Interactivity {
          }
      }
  
@@ -188,7 +237,7 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
      fn paint_mouse_listeners(
          &mut self,
          hitbox: &Hitbox,
-@@ -3088,7 +3182,11 @@ impl Interactivity {
+@@ -3088,7 +3217,11 @@ impl Interactivity {
                          let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                          if let Some(mouse_down) = pending_mouse_down.clone()
                              && !cx.has_active_drag()
@@ -201,3 +250,13 @@ index 754a975419427990e514dfdd4c53cf0b95bb6125..b0dbbe95420146228c46e81489a07253
                              && let Some(listener) = drag_listener.take()
                              && mouse_down.button == MouseButton::Left
                          {
+@@ -3649,6 +3782,9 @@ impl Interactivity {
+         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
+             node.set_keyboard_shortcut(keyshortcuts.to_string());
+         }
++        if let Some(access_key) = &self.aria.access_key {
++            node.set_access_key(access_key.to_string());
++        }
+         if let Some(selected) = self.aria.selected {
+             node.set_selected(selected);
+         }

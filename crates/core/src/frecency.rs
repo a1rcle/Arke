@@ -12,6 +12,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::path::key as path_key;
+
 /// A visit counts half after this long.
 pub const HALF_LIFE: u64 = 14 * 24 * 60 * 60;
 /// Items kept at most; the weakest are dropped first.
@@ -51,20 +53,8 @@ pub fn decay(weight: f64, elapsed: u64) -> f64 {
     weight * 0.5f64.powf(half_lives)
 }
 
-/// Comparison key for a path: lowercase, backslashes, no `\\?\` prefix or trailing separator
-/// (Windows paths are case-insensitive). String work only.
-#[must_use]
-pub fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('/', "\\");
-    let mut key = crate::path::strip_verbatim_text(&text).to_lowercase();
-    // Keep the separator of a drive root (`c:\`).
-    while key.len() > 3 && key.ends_with('\\') {
-        key.pop();
-    }
-    key
-}
-
-/// Visits, keyed by [`path_key`].
+/// Visits, keyed by [`crate::path::key`]. Saved as the visits themselves, so they are keyed again
+/// on load ([`Self::from_visits`]) and a change to the key needs nothing here.
 #[derive(Clone, Debug)]
 pub struct Frecency {
     items: HashMap<String, Visit>,
@@ -239,8 +229,8 @@ pub struct FrecentItem {
     pub value: f32,
 }
 
-/// Frozen frecency values: O(1) lookups by [`path_key`] for ranking, and the items strongest
-/// first for adding visited items a query matches but the index didn't return.
+/// Frozen frecency values: O(1) lookups by [`crate::path::key`] for ranking, and the items
+/// strongest first for adding visited items a query matches but the index didn't return.
 #[derive(Clone, Debug, Default)]
 pub struct FrecencySnapshot {
     values: HashMap<String, f32>,
@@ -248,7 +238,7 @@ pub struct FrecencySnapshot {
 }
 
 impl FrecencySnapshot {
-    /// Value for a [`path_key`] (0 when never visited).
+    /// Value for a [`crate::path::key`] (0 when never visited).
     #[must_use]
     pub fn value_of(&self, key: &str) -> f32 {
         self.values.get(key).copied().unwrap_or(0.0)
@@ -274,19 +264,26 @@ mod tests {
     const DAY: u64 = 24 * 60 * 60;
     const NOW: u64 = 1_800_000_000;
 
+    /// Saved visits keyed by an older rule (or spelled another way) land on one item.
+    #[cfg(windows)]
     #[test]
-    fn keys_ignore_case_separators_and_prefixes() {
-        assert_eq!(
-            path_key(Path::new(r"C:\Users\Me\Doc.TXT")),
-            r"c:\users\me\doc.txt"
+    fn spellings_of_one_path_are_one_item() {
+        let visit = |path: &str, weight: f64| Visit {
+            path: PathBuf::from(path),
+            is_dir: true,
+            weight,
+            last: NOW,
+        };
+        let store = Frecency::from_visits(
+            [
+                visit(r"C:\Users\Me\", 1.0),
+                visit(r"\\?\c:\users\me", 3.0),
+                visit("C:/Users/Me", 2.0),
+            ],
+            NOW,
         );
-        assert_eq!(path_key(Path::new("C:/Users/Me/")), r"c:\users\me");
-        assert_eq!(path_key(Path::new(r"\\?\C:\x")), r"c:\x");
-        assert_eq!(
-            path_key(Path::new(r"\\?\UNC\nas\share\a")),
-            r"\\nas\share\a"
-        );
-        assert_eq!(path_key(Path::new(r"C:\")), r"c:\");
+        assert_eq!(store.len(), 1);
+        assert!((store.value(Path::new(r"c:\users\me"), NOW) - 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -297,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn visits_add_up_and_fade() {
         let mut f = Frecency::default();
         let p = Path::new(r"C:\work\report.docx");
@@ -361,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn loading_drops_faded_and_broken_items() {
         let visit = |path: &str, weight: f64, last: u64| Visit {
             path: PathBuf::from(path),
@@ -382,6 +381,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn absorbing_adds_visits_made_while_loading() {
         let mut saved = Frecency::default();
         saved.record(Path::new(r"C:\a"), true, NOW);
@@ -395,6 +395,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn snapshot_lists_strongest_first() {
         let mut f = Frecency::default();
         f.record(Path::new(r"C:\one"), true, NOW);

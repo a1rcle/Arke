@@ -1,0 +1,702 @@
+_version: 2
+# UI text: network locations (shares, sign-in, remote servers). The UI text is split by topic over
+# the files of this folder; rust-i18n reads them all. To add a language, add a line under each key
+# in every file (e.g. ja: ...) and map it in arke_platform::locale::locale_for.
+# %{name} is substituted; %USERPROFILE% (no braces) is left as is.
+
+net.login_title:
+  en: Sign in to the shared folder
+  zh-TW: 登入共用資料夾
+  zh-CN: 登录共享文件夹
+  de: Am freigegebenen Ordner anmelden
+  es: Iniciar sesión en la carpeta compartida
+  pt-BR: Entrar na pasta compartilhada
+  ja: 共有フォルダーにサインイン
+  ru: "Вход в общую папку"
+  fr: "Se connecter au dossier partagé"
+  ko: "공유 폴더에 로그인"
+  th: "ลงชื่อเข้าใช้โฟลเดอร์ที่แชร์"
+net.login_intro:
+  en: "Enter the user name and password for %{name}"
+  zh-TW: "輸入 %{name} 的使用者名稱與密碼"
+  zh-CN: "输入 %{name} 的用户名和密码"
+  de: Benutzername und Kennwort für %{name} eingeben
+  es: Escriba el nombre de usuario y la contraseña de %{name}
+  pt-BR: Digite o nome de usuário e a senha de %{name}
+  ja: "%{name} のユーザー名とパスワードを入力してください"
+  ru: "Введите имя пользователя и пароль для %{name}"
+  fr: "Saisissez le nom d'utilisateur et le mot de passe pour %{name}"
+  ko: "%{name}의 사용자 이름과 암호를 입력하세요"
+  th: "ป้อนชื่อผู้ใช้และรหัสผ่านสำหรับ %{name}"
+net.login_ok:
+  en: Sign in
+  zh-TW: 登入
+  zh-CN: 登录
+  de: Anmelden
+  es: Iniciar sesión
+  pt-BR: Entrar
+  ja: サインイン
+  ru: "Войти"
+  fr: "Se connecter"
+  ko: "로그인"
+  th: "ลงชื่อเข้าใช้"
+net.map_title:
+  en: "Map network drive"
+  zh-TW: "連線網路磁碟機"
+  zh-CN: 映射网络驱动器
+  de: Netzlaufwerk verbinden
+  es: Conectar unidad de red
+  pt-BR: Mapear unidade de rede
+  ja: ネットワーク ドライブの割り当て
+  ru: "Подключение сетевого диска"
+  fr: "Connecter un lecteur réseau"
+  ko: "네트워크 드라이브 연결"
+  th: "แมปไดรฟ์เครือข่าย"
+net.map_intro:
+  en: "Give a shared folder its own drive letter"
+  zh-TW: "為共用資料夾指派磁碟機代號"
+  zh-CN: "为共享文件夹分配一个驱动器号"
+  de: Einem freigegebenen Ordner einen eigenen Laufwerkbuchstaben geben
+  es: Asigne una letra de unidad a una carpeta compartida
+  pt-BR: Dê a uma pasta compartilhada sua própria letra de unidade
+  ja: 共有フォルダーに専用のドライブ文字を割り当てます
+  ru: "Назначьте общей папке отдельную букву диска"
+  fr: "Donnez à un dossier partagé sa propre lettre de lecteur"
+  ko: "공유 폴더에 전용 드라이브 문자를 지정합니다"
+  th: "กำหนดตัวอักษรไดรฟ์ให้โฟลเดอร์ที่แชร์"
+net.map_ok:
+  en: Connect
+  zh-TW: 連線
+  zh-CN: 连接
+  de: Verbinden
+  es: Conectar
+  pt-BR: Conectar
+  ja: 接続
+  ru: "Подключить"
+  fr: "Connecter"
+  ko: "연결"
+  th: "เชื่อมต่อ"
+net.folder:
+  en: Folder
+  zh-TW: 資料夾
+  zh-CN: 文件夹
+  de: Ordner
+  es: Carpeta
+  pt-BR: Pasta
+  ja: フォルダー
+  ru: "Папка"
+  fr: "Dossier"
+  ko: "폴더"
+  th: "โฟลเดอร์"
+net.protocol:
+  en: Connection type
+  zh-TW: 連線類型
+  zh-CN: 连接类型
+  de: Verbindungstyp
+  es: Tipo de conexión
+  pt-BR: Tipo de conexão
+  ja: 接続の種類
+  ru: "Тип подключения"
+  fr: "Type de connexion"
+  ko: "연결 형식"
+  th: "ชนิดการเชื่อมต่อ"
+net.letter:
+  en: Drive letter
+  zh-TW: 磁碟機代號
+  zh-CN: 驱动器号
+  de: Laufwerkbuchstabe
+  es: Letra de unidad
+  pt-BR: Letra da unidade
+  ja: ドライブ文字
+  ru: "Буква диска"
+  fr: "Lettre de lecteur"
+  ko: "드라이브 문자"
+  th: "ตัวอักษรไดรฟ์"
+net.user:
+  en: User name
+  zh-TW: 使用者名稱
+  zh-CN: 用户名
+  de: Benutzername
+  es: Nombre de usuario
+  pt-BR: Nome de usuário
+  ja: ユーザー名
+  ru: "Имя пользователя"
+  fr: "Nom d'utilisateur"
+  ko: "사용자 이름"
+  th: "ชื่อผู้ใช้"
+net.user_optional:
+  en: User name (leave empty to use your Windows account)
+  zh-TW: "使用者名稱（使用目前的 Windows 帳戶則留空）"
+  zh-CN: 用户名（使用当前 Windows 帐户则留空）
+  de: Benutzername (leer lassen, um Ihr Windows-Konto zu verwenden)
+  es: Nombre de usuario (déjelo vacío para usar su cuenta de Windows)
+  pt-BR: Nome de usuário (deixe vazio para usar sua conta do Windows)
+  ja: ユーザー名（空欄の場合は Windows アカウントを使用）
+  ru: "Имя пользователя (оставьте пустым, чтобы использовать учетную запись Windows)"
+  fr: "Nom d'utilisateur (laissez vide pour utiliser votre compte Windows)"
+  ko: "사용자 이름(비워 두면 Windows 계정 사용)"
+  th: "ชื่อผู้ใช้ (เว้นว่างเพื่อใช้บัญชี Windows ของคุณ)"
+net.user_hint:
+  en: 'name, or DOMAIN\name'
+  zh-TW: '名稱，或 網域\名稱'
+  zh-CN: '用户名，或 域\用户名'
+  de: "Name oder DOMÄNE\\Name"
+  es: "nombre o DOMINIO\\nombre"
+  pt-BR: "nome ou DOMÍNIO\\nome"
+  ja: "名前、または DOMAIN\\名前"
+  ru: "имя или ДОМЕН\\имя"
+  fr: "nom, ou DOMAINE\\nom"
+  ko: "이름 또는 DOMAIN\\이름"
+  th: 'ชื่อ หรือ DOMAIN\ชื่อ'
+net.password:
+  en: Password
+  zh-TW: 密碼
+  zh-CN: 密码
+  de: Kennwort
+  es: Contraseña
+  pt-BR: Senha
+  ja: パスワード
+  ru: "Пароль"
+  fr: "Mot de passe"
+  ko: "암호"
+  th: "รหัสผ่าน"
+net.remember:
+  en: "Remember my credentials (kept by Windows)"
+  zh-TW: "記住我的認證（由 Windows 保存）"
+  zh-CN: "记住我的凭据（由 Windows 保存）"
+  de: Anmeldedaten speichern (von Windows verwaltet)
+  es: Recordar mis credenciales (las guarda Windows)
+  pt-BR: Lembrar minhas credenciais (guardadas pelo Windows)
+  ja: 資格情報を記憶する (Windows が保持)
+  ru: "Запомнить мои учетные данные (хранятся в Windows)"
+  fr: "Mémoriser mes informations d'identification (conservées par Windows)"
+  ko: "내 자격 증명 기억(Windows에서 보관)"
+  th: "จดจำข้อมูลประจำตัวของฉัน (เก็บโดย Windows)"
+net.need_folder:
+  en: 'Enter a shared folder, like \\server\share'
+  zh-TW: "請輸入共用資料夾，例如 \\\\server\\share"
+  zh-CN: '请输入共享文件夹，例如 \\server\share'
+  de: "Geben Sie einen freigegebenen Ordner an, z. B. \\\\Server\\Freigabe"
+  es: "Escriba una carpeta compartida, como \\\\servidor\\recurso"
+  pt-BR: "Informe uma pasta compartilhada, como \\\\servidor\\pasta"
+  ja: "\\\\server\\share のような共有フォルダーを入力してください"
+  ru: "Введите общую папку, например \\\\server\\share"
+  fr: "Saisissez un dossier partagé, comme \\\\serveur\\partage"
+  ko: "\\\\server\\share와 같은 공유 폴더를 입력하세요"
+  th: 'ป้อนโฟลเดอร์ที่แชร์ เช่น \\server\share'
+net.need_user:
+  en: Enter a user name
+  zh-TW: "請輸入使用者名稱"
+  zh-CN: 请输入用户名
+  de: Geben Sie einen Benutzernamen ein
+  es: Escriba un nombre de usuario
+  pt-BR: Informe um nome de usuário
+  ja: ユーザー名を入力してください
+  ru: "Введите имя пользователя"
+  fr: "Saisissez un nom d'utilisateur"
+  ko: "사용자 이름을 입력하세요"
+  th: "ป้อนชื่อผู้ใช้"
+net.failed:
+  en: Couldn't connect
+  zh-TW: 連線失敗
+  zh-CN: 连接失败
+  de: Verbindung fehlgeschlagen
+  es: No se pudo conectar
+  pt-BR: Não foi possível conectar
+  ja: 接続できませんでした
+  ru: "Не удалось подключиться"
+  fr: "Connexion impossible"
+  ko: "연결할 수 없습니다"
+  th: "เชื่อมต่อไม่สำเร็จ"
+net.connecting:
+  en: Connecting…
+  zh-TW: 連線中…
+  zh-CN: 正在连接…
+  de: Verbindung wird hergestellt…
+  es: Conectando…
+  pt-BR: Conectando…
+  ja: 接続中…
+  ru: "Подключение…"
+  fr: "Connexion…"
+  ko: "연결하는 중…"
+  th: "กำลังเชื่อมต่อ…"
+net.use_system:
+  en: Use the Windows dialog…
+  zh-TW: "改用 Windows 對話方塊…"
+  zh-CN: "改用 Windows 对话框…"
+  de: Windows-Dialog verwenden…
+  es: Usar el cuadro de diálogo de Windows…
+  pt-BR: Usar a caixa de diálogo do Windows…
+  ja: Windows のダイアログを使う…
+  ru: "Использовать диалог Windows…"
+  fr: "Utiliser la boîte de dialogue Windows…"
+  ko: "Windows 대화 상자 사용…"
+  th: "ใช้กล่องโต้ตอบของ Windows…"
+net.bad_login:
+  en: The user name or password is wrong
+  zh-TW: "使用者名稱或密碼不正確"
+  zh-CN: 用户名或密码不正确
+  de: Benutzername oder Kennwort ist falsch
+  es: El nombre de usuario o la contraseña son incorrectos
+  pt-BR: O nome de usuário ou a senha está incorreto
+  ja: ユーザー名またはパスワードが正しくありません
+  ru: "Неверное имя пользователя или пароль"
+  fr: "Le nom d'utilisateur ou le mot de passe est incorrect"
+  ko: "사용자 이름 또는 암호가 올바르지 않습니다"
+  th: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"
+net.conflict:
+  en: This server is already connected with another account. Disconnect that first.
+  zh-TW: "已經用另一個帳戶連線到這台伺服器，請先中斷該連線再試一次"
+  zh-CN: 已使用另一个帐户连接到此服务器，请先断开该连接再试
+  de: Dieser Server ist bereits mit einem anderen Konto verbunden. Trennen Sie diese Verbindung zuerst.
+  es: Este servidor ya está conectado con otra cuenta. Desconéctela primero.
+  pt-BR: Este servidor já está conectado com outra conta. Desconecte-a primeiro.
+  ja: このサーバーは別のアカウントで既に接続されています。先にそちらを切断してください。
+  ru: "Этот сервер уже подключен под другой учетной записью. Сначала отключите ее."
+  fr: "Ce serveur est déjà connecté avec un autre compte. Déconnectez-le d'abord."
+  ko: "이 서버는 이미 다른 계정으로 연결되어 있습니다. 먼저 그 연결을 끊으세요."
+  th: "เซิร์ฟเวอร์นี้เชื่อมต่ออยู่กับบัญชีอื่นแล้ว ให้ยกเลิกการเชื่อมต่อนั้นก่อน"
+net.not_found:
+  en: That shared folder can't be found
+  zh-TW: 找不到這個共用資料夾
+  zh-CN: 找不到此共享文件夹
+  de: Dieser freigegebene Ordner wurde nicht gefunden
+  es: No se encuentra esa carpeta compartida
+  pt-BR: Não foi possível encontrar essa pasta compartilhada
+  ja: その共有フォルダーが見つかりません
+  ru: "Эта общая папка не найдена"
+  fr: "Ce dossier partagé est introuvable"
+  ko: "해당 공유 폴더를 찾을 수 없습니다"
+  th: "ไม่พบโฟลเดอร์ที่แชร์นั้น"
+net.letter_used:
+  en: That drive letter is already in use
+  zh-TW: "這個磁碟機代號已在使用中"
+  zh-CN: 此驱动器号已被使用
+  de: Dieser Laufwerkbuchstabe wird bereits verwendet
+  es: Esa letra de unidad ya está en uso
+  pt-BR: Essa letra de unidade já está em uso
+  ja: そのドライブ文字は既に使われています
+  ru: "Эта буква диска уже используется"
+  fr: "Cette lettre de lecteur est déjà utilisée"
+  ko: "해당 드라이브 문자는 이미 사용 중입니다"
+  th: "ตัวอักษรไดรฟ์นั้นถูกใช้งานอยู่แล้ว"
+net.disconnect_failed:
+  en: "Couldn't disconnect %{name}: %{error}"
+  zh-TW: "無法中斷 %{name} 的連線：%{error}"
+  zh-CN: "无法断开 %{name}：%{error}"
+  de: "%{name} konnte nicht getrennt werden: %{error}"
+  es: "No se pudo desconectar %{name}: %{error}"
+  pt-BR: "Não foi possível desconectar %{name}: %{error}"
+  ja: "%{name} を切断できませんでした: %{error}"
+  ru: "Не удалось отключить %{name}: %{error}"
+  fr: "Impossible de déconnecter %{name} : %{error}"
+  ko: "%{name}의 연결을 끊을 수 없습니다: %{error}"
+  th: "ยกเลิกการเชื่อมต่อ %{name} ไม่สำเร็จ: %{error}"
+net.add_title:
+  en: Add network location
+  zh-TW: 新增網路位置
+  zh-CN: 添加网络位置
+  de: Netzwerkort hinzufügen
+  es: Agregar ubicación de red
+  pt-BR: Adicionar local de rede
+  ja: ネットワークの場所を追加
+  ru: "Добавить сетевое расположение"
+  fr: "Ajouter un emplacement réseau"
+  ko: "네트워크 위치 추가"
+  th: "เพิ่มตำแหน่งเครือข่าย"
+net.proto_smb:
+  en: Shared folder
+  zh-TW: 共用資料夾
+  zh-CN: 共享文件夹
+  de: Freigegebener Ordner
+  es: Carpeta compartida
+  pt-BR: Pasta compartilhada
+  ja: 共有フォルダー
+  ru: "Общая папка"
+  fr: "Dossier partagé"
+  ko: "공유 폴더"
+  th: "โฟลเดอร์ที่แชร์"
+net.proto_sftp:
+  en: SFTP
+  zh-TW: SFTP
+  zh-CN: SFTP
+  de: SFTP
+  es: SFTP
+  pt-BR: SFTP
+  ja: SFTP
+  ru: "SFTP"
+  fr: "SFTP"
+  ko: "SFTP"
+  th: "SFTP"
+net.proto_dav:
+  en: WebDAV
+  zh-TW: WebDAV
+  zh-CN: WebDAV
+  de: WebDAV
+  es: WebDAV
+  pt-BR: WebDAV
+  ja: WebDAV
+  ru: "WebDAV"
+  fr: "WebDAV"
+  ko: "WebDAV"
+  th: "WebDAV"
+net.sftp_intro:
+  en: Browse a server over SSH
+  zh-TW: 透過 SSH 瀏覽伺服器
+  zh-CN: 通过 SSH 浏览服务器
+  de: Server über SSH durchsuchen
+  es: Explorar un servidor mediante SSH
+  pt-BR: Navegue em um servidor via SSH
+  ja: SSH でサーバーを参照します
+  ru: "Просмотр сервера по SSH"
+  fr: "Parcourir un serveur via SSH"
+  ko: "SSH로 서버를 탐색합니다"
+  th: "เรียกดูเซิร์ฟเวอร์ผ่าน SSH"
+net.dav_intro:
+  en: "Browse a WebDAV server over https (Nextcloud, NAS, ...)"
+  zh-TW: "透過 https 瀏覽 WebDAV 伺服器（Nextcloud、NAS 等）"
+  zh-CN: "通过 https 浏览 WebDAV 服务器（Nextcloud、NAS 等）"
+  de: WebDAV-Server über https durchsuchen (Nextcloud, NAS, ...)
+  es: Explorar un servidor WebDAV mediante https (Nextcloud, NAS, ...)
+  pt-BR: Navegue em um servidor WebDAV via https (Nextcloud, NAS, ...)
+  ja: https で WebDAV サーバーを参照します (Nextcloud、NAS など)
+  ru: "Просмотр сервера WebDAV по https (Nextcloud, NAS, ...)"
+  fr: "Parcourir un serveur WebDAV via https (Nextcloud, NAS, ...)"
+  ko: "https로 WebDAV 서버를 탐색합니다(Nextcloud, NAS 등)"
+  th: "เรียกดูเซิร์ฟเวอร์ WebDAV ผ่าน https (Nextcloud, NAS, ...)"
+net.remote_login_title:
+  en: Sign in to the server
+  zh-TW: 登入伺服器
+  zh-CN: 登录服务器
+  de: Am Server anmelden
+  es: Iniciar sesión en el servidor
+  pt-BR: Entrar no servidor
+  ja: サーバーにサインイン
+  ru: "Вход на сервер"
+  fr: "Se connecter au serveur"
+  ko: "서버에 로그인"
+  th: "ลงชื่อเข้าใช้เซิร์ฟเวอร์"
+net.host:
+  en: Server
+  zh-TW: 伺服器
+  zh-CN: 服务器
+  de: Server
+  es: Servidor
+  pt-BR: Servidor
+  ja: サーバー
+  ru: "Сервер"
+  fr: "Serveur"
+  ko: "서버"
+  th: "เซิร์ฟเวอร์"
+net.host_hint:
+  en: "nas.local, or a full URL"
+  zh-TW: "nas.local，或完整網址"
+  zh-CN: "nas.local，或完整网址"
+  de: nas.local oder eine vollständige URL
+  es: nas.local o una URL completa
+  pt-BR: nas.local ou uma URL completa
+  ja: nas.local、または完全な URL
+  ru: "nas.local или полный URL"
+  fr: "nas.local, ou une URL complète"
+  ko: "nas.local 또는 전체 URL"
+  th: "nas.local หรือ URL แบบเต็ม"
+net.port:
+  en: Port
+  zh-TW: 連接埠
+  zh-CN: 端口
+  de: Port
+  es: Puerto
+  pt-BR: Porta
+  ja: ポート
+  ru: "Порт"
+  fr: "Port"
+  ko: "포트"
+  th: "พอร์ต"
+net.remote_path:
+  en: Folder on the server (optional)
+  zh-TW: 伺服器上的資料夾（選填）
+  zh-CN: 服务器上的文件夹（可选）
+  de: Ordner auf dem Server (optional)
+  es: Carpeta en el servidor (opcional)
+  pt-BR: Pasta no servidor (opcional)
+  ja: サーバー上のフォルダー（省略可）
+  ru: "Папка на сервере (необязательно)"
+  fr: "Dossier sur le serveur (facultatif)"
+  ko: "서버의 폴더(선택 사항)"
+  th: "โฟลเดอร์บนเซิร์ฟเวอร์ (ไม่บังคับ)"
+net.user_dav:
+  en: User name (optional)
+  zh-TW: 使用者名稱（選填）
+  zh-CN: 用户名（可选）
+  de: Benutzername (optional)
+  es: Nombre de usuario (opcional)
+  pt-BR: Nome de usuário (opcional)
+  ja: ユーザー名（省略可）
+  ru: "Имя пользователя (необязательно)"
+  fr: "Nom d'utilisateur (facultatif)"
+  ko: "사용자 이름(선택 사항)"
+  th: "ชื่อผู้ใช้ (ไม่บังคับ)"
+net.sign_in_with:
+  en: Sign in with
+  zh-TW: 登入方式
+  zh-CN: 登录方式
+  de: Anmelden mit
+  es: Iniciar sesión con
+  pt-BR: Entrar com
+  ja: サインイン方法
+  ru: "Способ входа"
+  fr: "Se connecter avec"
+  ko: "로그인 방법"
+  th: "ลงชื่อเข้าใช้ด้วย"
+net.key_file:
+  en: Key file
+  zh-TW: 金鑰檔
+  zh-CN: 密钥文件
+  de: Schlüsseldatei
+  es: Archivo de clave
+  pt-BR: Arquivo de chave
+  ja: キー ファイル
+  ru: "Файл ключа"
+  fr: "Fichier de clé"
+  ko: "키 파일"
+  th: "ไฟล์คีย์"
+net.passphrase:
+  en: Key passphrase (if it has one)
+  zh-TW: 金鑰密碼（如果有）
+  zh-CN: 密钥密码（如果有）
+  de: Schlüssel-Passphrase (falls vorhanden)
+  es: Frase de contraseña de la clave (si la tiene)
+  pt-BR: Senha da chave (se houver)
+  ja: キーのパスフレーズ（設定している場合）
+  ru: "Парольная фраза ключа (если есть)"
+  fr: "Phrase secrète de la clé (le cas échéant)"
+  ko: "키 암호(있는 경우)"
+  th: "วลีรหัสผ่านของคีย์ (ถ้ามี)"
+net.password_or_agent:
+  en: Password (leave empty to use your SSH agent)
+  zh-TW: 密碼（留空則使用 SSH 代理程式）
+  zh-CN: 密码（留空则使用 SSH 代理）
+  de: Kennwort (leer lassen, um Ihren SSH-Agenten zu verwenden)
+  es: Contraseña (déjela vacía para usar su agente SSH)
+  pt-BR: Senha (deixe vazio para usar seu agente SSH)
+  ja: パスワード（空欄の場合は SSH エージェントを使用）
+  ru: "Пароль (оставьте пустым, чтобы использовать агент SSH)"
+  fr: "Mot de passe (laissez vide pour utiliser votre agent SSH)"
+  ko: "암호(비워 두면 SSH 에이전트 사용)"
+  th: "รหัสผ่าน (เว้นว่างเพื่อใช้ SSH agent ของคุณ)"
+net.need_host:
+  en: Enter a server name or address
+  zh-TW: 請輸入伺服器名稱或位址
+  zh-CN: 请输入服务器名称或地址
+  de: Geben Sie einen Servernamen oder eine Adresse ein
+  es: Escriba un nombre o dirección de servidor
+  pt-BR: Informe o nome ou endereço de um servidor
+  ja: サーバー名またはアドレスを入力してください
+  ru: "Введите имя или адрес сервера"
+  fr: "Saisissez un nom ou une adresse de serveur"
+  ko: "서버 이름 또는 주소를 입력하세요"
+  th: "ป้อนชื่อหรือที่อยู่ของเซิร์ฟเวอร์"
+net.bad_address:
+  en: Check the server name and port
+  zh-TW: 請檢查伺服器名稱和連接埠
+  zh-CN: 请检查服务器名称和端口
+  de: Servername und Port prüfen
+  es: Compruebe el nombre del servidor y el puerto
+  pt-BR: Verifique o nome do servidor e a porta
+  ja: サーバー名とポートを確認してください
+  ru: "Проверьте имя сервера и порт"
+  fr: "Vérifiez le nom du serveur et le port"
+  ko: "서버 이름과 포트를 확인하세요"
+  th: "ตรวจสอบชื่อเซิร์ฟเวอร์และพอร์ต"
+net.need_key:
+  en: Enter the path of your private key file
+  zh-TW: 請輸入私密金鑰檔的路徑
+  zh-CN: 请输入私钥文件的路径
+  de: Geben Sie den Pfad Ihrer privaten Schlüsseldatei ein
+  es: Escriba la ruta de su archivo de clave privada
+  pt-BR: Informe o caminho do seu arquivo de chave privada
+  ja: 秘密キー ファイルのパスを入力してください
+  ru: "Введите путь к файлу закрытого ключа"
+  fr: "Saisissez le chemin de votre fichier de clé privée"
+  ko: "개인 키 파일의 경로를 입력하세요"
+  th: "ป้อนพาธของไฟล์คีย์ส่วนตัวของคุณ"
+net.key_pick_title:
+  en: Choose your private key file
+  zh-TW: 選擇私密金鑰檔
+  zh-CN: 选择私钥文件
+  de: Private Schlüsseldatei auswählen
+  es: Elegir el archivo de clave privada
+  pt-BR: Escolher o arquivo de chave privada
+  ja: 秘密キー ファイルを選択
+  ru: "Выберите файл закрытого ключа"
+  fr: "Choisir le fichier de clé privée"
+  ko: "개인 키 파일 선택"
+  th: "เลือกไฟล์คีย์ส่วนตัวของคุณ"
+net.key_pick_filter:
+  en: All files
+  zh-TW: 所有檔案
+  zh-CN: 所有文件
+  de: Alle Dateien
+  es: Todos los archivos
+  pt-BR: Todos os arquivos
+  ja: すべてのファイル
+  ru: "Все файлы"
+  fr: "Tous les fichiers"
+  ko: "모든 파일"
+  th: "ไฟล์ทั้งหมด"
+net.key_new_title:
+  en: First connection to this server
+  zh-TW: 第一次連線到這台伺服器
+  zh-CN: 第一次连接到此服务器
+  de: Erste Verbindung mit diesem Server
+  es: Primera conexión a este servidor
+  pt-BR: Primeira conexão com este servidor
+  ja: このサーバーへの初回接続
+  ru: "Первое подключение к этому серверу"
+  fr: "Première connexion à ce serveur"
+  ko: "이 서버에 처음 연결"
+  th: "การเชื่อมต่อครั้งแรกกับเซิร์ฟเวอร์นี้"
+net.key_new_body:
+  en: "Make sure the fingerprint below matches the server's (ask its admin if unsure)."
+  zh-TW: 請確認下方的指紋與伺服器的一致（不確定就問管理員）。
+  zh-CN: 请确认下方的指纹与服务器的一致（不确定就问管理员）。
+  de: Stellen Sie sicher, dass der Fingerabdruck unten mit dem des Servers übereinstimmt (im Zweifel den Administrator fragen).
+  es: Asegúrese de que la huella digital siguiente coincide con la del servidor (pregunte a su administrador si tiene dudas).
+  pt-BR: Confirme que a impressão digital abaixo corresponde à do servidor (pergunte ao administrador se tiver dúvida).
+  ja: 下のフィンガープリントがサーバーのものと一致することを確認してください（不明な場合は管理者に確認）。
+  ru: "Убедитесь, что отпечаток ниже совпадает с отпечатком сервера (если не уверены, спросите его администратора)."
+  fr: "Vérifiez que l'empreinte ci-dessous correspond à celle du serveur (demandez à son administrateur en cas de doute)."
+  ko: "아래 지문이 서버의 지문과 일치하는지 확인하세요(확실하지 않으면 서버 관리자에게 문의하세요)."
+  th: "ตรวจสอบให้แน่ใจว่าลายนิ้วมือด้านล่างตรงกับของเซิร์ฟเวอร์ (สอบถามผู้ดูแลระบบหากไม่แน่ใจ)"
+net.key_trust:
+  en: Trust and connect
+  zh-TW: 信任並連線
+  zh-CN: 信任并连接
+  de: Vertrauen und verbinden
+  es: Confiar y conectar
+  pt-BR: Confiar e conectar
+  ja: 信頼して接続
+  ru: "Доверять и подключиться"
+  fr: "Approuver et se connecter"
+  ko: "신뢰하고 연결"
+  th: "เชื่อถือและเชื่อมต่อ"
+net.key_changed_title:
+  en: "Warning: the server's key has changed"
+  zh-TW: 警告：伺服器的金鑰變了
+  zh-CN: 警告：服务器的密钥变了
+  de: "Warnung: Der Schlüssel des Servers hat sich geändert"
+  es: "Advertencia: la clave del servidor ha cambiado"
+  pt-BR: "Aviso: a chave do servidor mudou"
+  ja: "警告: サーバーのキーが変更されました"
+  ru: "Внимание: ключ сервера изменился"
+  fr: "Attention : la clé du serveur a changé"
+  ko: "경고: 서버의 키가 변경되었습니다"
+  th: "คำเตือน: คีย์ของเซิร์ฟเวอร์มีการเปลี่ยนแปลง"
+net.key_changed_body:
+  en: "%{host} no longer has the key Arke saw before. Someone may be intercepting the connection. Only continue if you know the server was reinstalled or its key replaced."
+  zh-TW: "%{host} 的金鑰和 Arke 先前看到的不同，可能有人在攔截連線。只有確定伺服器重灌或換過金鑰時才繼續。"
+  zh-CN: "%{host} 的密钥与 Arke 之前看到的不同，可能有人在拦截连接。只有确定服务器重装或更换过密钥时才继续。"
+  de: "%{host} hat nicht mehr den Schlüssel, den Arke zuvor gesehen hat. Möglicherweise fängt jemand die Verbindung ab. Fahren Sie nur fort, wenn Sie wissen, dass der Server neu installiert oder sein Schlüssel ersetzt wurde."
+  es: "%{host} ya no tiene la clave que Arke vio antes. Es posible que alguien esté interceptando la conexión. Continúe solo si sabe que el servidor se reinstaló o que su clave se reemplazó."
+  pt-BR: "%{host} não tem mais a chave que o Arke viu antes. Alguém pode estar interceptando a conexão. Continue somente se souber que o servidor foi reinstalado ou que a chave foi substituída."
+  ja: "%{host} は、Arke が以前確認したキーを使っていません。接続が傍受されている可能性があります。サーバーを再インストールした、またはキーを入れ替えたと分かっている場合のみ続行してください。"
+  ru: "У %{host} больше нет ключа, который Arke видел раньше. Возможно, кто-то перехватывает подключение. Продолжайте, только если знаете, что сервер переустановили или его ключ заменили."
+  fr: "%{host} n'a plus la clé qu'Arke avait vue auparavant. Quelqu'un intercepte peut-être la connexion. Ne continuez que si vous savez que le serveur a été réinstallé ou que sa clé a été remplacée."
+  ko: "%{host}에서 Arke가 이전에 확인한 키가 더 이상 사용되지 않습니다. 누군가 연결을 가로채고 있을 수 있습니다. 서버를 다시 설치했거나 키를 교체한 것을 알고 있는 경우에만 계속하세요."
+  th: "%{host} ไม่มีคีย์ที่ Arke เคยเห็นอีกต่อไป อาจมีผู้แอบดักการเชื่อมต่อ ดำเนินการต่อเมื่อคุณทราบว่ามีการติดตั้งเซิร์ฟเวอร์ใหม่หรือเปลี่ยนคีย์เท่านั้น"
+net.key_replace:
+  en: Replace key and connect
+  zh-TW: 取代金鑰並連線
+  zh-CN: 替换密钥并连接
+  de: Schlüssel ersetzen und verbinden
+  es: Reemplazar clave y conectar
+  pt-BR: Substituir a chave e conectar
+  ja: キーを置き換えて接続
+  ru: "Заменить ключ и подключиться"
+  fr: "Remplacer la clé et se connecter"
+  ko: "키를 교체하고 연결"
+  th: "แทนที่คีย์และเชื่อมต่อ"
+net.insecure_title:
+  en: This connection is not encrypted
+  zh-TW: 這個連線沒有加密
+  zh-CN: 此连接没有加密
+  de: Diese Verbindung ist nicht verschlüsselt
+  es: Esta conexión no está cifrada
+  pt-BR: Esta conexão não é criptografada
+  ja: この接続は暗号化されていません
+  ru: "Это подключение не зашифровано"
+  fr: "Cette connexion n'est pas chiffrée"
+  ko: "이 연결은 암호화되지 않았습니다"
+  th: "การเชื่อมต่อนี้ไม่ได้เข้ารหัส"
+net.insecure_body:
+  en: "The password would be sent as plain text. Anyone on the network could read it. Allow this only for a server on a network you trust."
+  zh-TW: 密碼會以明文傳送，同一個網路上的人都有可能看到。只在你信任的網路上的伺服器才允許。
+  zh-CN: 密码会以明文发送，同一网络上的人都有可能看到。只在你信任的网络上的服务器才允许。
+  de: Das Kennwort würde als Klartext gesendet. Jeder im Netzwerk könnte es lesen. Erlauben Sie dies nur für einen Server in einem vertrauenswürdigen Netzwerk.
+  es: La contraseña se enviaría como texto sin formato. Cualquier persona en la red podría leerla. Permítalo solo para un servidor en una red de confianza.
+  pt-BR: A senha seria enviada como texto simples. Qualquer pessoa na rede poderia lê-la. Permita isso somente para um servidor em uma rede de confiança.
+  ja: パスワードが平文で送信されます。ネットワーク上の誰でも読み取れる可能性があります。信頼できるネットワーク上のサーバーにのみ許可してください。
+  ru: "Пароль будет отправлен открытым текстом. Любой в сети сможет его прочитать. Разрешайте это только для сервера в доверенной сети."
+  fr: "Le mot de passe serait envoyé en clair. Toute personne sur le réseau pourrait le lire. N'autorisez cela que pour un serveur situé sur un réseau de confiance."
+  ko: "암호가 일반 텍스트로 전송됩니다. 네트워크의 누구나 읽을 수 있습니다. 신뢰할 수 있는 네트워크의 서버에만 허용하세요."
+  th: "รหัสผ่านจะถูกส่งเป็นข้อความธรรมดา ทุกคนในเครือข่ายอ่านได้ อนุญาตเฉพาะกับเซิร์ฟเวอร์ในเครือข่ายที่คุณเชื่อถือเท่านั้น"
+redirect.title:
+  en: "Get it from another server?"
+  zh-TW: "要從另一台伺服器取得嗎？"
+  zh-CN: "要从另一台服务器获取吗？"
+  de: "Von einem anderen Server abrufen?"
+  es: "¿Obtenerlo de otro servidor?"
+  pt-BR: "Obter de outro servidor?"
+  ja: "別のサーバーから取得しますか?"
+  ru: "Получить с другого сервера?"
+  fr: "L'obtenir depuis un autre serveur ?"
+  ko: "다른 서버에서 가져올까요?"
+  th: "รับจากเซิร์ฟเวอร์อื่นหรือไม่"
+redirect.body:
+  en: "The server sends “%{name}” on to %{host}. Arke goes there without your user name and password, and won't ask again for this location."
+  zh-TW: "伺服器把「%{name}」轉到 %{host}。前往時不會帶上你的帳號密碼，這個位置之後不會再問。"
+  zh-CN: "服务器把「%{name}」转到 %{host}。前往时不会带上你的账号密码，此位置之后不会再问。"
+  de: "Der Server leitet „%{name}“ an %{host} weiter. Arke ruft es dort ohne Ihren Benutzernamen und Ihr Kennwort ab und fragt für diesen Ort nicht erneut."
+  es: "El servidor envía «%{name}» a %{host}. Arke irá allí sin su nombre de usuario ni contraseña y no volverá a preguntar para esta ubicación."
+  pt-BR: "O servidor encaminha “%{name}” para %{host}. O Arke vai até lá sem seu nome de usuário e senha e não perguntará de novo para este local."
+  ja: "サーバーが「%{name}」を %{host} に転送しています。Arke はユーザー名とパスワードを送らずにそこから取得し、この場所では今後確認しません。"
+  ru: "Сервер перенаправляет «%{name}» на %{host}. Arke перейдет туда без вашего имени пользователя и пароля и больше не будет спрашивать для этого расположения."
+  fr: "Le serveur renvoie « %{name} » vers %{host}. Arke s'y rend sans votre nom d'utilisateur ni votre mot de passe et ne redemandera pas pour cet emplacement."
+  ko: "서버가 “%{name}”을(를) %{host}(으)로 보냅니다. Arke는 사용자 이름과 암호 없이 그곳으로 이동하며, 이 위치에서는 다시 묻지 않습니다."
+  th: "เซิร์ฟเวอร์ส่งต่อ “%{name}” ไปยัง %{host} Arke จะไปที่นั่นโดยไม่ส่งชื่อผู้ใช้และรหัสผ่านของคุณ และจะไม่ถามอีกสำหรับตำแหน่งนี้"
+redirect.sign_in_body:
+  en: "This location sends Arke on to %{host}. Arke goes there without your user name and password, and won't ask again for this location."
+  zh-TW: "這個位置把 Arke 轉到 %{host}。前往時不會帶上你的帳號密碼，這個位置之後不會再問。"
+  zh-CN: "此位置把 Arke 转到 %{host}。前往时不会带上你的账号密码，此位置之后不会再问。"
+  de: "Dieser Ort leitet Arke an %{host} weiter. Arke wechselt ohne Ihren Benutzernamen und Ihr Kennwort dorthin und fragt für diesen Ort nicht erneut."
+  es: "Esta ubicación envía Arke a %{host}. Arke irá allí sin su nombre de usuario ni contraseña y no volverá a preguntar para esta ubicación."
+  pt-BR: "Este local encaminha o Arke para %{host}. O Arke vai até lá sem seu nome de usuário e senha e não perguntará de novo para este local."
+  ja: "この場所は Arke を %{host} に転送しています。Arke はユーザー名とパスワードを送らずにそこへ移動し、この場所では今後確認しません。"
+  ru: "Это расположение перенаправляет Arke на %{host}. Arke перейдет туда без вашего имени пользователя и пароля и больше не будет спрашивать для этого расположения."
+  fr: "Cet emplacement renvoie Arke vers %{host}. Arke s'y rend sans votre nom d'utilisateur ni votre mot de passe et ne redemandera pas pour cet emplacement."
+  ko: "이 위치는 Arke를 %{host}(으)로 보냅니다. Arke는 사용자 이름과 암호 없이 그곳으로 이동하며, 이 위치에서는 다시 묻지 않습니다."
+  th: "ตำแหน่งนี้ส่ง Arke ต่อไปยัง %{host} Arke จะไปที่นั่นโดยไม่ส่งชื่อผู้ใช้และรหัสผ่านของคุณ และจะไม่ถามอีกสำหรับตำแหน่งนี้"
+redirect.go:
+  en: "Go there"
+  zh-TW: "前往"
+  zh-CN: "前往"
+  de: "Dorthin wechseln"
+  es: "Ir allí"
+  pt-BR: "Ir até lá"
+  ja: "移動する"
+  ru: "Перейти"
+  fr: "Y aller"
+  ko: "이동"
+  th: "ไปที่นั่น"
+net.insecure_allow:
+  en: Allow for this location
+  zh-TW: 允許這個位置
+  zh-CN: 允许此位置
+  de: Für diesen Ort erlauben
+  es: Permitir para esta ubicación
+  pt-BR: Permitir para este local
+  ja: この場所で許可する
+  ru: "Разрешить для этого расположения"
+  fr: "Autoriser pour cet emplacement"
+  ko: "이 위치에 허용"
+  th: "อนุญาตสำหรับตำแหน่งนี้"

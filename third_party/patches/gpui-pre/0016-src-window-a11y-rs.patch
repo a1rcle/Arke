@@ -1,13 +1,44 @@
 Arke's changes to src/window/a11y.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
 
 diff --git a/src/window/a11y.rs b/src/window/a11y.rs
-index 5b63821232a73dcdcac5bb7c402b7b31645982e1..4943184e2029bd0f86304624895e1462bd754317 100644
+index 5b63821232a73dcdcac5bb7c402b7b31645982e1..477fccbaa820cf9a0c7f465f93b9abceea8e9ae7 100644
 --- a/src/window/a11y.rs
 +++ b/src/window/a11y.rs
-@@ -383,6 +383,11 @@ pub(crate) struct A11yNodeBuilder {
+@@ -255,6 +255,13 @@ impl A11y {
+         }
+     }
+ 
++    /// Arke: see `StatefulInteractiveElement::a11y_focus_override`.
++    pub(crate) fn set_focus_override(&mut self, node_id: NodeId) {
++        if self.nodes.has_node(node_id) {
++            self.nodes.focus_override = Some(node_id);
++        }
++    }
++
+     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+         // The active descendant must be a descendant of the focused container,
+         // not the focused node itself.
+@@ -279,6 +286,13 @@ impl A11y {
+         self.nodes.begin_frame(self.window_title.as_ref());
+     }
+ 
++    /// Arke: the root node's bounds, in physical pixels of the window's client area.
++    pub(crate) fn set_root_bounds(&mut self, bounds: accesskit::Rect) {
++        if let Some(root) = self.nodes.nodes_stack.first_mut() {
++            root.set_bounds(bounds);
++        }
++    }
++
+     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
+     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+         let update = self.nodes.finalize();
+@@ -383,6 +397,14 @@ pub(crate) struct A11yNodeBuilder {
      /// pattern, which allows a focused container to act as if a descendant is
      /// focused.
      active_descendant: Option<NodeId>,
++    /// Arke: a node reported as focused wherever the focus is, while something has it (see
++    /// `StatefulInteractiveElement::a11y_focus_override`). Wins over `active_descendant`.
++    focus_override: Option<NodeId>,
 +    /// Arke: nodes named this frame (see `StatefulInteractiveElement::a11y_key`).
 +    named: FxHashMap<SharedString, NodeId>,
 +    /// Arke: nodes put under another node (see `StatefulInteractiveElement::a11y_parent`), as
@@ -16,10 +47,11 @@ index 5b63821232a73dcdcac5bb7c402b7b31645982e1..4943184e2029bd0f86304624895e1462
      #[cfg(debug_assertions)]
      node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
  }
-@@ -396,11 +401,81 @@ impl A11yNodeBuilder {
+@@ -396,11 +418,82 @@ impl A11yNodeBuilder {
              seen_ids: FxHashSet::default(),
              focus: None,
              active_descendant: None,
++            focus_override: None,
 +            named: FxHashMap::default(),
 +            moves: Vec::new(),
              #[cfg(debug_assertions)]
@@ -98,7 +130,7 @@ index 5b63821232a73dcdcac5bb7c402b7b31645982e1..4943184e2029bd0f86304624895e1462
      /// Records provenance for a node already pushed this frame. Debug builds only.
      #[cfg(debug_assertions)]
      pub(crate) fn record_node_info(&mut self, id: NodeId, info: debug::NodeDebugInfo) {
-@@ -476,6 +551,8 @@ impl A11yNodeBuilder {
+@@ -476,6 +569,8 @@ impl A11yNodeBuilder {
          self.ids_stack.clear();
          self.nodes_stack.clear();
          self.seen_ids.clear();
@@ -107,15 +139,32 @@ index 5b63821232a73dcdcac5bb7c402b7b31645982e1..4943184e2029bd0f86304624895e1462
          #[cfg(debug_assertions)]
          self.node_info.clear();
          let mut root_node = accesskit::Node::new(accesskit::Role::Window);
-@@ -560,6 +637,7 @@ impl A11yNodeBuilder {
+@@ -487,6 +582,7 @@ impl A11yNodeBuilder {
+         self.nodes_stack.push(root_node);
+         self.focus = None;
+         self.active_descendant = None;
++        self.focus_override = None;
+     }
+ 
+     /// Returns whether a node with the given ID has been pushed in this frame.
+@@ -560,6 +656,16 @@ impl A11yNodeBuilder {
                  self.all_nodes.push((id, node));
              }
          }
 +        self.apply_moves();
++
++        // Arke: an overlay read as focused instead (`a11y_focus_override`), reported like an
++        // active descendant so the debug tree shows it too. Only while something has the focus:
++        // with none, the window has no keyboard and nothing is read as focused.
++        if let Some(id) = self.focus_override.take()
++            && self.focus.is_some()
++        {
++            self.active_descendant = Some(id);
++        }
  
          let focus = match self.active_descendant {
              Some(id) if self.has_node(id) => id,
-@@ -902,4 +980,39 @@ mod tests {
+@@ -902,4 +1008,117 @@ mod tests {
          let update = a11y.end_frame(Default::default());
          assert_eq!(update.focus, a);
      }
@@ -153,5 +202,83 @@ index 5b63821232a73dcdcac5bb7c402b7b31645982e1..4943184e2029bd0f86304624895e1462
 +        assert_eq!(children(list), vec![top]);
 +        assert_eq!(children(top), vec![mid]);
 +        assert_eq!(children(mid), vec![low]);
++    }
++
++    // Arke: an overlay that asks to be read as focused wins over the real focus and over an
++    // active descendant, while something in the window has the keyboard.
++    #[test]
++    fn focus_override_wins_while_something_is_focused() {
++        let mut a11y = new_a11y();
++        let (list, item, overlay) = (NodeId(1), NodeId(2), NodeId(3));
++
++        assert!(a11y.nodes.push(list, test_node()));
++        a11y.set_focusable(list, FocusId::default());
++        a11y.set_focus(list);
++        assert!(a11y.nodes.push(item, test_node()));
++        a11y.set_active_descendant(item);
++        a11y.nodes.pop(); // item
++        a11y.nodes.pop(); // list
++
++        assert!(a11y.nodes.push(overlay, test_node()));
++        a11y.set_focus_override(overlay);
++        a11y.nodes.pop(); // overlay
++
++        let update = a11y.end_frame(Default::default());
++        assert_eq!(update.focus, overlay);
++    }
++
++    // Arke: with nothing focused the override is ignored, like an active descendant.
++    #[test]
++    fn focus_override_ignored_when_nothing_is_focused() {
++        let mut a11y = new_a11y();
++        let overlay = NodeId(1);
++
++        assert!(a11y.nodes.push(overlay, test_node()));
++        a11y.set_focus_override(overlay);
++        a11y.nodes.pop(); // overlay
++
++        let update = a11y.end_frame(Default::default());
++        assert_eq!(update.focus, ROOT_NODE_ID);
++    }
++
++    // Arke: the override lasts one frame.
++    #[test]
++    fn focus_override_lasts_one_frame() {
++        let mut a11y = new_a11y();
++        let (list, overlay) = (NodeId(1), NodeId(2));
++
++        assert!(a11y.nodes.push(list, test_node()));
++        a11y.set_focusable(list, FocusId::default());
++        a11y.set_focus(list);
++        a11y.nodes.pop(); // list
++        assert!(a11y.nodes.push(overlay, test_node()));
++        a11y.set_focus_override(overlay);
++        a11y.nodes.pop(); // overlay
++        assert_eq!(a11y.end_frame(Default::default()).focus, overlay);
++
++        a11y.begin_frame();
++        assert!(a11y.nodes.push(list, test_node()));
++        a11y.set_focusable(list, FocusId::default());
++        a11y.set_focus(list);
++        a11y.nodes.pop(); // list
++        assert_eq!(a11y.end_frame(Default::default()).focus, list);
++    }
++
++    // Arke: the root carries the window's bounds, so a point lookup at the window's edge
++    // (NVDA's status bar search) lands inside the tree.
++    #[test]
++    fn root_carries_the_window_bounds() {
++        let mut a11y = new_a11y();
++        let bounds = accesskit::Rect::new(0., 0., 800., 600.);
++        a11y.set_root_bounds(bounds);
++
++        let update = a11y.end_frame(Default::default());
++        let root = update
++            .nodes
++            .iter()
++            .find(|(id, _)| *id == ROOT_NODE_ID)
++            .map(|(_, node)| node)
++            .unwrap();
++        assert_eq!(root.bounds(), Some(bounds));
 +    }
  }

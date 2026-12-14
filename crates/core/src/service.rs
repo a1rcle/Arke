@@ -48,6 +48,8 @@ pub struct ListOptions {
     pub show_hidden: bool,
     /// Watch the directory for changes.
     pub watch: bool,
+    /// Answer a folder shortcut with [`IoEvent::FolderShortcut`] instead of its contents.
+    pub follow_shortcut: bool,
 }
 
 /// Result of a directory request, delivered to the [`Sink`].
@@ -89,6 +91,14 @@ pub enum IoEvent {
         /// Request this answers.
         generation: Gen,
         /// The file.
+        path: PathBuf,
+    },
+    /// The folder is a Windows folder shortcut (`desktop.ini` + `target.lnk`). The UI resolves
+    /// `target.lnk` and navigates to (or shells) its target instead.
+    FolderShortcut {
+        /// Request this answers.
+        generation: Gen,
+        /// The shortcut folder.
         path: PathBuf,
     },
     /// Changes in the listed directory, found by watching.
@@ -159,19 +169,15 @@ struct Cached {
     hidden_count: usize,
 }
 
-fn cache_key(path: &Path) -> String {
-    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
-}
-
 impl NetCache {
     fn get(&self, path: &Path, show_hidden: bool) -> Option<(Arc<Vec<Entry>>, SortSpec, usize)> {
-        let c = self.dirs.get(&cache_key(path))?;
+        let c = self.dirs.get(&crate::path::key(path))?;
         (c.show_hidden == show_hidden && c.rules == crate::entry::hidden_rules_version())
             .then(|| (Arc::clone(&c.entries), c.sorted_by, c.hidden_count))
     }
 
     fn put(&mut self, path: &Path, cached: Cached) {
-        let key = cache_key(path);
+        let key = crate::path::key(path);
         self.order.retain(|k| *k != key);
         self.order.push_back(key.clone());
         self.dirs.insert(key, cached);
@@ -188,6 +194,11 @@ const OUTCOME_PENDING: u8 = 0;
 const OUTCOME_LISTED: u8 = 1;
 const OUTCOME_FAILED: u8 = 2;
 
+/// How long after a network folder is asked for the probe's "down" may cut its listing short. A
+/// connection refused comes back at once, while Windows may still be connecting to a server that
+/// does answer it (its first folder there): the listing gets this long first (#1161). A server
+/// that doesn't answer at all takes the probe about this long anyway.
+const PROBE_GRACE: Duration = Duration::from_millis(1500);
 /// Streaming snapshot interval: slow (network) directories send what they have so far this often.
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
 /// Debounce for coalescing watch events.
@@ -350,9 +361,9 @@ impl Job {
         }
     }
 
-    /// Reports failure (from probe or listing; only the first verdict is sent).
-    fn fail(&self, path: PathBuf, error: String, kind: FailKind) {
-        if self
+    /// Reports failure (from probe or listing; only the first verdict is sent). Whether it was.
+    fn fail(&self, path: PathBuf, error: String, kind: FailKind) -> bool {
+        let first = self
             .outcome
             .compare_exchange(
                 OUTCOME_PENDING,
@@ -360,8 +371,8 @@ impl Job {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
-        {
+            .is_ok();
+        if first {
             self.send(IoEvent::ListFailed {
                 generation: self.generation,
                 path,
@@ -369,6 +380,7 @@ impl Job {
                 kind,
             });
         }
+        first
     }
 
     /// Whether `path` is a file (or a link to one) rather than a folder.
@@ -434,17 +446,25 @@ impl Job {
             let _ = std::thread::Builder::new()
                 .name(format!("probe-{}", self.generation))
                 .spawn(move || {
+                    if !crate::net::probe_trusted(&server) {
+                        return;
+                    }
                     let reach = probe.reach(&server);
                     // Only a server whose name resolves but doesn't answer is reported before the
                     // listing ends. A name the probe can't resolve may still work for Windows'
                     // network redirector (NetBIOS-only names, #262): the listing decides.
                     let down = reach == crate::net::Reach::Down;
-                    if let Some(error) = down
+                    let Some(error) = down
                         .then(|| crate::net::describe_reach(reach, &server))
                         .flatten()
-                    {
+                    else {
+                        return;
+                    };
+                    std::thread::sleep(PROBE_GRACE.saturating_sub(requested_at.elapsed()));
+                    if job.fail(path, error, FailKind::Offline) {
                         log::info!("{server} unreachable ({reach:?}), not waiting for listing");
-                        job.fail(path, error, FailKind::Offline);
+                    } else if job.outcome.load(Ordering::Acquire) == OUTCOME_LISTED {
+                        crate::net::probe_misjudged(&server);
                     }
                 });
         }
@@ -477,6 +497,36 @@ impl Job {
         }
     }
 
+    /// Whether `path` is a folder shortcut (`desktop.ini` naming the folder-shortcut class and
+    /// `target.lnk`, both seen in its listing as `markers`), answered with
+    /// [`IoEvent::FolderShortcut`] instead of a listing. `desktop.ini` is read only then.
+    fn answered_as_folder_shortcut(&self, markers: u8, path: &Path) -> bool {
+        if markers != crate::folder_shortcut::BOTH_MARKERS
+            || !self
+                .fs
+                .read(&path.join("desktop.ini"), 64 * 1024)
+                .is_ok_and(|bytes| crate::folder_shortcut::is_folder_shortcut_bytes(&bytes))
+        {
+            return false;
+        }
+        if let Some(id) = self.watch_stop.lock().take()
+            && let Some(hub) = watch_hub::hub()
+        {
+            let _ = hub.send(watch_hub::Msg::Stop(id));
+        }
+        if !self.is_stale() {
+            self.send(IoEvent::FolderShortcut {
+                generation: self.generation,
+                path: path.to_path_buf(),
+            });
+        }
+        true
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one pass: list, watch, snapshot, sort, answer"
+    )]
     fn list_dir(self, path: PathBuf, opts: ListOptions, requested_at: Instant) {
         let generation = self.generation;
         let unc = self.probe.as_ref().and_then(|p| p.unc(&path));
@@ -493,7 +543,15 @@ impl Job {
         let Some((iter, shares)) = self.open_listing(&path, network) else {
             return;
         };
-        if self.is_stale() || !self.claim_listing() {
+        if self.is_stale() {
+            return;
+        }
+        if !self.claim_listing() {
+            // The probe said the server was down, yet Windows opened the folder: its word on this
+            // server doesn't count from now on, and retrying opens the folder.
+            if let Some(server) = unc.as_deref().and_then(crate::net::server_of) {
+                crate::net::probe_misjudged(&server);
+            }
             return;
         }
         // A server's share list can't be watched (F5 relists it).
@@ -512,6 +570,7 @@ impl Job {
                 .spawn(move || job.watch_dir(&dir, opts.show_hidden));
         }
 
+        let mut markers = 0u8;
         let mut entries: Vec<Entry> = Vec::new();
         // Entries up to here have their name order keys (made before each snapshot is cloned, so
         // each key is made once).
@@ -523,6 +582,7 @@ impl Job {
                 return;
             }
             let Ok(entry) = item else { continue };
+            markers |= crate::folder_shortcut::marker(&entry.name);
             if entry.concealed(opts.show_hidden) {
                 hidden_count += 1;
                 continue;
@@ -553,6 +613,10 @@ impl Job {
                     cached: false,
                 });
             }
+        }
+        // A folder shortcut (#744) is opened at its target, not listed.
+        if !shares && opts.follow_shortcut && self.answered_as_folder_shortcut(markers, &path) {
+            return;
         }
         let enumerate = start.elapsed();
         let sort_start = Instant::now();
@@ -797,6 +861,13 @@ impl Job {
 /// Localized message for an I/O error (common kinds get friendlier text).
 pub(crate) fn describe_io_error(err: &std::io::Error) -> String {
     use std::io::ErrorKind;
+    // An HRESULT (0x80070005) has no kind and no text of its own, only its number (#1069).
+    if let Some(code) = err.raw_os_error()
+        && crate::net::win32_code(code) != code
+    {
+        let plain = std::io::Error::from_raw_os_error(crate::net::win32_code(code));
+        return describe_io_error(&plain);
+    }
     match err.kind() {
         ErrorKind::NotFound => t!("io.not_found").into_owned(),
         ErrorKind::PermissionDenied => t!("io.denied").into_owned(),
@@ -834,6 +905,7 @@ mod tests {
             sort: SortSpec::default(),
             show_hidden: true,
             watch,
+            follow_shortcut: true,
         }
     }
 
@@ -981,6 +1053,7 @@ mod tests {
     /// Unreachable server: don't wait for the hung listing (OS timeout is tens of seconds);
     /// fail right away and allow retry.
     #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn unreachable_server_fails_fast() {
         let fs = FakeFs::new();
         let share = PathBuf::from(r"\\sleeping-nas\share");
@@ -990,15 +1063,58 @@ mod tests {
             network_service(Arc::clone(&fs) as Arc<dyn Fs>, crate::net::Reach::Down);
         let started = Instant::now();
         let generation = svc.navigate(share.clone(), opts(false));
-        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+        assert!(wait_for(&events, Duration::from_secs(3), |e| matches!(
             e,
             IoEvent::ListFailed { generation: g, kind: FailKind::Offline, .. } if *g == generation
         )));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < PROBE_GRACE + Duration::from_secs(1));
         // The hung listing comes back later: failure was already reported, nothing more is sent.
         fs.release(&share);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(complete_listing_of(&events, &share), None);
+    }
+
+    /// A probe that finds the server down at once (a firewall refusing Arke's own connections)
+    /// doesn't beat a listing Windows is still connecting for: the folder opens, no "can't
+    /// connect" (#1161). And once the probe was wrong about a server, it isn't asked about it
+    /// again: a slower listing there isn't cut short either.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
+    fn a_probe_refused_at_once_waits_for_the_listing() {
+        let fs = FakeFs::new();
+        let share = PathBuf::from(r"\\192.168.1.100\photos");
+        fs.insert_many(&share, 3);
+        fs.hang(&share);
+        let (svc, events, _) =
+            network_service(Arc::clone(&fs) as Arc<dyn Fs>, crate::net::Reach::Down);
+        let generation = svc.navigate(share.clone(), opts(false));
+        std::thread::sleep(Duration::from_millis(300));
+        fs.release(&share);
+        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+            e,
+            IoEvent::Listing { generation: g, complete: true, entries, .. }
+                if *g == generation && entries.len() == 3
+        )));
+        std::thread::sleep(PROBE_GRACE);
+        let failed = |events: &Events| {
+            events
+                .lock()
+                .iter()
+                .any(|e| matches!(e, IoEvent::ListFailed { .. }))
+        };
+        assert!(!failed(&events), "not reported unreachable");
+        assert!(!crate::net::probe_trusted("192.168.1.100"));
+
+        events.lock().clear();
+        fs.hang(&share);
+        let generation = svc.navigate(share.clone(), opts(false));
+        std::thread::sleep(PROBE_GRACE + Duration::from_millis(500));
+        assert!(!failed(&events), "not cut short the second time");
+        fs.release(&share);
+        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+            e,
+            IoEvent::Listing { generation: g, complete: true, .. } if *g == generation
+        )));
     }
 
     /// A name the probe can't resolve doesn't fail the folder: Windows' redirector may still
@@ -1049,6 +1165,7 @@ mod tests {
 
     /// Visited network folders show their last contents first, even if the server hangs or is gone.
     #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn network_folders_show_their_last_contents_first() {
         let fs = FakeFs::new();
         let share = PathBuf::from(r"\\nas\share\docs");
@@ -1083,7 +1200,7 @@ mod tests {
         // Server down: failure reported (cached contents stay on screen).
         *probe.0.lock() = crate::net::Reach::Down;
         let generation = svc.navigate(share, opts(false));
-        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+        assert!(wait_for(&events, Duration::from_secs(3), |e| matches!(
             e,
             IoEvent::ListFailed { generation: g, kind: FailKind::Offline, .. } if *g == generation
         )));
@@ -1420,11 +1537,11 @@ mod tests {
         let svc = svc.with_probe(Arc::new(HungProbe));
         let started = Instant::now();
         let generation = svc.navigate(PathBuf::from(r"\\sleeping-nas"), opts(false));
-        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+        assert!(wait_for(&events, Duration::from_secs(3), |e| matches!(
             e,
             IoEvent::ListFailed { generation: g, kind: FailKind::Offline, .. } if *g == generation
         )));
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < PROBE_GRACE + Duration::from_millis(800));
     }
 
     #[test]
@@ -1716,5 +1833,63 @@ mod tests {
                 dir.display()
             );
         }
+    }
+
+    #[test]
+    fn folder_shortcut_emits_folder_shortcut_instead_of_listing() {
+        let fs = FakeFs::new();
+        let dir = PathBuf::from(r"C:\NetHood\share");
+        let hidden_system = 0x02 | 0x04;
+        fs.insert_dir(
+            &dir,
+            vec![
+                Entry::new(
+                    "desktop.ini",
+                    crate::entry::EntryKind::File,
+                    64,
+                    None,
+                    hidden_system,
+                ),
+                Entry::new("target.lnk", crate::entry::EntryKind::File, 128, None, 0),
+            ],
+        );
+        fs.set_content(
+            dir.join("desktop.ini"),
+            b"[.ShellClassInfo]\r\nCLSID2={0AFACED1-E828-11D1-9187-B532F1E9575D}\r\nFlags=2\r\n"
+                .to_vec(),
+        );
+        let (svc, events) = service(Arc::clone(&fs) as Arc<dyn Fs>);
+        let generation = svc.navigate(dir.clone(), opts(false));
+        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+            e,
+            IoEvent::FolderShortcut { generation: g, path } if *g == generation && *path == dir
+        )));
+        assert!(!events.lock().iter().any(|e| matches!(
+            e,
+            IoEvent::Listing { generation: g, .. } if *g == generation
+        )));
+    }
+
+    #[test]
+    fn folder_without_clsid2_lists_normally() {
+        let fs = FakeFs::new();
+        let dir = PathBuf::from(r"C:\NormalFolder");
+        fs.insert_dir(
+            &dir,
+            vec![
+                Entry::new("desktop.ini", crate::entry::EntryKind::File, 32, None, 0x02),
+                Entry::new("target.lnk", crate::entry::EntryKind::File, 128, None, 0),
+            ],
+        );
+        fs.set_content(
+            dir.join("desktop.ini"),
+            b"[.ShellClassInfo]\r\nLocalizedResourceName=Custom\r\n".to_vec(),
+        );
+        let (svc, events) = service(Arc::clone(&fs) as Arc<dyn Fs>);
+        let generation = svc.navigate(dir, opts(false));
+        assert!(wait_for(&events, Duration::from_secs(2), |e| matches!(
+            e,
+            IoEvent::Listing { generation: g, complete: true, .. } if *g == generation
+        )));
     }
 }

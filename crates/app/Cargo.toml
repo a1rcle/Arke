@@ -24,6 +24,8 @@ arke-notes.workspace = true
 arke-platform.workspace = true
 arke-remote.workspace = true
 arke-ui.workspace = true
+# The video host's protocol and loop; on Linux its frames' shared memory (#37)
+arke-video.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 flume.workspace = true
@@ -41,6 +43,17 @@ image.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 thiserror.workspace = true
+# The interface texts (`texts.rs`): unpacked, and looked up as rust-i18n does, which brings it
+flate2.workspace = true
+foldhash = "0.2"
+# The program out of a Linux release tarball (`update.rs`); arke-core has it already
+tar.workspace = true
+
+# GPUI's Linux platform: without a window system it runs headless and opens no window.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+# The whole-computer search service (`arke --indexd`), as on Windows.
+arke-indexd.workspace = true
 
 # Arke is Windows-only for now; on other targets build.rs stops with a clear message instead of
 # these failing to build (#57).
@@ -94,8 +107,12 @@ features = [
 
 [build-dependencies]
 embed-resource = "3"
+# Packs the texts for `texts.rs`; the translations are read as `rust_i18n::i18n!` reads them
+flate2.workspace = true
+rust-i18n-support = { version = "4", features = ["codegen"] }
 
 [dev-dependencies]
+rust-i18n-support = { version = "4", features = ["codegen"] }
 tempfile.workspace = true
 # Node ids for accessibility actions in tests; the version gpui uses.
 accesskit = "0.24"

@@ -14,7 +14,8 @@
 //! made here with `\\?\` paths ([`rename`]), and items the engine reports by their 8.3 names are
 //! mapped back to the names asked for (`fileops.rs`). Where a volume keeps no 8.3 names (an
 //! option of NTFS, often off on data drives and on network servers), a long path has no shorter
-//! form and the shell can't be handed it: what fails is reported with the reason.
+//! form: a file is then opened by its [`shell_item`], and other operations report what fails with
+//! the reason.
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -22,8 +23,15 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use arke_core::path::{over_max_path, unverbatim, verbatim};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::{GetShortPathNameW, MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    ILCombine, ILFree, IShellFolder, SHGetDesktopFolder, SHParseDisplayName,
+};
 use windows::core::HSTRING;
+
+use crate::windows::shell_notify::Change;
 
 /// The 8.3 short form of `path`, which must exist; `None` when it has none that differs (8.3
 /// names are off on its volume) or can't be read.
@@ -62,10 +70,86 @@ pub fn shell_form(path: &Path) -> Cow<'_, Path> {
     }
 }
 
+/// An absolute item ID list from [`shell_item`], freed on drop.
+pub struct ShellItem(*mut ITEMIDLIST);
+
+impl ShellItem {
+    /// The ID list, valid while `self` lives.
+    #[must_use]
+    pub const fn as_ptr(&self) -> *const ITEMIDLIST {
+        self.0.cast_const()
+    }
+}
+
+impl Drop for ShellItem {
+    fn drop(&mut self) {
+        // SAFETY: the list was allocated by the shell for this value alone and is freed once.
+        unsafe { ILFree(Some(self.0.cast_const())) };
+    }
+}
+
+/// The shell's item for `path`, reached the way File Explorer reaches it: the deepest folder whose
+/// path fits `MAX_PATH` parsed whole, then one name at a time below it. The shell can't parse a
+/// longer path in one piece, but an item reached so can be opened: its program gets the whole path
+/// (`\\?\UNC\…\a.txt`), where `ShellExecuteEx` handed it one cut at `MAX_PATH` (#712, measured on
+/// a share with no 8.3 names). `None` when a part can't be found. COM must be initialized; it
+/// costs a call per folder below the limit, so it is meant for paths [`shell_form`] can't shorten.
+pub fn shell_item(path: &Path) -> Option<ShellItem> {
+    let path = unverbatim(path);
+    let start = path.ancestors().find(|a| !over_max_path(a))?;
+    let names: Vec<_> = path.strip_prefix(start).ok()?.iter().collect();
+    let mut pidl = std::ptr::null_mut();
+    // SAFETY: the name is NUL-terminated; pidl is a valid out pointer, owned below on success.
+    unsafe {
+        SHParseDisplayName(
+            &HSTRING::from(start.as_os_str()),
+            None,
+            &raw mut pidl,
+            0,
+            None,
+        )
+    }
+    .ok()?;
+    let mut item = ShellItem(pidl);
+    // SAFETY: no arguments; COM is initialized by the caller.
+    let desktop = unsafe { SHGetDesktopFolder() }.ok()?;
+    // SAFETY: the desktop folder binds any absolute ID list; `item` lives through the call.
+    let mut folder: IShellFolder = unsafe { desktop.BindToObject(item.as_ptr(), None) }.ok()?;
+    for (ix, name) in names.iter().enumerate() {
+        let mut child = std::ptr::null_mut();
+        // SAFETY: the name is NUL-terminated; child is a valid out pointer, owned right after.
+        unsafe {
+            folder.ParseDisplayName(
+                HWND::default(),
+                None,
+                &HSTRING::from(*name),
+                None,
+                &raw mut child,
+                std::ptr::null_mut(),
+            )
+        }
+        .ok()?;
+        let child = ShellItem(child);
+        // SAFETY: both lists are valid; the result is a new allocation owned by the new item.
+        let combined = unsafe { ILCombine(Some(item.as_ptr()), Some(child.as_ptr())) };
+        if combined.is_null() {
+            return None;
+        }
+        item = ShellItem(combined);
+        if ix + 1 < names.len() {
+            // SAFETY: child is a valid relative ID list of `folder`, alive through the call.
+            folder = unsafe { folder.BindToObject(child.as_ptr(), None) }.ok()?;
+        }
+    }
+    Some(item)
+}
+
 /// Renames or moves `from` to `to` on one volume, both taken as `\\?\` paths so neither length
 /// nor a name the shell can't handle stops it. Fails rather than replaces, and never copies:
-/// `ERROR_ALREADY_EXISTS` when `to` is taken, `ERROR_NOT_SAME_DEVICE` across volumes.
-pub fn rename(from: &Path, to: &Path) -> windows::core::Result<()> {
+/// `ERROR_ALREADY_EXISTS` when `to` is taken, `ERROR_NOT_SAME_DEVICE` across volumes. Returns the
+/// change, for the caller to tell the shell about with the rest of its operation
+/// ([`shell_notify`](crate::windows::shell_notify)).
+pub fn rename(from: &Path, to: &Path) -> windows::core::Result<Change> {
     let (from_w, to_w) = (
         HSTRING::from(verbatim(from).as_os_str()),
         HSTRING::from(verbatim(to).as_os_str()),
@@ -74,21 +158,17 @@ pub fn rename(from: &Path, to: &Path) -> windows::core::Result<()> {
     // and no copying.
     unsafe { MoveFileExW(&from_w, &to_w, MOVE_FILE_FLAGS(0)) }?;
     let is_dir = std::fs::symlink_metadata(verbatim(to)).is_ok_and(|m| m.is_dir());
-    tell_shell(
-        if is_dir {
-            windows::Win32::UI::Shell::SHCNE_RENAMEFOLDER
-        } else {
-            windows::Win32::UI::Shell::SHCNE_RENAMEITEM
-        },
-        from,
-        Some(to),
-    );
-    Ok(())
+    Ok(Change::Moved {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        is_dir,
+    })
 }
 
 /// Makes the folder (or with `folder` false, the empty file) `path`, as a `\\?\` path. Fails if
-/// the name is taken.
-pub fn create(path: &Path, folder: bool) -> std::io::Result<()> {
+/// the name is taken. Returns the change, for the caller to tell the shell about with the rest of
+/// its operation ([`shell_notify`](crate::windows::shell_notify)).
+pub fn create(path: &Path, folder: bool) -> std::io::Result<Change> {
     let at = verbatim(path);
     if folder {
         std::fs::create_dir(&at)?;
@@ -98,35 +178,10 @@ pub fn create(path: &Path, folder: bool) -> std::io::Result<()> {
             .create_new(true)
             .open(&at)?;
     }
-    tell_shell(
-        if folder {
-            windows::Win32::UI::Shell::SHCNE_MKDIR
-        } else {
-            windows::Win32::UI::Shell::SHCNE_CREATE
-        },
-        path,
-        None,
-    );
-    Ok(())
-}
-
-/// Tells Explorer windows and the desktop about a change made without the shell, by the paths'
-/// shell forms (it takes nothing longer).
-fn tell_shell(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path, new: Option<&Path>) {
-    use arke_core::wide;
-    use windows::Win32::UI::Shell::{SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
-    // After a rename the old path is gone, so only its folder has a short form.
-    let first = wide(shell_form(path).as_os_str());
-    let second = new.map(|p| wide(shell_form(p).as_os_str()));
-    // SAFETY: NUL-terminated paths that outlive the call.
-    unsafe {
-        SHChangeNotify(
-            event,
-            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-            Some(first.as_ptr().cast()),
-            second.as_ref().map(|p| p.as_ptr().cast()),
-        );
-    }
+    Ok(Change::Created {
+        path: path.to_path_buf(),
+        is_dir: folder,
+    })
 }
 
 #[cfg(test)]
@@ -187,6 +242,30 @@ mod tests {
         let form = shell_form(&long_name);
         assert!(!over_max_path(&form), "{}", form.display());
         assert_eq!(fs::read_to_string(&*form).unwrap(), "doc");
+    }
+
+    /// A file past `MAX_PATH` is reached as a shell item, one folder at a time, and the item is
+    /// that file under its own long names (#712); a missing name gives none.
+    #[test]
+    fn long_paths_are_reached_as_shell_items() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        use windows::Win32::UI::Shell::{GPFIDL_DEFAULT, SHGetPathFromIDListEx};
+        // SAFETY: initializes COM for this test thread; the shell needs it.
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let deep = Deep::new("item");
+        let file = deep.deep.join("abcdefg.txt");
+        fs::write(verbatim(&file), "txt").unwrap();
+        let item = shell_item(&file).expect("the item");
+        let mut buf = vec![0u16; 32_768];
+        // SAFETY: the item is a valid absolute ID list and buf is writable for its length.
+        let ok = unsafe { SHGetPathFromIDListEx(item.as_ptr(), &mut buf, GPFIDL_DEFAULT) };
+        assert!(ok.as_bool(), "a file system path");
+        let len = buf.iter().position(|&c| c == 0).unwrap();
+        // The same file; on a volume with 8.3 names the shell spells its folders so.
+        let back = PathBuf::from(OsString::from_wide(&buf[..len]));
+        assert_eq!(back.file_name(), file.file_name(), "{}", back.display());
+        assert_eq!(fs::read_to_string(verbatim(&back)).unwrap(), "txt");
+        assert!(shell_item(&deep.deep.join("missing.txt")).is_none());
     }
 
     /// Renames and new items past `MAX_PATH` are made, nothing taken is replaced, and a name

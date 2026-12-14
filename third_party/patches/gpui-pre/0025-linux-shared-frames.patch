@@ -1,0 +1,237 @@
+Arke: Linux surfaces of another process's video frames: `SurfaceSource::SharedFrames` (`SharedFrames`: an id, a size and a `FrameSource` the renderer reads the current NV12 frame from, as `Nv12Frame` with its strides and `YCbCrMatrix`), `surface()` and its paint on Linux and FreeBSD, `Window::paint_shared_frames` and `PaintSurface::frames`. Windows and macOS are unchanged.
+
+diff --git a/src/elements/surface.rs b/src/elements/surface.rs
+index 59b8c70c954bb99a68888a30ee73e38fcc03bf23..c34b39d24499f73e224ce45bd3d45baa19a23c29 100644
+--- a/src/elements/surface.rs
++++ b/src/elements/surface.rs
+@@ -7,7 +7,7 @@ use objc2_core_foundation::CFRetained;
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+ use objc2_core_video::{CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth};
+ use refineable::Refineable;
+-#[cfg(target_os = "windows")]
++#[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+ use std::sync::Arc;
+ 
+ /// A source of a surface's content.
+@@ -19,6 +19,9 @@ pub enum SurfaceSource {
+     /// Arke: a Direct3D 11 texture another process draws into and shares (Windows)
+     #[cfg(target_os = "windows")]
+     SharedTexture(SharedTexture),
++    /// Arke: NV12 frames another process decodes into memory it shares (Linux)
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    SharedFrames(SharedFrames),
+ }
+ 
+ #[cfg(any(target_os = "macos", target_os = "ios"))]
+@@ -85,6 +88,105 @@ impl From<SharedTexture> for SurfaceSource {
+     }
+ }
+ 
++/// Arke: frames another process decodes into memory it shares with this one (a video player,
++/// say), drawn from NV12 (Linux).
++///
++/// The renderer asks [`SharedFrames::source`] for the frame to draw when the scene is presented,
++/// not when it is painted: for a new frame it is enough to call [`Window::request_present`], and
++/// no view renders again. It copies a frame into textures of its own only when the frame's serial
++/// differs from the one it copied last for this id, and keeps those textures while frames of the
++/// id are drawn.
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++#[derive(Clone)]
++pub struct SharedFrames {
++    /// Names the frames: textures made for one id are never used for another.
++    pub id: u64,
++    /// The frames' width in pixels, which the element fits.
++    pub width: u32,
++    /// The frames' height in pixels.
++    pub height: u32,
++    /// Where the frame to draw is read.
++    pub source: Arc<dyn FrameSource>,
++}
++
++/// Arke: gives the renderer the frame of a [`SharedFrames`] to draw (Linux).
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++pub trait FrameSource: Send + Sync {
++    /// Calls `draw` with the frame to draw now, if there is one, while it may be read (its
++    /// producer doesn't write it meanwhile). The renderer calls it as it presents a scene.
++    fn read(&self, draw: &mut dyn FnMut(&Nv12Frame<'_>));
++}
++
++/// Arke: a picture in NV12, as a [`FrameSource`] gives it: a plane of luma samples, then a
++/// plane of interleaved Cb and Cr samples at half the resolution both ways (rounded up).
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++#[derive(Clone, Copy, Debug)]
++pub struct Nv12Frame<'a> {
++    /// New for each frame: the same serial is the same picture, which isn't copied again.
++    pub serial: u64,
++    /// The picture's width in pixels.
++    pub width: u32,
++    /// The picture's height in pixels.
++    pub height: u32,
++    /// `height` rows of `y_stride` bytes, each starting with `width` samples.
++    pub y: &'a [u8],
++    /// See `y`.
++    pub y_stride: u32,
++    /// `height / 2` rows (rounded up) of `cb_cr_stride` bytes, each starting with `width / 2`
++    /// (rounded up) pairs of Cb and Cr.
++    pub cb_cr: &'a [u8],
++    /// See `cb_cr`.
++    pub cb_cr_stride: u32,
++    /// How its YCbCr turns into RGB.
++    pub matrix: YCbCrMatrix,
++    /// Whether its samples use the full 0 to 255 range, rather than video's 16 to 235 (chroma
++    /// 16 to 240).
++    pub full_range: bool,
++}
++
++/// Arke: the matrix that turns an [`Nv12Frame`]'s YCbCr into RGB.
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum YCbCrMatrix {
++    /// ITU-R BT.601 (standard definition).
++    #[default]
++    Bt601,
++    /// ITU-R BT.709 (high definition).
++    Bt709,
++    /// ITU-R BT.2020 (ultra high definition).
++    Bt2020,
++}
++
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++impl std::fmt::Debug for SharedFrames {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SharedFrames")
++            .field("id", &self.id)
++            .field("width", &self.width)
++            .field("height", &self.height)
++            .finish_non_exhaustive()
++    }
++}
++
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++impl PartialEq for SharedFrames {
++    fn eq(&self, other: &Self) -> bool {
++        self.id == other.id
++            && Arc::ptr_eq(&self.source, &other.source)
++            && (self.width, self.height) == (other.width, other.height)
++    }
++}
++
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++impl Eq for SharedFrames {}
++
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++impl From<SharedFrames> for SurfaceSource {
++    fn from(value: SharedFrames) -> Self {
++        SurfaceSource::SharedFrames(value)
++    }
++}
++
+ /// A surface element.
+ pub struct Surface {
+     source: SurfaceSource,
+@@ -93,7 +195,13 @@ pub struct Surface {
+ }
+ 
+ /// Create a new surface element.
+-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))]
++#[cfg(any(
++    target_os = "macos",
++    target_os = "ios",
++    target_os = "windows",
++    target_os = "linux",
++    target_os = "freebsd"
++))]
+ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
+     Surface {
+         source: source.into(),
+@@ -151,14 +259,26 @@ impl Element for Surface {
+         _global_id: Option<&GlobalElementId>,
+         _inspector_id: Option<&InspectorElementId>,
+         #[cfg_attr(
+-            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
++            not(any(
++                target_os = "macos",
++                target_os = "ios",
++                target_os = "windows",
++                target_os = "linux",
++                target_os = "freebsd"
++            )),
+             allow(unused_variables)
+         )]
+         bounds: Bounds<Pixels>,
+         _: &mut Self::RequestLayoutState,
+         _: &mut Self::PrepaintState,
+         #[cfg_attr(
+-            not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
++            not(any(
++                target_os = "macos",
++                target_os = "ios",
++                target_os = "windows",
++                target_os = "linux",
++                target_os = "freebsd"
++            )),
+             allow(unused_variables)
+         )]
+         window: &mut Window,
+@@ -186,6 +306,16 @@ impl Element for Surface {
+                 let new_bounds = self.object_fit.get_bounds(bounds, size);
+                 window.paint_shared_texture(new_bounds, texture.clone());
+             }
++            // Arke: fitted the same way; frames of no size draw nothing.
++            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++            SurfaceSource::SharedFrames(frames) => {
++                if frames.width == 0 || frames.height == 0 {
++                    return;
++                }
++                let size = crate::size(frames.width.into(), frames.height.into());
++                let new_bounds = self.object_fit.get_bounds(bounds, size);
++                window.paint_shared_frames(new_bounds, frames.clone());
++            }
+             #[allow(unreachable_patterns)]
+             _ => {}
+         }
+diff --git a/src/scene.rs b/src/scene.rs
+index 2e74977d1032caec543695b8b8d0d8d5572bb2c1..ee8b9c8f985f1a297c4280da742533252d4564c9 100644
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -1175,6 +1175,9 @@ pub struct PaintSurface {
+     /// Arke: the shared texture ring and which of its frames to draw (Windows)
+     #[cfg(target_os = "windows")]
+     pub texture: crate::SharedTexture,
++    /// Arke: the shared frames, read when the scene is presented (Linux)
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    pub frames: crate::SharedFrames,
+ }
+ 
+ impl From<PaintSurface> for Primitive {
+diff --git a/src/window.rs b/src/window.rs
+index 204a28f0db1c90339281133bc7cbb33cbcb6c261..6663ddcbe947f8abc287cd46bfb10ee2e1798b1a 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -5785,6 +5785,26 @@ impl Window {
+         });
+     }
+ 
++    /// Arke: paint the frames another process shares (see [`crate::SharedFrames`]) into the
++    /// scene for the next frame at the current z-index.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    pub fn paint_shared_frames(&mut self, bounds: Bounds<Pixels>, frames: crate::SharedFrames) {
++        use crate::PaintSurface;
++
++        self.invalidator.debug_assert_paint();
++
++        let bounds = self.snap_bounds(bounds);
++        let content_mask = self.snapped_content_mask();
++        self.next_frame.scene.insert_primitive(PaintSurface {
++            order: 0,
++            bounds,
++            content_mask,
++            frames,
++        });
++    }
++
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         for frame_index in 0..data.frame_count() {

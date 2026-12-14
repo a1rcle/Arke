@@ -289,6 +289,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.search_asked();
         self.drop_shown_page();
         let view = self.active_view().clone();
         view.update(cx, |e, cx| e.search_computer(text, window, cx));
@@ -298,11 +299,21 @@ impl Workspace {
     /// The global hotkey (#293): the active pane's search box, set to "Search this PC", with the
     /// text it has.
     pub(crate) fn focus_computer_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_asked();
         self.drop_shown_page();
         let view = self.active_view().clone();
         view.update(cx, |e, cx| {
             e.focus_computer_search(&crate::explorer::FocusComputerSearch, window, cx);
         });
         cx.notify();
+    }
+
+    /// A window opened for a search is one opened for what was asked, like a folder: "New windows
+    /// open to" no longer applies, so Home doesn't open over the search and take the cursor from
+    /// its box once the window is up (#708). Pinned and last tabs still come back around it.
+    fn search_asked(&mut self) {
+        if self.startup == super::Startup::Default {
+            self.startup = super::Startup::AroundAsked;
+        }
     }
 }

@@ -392,7 +392,7 @@ pub(crate) fn check_folder(folder: &Path) -> Result<(), Refused> {
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("Users"));
     let is_profile = std::env::var_os("USERPROFILE")
-        .is_some_and(|p| crate::global_search::same_path(Path::new(&p), folder));
+        .is_some_and(|p| arke_core::path::same(Path::new(&p), folder));
     if !folder.is_absolute() || !named_arke || base_is_root || base_holds_profiles || is_profile {
         return Err(refuse());
     }
@@ -777,6 +777,12 @@ pub(crate) fn run_cli(args: &[String]) -> std::process::ExitCode {
 pub(crate) fn start_from_app(keep_settings: bool) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // A test pressing "Remove Arke" (the keyboard reach tests press every button) would start
+    // the test binary as the uninstaller and quit the app under the test: it gets the error
+    // instead, which the dialog shows.
+    if cfg!(test) {
+        return Err(std::io::Error::other("tests never remove Arke"));
+    }
     let exe = std::env::current_exe()?;
     if crate::update::installed_by_setup()
         && let Some(dir) = exe.parent()

@@ -6,6 +6,7 @@ use gpui::App;
 
 use crate::app_windows::{bring_to_front, last_window, open_explorer};
 use crate::explorer::Services;
+use crate::open_request::note_open_by;
 use crate::{platform, settings, update, update_quiet, workspace};
 
 /// Resident mode: a notification area icon so Arke is reachable with all windows closed (left click
@@ -46,13 +47,17 @@ pub(crate) fn install_tray(
         while let Ok(command) = commands.recv_async().await {
             cx.update(|cx| match command {
                 platform::tray::TrayCommand::Open => {
+                    platform::tray::apply_activation_token(cx);
                     // Brings back the window used last (restored if minimized); a new window only
                     // when none is open, so repeated or double clicks don't pile up windows.
                     if let Some(window) = last_window(cx) {
                         let _ = window.update(cx, |_, window, _| bring_to_front(window, None));
                         cx.activate(true);
-                    } else if open_explorer(cx, &services, None, None, Instant::now()) {
-                        cx.activate(true);
+                    } else {
+                        note_open_by("notification area icon", "clicked with no window open");
+                        if open_explorer(cx, &services, None, None, Instant::now()) {
+                            cx.activate(true);
+                        }
                     }
                 }
                 platform::tray::TrayCommand::ToggleTakeover => {
@@ -69,10 +74,11 @@ pub(crate) fn install_tray(
                     });
                 }
                 platform::tray::TrayCommand::Quit => {
-                    platform::tray::remove();
+                    // The icon goes as Arke quits (below), which may wait for a copy.
                     update_quiet::quit(update_quiet::QuitReason::User, cx);
                 }
                 platform::tray::TrayCommand::Update => {
+                    platform::tray::apply_activation_token(cx);
                     // The window used last (or a new one) shows the update's notes, with Download.
                     let window = last_window(cx).or_else(|| {
                         open_explorer(cx, &services, None, None, Instant::now())

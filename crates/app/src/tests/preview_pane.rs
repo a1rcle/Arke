@@ -41,6 +41,7 @@ fn preview_pane_empties_when_the_selection_is_cleared(cx: &mut TestAppContext) {
 /// Quick Look's buttons: next moves the cursor like ↓ and the card follows; an item without a
 /// preview offers Open; Open on a folder enters it and closes Quick Look.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn quick_look_buttons_move_and_open(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -94,7 +95,47 @@ fn quick_look_buttons_move_and_open(cx: &mut TestAppContext) {
     assert!(!view.update(cx, |v, _| v.quick_look.open));
 }
 
+/// Ctrl+Shift+Enter in Quick Look is its Open with button: the app chooser for the file. On a
+/// folder, or with Quick Look closed, it does nothing (#795).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn ctrl_shift_enter_opens_with_in_quick_look(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\q", vec![dir("sub"), file("a.txt", 5)]);
+    fs.set_content(Path::new(r"C:\q\a.txt"), b"hello".to_vec());
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\q");
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    let previewing = |name: &'static str| {
+        move |v: &Explorer, cx: &App| {
+            v.preview
+                .read(cx)
+                .shown()
+                .is_some_and(|p| p.entry.name.as_ref() == name)
+        }
+    };
+
+    // Quick Look closed: the key is not for it.
+    cx.simulate_keystrokes("down down ctrl-shift-enter");
+    // On a folder, which has no Open with button.
+    cx.simulate_keystrokes("up space");
+    wait_until_app(cx, &view, "sub previewed", previewing("sub"));
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    // On the file.
+    cx.simulate_keystrokes("down");
+    wait_until_app(cx, &view, "a.txt previewed", previewing("a.txt"));
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    wait_shell("choose another app", || !shell.chose_app.lock().is_empty());
+    cx.run_until_parked();
+    assert_eq!(
+        *shell.chose_app.lock(),
+        [PathBuf::from(r"C:\q\a.txt")],
+        "once, from the file in Quick Look"
+    );
+}
+
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn space_opens_quick_look_with_text_preview(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -126,7 +167,7 @@ fn space_opens_quick_look_with_text_preview(cx: &mut TestAppContext) {
     wait_until_app(cx, &view, "Markdown preview", |v, cx| {
         matches!(
             v.preview.read(cx).shown().map(|p| &p.body),
-            Some(PreviewBody::Markdown(doc)) if matches!(
+            Some(PreviewBody::Markdown(doc, _)) if matches!(
                 doc.blocks.first(),
                 Some(arke_core::markdown::Block::Heading { level: 1, text }) if text.text == "Title"
             )
@@ -140,6 +181,63 @@ fn space_opens_quick_look_with_text_preview(cx: &mut TestAppContext) {
     // During type-to-select, space is part of the name.
     cx.simulate_keystrokes("a space");
     assert!(!view.update(cx, |v, _| v.quick_look.open));
+}
+
+/// The Markdown preview draws the pictures given by a path inside the file's own folder, and no
+/// other (#554): not `..`, not an absolute or network path, not a web address, not a file that
+/// isn't there. Those keep showing their description.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn markdown_preview_draws_pictures_from_its_own_folder_only(cx: &mut TestAppContext) {
+    let png = |width: u32, height: u32| {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 120, 200, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    };
+    let markdown = "# Pictures\n\n![logo](img/a.png)\n\n![up](../up.png)\n\n\
+        ![abs](C:\\abs.png)\n\n![net](//srv/share/n.png)\n\n![web](https://example.com/w.png)\n\n\
+        ![gone](gone.png)\n\n<img src=\"b.png\" alt=\"html picture\">\n";
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\q\docs", vec![file("a.md", 300)]);
+    fs.set_content(Path::new(r"C:\q\docs\a.md"), markdown.as_bytes().to_vec());
+    fs.set_content(Path::new(r"C:\q\docs\img\a.png"), png(8, 6));
+    fs.set_content(Path::new(r"C:\q\docs\b.png"), png(4, 4));
+    fs.set_content(Path::new(r"C:\q\up.png"), png(4, 4));
+    fs.set_content(Path::new(r"C:\abs.png"), png(4, 4));
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\q\docs");
+    wait_until(cx, &view, "load", loaded(r"C:\q\docs"));
+    view.update(cx, |v, cx| {
+        v.display.preview_pane = true;
+        cx.notify();
+    });
+    cx.simulate_keystrokes("down");
+    let pictures = |v: &Explorer, cx: &App| match v.preview.read(cx).shown().map(|p| &p.body) {
+        Some(PreviewBody::Markdown(_, images)) => {
+            let mut keys: Vec<_> = images.keys().cloned().collect();
+            keys.sort();
+            keys
+        }
+        _ => Vec::new(),
+    };
+    wait_until_app(cx, &view, "pictures decoded", |v, cx| {
+        !pictures(v, cx).is_empty()
+    });
+    assert_eq!(
+        view.update(cx, |v, cx| pictures(v, cx)),
+        ["b.png", "img/a.png"]
+    );
+    // Drawn with the pictures in place (and again in Quick Look).
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("space");
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(view.update(cx, |v, _| v.quick_look.open));
 }
 
 /// Quick Look owns the wheel while open (the list underneath doesn't scroll), and once it's
@@ -216,6 +314,7 @@ fn quick_look_owns_the_wheel_and_closes_for_good(cx: &mut TestAppContext) {
 /// A read of the preview lands in the preview alone: it redraws, and the pane around it (its
 /// list, toolbar and status row) isn't asked to.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_landing_preview_redraws_only_the_preview(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\p", vec![file("a.txt", 5), file("b.txt", 5)]);
@@ -249,6 +348,9 @@ fn a_landing_preview_redraws_only_the_preview(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| {
         v.preview_landed_for_test(PreviewData::Unreadable("gone".into()), cx);
     });
+    // Counted as the update returns, its effects flushed: the folder's own background work (icons,
+    // sizes) can still land later on a busy machine and redraw the pane, which isn't the landing.
+    assert_eq!(pane_notified.get(), 0, "the pane was asked to redraw");
     cx.run_until_parked();
 
     assert!(
@@ -258,5 +360,4 @@ fn a_landing_preview_redraws_only_the_preview(cx: &mut TestAppContext) {
         "the read landed"
     );
     assert!(preview_notified.get() >= 1, "the preview redrew");
-    assert_eq!(pane_notified.get(), 0, "the pane was asked to redraw");
 }

@@ -1711,6 +1711,7 @@ impl Window {
                 is_minimizable,
                 focus,
                 show,
+                maximized: matches!(window_bounds, WindowBounds::Maximized(_)),
                 display_id,
                 window_min_size,
                 app_id: app_id.clone(),
@@ -1738,10 +1739,6 @@ impl Window {
         let appearance = platform_window.appearance();
         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new(handle.window_id());
-        let active = Rc::new(Cell::new(platform_window.is_active()));
-        let visibility = platform_window.visibility();
-        #[cfg(feature = "profiler")]
-        profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
@@ -1751,12 +1748,6 @@ impl Window {
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
         platform_window.set_background_appearance(window_background);
-
-        match window_bounds {
-            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
-            WindowBounds::Maximized(_) => platform_window.zoom(),
-            WindowBounds::Windowed(_) => {}
-        }
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
@@ -1883,6 +1874,22 @@ impl Window {
                 })
                 .detach();
         }
+
+        // Arke: a platform that waits for the accessibility adapter before showing the window
+        // (Windows) shows it now, so a screen reader that asks as the window appears finds the
+        // adapter, not a bare window it then ignores; the state read below is the shown window's.
+        platform_window.show_deferred();
+
+        match window_bounds {
+            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+            WindowBounds::Maximized(_) => platform_window.zoom(),
+            WindowBounds::Windowed(_) => {}
+        }
+
+        let active = Rc::new(Cell::new(platform_window.is_active()));
+        let visibility = platform_window.visibility();
+        #[cfg(feature = "profiler")]
+        profiler::journal::record_window_visibility(handle.window_id(), visibility);
 
         platform_window.on_close(Box::new({
             let window_id = handle.window_id();
@@ -2065,7 +2072,7 @@ impl Window {
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
                 if should_draw {
-                    measure("frame duration", || {
+                    let removed = measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
                                 #[cfg(feature = "profiler")]
@@ -2081,6 +2088,7 @@ impl Window {
                                 window.advance_scene_animations(cx);
                                 window.present();
                                 arena_clear_needed.clear(cx);
+                                window.removed
                             })
                             .with_context(|| {
                                 format!(
@@ -2088,8 +2096,13 @@ impl Window {
                                     handle.window_id()
                                 )
                             })
-                            .log_err();
-                    })
+                            .log_err()
+                    });
+                    // The window closed itself while drawing, as a popup does once it has faded
+                    // out: it is gone, with nothing left to schedule.
+                    if removed == Some(true) {
+                        return;
+                    }
                 } else if needs_present {
                     handle
                         .update(&mut cx, |_, window, cx| {
@@ -2287,13 +2300,25 @@ impl Window {
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
-                handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
-                    .with_context(|| {
-                        format!("dispatching input for window {:?}", handle.window_id())
-                    })
-                    .log_err()
-                    .unwrap_or(DispatchEventResult::default())
+                match handle.update(&mut cx, |_, window, cx| window.dispatch_event(event, cx)) {
+                    Ok(result) => result,
+                    // Arke: input Windows still delivers to a window that was just closed (the
+                    // release of the middle click that closed its last tab, #1283) has nowhere
+                    // to go. Nothing is wrong, so it isn't logged as an error.
+                    Err(err) if format!("{err:#}").contains("window not found") => {
+                        log::debug!(
+                            "input for window {:?} after it closed, dropped",
+                            handle.window_id()
+                        );
+                        DispatchEventResult::default()
+                    }
+                    Err(err) => Err::<DispatchEventResult, _>(err)
+                        .with_context(|| {
+                            format!("dispatching input for window {:?}", handle.window_id())
+                        })
+                        .log_err()
+                        .unwrap_or_default(),
+                }
             })
         });
         platform_window.on_hit_test_window_control({
@@ -2303,6 +2328,30 @@ impl Window {
                     .update(&mut cx, |_, window, _cx| {
                         for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
                             if window.mouse_hit_test.ids.contains(&hitbox.id) {
+                                return Some(*area);
+                            }
+                        }
+                        None
+                    })
+                    .with_context(|| {
+                        format!(
+                            "hit-testing window controls for window {:?}",
+                            handle.window_id()
+                        )
+                    })
+                    .log_err()
+                    .unwrap_or(None)
+            })
+        });
+        platform_window.on_hit_test_window_control_at({
+            let mut cx = cx.to_async();
+            Box::new(move |position| {
+                handle
+                    .update(&mut cx, |_, window, _cx| {
+                        // Arke (#658): what is at the point asked about, in the frame on screen.
+                        let hit = window.rendered_frame.hit_test(position);
+                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
+                            if hit.ids.contains(&hitbox.id) {
                                 return Some(*area);
                             }
                         }
@@ -2880,6 +2929,24 @@ impl Window {
         self.platform_window.set_input_region(region);
     }
 
+    /// Linux (wayland) only: places this anchored popup (`WindowKind::AnchoredPopup`) again, as
+    /// `options` say (their `parent` stays the one it opened with), at `size`. `geometry` is the
+    /// part of the window, in window coordinates, that the options place: what is outside it (a
+    /// shadow drawn around a panel) is shown but not placed, and is not kept on the screen.
+    ///
+    /// A popup opened hidden (`WindowOptions::show` false) is laid out but not shown until
+    /// [`Self::activate_window`], so it can be placed at the size its content turns out to be.
+    /// Where the compositor put it is [`Self::bounds`]: its origin is the popup's in its parent
+    /// window's coordinates, once the compositor has placed it.
+    pub fn place_popup(
+        &self,
+        options: &crate::popup::PopupOptions,
+        size: Size<Pixels>,
+        geometry: Bounds<Pixels>,
+    ) {
+        self.platform_window.place_popup(options, size, geometry);
+    }
+
     /// Return the `WindowBounds` to indicate that how a window should be opened
     /// after it has been closed
     pub fn window_bounds(&self) -> WindowBounds {
@@ -3407,6 +3474,31 @@ impl Window {
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
         self.platform_window.start_window_move()
+    }
+
+    /// Arke: hands the active drag over to the system's drag and drop as a drag of `paths` into
+    /// other programs, offering them `actions`. Call while the button that started the drag is
+    /// still down, once it has left the window. The active drag is kept aside meanwhile: it comes
+    /// back if the system's drag returns over this window (so a drop there is the app's own), and
+    /// ends with the system's drag. `done` is called once, with how it ended. `false`: the system
+    /// has no such drag here or turned it down; the active drag is left as it was and `done`
+    /// is never called.
+    pub fn start_file_drag_out(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        actions: crate::FileDragActions,
+        done: impl FnOnce(crate::FileDragOutcome) + 'static,
+        cx: &mut App,
+    ) -> bool {
+        if !self
+            .platform_window
+            .start_file_drag_out(paths, actions, Box::new(done))
+        {
+            return false;
+        }
+        cx.hand_active_drag_to_platform(self.handle.window_id());
+        self.refresh();
+        true
     }
 
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
@@ -4097,6 +4189,16 @@ impl Window {
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
             self.a11y.begin_frame();
+            // Arke: the root node covers the window's client area, so a client asking where the
+            // window is (NVDA looks for the status bar at its bottom-left corner) gets it rather
+            // than an empty rectangle.
+            let scale = self.scale_factor();
+            self.a11y.set_root_bounds(accesskit::Rect {
+                x0: 0.,
+                y0: 0.,
+                x1: f64::from(self.viewport_size.width.0 * scale),
+                y1: f64::from(self.viewport_size.height.0 * scale),
+            });
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -5695,6 +5797,26 @@ impl Window {
         });
     }
 
+    /// Arke: paint the frames another process shares (see [`crate::SharedFrames`]) into the
+    /// scene for the next frame at the current z-index.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn paint_shared_frames(&mut self, bounds: Bounds<Pixels>, frames: crate::SharedFrames) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            frames,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {
@@ -6148,6 +6270,13 @@ impl Window {
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // A drag from another program moves the pointer too, without mouse moves of this
+            // window's own: else a drop right after typing hovers nothing and lands nowhere.
+            PlatformInput::FileDrop(
+                FileDropEvent::Entered { .. }
+                | FileDropEvent::Pending { .. }
+                | FileDropEvent::Submit { .. },
+            ) => InputModality::Mouse,
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };

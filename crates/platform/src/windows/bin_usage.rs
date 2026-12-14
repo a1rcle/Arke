@@ -10,12 +10,17 @@
 //! `%LOCALAPPDATA%\Arke\bin-usage\`, matched to the records by name, creation time and length
 //! (all in the folder listing, no file opened), so later starts read only the records added since.
 //! A record is written once and never changed, so those three tell it apart.
+//!
+//! On a big bin on a slow disk the first sum can take many minutes (96,000 records on a hard
+//! disk, #1163). A delete doesn't wait for it then ([`Tracker::usage`]): it goes through Windows
+//! until the sum is done. A long scan keeps what it has read every so often, so the next start
+//! goes on from there.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arke_core::EntryKind;
 use arke_core::fs::{Fs, WatchEvent};
@@ -25,6 +30,10 @@ use crate::windows::fast_recycle::{HEAD_LEN, Head, VERSION, head};
 
 /// A scan that read at least this many records saves what it knows for the next start.
 const SAVE_AFTER_READS: usize = 64;
+
+/// While a scan is still reading records, it saves what it knows at most this often (and only
+/// after another [`SAVE_AFTER_READS`] reads): Arke may close before a scan of a huge bin is done.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 
 /// The tracker for the real bins.
 pub(crate) fn tracker() -> &'static Tracker {
@@ -117,7 +126,30 @@ struct State {
     rescan: bool,
     /// Bumped by each scan, so it tells the records it saw from ones gone since.
     scan: u64,
+    /// While a scan reads the records it doesn't know yet.
+    reading: Option<Reading>,
     stopped: bool,
+}
+
+/// How far a scan is in reading the records it doesn't know yet.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    since: Instant,
+    /// Records to read in all.
+    total: usize,
+    /// Records read so far.
+    done: usize,
+}
+
+/// What a delete knows of how much a bin holds ([`Tracker::usage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Usage {
+    /// Bytes its records hold.
+    Known(u64),
+    /// Its first scan isn't done, and wouldn't be in time (or the delete was cancelled).
+    Counting,
+    /// The folder can't be listed or watched.
+    Unknown,
 }
 
 impl State {
@@ -151,6 +183,8 @@ pub(crate) struct Tracker {
     fs: Arc<dyn Fs>,
     /// Where scans keep what they read; `None` keeps nothing.
     cache: Option<PathBuf>,
+    /// [`SAVE_EVERY`]; tests shorten it.
+    save_every: Duration,
     bins: Mutex<HashMap<PathBuf, Arc<Bin>>>,
 }
 
@@ -159,6 +193,7 @@ impl Tracker {
         Self {
             fs,
             cache,
+            save_every: SAVE_EVERY,
             bins: Mutex::default(),
         }
     }
@@ -168,16 +203,29 @@ impl Tracker {
         let _ = self.bin(bin);
     }
 
-    /// Bytes `bin`'s records hold, once its first scan is done: waits for that, so call it off
-    /// the UI thread. `None` when the folder can't be listed or watched. A bin that couldn't be
-    /// listed last time (a drive back, its bin folder made again) is started over once.
-    pub(crate) fn bytes(&self, bin: &Path) -> Option<u64> {
+    /// How much `bin`'s records hold. Until its first scan is done this waits, off the UI thread,
+    /// but only until `deadline` and only while the scan would be done by then at the pace it
+    /// reads ([`worth_waiting`]); `stop` ends the wait at once (the delete was cancelled). A bin
+    /// that couldn't be listed last time (a drive back, its bin folder made again) is started
+    /// over once.
+    pub(crate) fn usage(&self, bin: &Path, deadline: Instant, stop: &dyn Fn() -> bool) -> Usage {
         let tracked = self.bin(bin);
-        if let Some(total) = tracked.wait() {
-            return Some(total);
+        let usage = tracked.usage_by(deadline, stop);
+        if usage != Usage::Unknown {
+            return usage;
         }
         self.forget(&tracked);
-        self.bin(bin).wait()
+        self.bin(bin).usage_by(deadline, stop)
+    }
+
+    /// Bytes `bin`'s records hold, waiting up to a minute for its first scan.
+    #[cfg(test)]
+    fn bytes(&self, bin: &Path) -> Option<u64> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        match self.usage(bin, deadline, &|| false) {
+            Usage::Known(total) => Some(total),
+            Usage::Counting | Usage::Unknown => None,
+        }
     }
 
     /// The fast path wrote this record: counted now, and not read again when the watcher names
@@ -195,6 +243,60 @@ impl Tracker {
         if let Some(tracked) = self.get(bin) {
             tracked.state.lock().remove(name);
         }
+    }
+
+    /// Lists `bin`'s folder again and forgets the records no longer in it, or whose item (`$R`)
+    /// is gone, returning what the rest hold. A delete goes by this before deleting older items
+    /// for good to make room: a record the watcher missed going, or one left without its item,
+    /// would count bytes that aren't there (Windows doesn't count them), and room would be made
+    /// for nothing, deleting items Windows would have kept (#1163). `None` when the folder can't
+    /// be listed or the bin isn't kept track of: no room is made then.
+    pub(crate) fn reconcile(&self, bin: &Path) -> Option<u64> {
+        let tracked = self.get(bin)?;
+        let listed: HashSet<String> = match self.fs.read_dir(&tracked.path).and_then(|it| {
+            let mut records = HashSet::new();
+            let mut items = HashSet::new();
+            for entry in it {
+                let entry = entry?;
+                if let Some(rest) = entry.name.strip_prefix("$R") {
+                    items.insert(rest.to_owned());
+                } else if entry.kind == EntryKind::File && entry.name.starts_with("$I") {
+                    records.insert((*entry.name).to_owned());
+                }
+            }
+            records.retain(|name| items.contains(&name[2..]));
+            Ok(records)
+        }) {
+            Ok(listed) => listed,
+            Err(e) => {
+                log::info!(
+                    "recycle bin {}: can't be listed to check its total ({e}); no room made",
+                    bin.display()
+                );
+                return None;
+            }
+        };
+        let mut state = tracked.state.lock();
+        let before = state.total;
+        let gone: Vec<String> = state
+            .records
+            .keys()
+            .filter(|name| !listed.contains(*name))
+            .cloned()
+            .collect();
+        for name in &gone {
+            state.remove(name);
+        }
+        let total = state.total;
+        drop(state);
+        if !gone.is_empty() {
+            log::warn!(
+                "recycle bin {}: {} records counted were gone ({before} bytes counted, {total} there); corrected before making room",
+                bin.display(),
+                gone.len(),
+            );
+        }
+        Some(total)
     }
 
     /// The items in `bin` whose record is version 2 (the layout the fast path reads), in no order.
@@ -234,6 +336,7 @@ impl Tracker {
         drop(bins);
         let fs = Arc::clone(&self.fs);
         let cache = self.cache.as_deref().and_then(|dir| cache_file(dir, path));
+        let save_every = self.save_every;
         let worker = Arc::clone(&bin);
         let spawned = std::thread::Builder::new()
             .name("bin-usage".into())
@@ -242,7 +345,7 @@ impl Tracker {
                 // what the user is doing on the disk, as folder sizes don't.
                 #[cfg(not(any(test, feature = "test-support")))]
                 crate::windows::lower_io_priority();
-                run(&*fs, &worker, cache.as_deref());
+                run(&*fs, &worker, cache.as_deref(), save_every);
             });
         if let Err(e) = spawned {
             log::warn!("recycle bin {}: not summed: {e}", path.display());
@@ -270,7 +373,7 @@ impl Drop for Tracker {
 }
 
 /// The bin's thread: watches the folder, sums it, then sleeps until the watcher names a change.
-fn run(fs: &dyn Fs, bin: &Arc<Bin>, cache: Option<&Path>) {
+fn run(fs: &dyn Fs, bin: &Arc<Bin>, cache: Option<&Path>, save_every: Duration) {
     // Watching first, so nothing that changes during the first scan is missed.
     let weak = Arc::downgrade(bin);
     let watching = fs.watch(
@@ -295,7 +398,7 @@ fn run(fs: &dyn Fs, bin: &Arc<Bin>, cache: Option<&Path>) {
     if let Some(file) = cache {
         bin.load(file);
     }
-    let mut read = bin.scan(fs);
+    let mut read = bin.scan(fs, cache, save_every);
     loop {
         if read >= SAVE_AFTER_READS
             && let Some(file) = cache
@@ -306,7 +409,7 @@ fn run(fs: &dyn Fs, bin: &Arc<Bin>, cache: Option<&Path>) {
             return;
         };
         read = if rescan {
-            bin.scan(fs)
+            bin.scan(fs, cache, save_every)
         } else {
             bin.refresh(fs, names);
             0
@@ -314,16 +417,53 @@ fn run(fs: &dyn Fs, bin: &Arc<Bin>, cache: Option<&Path>) {
     }
 }
 
+/// Whether a first scan is worth waiting for until `deadline`: while it lists the folder there is
+/// nothing to go by yet, so until then; once it reads the records it doesn't know, as long as at
+/// its pace so far it would be done by then.
+fn worth_waiting(reading: Option<Reading>, now: Instant, deadline: Instant) -> bool {
+    /// Reading for less than this says nothing of the pace yet.
+    const MEASURE: Duration = Duration::from_millis(250);
+    let time_left = deadline.saturating_duration_since(now);
+    if time_left.is_zero() {
+        return false;
+    }
+    let Some(reading) = reading else {
+        return true;
+    };
+    let spent = now.saturating_duration_since(reading.since);
+    if spent < MEASURE {
+        return true;
+    }
+    // Not one record read yet counts as one taking all of the time spent.
+    let done = u32::try_from(reading.done).unwrap_or(u32::MAX).max(1);
+    let left = reading.total.saturating_sub(reading.done);
+    let left = u32::try_from(left).unwrap_or(u32::MAX);
+    (spent / done).saturating_mul(left) <= time_left
+}
+
 impl Bin {
-    fn wait(&self) -> Option<u64> {
+    /// [`Tracker::usage`] for this bin.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the lock is the condition variable's, released while it waits"
+    )]
+    fn usage_by(&self, deadline: Instant, stop: &dyn Fn() -> bool) -> Usage {
+        /// How often `stop` is asked while waiting.
+        const SLICE: Duration = Duration::from_millis(50);
         let mut state = self.state.lock();
-        while state.listed.is_none() {
-            self.ready.wait(&mut state);
+        loop {
+            match state.listed {
+                Some(true) => return Usage::Known(state.total),
+                Some(false) => return Usage::Unknown,
+                None => {}
+            }
+            let now = Instant::now();
+            if stop() || !worth_waiting(state.reading, now, deadline) {
+                return Usage::Counting;
+            }
+            let wait = SLICE.min(deadline.saturating_duration_since(now));
+            let _ = self.ready.wait_for(&mut state, wait);
         }
-        let listed = state.listed == Some(true);
-        let total = state.total;
-        drop(state);
-        listed.then_some(total)
     }
 
     fn finish_scan(&self, listed: bool) {
@@ -352,6 +492,8 @@ impl Bin {
                     .extend(paths.into_iter().filter_map(|p| record_name(&p)));
             }
             WatchEvent::Rescan => state.rescan = true,
+            // Only tree watches say it; this watches one folder.
+            WatchEvent::Partial => {}
         }
         let wake = state.rescan || !state.pending.is_empty();
         drop(state);
@@ -377,8 +519,9 @@ impl Bin {
     }
 
     /// Lists the folder, reads the records not known yet and forgets those gone. Returns how
-    /// many it read.
-    fn scan(&self, fs: &dyn Fs) -> usize {
+    /// many it read. A long one saves what it knows in `cache` on the way, every `save_every` at
+    /// most.
+    fn scan(&self, fs: &dyn Fs, cache: Option<&Path>, save_every: Duration) -> usize {
         let scan = {
             let mut state = self.state.lock();
             state.scan += 1;
@@ -409,7 +552,7 @@ impl Bin {
         };
         let unknown: Vec<(String, Stamp)> = {
             let mut state = self.state.lock();
-            listed
+            let unknown: Vec<(String, Stamp)> = listed
                 .into_iter()
                 .filter(|(name, stamp)| match state.records.get_mut(name) {
                     Some(rec) if rec.stamp.same(*stamp) => {
@@ -418,23 +561,46 @@ impl Bin {
                     }
                     _ => true,
                 })
-                .collect()
+                .collect();
+            state.reading = Some(Reading {
+                since: Instant::now(),
+                total: unknown.len(),
+                done: 0,
+            });
+            unknown
         };
         let read = unknown.len();
-        for (name, stamp) in unknown {
+        let mut saved = (Instant::now(), 0);
+        for (done, (name, stamp)) in unknown.into_iter().enumerate() {
             if self.state.lock().stopped {
                 return read;
             }
-            if let Some(head) = read_head(fs, &self.path.join(&name)) {
+            let head = read_head(fs, &self.path.join(&name));
+            let mut state = self.state.lock();
+            if let Some(head) = head {
                 let rec = Rec {
                     head,
                     stamp,
                     seen: scan,
                 };
-                self.state.lock().insert(name, rec);
+                state.insert(name, rec);
+            }
+            if let Some(reading) = &mut state.reading {
+                reading.done = done + 1;
+            }
+            drop(state);
+            // Arke may close before a scan of a huge bin is done: what it has read so far is kept,
+            // so the next start goes on from there rather than from the start again (#1163).
+            if let Some(file) = cache
+                && done + 1 - saved.1 >= SAVE_AFTER_READS
+                && saved.0.elapsed() >= save_every
+            {
+                self.save(file);
+                saved = (Instant::now(), done + 1);
             }
         }
         let mut state = self.state.lock();
+        state.reading = None;
         let gone: Vec<String> = state
             .records
             .iter()
@@ -754,11 +920,136 @@ mod tests {
         assert_eq!(tracker.bytes(&bin()), Some(0));
     }
 
+    /// #1163: records gone without the watcher saying so are dropped before room is made, so
+    /// nothing is deleted for bytes that aren't there.
+    #[test]
+    fn records_gone_unnoticed_are_dropped_before_making_room() {
+        let fs = fake();
+        add_record(&fs, "AAAAAA", VERSION, 100);
+        add_record(&fs, "BBBBBB", VERSION, 40);
+        let tracker = Tracker::new(Arc::clone(&fs) as Arc<dyn Fs>, None);
+        assert_eq!(tracker.bytes(&bin()), Some(140));
+        // Gone, and no change reported.
+        fs.remove(&bin(), "$IAAAAAA");
+        fs.remove(&bin(), "$RAAAAAA");
+        assert_eq!(tracker.bytes(&bin()), Some(140), "still counted");
+
+        assert_eq!(tracker.reconcile(&bin()), Some(40));
+        assert_eq!(tracker.bytes(&bin()), Some(40));
+        let names: Vec<String> = tracker
+            .candidates(&bin())
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(names, ["$IBBBBBB"], "no longer a candidate either");
+
+        // A record left without its item holds nothing either.
+        add_record(&fs, "CCCCCC", VERSION, 7);
+        fs.emit_changed(&bin(), &["$ICCCCCC", "$RCCCCCC"]);
+        settles(&tracker, 47);
+        fs.remove(&bin(), "$RCCCCCC");
+        assert_eq!(tracker.reconcile(&bin()), Some(40));
+
+        assert_eq!(
+            Tracker::new(FakeFs::new(), None).reconcile(&bin()),
+            None,
+            "a bin not kept track of makes no room"
+        );
+    }
+
     #[test]
     fn a_bin_that_cant_be_listed_has_no_total() {
         let fs = FakeFs::new();
         let tracker = Tracker::new(fs, None);
         assert_eq!(tracker.bytes(&bin()), None);
+    }
+
+    /// #1163: a delete waits for a bin's first scan only until its deadline, and not at all once
+    /// it is cancelled; the scan goes on and the next delete has the total.
+    #[test]
+    fn a_delete_doesnt_wait_for_a_first_scan_past_its_deadline() {
+        let fs = fake();
+        add_record(&fs, "AAAAAA", VERSION, 100);
+        fs.hang(bin());
+        let tracker = Tracker::new(Arc::clone(&fs) as Arc<dyn Fs>, None);
+        let started = Instant::now();
+        let usage = tracker.usage(&bin(), started + Duration::from_millis(100), &|| false);
+        assert_eq!(usage, Usage::Counting);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "gave up at the deadline"
+        );
+
+        let started = Instant::now();
+        let usage = tracker.usage(&bin(), started + Duration::from_secs(600), &|| true);
+        assert_eq!(usage, Usage::Counting, "a cancelled delete doesn't wait");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        fs.release_all();
+        assert_eq!(tracker.bytes(&bin()), Some(100));
+    }
+
+    #[test]
+    fn a_first_scan_is_waited_for_only_while_it_would_be_done_in_time() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let window = Duration::from_secs(5);
+        let worth = |spent, total, done| {
+            let reading = Reading {
+                since: start,
+                total,
+                done,
+            };
+            worth_waiting(Some(reading), at(spent), at(spent) + window)
+        };
+        assert!(worth_waiting(None, at(0), at(0) + window), "still listing");
+        assert!(!worth_waiting(None, at(10), at(10)), "time is up");
+        assert!(worth(100, 96_000, 0), "too early to tell the pace");
+        assert!(
+            !worth(1_000, 96_000, 50),
+            "20 ms a record: half an hour left (#1163)"
+        );
+        assert!(worth(1_000, 200, 100), "a second left");
+        assert!(worth(1_000, 3, 0), "none read in a second: 3 s at most");
+        assert!(!worth(1_000, 10, 0), "none read in a second: 10 s");
+    }
+
+    /// #1163: Arke may close before a scan of a huge bin is done; what it read so far is kept.
+    #[test]
+    fn a_long_scan_keeps_what_it_read_so_far() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let dir = tmp_dir.path().to_path_buf();
+        let fs = fake();
+        let reads = SAVE_AFTER_READS + 6;
+        for i in 0..reads {
+            add_record(&fs, &format!("A{i:05}"), VERSION, 10);
+        }
+        add_record(&fs, "ZZZZZZ", VERSION, 5);
+        fs.hang(bin().join("$IZZZZZZ"));
+        let mut tracker = Tracker::new(Arc::clone(&fs) as Arc<dyn Fs>, Some(dir.clone()));
+        tracker.save_every = Duration::ZERO;
+        tracker.track(&bin());
+        let file = cache_file(&dir, &bin()).unwrap();
+        for _ in 0..500 {
+            if file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tracker.usage(&bin(), Instant::now(), &|| false),
+            Usage::Counting,
+            "the scan is still reading"
+        );
+        let bytes = std::fs::read(&file).unwrap();
+        let kept = decode_cache(&bytes, &bin()).unwrap();
+        assert!(
+            kept.len() >= SAVE_AFTER_READS,
+            "saved before the scan is done: {} records",
+            kept.len()
+        );
+        fs.release_all();
+        assert_eq!(tracker.bytes(&bin()), Some(10 * reads as u64 + 5));
     }
 
     #[test]

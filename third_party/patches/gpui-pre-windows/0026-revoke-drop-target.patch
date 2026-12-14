@@ -1,0 +1,41 @@
+Changes not in any patch yet: move each into the patch it belongs to (third_party/README.md).
+
+diff --git a/src/events.rs b/src/events.rs
+index 2b658162f660742ec66f89478b2ddb805a8c829e..79bc9caf13fdc87ce8cd446d45441c8bd5ff659a 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -367,6 +367,14 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
++        // Arke: the registered drop target holds this window's state, renderer and GPU memory
++        // included, and OLE lets go of it only if told while the window still exists. A window
++        // closed from its title bar was gone by the time upstream told it (when the app drops
++        // the window), so each one kept some 90 MB of GPU memory for as long as the app ran.
++        // Popups take no drops (see `WindowsWindow::new`).
++        if !self.popup {
++            unsafe { windows::Win32::System::Ole::RevokeDragDrop(handle) }.log_err();
++        }
+         let callback = { self.state.callbacks.close.take() };
+         // Re-enable parent window if this was a modal dialog
+         if let Some(parent_hwnd) = self.parent_hwnd {
+diff --git a/src/window.rs b/src/window.rs
+index 9075251422410756d1b5e73207af5a585f4fffe6..56d52aaf2d7129ae5eee92616374ba366d4e93d4 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -781,13 +781,8 @@ impl Drop for WindowsWindow {
+                 if !unsafe { IsWindow(Some(handle)) }.as_bool() {
+                     return;
+                 }
+-                unsafe {
+-                    // Arke: popups take no drops (see `WindowsWindow::new`).
+-                    if !this.popup {
+-                        RevokeDragDrop(handle).log_err();
+-                    }
+-                    DestroyWindow(handle).log_err();
+-                }
++                // Arke: `WM_DESTROY` revokes the drop target (`handle_destroy_msg`).
++                unsafe { DestroyWindow(handle).log_err() };
+             })
+             .detach();
+     }

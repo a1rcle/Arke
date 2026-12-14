@@ -55,6 +55,7 @@ fn purge_big() -> FileOp {
 /// The rest goes to the Recycle Bin right away; the big item stays, and instead of an error
 /// toast Arke asks once. Delete removes just that item, permanently, with no second question.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn too_big_for_the_bin_asks_then_deletes_just_that_permanently(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = recycle_all(cx, &shell, &["big.iso"]);
@@ -86,6 +87,7 @@ fn too_big_for_the_bin_asks_then_deletes_just_that_permanently(cx: &mut TestAppC
 
 /// Cancel leaves the item where it is and runs nothing.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn cancelling_the_too_big_question_keeps_the_item(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = recycle_all(cx, &shell, &["big.iso"]);
@@ -104,6 +106,7 @@ fn cancelling_the_too_big_question_keeps_the_item(cx: &mut TestAppContext) {
 /// Too big and in use in the same recycle: Arke asks about the big one, and the in-use one still
 /// gets its error toast with Retry (for it alone).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn too_big_and_in_use_ask_for_one_and_report_the_other(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let locked = PathBuf::from(r"C:\tb\locked.docx");

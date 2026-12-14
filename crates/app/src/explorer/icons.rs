@@ -13,8 +13,8 @@
 use std::borrow::Cow;
 
 use gpui::{
-    AnyElement, Context, DispatchPhase, Pixels, ScrollDelta, ScrollEvent, Window, canvas,
-    prelude::*, px,
+    AnyElement, Context, DispatchPhase, PinchEvent, Pixels, ScrollDelta, ScrollEvent, TouchPhase,
+    Window, canvas, prelude::*, px,
 };
 use rust_i18n::t;
 
@@ -29,11 +29,17 @@ pub(crate) struct IconSize(u16);
 /// Pixels of precise (touchpad) scrolling that count as one wheel notch.
 const PIXELS_PER_STEP: f32 = 48.;
 
+/// Scale change of a touchpad pinch (the sum of its `PinchEvent::delta`s, 0.2 is 20 %) that
+/// counts as one wheel notch: doubling the spread of the fingers is about three steps.
+const PINCH_PER_STEP: f32 = 0.2;
+
 /// What one Ctrl+wheel step lands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ZoomTarget {
     Icons(IconSize),
     Details,
+    /// The photo wall at this size: it stays the wall.
+    Photos(IconSize),
 }
 
 /// The four sizes Explorer names and the largest, smallest first, with their tile metrics.
@@ -56,6 +62,17 @@ pub(crate) struct IconZoom {
     pub(super) recenter: bool,
     /// Ctrl+wheel movement not yet worth a whole step (touchpads send small amounts).
     wheel: f32,
+}
+
+impl IconZoom {
+    /// The Icons view at `size`, which a tab with no view of its own starts at (the default in
+    /// Settings).
+    pub(super) fn at(size: IconSize) -> Self {
+        Self {
+            size,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for IconSize {
@@ -170,6 +187,18 @@ impl IconSize {
         }
     }
 
+    /// The width the photo wall's columns are asked at for this size (#289): twice the icon's,
+    /// so large icons (the default) make columns of about 176 px, small ones a dense overview and
+    /// the largest 512 px columns. The wall's columns then fill the list's width.
+    pub(crate) fn photo_column(self) -> Pixels {
+        theme::scaled_px(f32::from(self.0) * 2.)
+    }
+
+    /// The photo wall's picture size as the view options show it: its columns' width.
+    pub(crate) fn photo_label(self) -> Cow<'static, str> {
+        t!("view.icon_px", px = u32::from(self.0) * 2)
+    }
+
     /// One wheel notch up (or Right on the view options slider): the next ladder stop above.
     pub(super) fn larger(self) -> Option<Self> {
         Self::LADDER.into_iter().find(|s| *s > self)
@@ -228,7 +257,20 @@ pub(crate) fn zoom(view: ViewMode, size: IconSize, steps: i32) -> Option<ZoomTar
     let start = match view {
         ViewMode::Details => None,
         ViewMode::Icons => Some(size),
-        ViewMode::Columns => return None,
+        // The List view's rows don't zoom; its wheel scrolls it sideways.
+        ViewMode::Columns | ViewMode::List => return None,
+        // The photo wall zooms within itself, from the smallest size to the largest.
+        ViewMode::Photos => {
+            let mut at = size;
+            for _ in 0..steps.unsigned_abs().min(16) {
+                at = if steps > 0 {
+                    at.larger().unwrap_or(at)
+                } else {
+                    at.smaller().unwrap_or(at)
+                };
+            }
+            return (at != size).then_some(ZoomTarget::Photos(at));
+        }
     };
     let mut at = start;
     // More notches than stops can't go further than the ends.
@@ -321,14 +363,34 @@ impl Explorer {
 
     /// Ctrl+wheel over the list. Returns whether the event was used (so the list doesn't scroll).
     fn on_zoom_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
-        // Quick Look covers the list and zooms its own preview.
-        if self.quick_look.open || self.search.mode || self.view_mode == ViewMode::Columns {
-            return false;
-        }
         let notches = match event.delta {
             ScrollDelta::Lines(p) => p.y,
             ScrollDelta::Pixels(p) => f32::from(p.y) / PIXELS_PER_STEP,
         };
+        self.zoom_by_notches(notches, cx)
+    }
+
+    /// A pinch on a precision touchpad (Direct Manipulation reports it as a pinch, not as a
+    /// wheel): its scale changes add up to the same notches as Ctrl+wheel. Returns whether the
+    /// event was used.
+    fn on_zoom_pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) -> bool {
+        if event.phase == TouchPhase::Started {
+            // A gesture starts from nothing, whatever a wheel left over.
+            self.icons.wheel = 0.;
+        }
+        self.zoom_by_notches(event.delta / PINCH_PER_STEP, cx)
+    }
+
+    /// Adds `notches` to what is carried over and steps the size by the whole ones.
+    fn zoom_by_notches(&mut self, notches: f32, cx: &mut Context<Self>) -> bool {
+        // Quick Look covers the list and zooms its own preview. The column view and the List
+        // view don't zoom: the wheel scrolls them.
+        if self.quick_look.open
+            || self.search.mode
+            || matches!(self.view_mode, ViewMode::Columns | ViewMode::List)
+        {
+            return false;
+        }
         self.icons.wheel += notches;
         let whole = self.icons.wheel.trunc();
         if whole == 0. {
@@ -339,6 +401,7 @@ impl Explorer {
         let steps = whole.clamp(-16., 16.) as i32;
         match zoom(self.view_mode, self.icons.size, steps) {
             Some(ZoomTarget::Icons(size)) => self.pick_icon_size(size, cx),
+            Some(ZoomTarget::Photos(size)) => self.pick_photo_size(size, cx),
             Some(ZoomTarget::Details) => {
                 self.set_view_mode(ViewMode::Details, cx);
                 self.remember_folder_view(cx);
@@ -355,6 +418,15 @@ impl Explorer {
             |bounds, _, _| bounds,
             move |_, bounds, window, _| {
                 let target = this;
+                let pinch_target = target.clone();
+                window.on_mouse_event(move |e: &PinchEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !bounds.contains(&e.position) {
+                        return;
+                    }
+                    if pinch_target.update(cx, |this, cx| this.on_zoom_pinch(e, cx)) {
+                        cx.stop_propagation();
+                    }
+                });
                 window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
                     if phase != DispatchPhase::Capture
                         || !e.modifiers.control
@@ -387,17 +459,13 @@ impl Explorer {
             .on_action(cx.listener(Self::view_icons_small))
             .on_action(cx.listener(Self::toggle_tree))
             .on_action(cx.listener(Self::view_columns))
+            .on_action(cx.listener(Self::view_photos))
+            .on_action(cx.listener(Self::view_list))
     }
 
     /// Decode size for grid thumbnails at the current icon size and display scale.
     pub(crate) fn thumbnail_px(&self) -> u32 {
         arke_core::thumbs::source_size(f32::from(self.tile().image), self.measured.ui_scale)
-    }
-
-    /// Physical size of an icon drawn `logical` pixels wide on this view's display, for icons
-    /// other views draw beside it (a favorite's custom icon in the sidebar).
-    pub(crate) fn icon_px_for(&self, logical: gpui::Pixels) -> u32 {
-        crate::media::icon_source_px(f32::from(logical), self.measured.ui_scale)
     }
 }
 
@@ -431,6 +499,13 @@ mod tests {
         assert_eq!(zoom(details, S::LARGE, -1), None, "Details is the smallest");
         assert_eq!(zoom(details, S::LARGE, 3), Some(Z::Icons(S::MEDIUM)));
         assert_eq!(zoom(ViewMode::Columns, S::LARGE, 1), None);
+        assert_eq!(zoom(ViewMode::List, S::LARGE, -1), None);
+        // The photo wall stays the wall: it stops at the ends instead of going to Details.
+        let photos = ViewMode::Photos;
+        assert_eq!(zoom(photos, S::LARGE, 1), Some(Z::Photos(S::from_px(104.))));
+        assert_eq!(zoom(photos, S::SMALL, -1), None, "smallest already");
+        assert_eq!(zoom(photos, S::MEDIUM, -9), Some(Z::Photos(S::SMALL)));
+        assert_eq!(zoom(photos, S::LARGEST, 3), None);
     }
 
     #[test]

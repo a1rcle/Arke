@@ -432,6 +432,7 @@ mod tests {
     /// relist follows at the end of the second. With nothing being relisted, deltas are as
     /// before and nothing is remembered.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn deltas_are_not_held_back() {
         let mut relists = Relists::default();
         let start = Instant::now();

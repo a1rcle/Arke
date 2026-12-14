@@ -1,5 +1,4 @@
 _version: 2
-
 remote.no_host:
   en: "Can't find the server %{host}"
   zh-TW: "找不到伺服器 %{host}"
@@ -8,6 +7,10 @@ remote.no_host:
   es: No se encuentra el servidor %{host}
   pt-BR: Não foi possível encontrar o servidor %{host}
   ja: サーバー %{host} が見つかりません
+  ru: "Не удается найти сервер %{host}"
+  fr: "Serveur %{host} introuvable"
+  ko: "서버 %{host}을(를) 찾을 수 없습니다"
+  th: "ไม่พบเซิร์ฟเวอร์ %{host}"
 remote.unreachable:
   en: "Can't connect to %{host}; check the address and port"
   zh-TW: "無法連線到 %{host}，請檢查位址和連接埠"
@@ -16,6 +19,22 @@ remote.unreachable:
   es: No se puede conectar con %{host}; compruebe la dirección y el puerto
   pt-BR: Não foi possível conectar a %{host}; verifique o endereço e a porta
   ja: "%{host} に接続できません。アドレスとポートを確認してください"
+  ru: "Не удается подключиться к %{host}; проверьте адрес и порт"
+  fr: "Impossible de se connecter à %{host} ; vérifiez l'adresse et le port"
+  ko: "%{host}에 연결할 수 없습니다. 주소와 포트를 확인하세요"
+  th: "เชื่อมต่อ %{host} ไม่ได้ ตรวจสอบที่อยู่และพอร์ต"
+remote.elsewhere:
+  en: "The server sends this on to another server, %{host}"
+  zh-TW: "伺服器把這個轉到另一台伺服器 %{host}"
+  zh-CN: "服务器把这个转到另一台服务器 %{host}"
+  de: "Der Server leitet dies an einen anderen Server weiter: %{host}"
+  es: "El servidor envía esto a otro servidor, %{host}"
+  pt-BR: "O servidor encaminha isto para outro servidor, %{host}"
+  ja: "サーバーがこれを別のサーバー %{host} に転送しています"
+  ru: "Сервер перенаправляет это на другой сервер, %{host}"
+  fr: "Le serveur renvoie ceci vers un autre serveur, %{host}"
+  ko: "서버가 이것을 다른 서버 %{host}(으)로 보냅니다"
+  th: "เซิร์ฟเวอร์ส่งต่อรายการนี้ไปยังเซิร์ฟเวอร์อื่น %{host}"
 remote.timeout:
   en: "The server isn't responding"
   zh-TW: "伺服器沒有回應"
@@ -24,6 +43,10 @@ remote.timeout:
   es: El servidor no responde
   pt-BR: O servidor não está respondendo
   ja: サーバーが応答しません
+  ru: "Сервер не отвечает"
+  fr: "Le serveur ne répond pas"
+  ko: "서버가 응답하지 않습니다"
+  th: "เซิร์ฟเวอร์ไม่ตอบสนอง"
 remote.lost:
   en: The connection to the server was lost
   zh-TW: 與伺服器的連線中斷了
@@ -32,6 +55,10 @@ remote.lost:
   es: Se perdió la conexión con el servidor
   pt-BR: A conexão com o servidor foi perdida
   ja: サーバーとの接続が切断されました
+  ru: "Подключение к серверу потеряно"
+  fr: "La connexion au serveur a été perdue"
+  ko: "서버와의 연결이 끊어졌습니다"
+  th: "การเชื่อมต่อกับเซิร์ฟเวอร์ขาดหาย"
 remote.needs_login:
   en: You need to sign in to this server
   zh-TW: 需要登入這台伺服器
@@ -40,6 +67,10 @@ remote.needs_login:
   es: Debe iniciar sesión en este servidor
   pt-BR: É preciso entrar neste servidor
   ja: このサーバーにサインインする必要があります
+  ru: "Нужно войти на этот сервер"
+  fr: "Vous devez vous connecter à ce serveur"
+  ko: "이 서버에 로그인해야 합니다"
+  th: "คุณต้องลงชื่อเข้าใช้เซิร์ฟเวอร์นี้"
 remote.login_failed:
   en: The user name or password is incorrect
   zh-TW: 使用者名稱或密碼不正確
@@ -48,6 +79,10 @@ remote.login_failed:
   es: El nombre de usuario o la contraseña son incorrectos
   pt-BR: O nome de usuário ou a senha está incorreto
   ja: ユーザー名またはパスワードが正しくありません
+  ru: "Неверное имя пользователя или пароль"
+  fr: "Le nom d'utilisateur ou le mot de passe est incorrect"
+  ko: "사용자 이름 또는 암호가 올바르지 않습니다"
+  th: "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"
 remote.host_unknown:
   en: "First connection to this server. Check that its key fingerprint is %{fingerprint}"
   zh-TW: "第一次連線到這台伺服器，請確認它的金鑰指紋是 %{fingerprint}"
@@ -56,6 +91,10 @@ remote.host_unknown:
   es: Primera conexión a este servidor. Compruebe que la huella digital de su clave sea %{fingerprint}
   pt-BR: Primeira conexão com este servidor. Confirme que a impressão digital da chave é %{fingerprint}
   ja: このサーバーへの初回接続です。キーのフィンガープリントが %{fingerprint} であることを確認してください
+  ru: "Первое подключение к этому серверу. Убедитесь, что отпечаток его ключа — %{fingerprint}"
+  fr: "Première connexion à ce serveur. Vérifiez que l'empreinte de sa clé est %{fingerprint}"
+  ko: "이 서버에 처음 연결합니다. 키 지문이 %{fingerprint}인지 확인하세요"
+  th: "การเชื่อมต่อเซิร์ฟเวอร์นี้ครั้งแรก ตรวจสอบว่าลายนิ้วมือคีย์คือ %{fingerprint}"
 remote.host_changed:
   en: "The key of %{host} has changed. Someone may be intercepting the connection; Arke did not connect"
   zh-TW: "%{host} 的金鑰變了，可能有人在攔截連線，Arke 沒有連線"
@@ -64,6 +103,10 @@ remote.host_changed:
   es: La clave de %{host} ha cambiado. Alguien puede estar interceptando la conexión; Arke no se conectó
   pt-BR: A chave de %{host} mudou. Alguém pode estar interceptando a conexão; o Arke não se conectou
   ja: "%{host} のキーが変更されました。接続が傍受されている可能性があるため、Arke は接続しませんでした"
+  ru: "Ключ %{host} изменился. Возможно, кто-то перехватывает подключение; Arke не подключился"
+  fr: "La clé de %{host} a changé. Quelqu'un intercepte peut-être la connexion ; Arke ne s'est pas connecté"
+  ko: "%{host}의 키가 변경되었습니다. 누군가 연결을 가로채고 있을 수 있으므로 Arke는 연결하지 않았습니다"
+  th: "คีย์ของ %{host} เปลี่ยนไป อาจมีผู้แอบดักการเชื่อมต่อ Arke จึงไม่ได้เชื่อมต่อ"
 remote.insecure:
   en: "The password would go unencrypted over http; sign in to allow it"
   zh-TW: "密碼會以 http 明文傳送，登入時可選擇允許"
@@ -72,6 +115,10 @@ remote.insecure:
   es: La contraseña viajaría sin cifrar por http; inicie sesión para permitirlo
   pt-BR: A senha iria sem criptografia por http; entre para permitir
   ja: パスワードが http で暗号化されずに送信されます。許可するにはサインインしてください
+  ru: "Пароль будет передан в незашифрованном виде по http; войдите, чтобы разрешить это"
+  fr: "Le mot de passe passerait non chiffré via http ; connectez-vous pour l'autoriser"
+  ko: "암호가 http를 통해 암호화되지 않은 상태로 전송됩니다. 허용하려면 로그인하세요"
+  th: "รหัสผ่านจะถูกส่งผ่าน http โดยไม่เข้ารหัส ลงชื่อเข้าใช้เพื่ออนุญาต"
 remote.bad_key:
   en: "Can't use the key file: %{reason}"
   zh-TW: "無法使用金鑰檔：%{reason}"
@@ -80,6 +127,10 @@ remote.bad_key:
   es: "No se puede usar el archivo de clave: %{reason}"
   pt-BR: "Não foi possível usar o arquivo de chave: %{reason}"
   ja: "キー ファイルを使用できません: %{reason}"
+  ru: "Не удается использовать файл ключа: %{reason}"
+  fr: "Impossible d'utiliser le fichier de clé : %{reason}"
+  ko: "키 파일을 사용할 수 없습니다: %{reason}"
+  th: "ใช้ไฟล์คีย์ไม่ได้: %{reason}"
 remote.not_found:
   en: The item was not found on the server
   zh-TW: 伺服器上找不到這個項目
@@ -88,6 +139,10 @@ remote.not_found:
   es: No se encontró el elemento en el servidor
   pt-BR: O item não foi encontrado no servidor
   ja: サーバー上に項目が見つかりません
+  ru: "Элемент не найден на сервере"
+  fr: "Élément introuvable sur le serveur"
+  ko: "서버에서 항목을 찾을 수 없습니다"
+  th: "ไม่พบรายการบนเซิร์ฟเวอร์"
 remote.denied:
   en: The server denied access
   zh-TW: 伺服器拒絕存取
@@ -96,6 +151,10 @@ remote.denied:
   es: El servidor denegó el acceso
   pt-BR: O servidor negou o acesso
   ja: サーバーがアクセスを拒否しました
+  ru: "Сервер отказал в доступе"
+  fr: "Le serveur a refusé l'accès"
+  ko: "서버가 액세스를 거부했습니다"
+  th: "เซิร์ฟเวอร์ปฏิเสธการเข้าถึง"
 remote.exists:
   en: An item with that name already exists
   zh-TW: 已有同名的項目
@@ -104,6 +163,10 @@ remote.exists:
   es: Ya existe un elemento con ese nombre
   pt-BR: Já existe um item com esse nome
   ja: その名前の項目が既に存在します
+  ru: "Элемент с таким именем уже существует"
+  fr: "Un élément portant ce nom existe déjà"
+  ko: "이름이 같은 항목이 이미 있습니다"
+  th: "มีรายการชื่อนี้อยู่แล้ว"
 remote.too_large:
   en: Too large to preview from the server
   zh-TW: 檔案太大，無法從伺服器預覽
@@ -112,6 +175,10 @@ remote.too_large:
   es: Demasiado grande para la vista previa desde el servidor
   pt-BR: Grande demais para visualizar a partir do servidor
   ja: 大きすぎてサーバーからプレビューできません
+  ru: "Слишком большой для предварительного просмотра с сервера"
+  fr: "Trop volumineux pour un aperçu depuis le serveur"
+  ko: "너무 커서 서버에서 미리 볼 수 없습니다"
+  th: "ใหญ่เกินกว่าจะแสดงตัวอย่างจากเซิร์ฟเวอร์"
 remote.cancelled:
   en: Cancelled
   zh-TW: 已取消
@@ -120,6 +187,10 @@ remote.cancelled:
   es: Cancelado
   pt-BR: Cancelado
   ja: キャンセルしました
+  ru: "Отменено"
+  fr: "Annulé"
+  ko: "취소됨"
+  th: "ยกเลิกแล้ว"
 remote.server:
   en: "The server reported an error: %{reason}"
   zh-TW: "伺服器回報錯誤：%{reason}"
@@ -128,6 +199,10 @@ remote.server:
   es: "El servidor informó de un error: %{reason}"
   pt-BR: "O servidor relatou um erro: %{reason}"
   ja: "サーバーがエラーを報告しました: %{reason}"
+  ru: "Сервер сообщил об ошибке: %{reason}"
+  fr: "Le serveur a signalé une erreur : %{reason}"
+  ko: "서버에서 오류가 보고되었습니다: %{reason}"
+  th: "เซิร์ฟเวอร์รายงานข้อผิดพลาด: %{reason}"
 remote.cert:
   en: "The server's certificate isn't trusted"
   zh-TW: 伺服器的憑證不受信任
@@ -136,6 +211,10 @@ remote.cert:
   es: El certificado del servidor no es de confianza
   pt-BR: O certificado do servidor não é confiável
   ja: サーバーの証明書は信頼されていません
+  ru: "Сертификат сервера не является доверенным"
+  fr: "Le certificat du serveur n'est pas approuvé"
+  ko: "서버의 인증서를 신뢰할 수 없습니다"
+  th: "ใบรับรองของเซิร์ฟเวอร์ไม่น่าเชื่อถือ"
 remote.read_only:
   en: Arke can only read from phones for now
   zh-TW: Arke 目前只能讀取手機上的檔案
@@ -144,6 +223,10 @@ remote.read_only:
   es: Por ahora Arke solo puede leer de los teléfonos
   pt-BR: Por enquanto o Arke só consegue ler de celulares
   ja: 現在、Arke はスマートフォンからの読み取りにのみ対応しています
+  ru: "Пока Arke может только читать данные с телефонов"
+  fr: "Arke ne peut que lire depuis les téléphones pour l'instant"
+  ko: "현재 Arke는 휴대폰에서 읽기만 지원합니다"
+  th: "ตอนนี้ Arke อ่านจากโทรศัพท์ได้อย่างเดียว"
 remote.locked:
   en: The phone denied access. Unlock it and choose File transfer on it
   zh-TW: 手機拒絕存取。請解鎖手機，並在手機上選擇「檔案傳輸」
@@ -152,6 +235,10 @@ remote.locked:
   es: El teléfono denegó el acceso. Desbloquéalo y elige Transferencia de archivos en él
   pt-BR: O celular negou o acesso. Desbloqueie-o e escolha Transferência de arquivos nele
   ja: スマートフォンがアクセスを拒否しました。ロックを解除し、スマートフォンで「ファイル転送」を選んでください
+  ru: "Телефон отказал в доступе. Разблокируйте его и выберите на нем «Передача файлов»"
+  fr: "Le téléphone a refusé l'accès. Déverrouillez-le et choisissez Transfert de fichiers dessus"
+  ko: "휴대폰이 액세스를 거부했습니다. 잠금을 해제하고 휴대폰에서 '파일 전송'을 선택하세요"
+  th: "โทรศัพท์ปฏิเสธการเข้าถึง ปลดล็อกแล้วเลือก \"การถ่ายโอนไฟล์\" บนโทรศัพท์"
 remote.device_gone:
   en: The device was disconnected
   zh-TW: 裝置已中斷連線
@@ -160,3 +247,7 @@ remote.device_gone:
   es: El dispositivo se desconectó
   pt-BR: O dispositivo foi desconectado
   ja: デバイスの接続が切れました
+  ru: "Устройство было отключено"
+  fr: "L'appareil a été déconnecté"
+  ko: "장치 연결이 끊어졌습니다"
+  th: "อุปกรณ์ถูกตัดการเชื่อมต่อ"

@@ -1,7 +1,7 @@
 //! Live filter for the current folder: nucleo fuzzy match on names, keeping the sort order.
 //!
 //! Same syntax as fzf / Helix: space-separated terms (all must match), `'exact`, `^prefix`,
-//! `suffix$`, `!exclude`. Smart case: a term with uppercase is case-sensitive. Chinese names
+//! `suffix$`, `!exclude`. Case is ignored, whatever the term has: "Heronite" finds `heronite#2.0.0.zip`. Chinese names
 //! also match by their pinyin, full or initials (`bg` finds 报告.docx, see `crate::pinyin`).
 //!
 //! 100k entries take ~10-20ms, so callers should run it in the background.
@@ -18,7 +18,7 @@ pub fn filter_entries(entries: &[Entry], query: &str) -> Option<Vec<Entry>> {
     if query.trim().is_empty() {
         return None;
     }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::default();
     let mut buf = Vec::new();
     Some(
@@ -45,7 +45,7 @@ pub fn filter_by_query(entries: &[Entry], query: &Query) -> Option<Vec<Entry>> {
         return None;
     }
     let pattern = (!query.text.trim().is_empty())
-        .then(|| Pattern::parse(&query.text, CaseMatching::Smart, Normalization::Smart));
+        .then(|| Pattern::parse(&query.text, CaseMatching::Ignore, Normalization::Smart));
     let mut matcher = Matcher::default();
     let mut buf = Vec::new();
     Some(
@@ -81,8 +81,8 @@ pub fn entry_accepted(query: &Query, entry: &Entry) -> bool {
 pub enum FieldMatch {
     /// Fuzzily, with the same syntax as [`filter_entries`]: for names.
     Fuzzy,
-    /// Every word of the query somewhere in the field as typed (smart case): for paths, where a
-    /// fuzzy match would find nearly anything.
+    /// Every word of the query somewhere in the field, case ignored: for paths, where a fuzzy
+    /// match would find nearly anything.
     Words,
 }
 
@@ -98,10 +98,10 @@ where
     if query.trim().is_empty() {
         return None;
     }
-    let fuzzy = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let fuzzy = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let words = Pattern::new(
         query,
-        CaseMatching::Smart,
+        CaseMatching::Ignore,
         Normalization::Smart,
         AtomKind::Substring,
     );
@@ -147,7 +147,7 @@ pub fn rank_paths(candidates: &[String], query: &str) -> Vec<PathMatch> {
             })
             .collect();
     }
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
     let mut matcher = Matcher::new(nucleo::Config::DEFAULT.match_paths());
     let mut buf = Vec::new();
     let mut indices = Vec::new();
@@ -251,9 +251,9 @@ mod tests {
         assert_eq!(filter_fields(&rows, &how, "pictures"), Some(vec![1]));
         assert_eq!(filter_fields(&rows, &how, "res"), Some(vec![1]));
         assert_eq!(
-            filter_fields(&rows, &how, "D:"),
+            filter_fields(&rows, &how, "d:"),
             Some(vec![2]),
-            "smart case"
+            "case ignored"
         );
         assert_eq!(filter_fields(&rows, &how, "zzz"), Some(Vec::new()));
         // Fields past `how` match fuzzily.
@@ -283,6 +283,23 @@ mod tests {
         );
     }
 
+    /// #1254: the folder's filter takes Explorer wildcards (they are filters of the query).
+    #[test]
+    fn wildcards_filter_whole_names() {
+        let list: Vec<Entry> = ["Cargo.toml", "a.PNG", "b.png", "src", "ab"]
+            .iter()
+            .map(|n| Entry::new(*n, EntryKind::File, 0, None, 0))
+            .collect();
+        let run = |text: &str| {
+            let query = Query::parse(text, crate::index_query::Clock::default());
+            filter_by_query(&list, &query).unwrap_or_default()
+        };
+        assert_eq!(run("*.*").len(), 5);
+        assert_eq!(names(&run("*.png")), ["a.PNG", "b.png"]);
+        assert_eq!(names(&run("?.png")), ["a.PNG", "b.png"]);
+        assert_eq!(names(&run("a*b")), ["ab"]);
+    }
+
     #[test]
     fn fuzzy_keeps_order_and_supports_syntax() {
         let list: Vec<Entry> = [
@@ -301,10 +318,18 @@ mod tests {
             names(&filter_entries(&list, "crg").unwrap()),
             ["Cargo.toml", "cargo-lock.txt"]
         );
-        // Smart case: uppercase makes it case-sensitive.
+        // Case is ignored, uppercase in the term or not.
         assert_eq!(
             names(&filter_entries(&list, "Crg").unwrap()),
-            ["Cargo.toml"]
+            ["Cargo.toml", "cargo-lock.txt"]
+        );
+        assert_eq!(
+            names(&filter_entries(&list, "README").unwrap()),
+            ["README.md"]
+        );
+        assert_eq!(
+            names(&filter_entries(&list, "readme").unwrap()),
+            ["README.md"]
         );
         assert_eq!(names(&filter_entries(&list, "^src").unwrap()), ["src"]);
         assert_eq!(
@@ -400,6 +425,26 @@ mod tests {
         assert_eq!(
             names(&filter_by_query(&list, &q("trip !notes")).unwrap()),
             ["trip.jpg"]
+        );
+        // Case is ignored in the name text, with other filters too.
+        assert_eq!(
+            names(&filter_by_query(&list, &q("TRIP size:>1mb")).unwrap()),
+            ["trip.jpg"]
+        );
+    }
+
+    /// A Scoop cache file is found by the product's name as typed, capitals and all.
+    #[test]
+    fn a_term_with_capitals_finds_a_lowercase_name() {
+        use crate::index_query::Clock;
+        let list: Vec<Entry> = ["heronite#2.0.0#abcdef.zip", "other.zip"]
+            .iter()
+            .map(|n| Entry::new(*n, EntryKind::File, 0, None, 0))
+            .collect();
+        let q = Query::parse("Heronite", Clock::default());
+        assert_eq!(
+            names(&filter_by_query(&list, &q).unwrap()),
+            ["heronite#2.0.0#abcdef.zip"]
         );
     }
 }

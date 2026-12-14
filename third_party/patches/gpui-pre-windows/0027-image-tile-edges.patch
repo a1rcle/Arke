@@ -1,0 +1,36 @@
+Changes not in any patch yet: move each into the patch it belongs to (third_party/README.md).
+
+diff --git a/src/shaders.hlsl b/src/shaders.hlsl
+index e849773b1095d1f997058c473fe5587aa7ff3887..bf37e1ade3762b4047b02c4a403938e36fc2d12e 100644
+--- a/src/shaders.hlsl
++++ b/src/shaders.hlsl
+@@ -1335,6 +1335,8 @@ struct PolychromeSpriteFragmentInput {
+     float4 position: SV_Position;
+     float2 tile_position: POSITION;
+     nointerpolation float opacity: TEXCOORD1;
++    // Arke: the centers of the tile's first and last texels (see the fragment shader).
++    nointerpolation float4 tile_inner: TEXCOORD2;
+ };
+ 
+ StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
+@@ -1353,11 +1355,19 @@ PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_Vertex
+     bool simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+     output.sprite_id = sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u);
+     output.opacity = sprite.opacity;
++    float2 atlas_size;
++    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
++    float2 first = float2(sprite.tile.bounds.origin) + 0.5;
++    float2 last = first + float2(sprite.tile.bounds.size) - 1.0;
++    output.tile_inner = float4(first, last) / atlas_size.xyxy;
+     return output;
+ }
+ 
+ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
+-    float4 color = t_sprite.Sample(s_sprite, input.tile_position);
++    // Arke: an image drawn bigger than it is samples past the middle of its outermost texels,
++    // which blends in the image beside it in the atlas; stay inside its own.
++    float2 tile_position = clamp(input.tile_position, input.tile_inner.xy, input.tile_inner.zw);
++    float4 color = t_sprite.Sample(s_sprite, tile_position);
+     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+         return float4(color.rgb, color.a * input.opacity);
+     }

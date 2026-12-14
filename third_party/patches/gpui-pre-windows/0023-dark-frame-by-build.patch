@@ -1,0 +1,96 @@
+Arke: ask DWM for a dark frame with the attribute the Windows build has, and not at all before 1809, where asking only logged an error for every window (#909).
+
+diff --git a/src/util.rs b/src/util.rs
+index 7633b5451e08735cf30dfba287da65aefc1b5cc1..d608a5830852afa8fd13884d7dd5025e0025ff46 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -193,10 +193,15 @@ pub(crate) fn configure_dwm_dark_mode(
+             WindowAppearance::Light | WindowAppearance::VibrantLight => false.into(),
+         }
+     };
++    // Arke: the attribute differs by build, and a build that has none answers with an invalid
++    // parameter error, which was logged for every window that opened (#909).
++    let Some(attribute) = dark_mode_attribute(windows_build_number()) else {
++        return;
++    };
+     unsafe {
+         DwmSetWindowAttribute(
+             hwnd,
+-            DWMWA_USE_IMMERSIVE_DARK_MODE,
++            attribute,
+             &dark_mode_enabled as *const _ as _,
+             std::mem::size_of::<BOOL>() as u32,
+         )
+@@ -204,6 +209,53 @@ pub(crate) fn configure_dwm_dark_mode(
+     }
+ }
+ 
++/// Arke: the first build whose `DWMWA_USE_IMMERSIVE_DARK_MODE` is attribute 20 (Windows 10 20H1).
++const DARK_MODE_ATTRIBUTE_20_BUILD: u32 = 18985;
++/// Arke: the first build with a dark frame at all (Windows 10 1809), where it is attribute 19.
++const DARK_MODE_ATTRIBUTE_19_BUILD: u32 = 17763;
++
++/// Arke: the attribute that asks DWM for a dark window frame on `build`, or `None` for a build
++/// that cannot (Windows 10 before 1809), where asking only fails.
++fn dark_mode_attribute(build: u32) -> Option<DWMWINDOWATTRIBUTE> {
++    if build >= DARK_MODE_ATTRIBUTE_20_BUILD {
++        Some(DWMWA_USE_IMMERSIVE_DARK_MODE)
++    } else if build >= DARK_MODE_ATTRIBUTE_19_BUILD {
++        // `DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1`, not in the windows crate.
++        Some(DWMWINDOWATTRIBUTE(19))
++    } else {
++        None
++    }
++}
++
++/// Arke: the Windows build number, read once. 0 when it can't be read.
++fn windows_build_number() -> u32 {
++    static BUILD: OnceLock<u32> = OnceLock::new();
++    *BUILD.get_or_init(|| {
++        let mut version = unsafe { std::mem::zeroed() };
++        let status = unsafe { RtlGetVersion(&mut version) };
++        if status.is_ok() {
++            version.dwBuildNumber
++        } else {
++            0
++        }
++    })
++}
++
++#[cfg(test)]
++mod dark_mode_tests {
++    use super::*;
++
++    #[test]
++    fn dark_mode_attribute_follows_the_build() {
++        assert_eq!(dark_mode_attribute(0), None);
++        assert_eq!(dark_mode_attribute(17134), None);
++        assert_eq!(dark_mode_attribute(17763), Some(DWMWINDOWATTRIBUTE(19)));
++        assert_eq!(dark_mode_attribute(18362), Some(DWMWINDOWATTRIBUTE(19)));
++        assert_eq!(dark_mode_attribute(18985), Some(DWMWA_USE_IMMERSIVE_DARK_MODE));
++        assert_eq!(dark_mode_attribute(26100), Some(DWMWA_USE_IMMERSIVE_DARK_MODE));
++    }
++}
++
+ #[inline]
+ pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> {
+     Point {
+diff --git a/src/window.rs b/src/window.rs
+index 3b7f90e6d127681bcf34741e05c5b609c216324a..54ce7a066b40f98d235b8790ebe1bc4091864979 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -843,7 +843,13 @@ impl PlatformWindow for WindowsWindow {
+             if let Err(err) = GetCursorPos(&mut point) {
+                 log::debug!("no cursor position: {err}");
+             }
+-            ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
++            // Arke: a window that is already destroyed (GPUI asks for the pointer while it
++            // closes) fails with "invalid window handle"; only a live window is worth an error.
++            if let Err(err) = ScreenToClient(self.0.hwnd, &mut point).ok()
++                && IsWindow(Some(self.0.hwnd)).as_bool()
++            {
++                log::error!("failed to convert the pointer to client coordinates: {err}");
++            }
+             point
+         };
+         logical_point(point.x as f32, point.y as f32, scale_factor)

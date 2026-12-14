@@ -9,6 +9,60 @@
 //! by Python 3.14's zipfile, `zstd-frames.zip` made by hand with its data in two frames.
 
 use super::*;
+
+/// Extracted into a folder that holds things already, every format leaves a link there alone and
+/// still fills the plain folder beside it.
+#[test]
+#[cfg(windows)]
+fn extracting_leaves_links_there_alone() {
+    let sb = Sandbox::new("links-there");
+    let names = [
+        "Linked/a.txt",
+        "plain/a.txt",
+        "plain/deep/a.txt",
+        "new/a.txt",
+    ];
+    let zip = sb.0.join("x.zip");
+    write_zip(&zip, &names.map(|n| (n.as_bytes(), &b"x"[..])));
+    let tar = sb.0.join("x.tar");
+    let mut builder = tar::Builder::new(File::create(&tar).unwrap());
+    let seven = sb.0.join("x.7z");
+    let mut writer = sevenz_rust2::ArchiveWriter::create(&seven).unwrap();
+    for name in names {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_cksum();
+        builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+        let entry = sevenz_rust2::ArchiveEntry::new_file(name);
+        writer.push_archive_entry(entry, Some(&b"x"[..])).unwrap();
+    }
+    builder.into_inner().unwrap();
+    writer.finish().unwrap();
+    for (archive, kind) in [
+        (&zip, ArchiveKind::Zip),
+        (&tar, ArchiveKind::Tar),
+        (&seven, ArchiveKind::SevenZip),
+    ] {
+        let dir = sb.0.join(kind.label());
+        let (dest, elsewhere) = (dir.join("dest"), dir.join("elsewhere"));
+        fs::create_dir_all(dest.join("plain")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        for link in [dest.join("linked"), dest.join(r"plain\deep")] {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(&elsewhere)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "junction");
+        }
+        let cancel = AtomicBool::new(false);
+        let summary = extract(archive, &dest, kind, &opts(&cancel, &|_| {})).unwrap();
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "{kind:?}");
+        assert_eq!((summary.files, summary.skipped_unsafe), (2, 2), "{kind:?}");
+        assert!(dest.join(r"plain\a.txt").is_file() && dest.join(r"new\a.txt").is_file());
+    }
+}
 use zip::CompressionMethod;
 
 const BODY: &[u8] = b"Arke reads this back unchanged. ";
@@ -19,7 +73,7 @@ fn body() -> Vec<u8> {
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(r"src\archive\tests\fixtures")
+        .join("src/archive/tests/fixtures")
         .join(name)
 }
 
@@ -167,4 +221,75 @@ fn a_zstd_entry_with_a_bad_crc_fails() {
     let err = extract_with(&path, &out, ArchiveKind::Zip, None).unwrap_err();
     assert!(matches!(err, ArchiveError::Read { .. }), "{err:?}");
     assert!(!out.join("a.txt").exists(), "the bad file isn't left");
+}
+
+/// An item that brings more than the size the archive gives for it stops there, and nothing of
+/// it is left; one of that very size is written.
+#[test]
+fn an_item_stops_at_the_size_the_archive_gives() {
+    let sb = Sandbox::new("given-size");
+    let cancel = AtomicBool::new(false);
+    let options = opts(&cancel, &|_| {});
+    let path = sb.0.join("a.bin");
+    let err = write_new_file(&path, &[7u8; 100][..], Some(10), &mut |_| {}, &options);
+    assert!(matches!(err, Err(ArchiveError::Read { .. })));
+    assert!(!path.exists(), "nothing of it is left");
+    let done = write_new_file(&path, &[7u8; 10][..], Some(10), &mut |_| {}, &options);
+    assert!(matches!(done, Ok(Written::Done)));
+    assert_eq!(fs::read(&path).unwrap().len(), 10);
+}
+
+/// On a drive nearly full, extracting stops and says the disk is full rather than fill it: a big
+/// item before it starts, smaller ones once enough of them were written.
+#[test]
+fn extracting_stops_before_the_drive_fills() {
+    /// Only this test's folder is on a "nearly full drive".
+    fn free_space(dir: &Path) -> Option<u64> {
+        dir.to_string_lossy()
+            .contains("nearly-full")
+            .then_some(SPACE_RESERVE / 2)
+    }
+    set_free_space(free_space);
+    let sb = Sandbox::new("nearly-full");
+    let cancel = AtomicBool::new(false);
+    let options = opts(&cancel, &|_| {});
+    let disk_full = |result: Result<Written, ArchiveError>| match result {
+        Err(ArchiveError::Write { source, .. }) => {
+            source.raw_os_error() == disk_full().raw_os_error()
+        }
+        _ => false,
+    };
+    let big = sb.0.join("big.bin");
+    let size = SPACE_CHECK_EVERY;
+    let result = write_new_file(
+        &big,
+        io::repeat(1).take(size),
+        Some(size),
+        &mut |_| {},
+        &options,
+    );
+    assert!(disk_full(result));
+    assert!(!big.exists());
+    // Small ones, of no stated size: the room left is asked about as they add up.
+    SINCE_SPACE_CHECK.set(0);
+    let mut stopped = false;
+    for i in 0..(SPACE_CHECK_EVERY / (4 << 20) + 2) {
+        let path = sb.0.join(format!("small{i}.bin"));
+        if disk_full(write_new_file(
+            &path,
+            io::repeat(1).take(4 << 20),
+            None,
+            &mut |_| {},
+            &options,
+        )) {
+            stopped = true;
+            break;
+        }
+    }
+    assert!(stopped, "stopped before the drive filled");
+    // Elsewhere, with room, nothing stops.
+    let roomy = Sandbox::new("roomy");
+    let path = roomy.0.join("a.bin");
+    let done = write_new_file(&path, &[1u8; 10][..], Some(10), &mut |_| {}, &options);
+    assert!(matches!(done, Ok(Written::Done)));
 }

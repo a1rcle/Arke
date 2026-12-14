@@ -1,0 +1,73 @@
+Arke's changes to src/linux/x11/client.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
+
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+index e21f019c6493666b344ef6c8537e00ff7d29f543..7bdb2f0bc635117a4d9599369275c0dd0799b856 100644
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -62,8 +62,8 @@ use gpui::{
+     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
+     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
+     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
+-    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
+-    WindowVisibility, point, px,
++    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowKind,
++    WindowParams, WindowVisibility, point, px,
+ };
+ use gpui_wgpu::{CompositorGpuHint, GpuContext};
+ 
+@@ -1687,9 +1687,22 @@ impl X11Client {
+     pub(crate) fn open_window(
+         &self,
+         handle: AnyWindowHandle,
+-        params: WindowParams,
++        mut params: WindowParams,
+     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+         let mut state = self.0.borrow_mut();
++        // An anchored popup is placed against its parent window, in root coordinates.
++        let anchored_popup = if let WindowKind::AnchoredPopup(options) = &params.kind {
++            let parent = state
++                .windows
++                .values()
++                .find(|w| w.handle() == options.parent)
++                .context("popup parent window not found")?;
++            let parent_origin = parent.state.borrow().origin();
++            params.bounds = super::window::popup_bounds(options, parent_origin, params.bounds.size);
++            true
++        } else {
++            false
++        };
+         let parent_window = state
+             .keyboard_focused_window
+             .and_then(|focused_window| state.windows.get(&focused_window))
+@@ -1729,17 +1742,20 @@ impl X11Client {
+             supports_xinput_gestures,
+             is_bgr,
+         )?;
+-        check_reply(
+-            || "Failed to set XdndAware property",
+-            state.xcb_connection.change_property32(
+-                xproto::PropMode::REPLACE,
+-                x_window,
+-                state.atoms.XdndAware,
+-                state.atoms.XA_ATOM,
+-                &[5],
+-            ),
+-        )
+-        .log_err();
++        // A popup takes no drops: they go to the window below it.
++        if !anchored_popup {
++            check_reply(
++                || "Failed to set XdndAware property",
++                state.xcb_connection.change_property32(
++                    xproto::PropMode::REPLACE,
++                    x_window,
++                    state.atoms.XdndAware,
++                    state.atoms.XA_ATOM,
++                    &[5],
++                ),
++            )
++            .log_err();
++        }
+         xcb_flush(&state.xcb_connection);
+ 
+         let window_ref = WindowRef {

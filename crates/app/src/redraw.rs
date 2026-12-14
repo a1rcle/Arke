@@ -46,6 +46,9 @@ impl Stores {
     pub(crate) const HOTKEY: Self = Self(1 << 11);
     /// The problem report as it will be sent, and the result of sending it (`report_page`).
     pub(crate) const REPORT: Self = Self(1 << 12);
+    /// Whether programs run as administrator reach this Arke, for Settings (`machine_class`,
+    /// #451).
+    pub(crate) const ADMIN_PROGRAMS: Self = Self(1 << 13);
 
     const fn has(self, part: Self) -> bool {
         self.0 & part.0 == part.0
@@ -117,6 +120,10 @@ pub(crate) fn follow<V: 'static>(stores: Stores, cx: &mut Context<V>) -> Vec<Sub
     if stores.has(Stores::REPORT) {
         watch.push(cx.observe_global::<crate::workspace::ReportDraft>(|_, cx| cx.notify()));
         watch.push(cx.observe_global::<crate::workspace::ReportNote>(|_, cx| cx.notify()));
+    }
+    #[cfg(windows)]
+    if stores.has(Stores::ADMIN_PROGRAMS) {
+        watch.push(crate::platform::takeover::observe_admin_programs(cx));
     }
     watch
 }

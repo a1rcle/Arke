@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::error::{HostKey, RemoteError, RemoteResult};
 use crate::known_hosts::{KnownHosts, Verdict, host_pattern};
+use crate::rsa_key::{self, RsaKey};
 
 /// Name resolution and TCP connect.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -207,6 +208,10 @@ pub(crate) fn sftp_error(err: SftpError) -> RemoteError {
 
 async fn sign_in(handle: &mut Handle<Client>, user: &str, auth: &SshAuth) -> RemoteResult<()> {
     if let Some(path) = &auth.key_file {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if let Some(rsa) = RsaKey::from_pem(&text) {
+            return rsa_sign_in(handle, user, &rsa?).await;
+        }
         let key = match russh::keys::load_secret_key(path, auth.secret.as_deref()) {
             Ok(key) => key,
             Err(russh::keys::Error::KeyIsEncrypted) if auth.secret.is_none() => {
@@ -215,8 +220,10 @@ async fn sign_in(handle: &mut Handle<Client>, user: &str, auth: &SshAuth) -> Rem
             Err(russh::keys::Error::KeyIsEncrypted) => return Err(RemoteError::LoginFailed),
             Err(err) => return Err(RemoteError::BadKey(err.to_string())),
         };
-        let hash = handle_rsa_hash(handle).await;
-        let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+        if let Some(rsa) = RsaKey::from_openssh(&key) {
+            return rsa_sign_in(handle, user, &rsa?).await;
+        }
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
         let result = handle
             .authenticate_publickey(user, key)
             .await
@@ -244,13 +251,22 @@ async fn sign_in(handle: &mut Handle<Client>, user: &str, auth: &SshAuth) -> Rem
     Err(RemoteError::NeedsLogin)
 }
 
-async fn handle_rsa_hash(handle: &Handle<Client>) -> Option<HashAlg> {
-    handle
-        .best_supported_rsa_hash()
-        .await
-        .ok()
-        .flatten()
-        .flatten()
+/// Signs in with an RSA key file, with each hash the server may take.
+async fn rsa_sign_in(handle: &mut Handle<Client>, user: &str, key: &RsaKey) -> RemoteResult<()> {
+    // SHA-1 (`None`) isn't signed with: a server that takes nothing newer refuses the key.
+    for hash in rsa_hashes(handle).await.iter().flatten() {
+        let result = handle
+            .authenticate_publickey_with(user, key.public().clone(), Some(*hash), &mut &*key)
+            .await?;
+        if result.success() {
+            return Ok(());
+        }
+    }
+    Err(RemoteError::LoginFailed)
+}
+
+async fn rsa_hashes(handle: &Handle<Client>) -> &'static [Option<HashAlg>] {
+    rsa_key::hashes(handle.best_supported_rsa_hash().await.ok().flatten())
 }
 
 /// Most keys tried from an agent (servers drop the connection after a few failures).
@@ -274,12 +290,17 @@ async fn agent_sign_in(handle: &mut Handle<Client>, user: &str) -> bool {
     false
 }
 
+/// Tries the keys of the SSH agent `SSH_AUTH_SOCK` names (ssh-agent, GNOME Keyring, KeePassXC...).
 #[cfg(not(windows))]
-async fn agent_sign_in(_: &mut Handle<Client>, _: &str) -> bool {
-    false
+async fn agent_sign_in(handle: &mut Handle<Client>, user: &str) -> bool {
+    use russh::keys::agent::client::AgentClient;
+    let connect = tokio::time::timeout(Duration::from_secs(3), AgentClient::connect_env());
+    match connect.await {
+        Ok(Ok(mut agent)) => try_agent(handle, user, &mut agent).await,
+        _ => false,
+    }
 }
 
-#[cfg(windows)]
 async fn try_agent<S>(
     handle: &mut Handle<Client>,
     user: &str,
@@ -294,11 +315,21 @@ where
     else {
         return false;
     };
-    let hash = handle_rsa_hash(handle).await;
-    for identity in identities.into_iter().take(AGENT_MAX_KEYS) {
-        let AgentIdentity::PublicKey { key, .. } = identity else {
-            continue;
-        };
+    let keys: Vec<PublicKey> = identities
+        .into_iter()
+        .filter_map(|identity| match identity {
+            AgentIdentity::PublicKey { key, .. } => Some(key),
+            AgentIdentity::Certificate { .. } => None,
+        })
+        .collect();
+    // Every key once, then the RSA ones with what else the server may take.
+    let hashes = rsa_hashes(handle).await;
+    let tries = hashes.iter().enumerate().flat_map(|(ix, &hash)| {
+        keys.iter()
+            .filter(move |key| ix == 0 || rsa_key::is_rsa(key))
+            .map(move |key| (key.clone(), hash))
+    });
+    for (key, hash) in tries.take(AGENT_MAX_KEYS) {
         if let Ok(result) = handle
             .authenticate_publickey_with(user, key, hash, agent)
             .await

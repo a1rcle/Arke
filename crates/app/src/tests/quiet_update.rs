@@ -25,13 +25,26 @@ struct FakeHost {
     /// An all-users install: the installer would ask for approval.
     needs_approval: AtomicBool,
     shutting_down: AtomicBool,
+    /// The new copy doesn't start when put in place in the background (security software).
+    background_blocked: AtomicBool,
+    /// The channels the app asked GitHub about.
+    checks: Mutex<Vec<Channel>>,
     downloads: Mutex<Vec<Asked>>,
     applied: Mutex<Vec<(PathBuf, Launch)>>,
     discarded: Mutex<Vec<PathBuf>>,
 }
 
 impl Host for FakeHost {
+    fn check(&self, channel: Channel) -> Result<Option<Release>, UpdateError> {
+        self.checks.lock().push(channel);
+        Ok(None)
+    }
+
     fn can_update(&self) -> bool {
+        true
+    }
+
+    fn has_source(&self) -> bool {
         true
     }
 
@@ -53,6 +66,9 @@ impl Host for FakeHost {
 
     fn apply(&self, file: &Path, launch: Launch) -> Result<Applied, UpdateError> {
         self.applied.lock().push((file.to_path_buf(), launch));
+        if launch == Launch::Background && self.background_blocked.load(Ordering::Relaxed) {
+            return Err(UpdateError::NotStarted(std::io::Error::other("blocked")));
+        }
         Ok(Applied::Quit)
     }
 
@@ -153,7 +169,7 @@ fn quit_as(cx: &mut VisualTestContext, reason: Option<QuitReason>) {
 fn a_found_update_downloads_quietly_and_the_badge_restarts(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     let host = fake_host(cx);
 
     check_finds(cx, "99.0.0");
@@ -177,10 +193,8 @@ fn a_found_update_downloads_quietly_and_the_badge_restarts(cx: &mut TestAppConte
         "the badge offers the restart"
     );
 
-    let settings_open = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, _| ws.shown_page_for_test())
-            .is_some_and(|p| p == t!("settings.title"))
-    };
+    let settings_open =
+        |cx: &mut VisualTestContext| shown_page(cx).is_some_and(|p| p == t!("settings.title"));
     let bounds = cx.debug_bounds("update-badge-restart").unwrap();
     cx.simulate_click(bounds.center(), gpui::Modifiers::none());
     cx.run_until_parked();
@@ -411,6 +425,7 @@ fn switching_the_channel_drops_a_download_it_doesnt_offer(cx: &mut TestAppContex
 /// A download left from before a restart waits again, unless the channel no longer offers it or
 /// automatic updates were turned off.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_download_from_before_a_restart_waits_again(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
@@ -496,46 +511,129 @@ fn ready_in_background(cx: &mut TestAppContext, host: &FakeHost) -> PathBuf {
     file
 }
 
-/// Running in the background with no window open, the update goes in by itself after
-/// [`update_quiet::IDLE_MINUTES`] and Arke starts again in the background.
+/// Running in the background with no window open, a download that finishes goes in at once and
+/// Arke starts again in the background: the next window is the new version.
 #[gpui::test]
-fn in_the_background_it_goes_in_after_a_while_with_no_window(cx: &mut TestAppContext) {
+fn in_the_background_it_goes_in_when_the_download_finishes(cx: &mut TestAppContext) {
     update_quiet::mark_resident(true, false);
     let host = fake_host_app(cx);
     let file = ready_in_background(cx, &host);
-    cx.executor().advance_clock(Duration::from_secs(
-        u64::from(update_quiet::IDLE_MINUTES - 1) * 60,
-    ));
-    cx.run_until_parked();
-    assert!(host.applied().is_empty(), "not yet");
-    cx.executor().advance_clock(Duration::from_secs(61));
-    cx.run_until_parked();
     assert_eq!(host.applied(), [(file, Launch::Background)]);
 }
 
-/// An open window, or a file operation, restarts the clock.
+/// With a window open nothing goes in, however long it stays open; once the last window is gone it
+/// goes in (when the window closes, or at the latest [`update_quiet::IDLE_MINUTES`] later).
 #[gpui::test]
-fn a_window_or_an_operation_keeps_it_waiting(cx: &mut TestAppContext) {
+fn an_open_window_keeps_it_waiting(cx: &mut TestAppContext) {
     update_quiet::mark_resident(true, false);
     let host = fake_host_app(cx);
-    let file = ready_in_background(cx, &host);
-    let (id, _progress) = cx.update(|cx| OpCenter::begin(cx, "copy", None));
-    cx.executor().advance_clock(Duration::from_secs(
-        u64::from(update_quiet::IDLE_MINUTES + 2) * 60,
-    ));
-    cx.run_until_parked();
-    assert!(host.applied().is_empty(), "a copy is running");
-    cx.update(|cx| OpCenter::finish::<String>(cx, id, "copy", &Ok(OpOutcome::Done)));
-
     let window = cx.add_empty_window();
+    let channel =
+        window.update(|_, cx| SettingsStore::global(cx).read(cx).settings.update_channel());
+    window.update(|_, cx| crate::update::checked(channel, Ok(Some(release("99.0.0"))), cx));
+    window.run_until_parked();
+    let file = downloaded("99.0.0");
+    host.report(Report::Done(Ok(file.clone())));
+    window.run_until_parked();
+    assert!(host.applied().is_empty(), "a window is open");
     window.executor().advance_clock(Duration::from_secs(
         u64::from(update_quiet::IDLE_MINUTES + 2) * 60,
     ));
     window.run_until_parked();
-    assert!(host.applied().is_empty(), "a window is open");
+    assert!(host.applied().is_empty(), "still open");
+    assert!(!window.update(|_, cx| update_quiet::apply_when_idle(cx)));
+
+    window.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(
+        cx.update(update_quiet::apply_when_idle),
+        "the last window closed"
+    );
+    assert_eq!(host.applied(), [(file, Launch::Background)]);
+}
+
+/// The new copy blocked from starting (security software): the download is kept, nothing is
+/// tried again by itself, and it still waits for the next restart.
+#[gpui::test]
+fn a_blocked_background_update_waits_for_the_next_restart(cx: &mut TestAppContext) {
+    update_quiet::mark_resident(true, false);
+    let host = fake_host_app(cx);
+    host.background_blocked.store(true, Ordering::Relaxed);
+    let file = ready_in_background(cx, &host);
+    assert_eq!(host.applied(), [(file, Launch::Background)], "tried once");
+    assert!(host.discarded.lock().is_empty(), "the download is kept");
+    cx.executor().advance_clock(Duration::from_secs(
+        u64::from(update_quiet::IDLE_MINUTES + 3) * 60,
+    ));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(update_quiet::apply_when_idle),
+        "not again by itself"
+    );
+    assert_eq!(host.applied().len(), 1);
+    assert!(matches!(
+        cx.update(|cx| UpdateState::get(cx)),
+        UpdateState::Ready(..)
+    ));
+}
+
+/// Closing the last window puts the update in a minute later, not at once; a window opened and
+/// closed again in that minute starts the wait over.
+#[gpui::test]
+fn it_goes_in_a_minute_after_the_last_window_closes(cx: &mut TestAppContext) {
+    update_quiet::mark_resident(true, false);
+    let host = fake_host_app(cx);
+    let window = cx.add_empty_window();
+    let channel =
+        window.update(|_, cx| SettingsStore::global(cx).read(cx).settings.update_channel());
+    window.update(|_, cx| crate::update::checked(channel, Ok(Some(release("99.0.0"))), cx));
+    window.run_until_parked();
+    let file = downloaded("99.0.0");
+    host.report(Report::Done(Ok(file.clone())));
+    window.run_until_parked();
     window.update(|window, _| window.remove_window());
     cx.run_until_parked();
 
+    cx.update(update_quiet::last_window_closed);
+    cx.run_until_parked();
+    assert!(host.applied().is_empty(), "not at once");
+    cx.executor().advance_clock(Duration::from_secs(40));
+    cx.run_until_parked();
+    assert!(host.applied().is_empty(), "40 seconds later");
+
+    // Opened again and closed: the first wait ends without it, the minute starts over.
+    let again = cx.add_empty_window();
+    again.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    cx.update(update_quiet::last_window_closed);
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert!(
+        host.applied().is_empty(),
+        "30 seconds after the second close"
+    );
+    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.run_until_parked();
+    assert_eq!(host.applied(), [(file, Launch::Background)]);
+}
+
+/// A file operation keeps it waiting; when it ends and no window is open the minute clock puts
+/// the update in.
+#[gpui::test]
+fn a_file_operation_keeps_it_waiting(cx: &mut TestAppContext) {
+    update_quiet::mark_resident(true, false);
+    let host = fake_host_app(cx);
+    let (id, _progress) = cx.update(|cx| OpCenter::begin(cx, "copy", None));
+    let file = ready_in_background(cx, &host);
+    assert!(host.applied().is_empty(), "a copy is running");
+    assert!(!cx.update(update_quiet::apply_when_idle));
+    cx.executor().advance_clock(Duration::from_secs(
+        u64::from(update_quiet::IDLE_MINUTES + 2) * 60,
+    ));
+    cx.run_until_parked();
+    assert!(host.applied().is_empty(), "the copy is still running");
+
+    cx.update(|cx| OpCenter::finish::<String>(cx, id, "copy", &Ok(OpOutcome::Done)));
     cx.executor().advance_clock(Duration::from_secs(
         u64::from(update_quiet::IDLE_MINUTES) * 60 + 61,
     ));
@@ -543,9 +641,19 @@ fn a_window_or_an_operation_keeps_it_waiting(cx: &mut TestAppContext) {
     assert_eq!(host.applied(), [(file, Launch::Background)]);
 }
 
+/// Nothing downloaded in the background, nothing goes in.
+#[gpui::test]
+fn nothing_goes_in_without_a_background_download(cx: &mut TestAppContext) {
+    update_quiet::mark_resident(true, false);
+    let host = fake_host_app(cx);
+    assert!(!cx.update(update_quiet::apply_when_idle), "nothing waits");
+    assert!(host.applied().is_empty());
+}
+
 /// Started in the background at sign-in (after Windows restarted), an update waiting from before
 /// goes in about a minute later instead of half an hour.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn after_a_background_start_it_goes_in_soon(cx: &mut TestAppContext) {
     update_quiet::mark_resident(true, true);
     let host = fake_host_app(cx);
@@ -562,6 +670,7 @@ fn no_background_update_without_residency_or_with_an_approval_prompt(cx: &mut Te
     update_quiet::mark_resident(false, false);
     let host = fake_host_app(cx);
     ready_in_background(cx, &host);
+    assert!(!cx.update(update_quiet::apply_when_idle), "not resident");
     cx.executor().advance_clock(Duration::from_secs(
         u64::from(update_quiet::IDLE_MINUTES + 2) * 60,
     ));
@@ -584,4 +693,181 @@ fn no_background_update_without_residency_or_with_an_approval_prompt(cx: &mut Te
         host.applied().is_empty(),
         "the installer would ask for approval"
     );
+}
+
+/// The states a found update goes through with automatic updates on, in order: downloading
+/// (before any progress, too), then ready. It is never "available" with buttons first.
+#[gpui::test]
+fn a_found_update_is_never_available_with_automatic_updates_on(cx: &mut TestAppContext) {
+    let host = fake_host_app(cx);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    cx.update(|cx| {
+        cx.observe_global::<UpdateState>(move |cx| log.lock().push(UpdateState::get(cx)))
+            .detach();
+    });
+    let channel = cx.update(|cx| SettingsStore::global(cx).read(cx).settings.update_channel());
+    cx.update(|cx| UpdateState::set_for_test(cx, UpdateState::Checking));
+    cx.update(|cx| crate::update::checked(channel, Ok(Some(release("99.0.0"))), cx));
+    cx.run_until_parked();
+    host.report(Report::Progress(43, 100));
+    cx.run_until_parked();
+    host.report(Report::Done(Ok(downloaded("99.0.0"))));
+    cx.run_until_parked();
+
+    let seen = seen.lock().clone();
+    assert!(
+        !seen.iter().any(|s| matches!(s, UpdateState::Available(_))),
+        "{seen:?}"
+    );
+    let steps: Vec<&str> = seen
+        .iter()
+        .map(|s| match s {
+            UpdateState::Checking => "checking",
+            UpdateState::Downloading(_, 0, 100) => "found",
+            UpdateState::Downloading(_, 43, 100) => "43%",
+            UpdateState::Ready(..) => "ready",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(steps.first(), Some(&"checking"));
+    assert!(!steps.contains(&"other"), "{steps:?}");
+    let at = |name: &str| steps.iter().position(|s| *s == name);
+    assert!(at("checking") < at("found"), "{steps:?}");
+    assert!(at("found") < at("43%"), "{steps:?}");
+    assert!(at("43%") < at("ready"), "{steps:?}");
+}
+
+/// Turning automatic updates on checks right away, on the channel in use; turning them off
+/// doesn't.
+#[gpui::test]
+fn turning_automatic_updates_on_checks_right_away(cx: &mut TestAppContext) {
+    let host = fake_host_app(cx);
+    let flip = |cx: &mut TestAppContext, on: bool| {
+        cx.update(|cx| {
+            SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.update_auto = on, cx));
+            crate::update::auto_changed(cx);
+        });
+    };
+    flip(cx, false);
+    assert_eq!(cx.update(|cx| UpdateState::get(cx)), UpdateState::Idle);
+    flip(cx, true);
+    assert_eq!(
+        cx.update(|cx| UpdateState::get(cx)),
+        UpdateState::Checking,
+        "checking at once"
+    );
+    wait_for_check(&host);
+    let channel = cx.update(|cx| SettingsStore::global(cx).read(cx).settings.update_channel());
+    assert_eq!(*host.checks.lock(), [channel]);
+}
+
+/// Waits for the check thread to reach the fake host.
+fn wait_for_check(host: &FakeHost) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.checks.lock().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no check was asked for"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// In Settings the switch does it: pressing "Update automatically" on starts a check.
+#[gpui::test]
+fn the_settings_switch_checks_right_away(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let host = fake_host(cx);
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.update_auto = false, cx));
+    });
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    expand_card(cx, &t!("update.title"));
+    press_as(cx, "Switch", &t!("update.auto"));
+    assert!(cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.update_auto));
+    // The fake's check answers at once on its thread, so it may be over already.
+    let now = state(cx);
+    assert!(
+        matches!(now, UpdateState::Checking | UpdateState::UpToDate),
+        "{now:?}"
+    );
+    wait_for_check(&host);
+}
+
+/// One card, changing in place, with automatic updates on: found and downloading with a percent
+/// and no buttons, then downloaded with "Restart now".
+#[gpui::test]
+fn the_card_goes_from_found_to_ready_without_the_available_step(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let host = fake_host(cx);
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    expand_card(cx, &t!("update.title"));
+    let status = |cx: &mut VisualTestContext| {
+        screen::connect(cx);
+        screen::Screen::read(cx).labels("Status")
+    };
+    let buttons = |cx: &mut VisualTestContext| {
+        screen::connect(cx);
+        screen::Screen::read(cx).labels("Button")
+    };
+    let found = |percent: u32| {
+        t!(
+            "update.found_downloading",
+            version = "99.0.0",
+            percent = percent
+        )
+        .into_owned()
+    };
+
+    check_finds(cx, "99.0.0");
+    assert!(status(cx).contains(&found(0)), "{:?}", status(cx));
+    for label in [t!("update.install"), t!("update.notes")] {
+        assert!(!buttons(cx).contains(&label.into_owned()), "no buttons yet");
+    }
+
+    host.report(Report::Progress(43, 100));
+    cx.run_until_parked();
+    assert!(status(cx).contains(&found(43)), "{:?}", status(cx));
+
+    host.report(Report::Done(Ok(downloaded("99.0.0"))));
+    cx.run_until_parked();
+    let ready = t!("update.ready", version = "99.0.0").into_owned();
+    assert!(status(cx).contains(&ready), "{:?}", status(cx));
+    assert!(buttons(cx).contains(&t!("update.restart").into_owned()));
+}
+
+/// With automatic updates off it is offered by hand: "available" with What's new and "Download
+/// and update".
+#[gpui::test]
+fn with_automatic_updates_off_the_card_offers_the_download(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let host = fake_host(cx);
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.update_auto = false, cx));
+    });
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.about"));
+    expand_card(cx, &t!("update.title"));
+
+    check_finds(cx, "99.0.0");
+    assert!(host.asked().is_empty(), "nothing downloads by itself");
+    screen::connect(cx);
+    let status = screen::Screen::read(cx).labels("Status");
+    let available = t!("update.available", version = "99.0.0").into_owned();
+    assert!(status.contains(&available), "{status:?}");
+    let buttons = screen::Screen::read(cx).labels("Button");
+    assert!(buttons.contains(&t!("update.install").into_owned()));
+    assert!(buttons.contains(&t!("update.notes").into_owned()));
 }

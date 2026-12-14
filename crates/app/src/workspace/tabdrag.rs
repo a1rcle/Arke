@@ -110,13 +110,12 @@ pub(super) struct FavoriteDrag {
 }
 
 /// A row of the sidebar's places list, as [`FavoriteDrag::rows`] knows it across a change: a pinned
-/// folder (`n`-th row of it, its folders under it when it is expanded), the Recycle Bin, the
-/// Shelf's rows and the rows after the favorites, by their place.
+/// folder (`n`-th row of it, its folders under it when it is expanded), and the rows after the
+/// favorites (the Recycle Bin and the Shelf as built, sections of their own since 0.13), by their
+/// place.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PlaceRow {
     Pinned(PathBuf, usize),
-    Recycle,
-    Shelf(usize),
     After(usize),
 }
 
@@ -327,6 +326,7 @@ impl Workspace {
             && self.tabs.get(to).is_some_and(|t| !t.pinned);
         if unpin {
             self.tabs[from].pinned = false;
+            self.tabs[from].name = None;
             cx.notify();
         }
         let to = self.clamp_move(from, to);
@@ -594,30 +594,6 @@ impl Workspace {
 
 #[cfg(test)]
 impl Workspace {
-    /// A file drag over tab `ix` (`inside` it or not), as the drop policy springs it.
-    pub(crate) fn spring_hover_for_test(
-        &mut self,
-        ix: usize,
-        inside: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let tab = &self.tabs[ix];
-        let target = crate::spring::Target::Tab {
-            workspace: cx.entity().downgrade(),
-            view: tab.view().downgrade(),
-        };
-        crate::spring::hover_at(
-            tab_spring_key(tab.id),
-            crate::spring::Action::Activate(tab.id),
-            target,
-            inside,
-            window.mouse_position(),
-            window,
-            cx,
-        );
-    }
-
     /// Where tab `ix` slides in from (its offset from its place), while it slides.
     pub(crate) fn tab_slide_from_for_test(&self, ix: usize) -> Option<(f32, f32)> {
         self.tab_drag.tabs.sliding_from(&self.tabs.get(ix)?.id)

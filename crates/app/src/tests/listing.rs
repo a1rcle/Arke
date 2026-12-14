@@ -5,6 +5,7 @@ use super::*;
 /// A permanently hung network share never blocks the UI: you can navigate elsewhere right away,
 /// and the stale request returning later doesn't overwrite the current view.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn hung_network_share_never_blocks_ui(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_many(r"C:\home", 3);
@@ -43,15 +44,15 @@ fn hung_network_share_never_blocks_ui(cx: &mut TestAppContext) {
     // While hung, navigate elsewhere via the path bar using the keyboard.
     cx.dispatch_action(FocusPathBar);
     cx.run_until_parked();
-    assert!(view.update(cx, |v, _| v.editing_path_for_test()));
+    assert!(super::path_bar::editing_path(cx));
     cx.simulate_input(r"C:\other");
     cx.simulate_keystrokes("enter");
     wait_until(cx, &view, "load C:\\other", loaded(r"C:\other"));
     view.update(cx, |v, _| {
         assert_eq!(names(v).len(), 5);
         assert!(!v.show_loading);
-        assert!(!v.editing_path_for_test());
     });
+    assert!(!super::path_bar::editing_path(cx));
 
     // Release the hung share: the result is stale and must be dropped.
     fs.release_all();
@@ -69,6 +70,7 @@ fn hung_network_share_never_blocks_ui(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn keyboard_navigation_typeahead_and_history(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -116,6 +118,173 @@ fn keyboard_navigation_typeahead_and_history(cx: &mut TestAppContext) {
     wait_until(cx, &view, "back to docs", loaded(r"C:\root\docs"));
     cx.simulate_keystrokes("alt-right");
     wait_until(cx, &view, "forward to root", loaded(r"C:\root"));
+
+    // The Browser Back and Forward keys (and what gesture software sends for them, which the
+    // window delivers as the same keys) go back and forward too (#472).
+    cx.simulate_keystrokes("back");
+    wait_until(cx, &view, "browser back to docs", loaded(r"C:\root\docs"));
+    cx.simulate_keystrokes("forward");
+    wait_until(cx, &view, "browser forward to root", loaded(r"C:\root"));
+}
+
+/// The list takes text input for input methods; a letter typed without one is still taken once,
+/// by the key, not again as the character Windows makes of it (with "bb" it would cycle on to
+/// bravo.txt).
+#[gpui::test]
+fn a_typed_letter_counts_once(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\once",
+        vec![
+            file("alpha.txt", 1),
+            file("beta.txt", 1),
+            file("bravo.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\once");
+    wait_until(cx, &view, "load", loaded(r"C:\once"));
+    cx.simulate_keystrokes("b");
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("beta.txt")
+    );
+}
+
+/// Space arriving as a character, as remote desktop tools send typed keys: outside a name being
+/// typed it does what the Space key does (Quick Look); inside one it is a letter of the name.
+#[gpui::test]
+fn a_space_typed_as_a_character_opens_quick_look(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\remote",
+        vec![file("a b.txt", 1), file("a c.txt", 1), file("notes.txt", 1)],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\remote");
+    wait_until(cx, &view, "load", loaded(r"C:\remote"));
+    cx.simulate_keystrokes("down");
+    let space = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.replace_text_in_range(None, " ", window, cx));
+        });
+        cx.run_until_parked();
+    };
+    // A remote desktop sends Space as the character: it is the Space key, Quick Look.
+    space(cx);
+    assert!(
+        view.update(cx, |v, _| v.quick_look.open),
+        "Quick Look opens"
+    );
+    cx.simulate_keystrokes("escape");
+    assert!(!view.update(cx, |v, _| v.quick_look.open));
+    // Inside a name being typed it is a letter of the name.
+    cx.simulate_keystrokes("a");
+    space(cx);
+    cx.simulate_keystrokes("c");
+    assert!(!view.update(cx, |v, _| v.quick_look.open), "no Quick Look");
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("a c.txt")
+    );
+}
+
+/// With an input method (Chinese, Japanese): nothing is selected while it composes, and what it
+/// composes shows in a box under the cursor item; the text it commits selects as typed letters do.
+#[gpui::test]
+fn an_input_method_selects_on_commit(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler as _;
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\ime",
+        vec![
+            file("alpha.txt", 1),
+            file("beta.txt", 1),
+            file("\u{6587}\u{6863}.txt", 1),
+            file("\u{7167}\u{7247}.jpg", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\ime");
+    wait_until(cx, &view, "load", loaded(r"C:\ime"));
+    cx.simulate_keystrokes("down");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(0));
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("alpha.txt")
+    );
+    assert!(cx.debug_bounds("list-ime-composition").is_none());
+
+    // Composing "wendang": the cursor stays, the box shows under its row.
+    for typed in ["w", "wen", "wendang"] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.replace_and_mark_text_in_range(None, typed, None, window, cx);
+            });
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("alpha.txt"),
+        "nothing jumps while composing"
+    );
+    let row = cx.debug_bounds("row-0").expect("the cursor row is drawn");
+    let shown = cx
+        .debug_bounds("list-ime-composition")
+        .expect("the composition is shown");
+    assert!(
+        shown.top() >= row.bottom() - gpui::px(1.) && shown.top() <= row.bottom() + gpui::px(1.),
+        "under the cursor row: {shown:?}, row {row:?}"
+    );
+    assert!(shown.left() >= row.left() - gpui::px(1.) && shown.left() <= row.left() + gpui::px(1.));
+
+    // Committed: the type-ahead takes the text, and the box goes.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "\u{6587}\u{6863}", window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("\u{6587}\u{6863}.txt")
+    );
+    assert!(cx.debug_bounds("list-ime-composition").is_none());
+
+    // Given up (Esc in the input method): nothing selected, nothing left shown.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "zhao", None, window, cx);
+            v.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("list-ime-composition").is_none());
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("\u{6587}\u{6863}.txt")
+    );
+}
+
+/// A character the list's keys leave (a letter typed with AltGr, as on a Polish keyboard) comes
+/// to the list's text input, as Windows sends it, and selects by type-ahead.
+#[gpui::test]
+fn a_character_the_keys_leave_reaches_type_ahead(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\altgr",
+        vec![
+            file("alpha.txt", 1),
+            file("\u{142}\u{f3}d\u{17a}.txt", 1),
+            file("zeta.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\altgr");
+    wait_until(cx, &view, "load", loaded(r"C:\altgr"));
+    cx.simulate_keystrokes("ctrl-alt-l->\u{142}");
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("\u{142}\u{f3}d\u{17a}.txt")
+    );
 }
 
 #[gpui::test]
@@ -282,6 +451,7 @@ fn failed_navigation_keeps_current_directory(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn opening_files_and_loading_places_run_off_ui_thread(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\home", vec![file("readme.md", 1)]);
@@ -304,6 +474,7 @@ fn opening_files_and_loading_places_run_off_ui_thread(cx: &mut TestAppContext) {
 
 /// A file opens in the view's order, so Photos' previous and next follow Arke's sort.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn opened_files_carry_the_view_sort(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\home", vec![file("a.png", 1), file("b.png", 2)]);
@@ -395,6 +566,14 @@ fn multi_select_survives_sort_and_watcher(cx: &mut TestAppContext) {
         view.update(cx, |v, _| selected_names(v)),
         ["a.txt", "b.txt"]
     );
+    // Ctrl+Alt+Space does the same, for where Ctrl+Space is the input method's (#944).
+    cx.simulate_keystrokes("ctrl-alt-space");
+    assert_eq!(view.update(cx, |v, _| v.selection.len()), 3);
+    cx.simulate_keystrokes("ctrl-alt-space");
+    assert_eq!(
+        view.update(cx, |v, _| selected_names(v)),
+        ["a.txt", "b.txt"]
+    );
 
     // Selection survives sorting by size (tracked by name).
     let spec = SortSpec::by(SortColumn::Size, true, false);
@@ -424,7 +603,56 @@ fn multi_select_survives_sort_and_watcher(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.selection.is_empty()));
 }
 
+/// D#1160: Ctrl+arrows, Ctrl+Home and Ctrl+End move the cursor and leave the selection as it is,
+/// so Ctrl+Space can pick items that aren't next to each other from the keyboard.
+#[gpui::test]
+fn ctrl_arrows_move_the_cursor_without_selecting(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        Path::new(r"C:\c"),
+        vec![
+            file("a.txt", 1),
+            file("b.txt", 1),
+            file("c.txt", 1),
+            file("d.txt", 1),
+            file("e.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\c");
+    wait_until(cx, &view, "load", loaded(r"C:\c"));
+
+    cx.simulate_keystrokes("down");
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.txt"]);
+    cx.simulate_keystrokes("ctrl-down ctrl-down");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(2));
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["a.txt"]);
+    // Ctrl+Space picks the item the cursor is on, and only it.
+    cx.simulate_keystrokes("ctrl-space");
+    assert_eq!(
+        view.update(cx, |v, _| selected_names(v)),
+        ["a.txt", "c.txt"]
+    );
+    cx.simulate_keystrokes("ctrl-end");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(4));
+    cx.simulate_keystrokes("ctrl-up");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(3));
+    cx.simulate_keystrokes("ctrl-home ctrl-up");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(0));
+    // Ctrl+Left and Ctrl+Right do nothing in the details view.
+    cx.simulate_keystrokes("ctrl-right ctrl-left");
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(0));
+    assert_eq!(
+        view.update(cx, |v, _| selected_names(v)),
+        ["a.txt", "c.txt"]
+    );
+    // A plain arrow goes on from the cursor and selects as before.
+    cx.simulate_keystrokes("ctrl-down down");
+    assert_eq!(view.update(cx, |v, _| selected_names(v)), ["c.txt"]);
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(2));
+}
+
 /// The profile folder under This PC is named after the account, so it isn't a second "Home".
+#[cfg(windows)]
 #[test]
 fn profile_folder_is_named_after_the_account() {
     assert_eq!(
@@ -440,6 +668,7 @@ fn profile_folder_is_named_after_the_account() {
 /// A start folder that can't be opened shows an error page instead of a toast. The path bar and
 /// tab title keep the location, and going up works.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn missing_start_folder_shows_error_state(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_many(r"C:\home", 1);
@@ -458,8 +687,213 @@ fn missing_start_folder_shows_error_state(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.failed.is_none()));
 }
 
+/// A drive that can't be listed because BitLocker has it locked gets Unlock on its error page in
+/// place of Retry; it asks Windows' own dialog, and the drive opens once it can be listed (#623).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_locked_drive_page_has_unlock(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\home", 1);
+    let shell = Arc::new(FakeShell::default());
+    shell.locked_drives.lock().push(PathBuf::from(r"E:\"));
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"E:\");
+    wait_until(cx, &view, "unlock offered", |v| {
+        v.failed.is_some()
+            && matches!(
+                v.error_action,
+                Some(crate::explorer::ErrorAction::Unlock(_))
+            )
+    });
+    // The drive can be listed once the dialog is done.
+    fs.insert_many(r"E:\", 2);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.run_error_action(window, cx)));
+    wait_until(cx, &view, "the drive opens", loaded(r"E:\"));
+    assert_eq!(*shell.unlocks_asked.lock(), [PathBuf::from(r"E:\")]);
+    view.update(cx, |v, _| {
+        assert!(v.failed.is_none() && v.error_action.is_none());
+    });
+}
+
+/// A locked drive opened from another folder lands on the drive's own page with Unlock, instead
+/// of staying on the folder it was opened from; the step is in the history (#623).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_locked_drive_opened_from_a_folder_lands_on_its_page(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\home", 1);
+    let shell = Arc::new(FakeShell::default());
+    shell.locked_drives.lock().push(PathBuf::from(r"E:\"));
+    let (view, cx) = setup(cx, Arc::clone(&fs), shell, r"C:\home");
+    wait_until(cx, &view, "load", loaded(r"C:\home"));
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"E:\"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "unlock offered", |v| {
+        v.failed.is_some()
+            && matches!(
+                v.error_action,
+                Some(crate::explorer::ErrorAction::Unlock(_))
+            )
+    });
+    view.update(cx, |v, _| {
+        assert!(v.current_path().is_none(), "the old folder is not shown");
+        assert_eq!(v.display_path(), Some(Path::new(r"E:\")));
+        assert!(v.error.is_none(), "the page says it, not a toast");
+        assert!(v.can_go(true), "the step is in the history");
+    });
+    // Back returns to the folder it was opened from.
+    view.update(cx, |v, cx| assert!(v.go_to_history(true, 1, cx)));
+    wait_until(cx, &view, "back", loaded(r"C:\home"));
+}
+
+/// A drive that fails to open and is not locked leaves the pane on its folder with a message, and
+/// the folder is listed again as before.
+#[gpui::test]
+fn a_drive_that_is_not_locked_keeps_the_folder_shown(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\home", 1);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\home");
+    wait_until(cx, &view, "load", loaded(r"C:\home"));
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"E:\"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "message", |v| v.error.is_some());
+    wait_until(cx, &view, "folder listed again", loaded(r"C:\home"));
+    view.update(cx, |v, _| {
+        assert!(v.failed.is_none());
+        assert_eq!(v.current_path(), Some(Path::new(r"C:\home")));
+    });
+}
+
+/// A folder whose permissions refuse the user, set up in the fake shell; the fake file system
+/// doesn't have it until the test says it is open (#1085).
+fn refused_folder(
+    access: crate::shell::FolderAccess,
+    answer: Option<crate::shell::AccessGrant>,
+) -> (Arc<FakeFs>, Arc<FakeShell>) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\home", 1);
+    let shell = Arc::new(FakeShell::default());
+    shell
+        .folder_access
+        .lock()
+        .push((PathBuf::from(r"C:\home\locked"), access));
+    *shell.access_answer.lock() = answer;
+    (fs, shell)
+}
+
+fn offers_access(v: &crate::explorer::Explorer, asking: bool) -> bool {
+    matches!(
+        &v.error_action,
+        Some(crate::explorer::ErrorAction::GetAccess { asking: a, .. }) if *a == asking
+    )
+}
+
+/// #1085: the page of a folder whose permissions refuse the user offers "Get access
+/// permanently…"; approved, the folder opens.
+#[gpui::test]
+fn a_refused_folder_page_offers_permanent_access(cx: &mut TestAppContext) {
+    let (fs, shell) = refused_folder(crate::shell::FolderAccess::Grantable, None);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\home\locked");
+    wait_until(cx, &view, "access offered", |v| {
+        v.failed.is_some() && offers_access(v, false)
+    });
+    // Its permissions let the user in once approved.
+    fs.insert_many(r"C:\home\locked", 2);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.run_error_action(window, cx)));
+    wait_until(cx, &view, "the folder opens", loaded(r"C:\home\locked"));
+    assert_eq!(
+        *shell.access_asked.lock(),
+        [PathBuf::from(r"C:\home\locked")]
+    );
+    view.update(cx, |v, _| {
+        assert!(v.failed.is_none() && v.error_action.is_none());
+    });
+}
+
+/// Retry stays beside "Get access permanently…": a folder whose permissions changed elsewhere
+/// opens with it, and nothing is asked of the system.
+#[gpui::test]
+fn a_refused_folder_page_keeps_retry(cx: &mut TestAppContext) {
+    let (fs, shell) = refused_folder(crate::shell::FolderAccess::Grantable, None);
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\home\locked");
+    wait_until(cx, &view, "access offered", |v| {
+        v.failed.is_some() && offers_access(v, false)
+    });
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let access = cx
+        .debug_bounds("failed-get-access")
+        .expect("Continue drawn");
+    let note = cx
+        .debug_bounds("failed-access-note")
+        .expect("what it does, under it");
+    let retry = cx.debug_bounds("failed-reload").expect("Retry drawn");
+    assert!(
+        note.bottom() <= access.top() && retry.left() > access.right(),
+        "what is needed above, then Continue and Retry side by side: {note:?} {access:?} {retry:?}"
+    );
+    fs.insert_many(r"C:\home\locked", 2);
+    cx.simulate_click(retry.center(), gpui::Modifiers::none());
+    wait_until(cx, &view, "the folder opens", loaded(r"C:\home\locked"));
+    assert!(shell.access_asked.lock().is_empty(), "nothing asked");
+}
+
+/// A "no" at the system's prompt changes nothing: the page stays, and so does the button, to be
+/// pressed again.
+#[gpui::test]
+fn a_no_at_the_prompt_keeps_the_offer(cx: &mut TestAppContext) {
+    let (fs, shell) = refused_folder(
+        crate::shell::FolderAccess::Grantable,
+        Some(crate::shell::AccessGrant::Declined),
+    );
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\home\locked");
+    wait_until(cx, &view, "access offered", |v| offers_access(v, false));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.run_error_action(window, cx)));
+    wait_until(cx, &view, "offered again", |v| {
+        offers_access(v, false) && v.notice.text.is_some()
+    });
+    view.update(cx, |v, _| assert!(v.failed.is_some()));
+    assert_eq!(shell.access_asked.lock().len(), 1);
+}
+
+/// One of Windows' own folders gets no button: its page says Windows doesn't allow opening it,
+/// and that File Explorer can't either.
+#[gpui::test]
+fn windows_own_folder_says_so_without_a_button(cx: &mut TestAppContext) {
+    let (fs, shell) = refused_folder(crate::shell::FolderAccess::Protected, None);
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\home\locked");
+    wait_until(cx, &view, "says so", |v| {
+        v.failed
+            .as_ref()
+            .is_some_and(|f| f.reason == t!("error.folder_protected"))
+    });
+    view.update(cx, |v, _| assert!(v.error_action.is_none()));
+    assert!(shell.access_asked.lock().is_empty());
+}
+
+/// Opened from another folder, the error toast offers it; the pane stays on its folder until it
+/// is pressed.
+#[gpui::test]
+fn a_refused_folder_opened_from_a_folder_offers_access_in_the_toast(cx: &mut TestAppContext) {
+    let (fs, shell) = refused_folder(crate::shell::FolderAccess::Grantable, None);
+    let (view, cx) = setup(cx, Arc::clone(&fs), shell, r"C:\home");
+    wait_until(cx, &view, "load", loaded(r"C:\home"));
+    view.update(cx, |v, cx| {
+        v.navigate(PathBuf::from(r"C:\home\locked"), NavKind::New, cx);
+    });
+    wait_until(cx, &view, "offered in the toast", |v| {
+        v.error.is_some() && offers_access(v, false)
+    });
+    wait_until(cx, &view, "folder listed again", loaded(r"C:\home"));
+    fs.insert_many(r"C:\home\locked", 1);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.run_error_action(window, cx)));
+    wait_until(cx, &view, "the folder opens", loaded(r"C:\home\locked"));
+}
+
 /// Double-clicking empty space goes up a level when the setting is on.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn double_click_on_empty_space_goes_up_when_enabled(cx: &mut TestAppContext) {
     use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point, px};
     let fs = FakeFs::new();
@@ -586,6 +1020,7 @@ fn details_rows_end_with_their_columns(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn column_view_moves_with_arrows_and_lists_the_parent(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -674,6 +1109,240 @@ fn item_checkboxes_add_to_the_selection(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.selection.is_empty()));
 }
 
+/// A marquee in grouped Icons view, scrolled far down, takes the tiles drawn under it: the one a
+/// click there picks, and others of its row (#1182). It used to take a row above, more so the
+/// further down.
+#[gpui::test]
+fn a_marquee_in_grouped_icons_takes_the_tiles_under_it(cx: &mut TestAppContext) {
+    // At 125% a tile is 245 px tall: a quarter of it isn't a whole pixel.
+    marquee_takes_the_tiles_under_it(cx, 2., 125, true);
+}
+
+/// The same at the display scales of Windows (#1270): the list lays its rows out at whole device
+/// pixels, so the marquee has to go by the height it laid out, not one it computed.
+#[gpui::test]
+fn a_marquee_in_grouped_icons_takes_the_tiles_under_it_at_125_percent_display(
+    cx: &mut TestAppContext,
+) {
+    marquee_takes_the_tiles_under_it(cx, 1.25, 100, true);
+}
+
+#[gpui::test]
+fn a_marquee_in_grouped_icons_takes_the_tiles_under_it_at_150_percent_display(
+    cx: &mut TestAppContext,
+) {
+    marquee_takes_the_tiles_under_it(cx, 1.5, 100, true);
+}
+
+#[gpui::test]
+fn a_marquee_in_plain_icons_takes_the_tiles_under_it_at_125_percent_display(
+    cx: &mut TestAppContext,
+) {
+    marquee_takes_the_tiles_under_it(cx, 1.25, 100, false);
+}
+
+#[gpui::test]
+fn a_marquee_in_plain_icons_takes_the_tiles_under_it_at_150_percent_display(
+    cx: &mut TestAppContext,
+) {
+    marquee_takes_the_tiles_under_it(cx, 1.5, 100, false);
+}
+
+/// Icons view with 144 px icons and 520 items, scrolled to the end, at a display scale of
+/// `window_scale` and an interface scale of `ui_pct` percent: a box drawn from the margin left of
+/// the grid to a point takes the tile there and the one before it.
+fn marquee_takes_the_tiles_under_it(
+    cx: &mut TestAppContext,
+    window_scale: f32,
+    ui_pct: u32,
+    grouped: bool,
+) {
+    use crate::settings::SettingsStore;
+    use gpui::{Modifiers, MouseButton, point, px};
+    let fs = FakeFs::new();
+    let names: Vec<String> = (b'a'..=b'z')
+        .flat_map(|c| (0..20).map(move |i| format!("{}{i:02}.txt", c as char)))
+        .collect();
+    fs.insert_dir(r"C:\g", names.iter().map(|n| file(n, 1)).collect());
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
+    cx.simulate_scale_factor_change(window_scale);
+    wait_until(cx, &view, "load", loaded(r"C:\g"));
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.group_rows = grouped, cx));
+    });
+    crate::theme::set_scale(ui_pct);
+    view.update(cx, |v, cx| {
+        v.pick_icon_size(crate::explorer::IconSize::LADDER[7], cx);
+    });
+    cx.run_until_parked();
+    // Far down: End goes to the last item.
+    cx.simulate_keystrokes("end");
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    let (bounds, tile, left) = view.update(cx, |v, _| {
+        (v.list_bounds_for_test(), v.tile(), v.grid_left_for_test())
+    });
+    let mut checked = 0;
+    for step in 1..16 {
+        // Down the second column.
+        let at = point(
+            bounds.left() + left + tile.w * 1.5,
+            bounds.top() + bounds.size.height * (step as f32 / 16.),
+        );
+        cx.simulate_click(at, Modifiers::none());
+        let clicked = view.update(cx, |v, _| selected_names(v));
+        if clicked.len() != 1 {
+            // A header or the space after a short row.
+            continue;
+        }
+        // From the empty margin left of the grid to that tile, at the middle of what shows of
+        // its picture: a point that fell just inside the tile's top would put a box starting a
+        // little higher in the row above too, rightly.
+        let ix = view
+            .update(cx, |v, _| v.cursor)
+            .expect("the click put the cursor there");
+        let id: &'static str = format!("tile-visual-{ix}").leak();
+        let picture = cx.debug_bounds(id).expect("the clicked tile is drawn");
+        let (top, bottom) = (
+            picture.top().max(bounds.top()),
+            picture.bottom().min(bounds.bottom()),
+        );
+        if bottom - top < px(8.) {
+            continue;
+        }
+        let at = point(at.x, (top + bottom) / 2.);
+        let from = point(bounds.left() + left / 2., at.y - px(2.));
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        let boxed = view.update(cx, |v, _| selected_names(v));
+        assert!(
+            boxed.contains(&clicked[0]) && boxed.len() == 2,
+            "the box takes the clicked tile and the one before it: {boxed:?}, clicked {clicked:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 3, "enough tiles were under the points: {checked}");
+    crate::theme::set_scale(100);
+}
+
+/// A marquee in the views of rows takes the rows under it however far down, at every density and
+/// display scale (#1449): at 125% a compact row is 26.25 px, drawn 26 px tall, and a box 100 rows
+/// down took the row above the one it was on.
+#[gpui::test]
+fn a_marquee_takes_the_rows_under_it(cx: &mut TestAppContext) {
+    use crate::explorer::ViewMode;
+    use crate::settings::{Density, SettingsStore};
+    use gpui::{Modifiers, MouseButton, point, px};
+    let fs = FakeFs::new();
+    let names: Vec<String> = (0..520).map(|i| format!("f{i:03}.txt")).collect();
+    fs.insert_dir(r"C:\g", names.iter().map(|n| file(n, 1)).collect());
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
+    wait_until(cx, &view, "load", loaded(r"C:\g"));
+    for mode in [ViewMode::Details, ViewMode::Columns] {
+        view.update(cx, |v, cx| v.pick_view_mode(mode, cx));
+        for density in [Density::Compact, Density::Standard, Density::Comfortable] {
+            cx.update(|_, cx| {
+                SettingsStore::global(cx)
+                    .update(cx, |s, cx| s.update(|st| st.density = density, cx));
+            });
+            for scale in [1., 1.25, 1.5, 1.75, 2.25] {
+                cx.simulate_scale_factor_change(scale);
+                cx.simulate_keystrokes("end");
+                for _ in 0..3 {
+                    cx.update(|window, _| window.refresh());
+                    cx.run_until_parked();
+                }
+                let list = view.update(cx, |v, _| v.list_bounds_for_test());
+                let mut checked = 0;
+                for ix in (400..520).step_by(3) {
+                    let id: &'static str = format!("row-{ix}").leak();
+                    let Some(row) = cx
+                        .debug_bounds(id)
+                        .filter(|r| r.top() > list.top() && r.bottom() < list.bottom())
+                    else {
+                        continue;
+                    };
+                    // From the empty inset left of the rows into this one only.
+                    let y = row.center().y;
+                    let (from, to) = (
+                        point(row.left() - px(2.), y - px(2.)),
+                        point(row.left() + px(60.), y + px(2.)),
+                    );
+                    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+                    cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+                    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+                    assert_eq!(
+                        view.update(cx, |v, _| selected_names(v)),
+                        [names[ix].as_str()],
+                        "{mode:?}, {density:?}, {scale}"
+                    );
+                    checked += 1;
+                }
+                assert!(checked > 2, "{mode:?}, {density:?}, {scale}: {checked}");
+            }
+        }
+    }
+}
+
+/// The same down the columns of the List view, whose rows are drawn in whole device pixels too
+/// (#1449).
+#[gpui::test]
+fn a_marquee_takes_the_cells_down_a_column(cx: &mut TestAppContext) {
+    use crate::explorer::ViewMode;
+    use crate::settings::{Density, SettingsStore};
+    use gpui::{Modifiers, MouseButton, point, px};
+    let fs = FakeFs::new();
+    // A little over one column's worth, so few rows are drawn.
+    let names: Vec<String> = (0..110).map(|i| format!("f{i:03}.txt")).collect();
+    fs.insert_dir(r"C:\g", names.iter().map(|n| file(n, 1)).collect());
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
+    wait_until(cx, &view, "load", loaded(r"C:\g"));
+    cx.simulate_resize(gpui::size(px(700.), px(1900.)));
+    view.update(cx, |v, cx| v.pick_view_mode(ViewMode::List, cx));
+    for density in [Density::Compact, Density::Comfortable] {
+        cx.update(|_, cx| {
+            SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.density = density, cx));
+        });
+        for scale in [1.25, 1.75] {
+            cx.simulate_scale_factor_change(scale);
+            for _ in 0..3 {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+            let column = cx.debug_bounds("list-column-0").unwrap();
+            let mut checked = 0;
+            for (ix, name) in names.iter().enumerate().step_by(9) {
+                let id: &'static str = format!("row-{ix}").leak();
+                let Some(row) = cx
+                    .debug_bounds(id)
+                    .filter(|r| r.left() < column.right() && r.bottom() <= column.bottom())
+                else {
+                    continue;
+                };
+                // From the gap after the column back into this cell only.
+                let y = row.center().y;
+                let (from, to) = (
+                    point(row.right() + px(2.), y - px(2.)),
+                    point(row.right() - px(8.), y + px(2.)),
+                );
+                cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+                cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+                assert_eq!(
+                    view.update(cx, |v, _| selected_names(v)),
+                    [name.as_str()],
+                    "{density:?}, {scale}"
+                );
+                checked += 1;
+            }
+            assert!(checked > 4, "{density:?}, {scale}: {checked}");
+        }
+    }
+}
+
 /// Grouped details: sections by sort column; headers take rows but aren't items. Clicking a header
 /// selects its section, and the keyboard steps item by item, skipping headers.
 #[gpui::test]
@@ -714,19 +1383,19 @@ fn grouped_details_have_clickable_headers(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| selected_names(v)), ["banana.txt"]);
 }
 
-/// #313: in a narrow window the column chips of Settings › Sorting and view wrap onto more
-/// lines; the card's title keeps a third of the row instead of being squeezed to a letter a line.
+/// #313: in a narrow window the column chips of Settings › Browsing › Details view wrap onto
+/// more lines; the card's title keeps a third of the row instead of being squeezed to a letter a
+/// line.
 #[gpui::test]
 fn column_chips_wrap_in_a_narrow_window(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(900.)));
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    // Narrow, and tall enough for the Browsing page's last group.
+    cx.simulate_resize(gpui::size(gpui::px(820.), gpui::px(2400.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.sorting"), cx);
-    });
+    settings_category(cx, &t!("settings.page_browsing"));
     for _ in 0..3 {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -749,7 +1418,7 @@ fn column_chips_wrap_in_a_narrow_window(cx: &mut TestAppContext) {
 }
 
 /// In a narrow window the Details columns keep their widths, like Explorer: the list scrolls
-/// sideways (the header with it) instead of dropping any. Only the preview pane gives way,
+/// sideways (the header with it) instead of dropping any. The preview pane gives way first,
 /// narrowing and then hiding, and it comes back when the window grows.
 #[gpui::test]
 fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContext) {
@@ -765,19 +1434,14 @@ fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContex
     let at = |cx: &mut VisualTestContext, width: f32| {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
         cx.run_until_parked();
-        let columns: Vec<_> = view
-            .update(cx, |v, _| v.header_for_test())
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect();
         assert_eq!(
-            columns,
-            [
+            super::tests_columns::header_read(cx),
+            super::tests_columns::header_names(&[
                 crate::prefs::Col::Name,
                 crate::prefs::Col::Modified,
                 crate::prefs::Col::Type,
                 crate::prefs::Col::Size
-            ],
+            ]),
             "every column stays at {width}"
         );
         view.update(cx, |v, _| v.fit_for_test())
@@ -787,7 +1451,7 @@ fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContex
     assert_eq!(at(cx, 1800.), (true, 380.));
     // A Name column sized wider than the pane has room for: the list scrolls, nothing drops.
     cx.update(|_, cx| crate::prefs::set_width(crate::prefs::Col::Name, Some(px(560.)), cx));
-    assert_eq!(at(cx, 1000.), (true, 280.));
+    assert_eq!(at(cx, 1000.), (true, 220.));
     let (list, row) = view.update(cx, |v, _| {
         (v.list_bounds_for_test(), v.row_width_for_test())
     });
@@ -810,8 +1474,8 @@ fn narrow_window_scrolls_columns_and_squeezes_the_preview(cx: &mut TestAppContex
         view.update(cx, |v, _| v.header_offset_for_test()),
         Some(scrolled)
     );
-    // 228 depends on the standard-density paper gap (theme::paper_gap, 4 px).
-    assert_eq!(at(cx, 880.), (true, 228.), "then the preview pane narrows");
+    // The preview pane is already at its minimum, so the list is what shrinks now (#1006).
+    assert_eq!(at(cx, 880.), (true, 220.), "the preview pane stays narrow");
     // It hides below 872 (bare list 404 + preview minimum 220 + sidebar 248): 800 is well past.
     assert!(!at(cx, 800.).0, "and finally hides");
     assert_eq!(at(cx, 1800.), (true, 380.), "it comes back");
@@ -857,6 +1521,7 @@ fn a_name_in_another_case_is_still_selected_after_navigating(cx: &mut TestAppCon
 /// #7: going back to an ancestor more than one level up selects the folder on the way, as
 /// File Explorer does, not only when it is the direct parent.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn going_back_to_an_ancestor_selects_the_folder_on_the_way(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![dir("b"), dir("x")]);
@@ -879,6 +1544,7 @@ fn going_back_to_an_ancestor_selects_the_folder_on_the_way(cx: &mut TestAppConte
 /// A folder named by its desktop.ini sorts and jumps by that name, as in File Explorer, and F2
 /// edits that name (#370).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_localized_folder_sorts_jumps_and_renames_by_its_shown_name(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(

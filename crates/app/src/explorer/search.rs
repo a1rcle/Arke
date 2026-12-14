@@ -19,6 +19,10 @@ pub(crate) struct Search {
     pub(super) service: SearchService,
     /// The filter box is in search mode (subfolders or this PC).
     pub(crate) mode: bool,
+    /// A scope chosen with nothing typed yet (Ctrl+F with subfolders as the default, the scope
+    /// panel): shown in the box, applied with the first character, so until then the list stays
+    /// the folder's (#795). `mode` is off meanwhile.
+    pub(crate) waiting: Option<super::scope::Scope>,
     /// Search scope is the whole PC (`mode` is also true; results come from the index).
     pub(super) global: bool,
     /// Root and include-hidden flag of the running walk. If neither changes, only the query is
@@ -49,6 +53,7 @@ impl Search {
         Self {
             service,
             mode: false,
+            waiting: None,
             global: false,
             root: None,
             within: None,
@@ -128,7 +133,6 @@ impl Explorer {
         let key = (root.clone(), self.display.show_hidden);
         // Names as typed first; similar ones once asked for (#396, `explorer/similar.rs`).
         let query = self.search_query();
-
         // Subfolder search on local drives (without `content:`) routes through Everything when
         // ready; otherwise it falls back seamlessly to Arke's filesystem walker.
         if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
@@ -156,18 +160,39 @@ impl Explorer {
         }
 
         self.pc_query.cancel();
+        // The folder's own items as the pane lists them: the index may not have a file just made
+        // there yet (#1216). Only a shared reference, so a key typed costs nothing.
+        let listing = self.root_listing(&root);
         if self.search.root.as_ref() == Some(&key) {
-            self.search.service.set_parsed(query);
+            self.search.service.set_listed(query, listing);
         } else {
             self.search
                 .service
-                .start_parsed(root, self.display.show_hidden, query);
+                .start_listed(root, self.display.show_hidden, query, listing);
             self.search.root = Some(key);
             self.search.gone.clear();
         }
         self.search.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.search.cursor = None;
         self.similar.unfocus();
+    }
+
+    /// What the pane lists for `root`, when that is the folder it shows and the listing is
+    /// complete and made under the rules in force: the first level of a search there. It holds
+    /// the items the pane shows, so what the pane hides (dot-prefixed names or protected files,
+    /// when those settings are on) is not in the first level either. While another listing is
+    /// on its way (a setting just changed what it holds) there is none, and the index or the
+    /// walk gives the first level as before.
+    fn root_listing(&self, root: &Path) -> Option<arke_core::RootListing> {
+        if self.pending.is_some()
+            || self.display.hidden_rules != arke_core::entry::hidden_rules_version()
+        {
+            return None;
+        }
+        self.model
+            .as_ref()
+            .filter(|m| m.complete && m.path == root)
+            .map(|m| Arc::clone(&m.entries))
     }
 
     pub(super) fn handle_search(&mut self, results: SearchResults, cx: &mut Context<Self>) {
@@ -250,7 +275,7 @@ impl Explorer {
         self.search
             .gone
             .iter()
-            .any(|g| arke_core::path::is_same_or_inside(&path, g))
+            .any(|g| arke_core::path::is_within(&path, g))
     }
 
     /// `results` without hits that were deleted or moved away (see `Search::gone`).

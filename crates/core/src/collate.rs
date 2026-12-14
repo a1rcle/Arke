@@ -217,6 +217,7 @@ mod tests {
 
     /// A name without a Windows key goes after every real one, in a total order.
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows sort keys")]
     fn names_without_a_key_go_last() {
         let mut keys = [key("b"), key("a")];
         keys.sort();

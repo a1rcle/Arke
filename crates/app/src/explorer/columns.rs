@@ -138,7 +138,9 @@ impl ColumnView {
 }
 
 impl Explorer {
-    pub(super) fn columns_active(&self) -> bool {
+    /// In the column view (not showing search results). Its preview is its own last column, so
+    /// a split tab draws no shared preview for this side (#806).
+    pub(crate) fn columns_active(&self) -> bool {
         self.view_mode == ViewMode::Columns && !self.search.mode
     }
 
@@ -379,26 +381,29 @@ impl Explorer {
             let keys: Vec<Option<MediaKey>> = range
                 .clone()
                 .map(|ix| {
-                    entries
-                        .get(ix)
-                        .and_then(|e| MediaKey::for_entry(&dir, e, false))
-                        .map(|k| k.with_icon_px(icon_px))
+                    let key = MediaKey::for_entry(&dir, entries.get(ix)?, false)?;
+                    Some(key.with_icon_px(icon_px))
                 })
                 .collect();
             self.side_images(&keys, cx)
         } else {
             Vec::new()
         };
+        let known = self.known_folders(Some(&dir), &entries, range.clone(), cx);
         let show_ext = self.display.show_extensions;
         let width = self.parent_column_drawn();
         let parent_row_h = self.parent_row_h();
         let me = cx.entity();
         let start = range.start;
+        // Items cut from the parent stay faded here after going into a folder beside them, as
+        // in the list.
+        let faded = self.parent_cut_flags(&entries, &dir, range.clone(), cx);
         range
             .filter_map(|ix| entries.get(ix).map(|e| (ix, e)))
             .map(|(ix, entry)| {
                 let path = dir.join(&*entry.name);
                 let current = here.as_deref() == Some(path.as_path());
+                let is_cut = faded.get(ix - start).copied().unwrap_or(false);
                 let is_dir = entry.is_dir_like();
                 let name: Arc<str> = Arc::clone(&entry.name);
                 let parent = dir.clone();
@@ -435,12 +440,15 @@ impl Explorer {
                     } else {
                         theme::text()
                     })
+                    .when(is_cut, |d| d.opacity(0.5))
                     .child(listed_visual(
                         shares,
                         entry,
+                        known.get(ix - start).copied().flatten(),
                         images.get(ix - start).cloned().flatten(),
                         theme::icon(),
                         theme::icon(),
+                        self.measured.ui_scale,
                     ))
                     .child(
                         div()
@@ -950,10 +958,45 @@ impl Explorer {
             .and_then(|l| l.model.entries.get(ix))
             .map_or(FileKind::Other, arke_core::filetype::file_kind)
     }
+
+    /// Which of the parent column's items in `range` (of `entries`, the listing of `dir`) are
+    /// cut and pending paste: drawn faded, as in the list.
+    fn parent_cut_flags(
+        &self,
+        entries: &[Entry],
+        dir: &Path,
+        range: Range<usize>,
+        cx: &gpui::App,
+    ) -> Vec<bool> {
+        let names: Vec<Arc<str>> = range
+            .filter_map(|ix| entries.get(ix).map(|e| Arc::clone(&e.name)))
+            .collect();
+        self.cut_flags_in(dir, &names, cx)
+    }
 }
 
 #[cfg(test)]
 impl Explorer {
+    /// The names of the parent column's items drawn faded as cut, in its order.
+    pub(crate) fn parent_column_cut(&self, cx: &gpui::App) -> Vec<String> {
+        let Some(listing) = self
+            .column_view
+            .parent
+            .as_ref()
+            .and_then(|c| c.listing.as_ref())
+        else {
+            return Vec::new();
+        };
+        let entries = &listing.model.entries;
+        let flags = self.parent_cut_flags(entries, &listing.model.path, 0..entries.len(), cx);
+        entries
+            .iter()
+            .zip(flags)
+            .filter(|(_, cut)| *cut)
+            .map(|(e, _)| e.name.to_string())
+            .collect()
+    }
+
     /// How far the parent column is scrolled down (`None` without one).
     pub(crate) fn parent_column_scrolled(&self) -> Option<Pixels> {
         let parent = self.column_view.parent.as_ref()?;
@@ -1010,11 +1053,5 @@ impl Explorer {
             .as_ref()
             .and_then(|c| c.listing.as_ref())
             .map(|l| l.model.path.clone())
-    }
-
-    /// Which of the current column's names are cut off (and get a tooltip).
-    pub(crate) fn current_name_tips_for_test(&self, window: &Window) -> Vec<bool> {
-        let len = self.view().map_or(0, |v| v.len());
-        self.column_name_tips(0..len, window)
     }
 }

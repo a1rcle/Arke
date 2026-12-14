@@ -16,8 +16,9 @@
 //!
 //! 1. everything: the view switcher, Sort, synchronized browsing and compare (split view), every
 //!    button;
-//! 2. the view switcher (Details, Icons, Columns and its chevron) gives way to the view options
-//!    button alone, which shows the current view and opens the same flyout, as in split panes;
+//! 2. the view switcher (Details, Icons, Columns, Photos and its chevron) gives way to the view
+//!    options button alone, which shows the current view and opens the same flyout, as in split
+//!    panes;
 //! 3. Sort moves into "⋯" (its menu has "Sort by", the current column and direction checked);
 //! 4. synchronized browsing and compare move into "⋯", checked while on;
 //! 5. Copy to/Move to the other side drop their labels, then the selection's buttons move into
@@ -862,7 +863,11 @@ mod tests {
             let (deep_layout, deep_slot, hidden) = drawn(room, pane, &parts, &deep);
             prop_assert_eq!(layout, deep_layout);
             prop_assert_eq!(slot.to_bits(), deep_slot.to_bits());
-            prop_assert!(kept_whole.is_none(), "two levels never collapse: {:?}", kept_whole);
+            let shallow_fits = shallow.iter().sum::<f32>() <= slot - CHROME;
+            prop_assert!(
+                kept_whole.is_none() || (shallow.len() == 2 && !shallow_fits),
+                "a path that fits shows whole: {:?}", kept_whole
+            );
             if !layout.squeezed {
                 let share = path_bar_width(pane, 1.);
                 // A hair under it from adding fractions up.

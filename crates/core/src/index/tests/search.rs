@@ -11,7 +11,25 @@ use crate::index_query::{NameMatch, Query};
 use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Matcher, Utf32Str};
 
+/// Case is ignored, as in File Explorer, capitals typed or not (小眾軟體 #168): "Heronite"
+/// finds `heronite#2.0.0.zip`, in every way names are matched.
 #[test]
+fn a_term_with_capitals_finds_a_lowercase_name() {
+    let mut matcher = Matcher::default();
+    let mut buf = Vec::new();
+    for names in [NameMatch::Any, NameMatch::Similar, NameMatch::Exact] {
+        let pattern = name_pattern("Heronite", names);
+        assert!(
+            pattern
+                .score(Utf32Str::new("heronite#2.0.0.zip", &mut buf), &mut matcher)
+                .is_some(),
+            "{names:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn ranks_highlights_hidden_and_folder_queries() {
     let index = sample();
     let hits = find(&index, "report", 10, false);
@@ -64,6 +82,7 @@ fn ranks_highlights_hidden_and_folder_queries() {
 /// the characters spelled are highlighted, and exact and similar searches split the matches
 /// as they split names. The same from the saved file, item by item, and for changes since.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn chinese_names_are_found_by_pinyin() {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\", vec![dir("docs")]);
@@ -237,6 +256,7 @@ fn expected(truth: &[Truth], text: &str, show_hidden: bool) -> Vec<(u32, String,
 /// Searches find exactly what the names say, whether the index was just built, read back or
 /// mapped from its file, and every path, size and flag comes back as stored.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn queries_find_the_same_on_a_generated_index() {
     let (built, truth) = generated();
     assert_eq!(built.len(), truth.len());
@@ -304,6 +324,7 @@ fn queries_find_the_same_on_a_generated_index() {
 /// The first pass over the distinct names finds exactly what matching item by item does,
 /// for every kind of query, after live changes, and saved and loaded again.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_first_pass_over_names_finds_the_same() {
     let (index, _) = generated();
     let queries = [
@@ -386,6 +407,7 @@ fn the_first_pass_over_names_finds_the_same() {
 /// A query of short terms that most names have skips the first pass and finds what it finds;
 /// a rare letter, a longer term or a filter-only query keep their way.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn broad_short_queries_match_item_by_item() {
     let (index, _) = generated();
     let pays = |text: &str| {
@@ -442,6 +464,7 @@ fn broad_short_queries_match_item_by_item() {
 /// other fuzzy matches only; together they are what a fuzzy search finds. A folder part
 /// counts too: a name as typed in a folder that only matches fuzzily is a similar match.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn exact_and_similar_searches_split_the_fuzzy_matches() {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\", vec![dir("tools"), dir("misc")]);
@@ -525,6 +548,7 @@ fn exact_and_similar_searches_split_the_fuzzy_matches() {
 /// Exact names are left out while scanning, not afterwards: many exact matches scoring
 /// better than the similar one don't take all the places kept.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn similar_matches_leave_exact_names_out_while_scanning() {
     let fs = FakeFs::new();
     let mut files: Vec<Entry> = (0..30).map(|i| file(&format!("report{i}.txt"))).collect();
@@ -550,6 +574,7 @@ fn similar_matches_leave_exact_names_out_while_scanning() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn filters_by_extension_size_date_and_kind() {
     let fs = FakeFs::new();
     let day = |d: u64| Some(UNIX_EPOCH + Duration::from_secs(1_790_000_000 + d * 86_400));
@@ -654,6 +679,7 @@ fn char_mask_never_rejects_a_real_match() {
 
 /// Searching only within the previous matches gives the same results as a full search.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn narrowing_gives_the_same_results() {
     let index = sample();
     let search = |text: &str, within: Option<&[u32]>| {

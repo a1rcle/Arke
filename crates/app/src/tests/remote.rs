@@ -2,8 +2,10 @@
 //! (`arke_remote::testing`): the add dialog with host key confirmation, browsing, new folder,
 //! permanent delete with confirmation, and upload by copying in.
 
+use super::network::{alerts, field_text, press, type_in};
+use super::screen::{self, Screen};
 use super::*;
-use crate::net_dialog::{NetDialogKind, Protocol};
+use crate::net_dialog::NetDialogKind;
 use crate::settings::SettingsStore;
 use arke_remote::mtp::Portable;
 use arke_remote::testing::{PASSWORD, USER, serve_sftp};
@@ -53,6 +55,28 @@ fn setup_remote<'a>(
     })
 }
 
+/// Reads the window as a screen reader does from now on.
+fn connect(cx: &mut VisualTestContext) {
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    screen::connect(cx);
+}
+
+/// The host key the dialog asks about: whether it says so (and how), and the fingerprint it reads
+/// out.
+fn host_key(cx: &mut VisualTestContext) -> Option<(String, String)> {
+    let titles = [t!("net.key_new_title"), t!("net.key_changed_title")];
+    let title = alerts(cx)
+        .into_iter()
+        .find(|a| titles.iter().any(|t| t == a))?;
+    let screen = Screen::read(cx);
+    let fingerprint = screen
+        .with_role("Label")
+        .filter_map(|n| n.label().split_once(' ').map(|(_, f)| f.to_owned()))
+        .find(|f| f.starts_with("SHA256:"))
+        .unwrap_or_default();
+    Some((title, fingerprint))
+}
+
 fn wait(cx: &mut VisualTestContext, what: &str, done: &dyn Fn(&mut VisualTestContext) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -92,32 +116,37 @@ fn adds_an_sftp_location_and_works_in_it(cx: &mut TestAppContext) {
     let (ws, cx) = setup_remote(cx, fs, r"C:\o");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\o"));
+    connect(cx);
 
     cx.update(|window, cx| {
         ws.update(cx, |ws, cx| {
             ws.open_net_dialog(NetDialogKind::Map { letters: vec!['Z'] }, None, window, cx);
         });
     });
-    let dialog = ws.update(cx, |ws, _| ws.net_dialog_for_test()).unwrap();
-    let port_text = port.to_string();
-    dialog.update(cx, |d, cx| {
-        d.fill_remote_for_test(Protocol::Sftp, "127.0.0.1", &port_text, USER, PASSWORD, cx);
-    });
+    assert!(ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_some());
+    press(cx, &t!("net.proto_sftp"));
+    type_in(cx, &t!("net.host"), "127.0.0.1");
+    type_in(cx, &t!("net.port"), &port.to_string());
+    type_in(cx, &t!("net.user"), USER);
+    type_in(cx, &t!("net.password_or_agent"), PASSWORD);
+    cx.simulate_keystrokes("enter");
 
     // First connection: the fingerprint is shown, nothing connects yet.
-    wait(cx, "host key prompt", &|cx| {
-        dialog.update(cx, |d, _| d.pending_key_for_test()).is_some()
-    });
-    let (fingerprint, changed) = dialog.update(cx, |d, _| d.pending_key_for_test()).unwrap();
+    wait(cx, "host key prompt", &|cx| host_key(cx).is_some());
+    let (title, fingerprint) = host_key(cx).unwrap();
     assert!(fingerprint.starts_with("SHA256:"), "{fingerprint}");
-    assert!(!changed);
+    assert_eq!(
+        title,
+        t!("net.key_new_title"),
+        "a new key, not a changed one"
+    );
     assert_eq!(
         view.update(cx, |v, _| v.current_path().map(Path::to_path_buf)),
         Some(PathBuf::from(r"C:\o"))
     );
 
     // Trust and connect: the dialog closes, the location is saved and the tab opens it.
-    dialog.update(cx, crate::net_dialog::NetDialog::submit_for_test);
+    press(cx, &t!("net.key_trust"));
     wait(cx, "dialog closes", &|cx| {
         ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_none()
     });
@@ -187,6 +216,7 @@ fn signing_in_to_an_address_without_a_user_opens_the_folder(cx: &mut TestAppCont
     let (ws, cx) = setup_remote(cx, fs, r"C:\o");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\o"));
+    connect(cx);
 
     view.update(cx, |v, cx| {
         v.navigate(
@@ -203,21 +233,13 @@ fn signing_in_to_an_address_without_a_user_opens_the_folder(cx: &mut TestAppCont
     cx.update(|window, cx| {
         view.update(cx, |v, cx| v.run_error_action(window, cx));
     });
-    let dialog = ws.update(cx, |ws, _| ws.net_dialog_for_test()).unwrap();
-    dialog.update(cx, |d, cx| {
-        d.fill_remote_for_test(
-            Protocol::Sftp,
-            "127.0.0.1",
-            &port.to_string(),
-            USER,
-            PASSWORD,
-            cx,
-        );
-    });
-    wait(cx, "host key prompt", &|cx| {
-        dialog.update(cx, |d, _| d.pending_key_for_test()).is_some()
-    });
-    dialog.update(cx, crate::net_dialog::NetDialog::submit_for_test);
+    assert!(ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_some());
+    // The server and port come from the address; the user and password are typed.
+    type_in(cx, &t!("net.user"), USER);
+    type_in(cx, &t!("net.password_or_agent"), PASSWORD);
+    cx.simulate_keystrokes("enter");
+    wait(cx, "host key prompt", &|cx| host_key(cx).is_some());
+    press(cx, &t!("net.key_trust"));
     wait(cx, "dialog closes", &|cx| {
         ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_none()
     });
@@ -241,29 +263,35 @@ fn plain_http_sign_in_asks_before_sending_the_password(cx: &mut TestAppContext) 
     let (ws, cx) = setup_remote(cx, fs, r"C:\o");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\o"));
+    connect(cx);
     cx.update(|window, cx| {
         ws.update(cx, |ws, cx| {
             ws.open_net_dialog(NetDialogKind::Map { letters: vec!['Z'] }, None, window, cx);
         });
     });
-    let dialog = ws.update(cx, |ws, _| ws.net_dialog_for_test()).unwrap();
-    dialog.update(cx, |d, cx| {
-        d.fill_remote_for_test(Protocol::WebDav, "http://nas.invalid/", "", "u", "pw", cx);
-    });
+    assert!(ws.update(cx, |ws, _| ws.net_dialog_for_test()).is_some());
+    press(cx, &t!("net.proto_dav"));
+    type_in(cx, &t!("net.host"), "http://nas.invalid/");
+    type_in(cx, &t!("net.user_dav"), "u");
+    type_in(cx, &t!("net.password"), "pw");
+    cx.simulate_keystrokes("enter");
+    let warning = t!("net.insecure_title").into_owned();
     wait(cx, "plain http warning", &|cx| {
-        dialog.update(cx, |d, _| d.pending_insecure_for_test())
+        alerts(cx).contains(&warning)
     });
-    assert_eq!(dialog.update(cx, |d, _| d.error_for_test()), None);
+    // The warning only: no error.
+    assert_eq!(alerts(cx), std::slice::from_ref(&warning));
 
     // Allow for this location: the sign-in goes on (and fails here for lack of HTTP).
-    dialog.update(cx, crate::net_dialog::NetDialog::submit_for_test);
+    press(cx, &t!("net.insecure_allow"));
     wait(cx, "the sign-in was tried", &|cx| {
-        dialog.update(cx, |d, _| d.error_for_test()).is_some()
+        alerts(cx).iter().any(|a| *a != warning)
     });
-    assert!(!dialog.update(cx, |d, _| d.pending_insecure_for_test()));
-    assert_ne!(
-        dialog.update(cx, |d, _| d.error_for_test()),
-        Some(arke_remote::RemoteError::Insecure.to_string())
+    let shown = alerts(cx);
+    assert!(!shown.contains(&warning), "{shown:?}");
+    assert!(
+        !shown.contains(&arke_remote::RemoteError::Insecure.to_string()),
+        "{shown:?}"
     );
     // Nothing is remembered from a sign-in that did not work.
     let allowed = cx.update(|_, cx| {
@@ -333,49 +361,48 @@ fn a_url_in_the_server_field_shows_its_port_and_path(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_remote(cx, fs, r"C:\o");
+    connect(cx);
     cx.update(|window, cx| {
         ws.update(cx, |ws, cx| {
             ws.open_net_dialog(NetDialogKind::Map { letters: vec!['Z'] }, None, window, cx);
         });
     });
     let dialog = ws.update(cx, |ws, _| ws.net_dialog_for_test()).unwrap();
-    dialog.update(cx, |d, cx| {
-        d.type_remote_for_test(Protocol::WebDav, ["nas", "8443", "/mine"], cx);
-    });
-    assert_eq!(dialog.update(cx, |d, cx| d.url_values_for_test(cx)), None);
+    let (port, folder) = (t!("net.port"), t!("net.remote_path"));
+    // The Port and folder fields as shown: what they hold while they can be typed in, else the
+    // URL's values, dimmed in their place.
+    let shown = |cx: &mut VisualTestContext, value: &str| {
+        Screen::read(cx).find(&format!("{port}, {value}")).is_some()
+    };
+    press(cx, &t!("net.proto_dav"));
+    type_in(cx, &t!("net.host"), "nas");
+    type_in(cx, &port, "8443");
+    type_in(cx, &folder, "/mine");
+    assert_eq!(field_text(cx, &port).as_deref(), Some("8443"));
+    assert_eq!(field_text(cx, &folder).as_deref(), Some("/mine"));
 
-    dialog.update(cx, |d, cx| {
-        d.type_remote_for_test(
-            Protocol::WebDav,
-            ["http://nas:8080/dav", "8443", "/mine"],
-            cx,
-        );
-    });
-    cx.run_until_parked();
+    type_in(cx, &t!("net.host"), "http://nas:8080/dav");
     assert_eq!(
-        dialog.update(cx, |d, cx| d.url_values_for_test(cx)),
-        Some(("8080".to_owned(), "/dav".to_owned()))
+        field_text(cx, &port),
+        None,
+        "the URL's port is shown instead"
     );
+    assert!(shown(cx, "8080"));
+    assert!(Screen::read(cx).find(&format!("{folder}, /dav")).is_some());
     let url = dialog
         .update(cx, |d, cx| d.remote_url_for_test(cx))
         .unwrap();
     assert_eq!((url.port, url.path.as_str()), (8080, "/dav"));
-    assert_eq!(dialog.update(cx, |d, cx| d.port_text_for_test(cx)), "8443");
 
     // No port in the URL: the scheme's own.
-    dialog.update(cx, |d, cx| {
-        d.type_remote_for_test(Protocol::WebDav, ["http://nas", "8443", "/mine"], cx);
-    });
-    assert_eq!(
-        dialog.update(cx, |d, cx| d.url_values_for_test(cx)),
-        Some(("80".to_owned(), "/".to_owned()))
-    );
+    type_in(cx, &t!("net.host"), "http://nas");
+    assert!(shown(cx, "80"));
+    assert!(Screen::read(cx).find(&format!("{folder}, /")).is_some());
 
-    // The "://" goes: the typed values apply again.
-    dialog.update(cx, |d, cx| {
-        d.type_remote_for_test(Protocol::WebDav, ["nas", "8443", "/mine"], cx);
-    });
-    assert_eq!(dialog.update(cx, |d, cx| d.url_values_for_test(cx)), None);
+    // The "://" goes: the typed values apply again, kept in the fields while the URL won.
+    type_in(cx, &t!("net.host"), "nas");
+    assert_eq!(field_text(cx, &port).as_deref(), Some("8443"));
+    assert_eq!(field_text(cx, &folder).as_deref(), Some("/mine"));
     let url = dialog
         .update(cx, |d, cx| d.remote_url_for_test(cx))
         .unwrap();
@@ -499,11 +526,11 @@ fn copying_from_a_phone_downloads_nothing_and_pasting_downloads_with_progress() 
     assert!(matches!(result, Ok(OpOutcome::Done)), "{result:?}");
     assert!(undo.is_none());
     assert_eq!(
-        std::fs::read(dest.join(r"DCIM\a.jpg")).unwrap(),
+        std::fs::read(dest.join("DCIM").join("a.jpg")).unwrap(),
         b"jpeg bytes"
     );
     assert_eq!(
-        std::fs::read(dest.join(r"DCIM\Camera\c.jpg")).unwrap(),
+        std::fs::read(dest.join("DCIM").join("Camera").join("c.jpg")).unwrap(),
         b"camera bytes"
     );
     assert_eq!(
@@ -539,6 +566,66 @@ fn copying_from_a_phone_downloads_nothing_and_pasting_downloads_with_progress() 
     assert_eq!(files.paths, [other]);
 }
 
+/// A folder moved to a server with a folder link in it, which isn't followed: what can be copied
+/// is, and the original stays, with the reason. Without one it goes to the Recycle Bin.
+#[test]
+fn a_moved_folder_with_a_link_in_it_stays() {
+    use crate::shell::{Landing, Placed, SettledOp};
+    let (tmp, _tmp) = temp_dir("links");
+    let root = tmp.join("root");
+    std::fs::create_dir(&root).unwrap();
+    for folder in ["linked", "plain"] {
+        std::fs::create_dir(tmp.join(folder)).unwrap();
+        std::fs::write(tmp.join(folder).join("a.txt"), "a").unwrap();
+    }
+    let link = tmp.join("linked").join("link");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(tmp.join("plain"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "junction");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.join("plain"), &link).unwrap();
+    let (url, remotes) = crate::remote_shell::tests::server(&root, &tmp.join("cache"));
+    let inner = Arc::new(FakeShell::default());
+    let shell =
+        crate::remote_shell::RemoteShell::new(Arc::clone(&inner) as Arc<dyn Shell>, remotes);
+    let placed = |name: &str| Placed {
+        source: tmp.join(name),
+        folder: url.to_path(),
+        landing: Landing::Free,
+    };
+    let op = SettledOp {
+        items: vec![placed("linked"), placed("plain")],
+        ..SettledOp::plain(FileOp::Move {
+            sources: vec![tmp.join("linked"), tmp.join("plain")],
+            dest: url.to_path(),
+        })
+    };
+    let (result, _) =
+        shell.file_op_settled(&op, None, &Arc::new(crate::shell::OpProgress::default()));
+    let Err(ShellError::Items { failed }) = result else {
+        panic!("the link is reported: {result:?}");
+    };
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].path, tmp.join("linked"));
+    assert!(
+        root.join("linked").join("a.txt").is_file() && root.join("plain").join("a.txt").is_file()
+    );
+    assert_eq!(
+        inner.ops(),
+        [FileOp::Delete {
+            paths: vec![tmp.join("plain")],
+            recycle: true,
+        }]
+    );
+}
+
 /// A program moved cut remote items out of a folder (#529): every pane showing that folder
 /// relists, the way panes do after Arke's own operations on a server (which sends no change
 /// notifications). The folder is a fake local one here; the relist only compares paths.
@@ -569,4 +656,55 @@ fn a_folder_changed_outside_arke_is_relisted_where_it_shows(cx: &mut TestAppCont
     wait_until(cx, &view, "relisted", |v| {
         !names(v).contains(&"moved".to_owned())
     });
+}
+
+/// A remote file its server sends on to another server (#381, #1404) asks before going there:
+/// "Go there" allows that server for the location from now on (in the settings, and for the
+/// connection), and opens the file again; nothing is opened before.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_file_sent_to_another_server_asks_before_going_there(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 3)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\o");
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    let file = PathBuf::from("https://u@nas.example.com/files/a.txt");
+    let cdn = "https://cdn.example.net:443".to_owned();
+    view.update(cx, |v, cx| {
+        v.redirect_ask = Some((file.clone(), cdn.clone()));
+        cx.notify();
+    });
+    wait_until(cx, &view, "asks", |v| v.confirm_title().is_some());
+    view.update(cx, |v, _| {
+        assert_eq!(v.confirm_title(), Some(t!("redirect.title").into_owned()));
+        assert_eq!(
+            v.confirm_body(),
+            Some(t!("redirect.body", name = "a.txt", host = "cdn.example.net").into_owned())
+        );
+        assert_eq!(v.confirm_ok_label(), Some(t!("redirect.go").into_owned()));
+    });
+    assert!(
+        shell.opened.lock().is_empty(),
+        "nothing opened before the answer"
+    );
+
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "opened again", |_| {
+        shell.opened.lock().contains(&file)
+    });
+    let saved = cx.update(|_, cx| {
+        SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .dav_redirects
+            .clone()
+    });
+    assert_eq!(
+        saved["https://u@nas.example.com"],
+        std::slice::from_ref(&cdn)
+    );
+    let url = arke_core::remote::RemoteUrl::from_path(&file).unwrap();
+    let remotes = view.update(cx, |v, _| Arc::clone(&v.services.remotes));
+    assert_eq!(remotes.redirects_allowed(&url), [cdn]);
 }

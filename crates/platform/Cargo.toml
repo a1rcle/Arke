@@ -24,7 +24,29 @@ thiserror.workspace = true
 # The temp folders of `test-support`
 tempfile = { workspace = true, optional = true }
 
-# Only the Windows layer exists so far (`windows.rs`); Linux and macOS will add theirs beside it.
+# The C library: local time and disk space (`linux/time.rs`, `linux/mounts.rs`)
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+# Names and archive entries in the locale's legacy character set (`linux/system.rs`)
+encoding_rs.workspace = true
+# The descriptions of file types in shared-mime-info's XML (`linux/mime.rs`)
+quick-xml.workspace = true
+# SVG icons of the desktop's icon theme (`linux/icons.rs`), with the copy GPUI already draws with
+resvg.workspace = true
+# The session bus: the desktop's settings through the XDG desktop portal (`linux/desktop.rs`)
+zbus.workspace = true
+# The notification area icon (`linux/tray.rs`), on that same zbus
+ksni.workspace = true
+# Arke's windows under X11: moving and restoring them, their stacking order (`linux/x11_windows.rs`)
+x11rb.workspace = true
+# HTTP for update checks and WebDAV places (`linux/http.rs`, `linux/dav.rs`)
+ureq.workspace = true
+# The shared thumbnail cache (`linux/thumbnailer.rs`): its files' names, and the CRC of the text
+# chunks written into its PNGs
+md5.workspace = true
+crc32fast.workspace = true
+
+# Each system's layer is its own module (`windows.rs`, `linux.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-core.workspace = true
 # Packaged apps' manifests, for which items their context menu commands are for (#278)
@@ -98,6 +120,8 @@ features = [
     # Which programs hold a file that can't be deleted (Restart Manager)
     "Win32_System_RestartManager",
     "Win32_System_RemoteDesktop",
+    # Problem reports: the antivirus products Windows Security lists (IWSCProductList)
+    "Win32_System_SecurityCenter",
     # Key state flags for the outgoing drag source
     "Win32_System_SystemServices",
     "Win32_System_JobObjects",

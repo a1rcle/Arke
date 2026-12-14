@@ -50,7 +50,7 @@ use gpui::{
 };
 
 /// A control changing state in place.
-pub(crate) const FAST: Duration = Duration::from_millis(120);
+pub const FAST: Duration = Duration::from_millis(120);
 /// A context menu appearing.
 pub(crate) const MENU: Duration = Duration::from_millis(80);
 /// A surface entering or moving.
@@ -481,6 +481,10 @@ struct FlipState<K> {
     slides: std::collections::HashMap<K, Slide<(f32, f32)>>,
     /// The item let go ([`Flip::settle`]): it glides in when it is next drawn. Kept for one frame.
     settle: Option<(K, Settle, bool)>,
+    /// Tests: the slides started since the last [`Flip::moved`], by item, however long ago:
+    /// what a test checks of a reorder doesn't depend on how fast the machine draws.
+    #[cfg(any(test, feature = "test-support"))]
+    started: std::collections::HashMap<K, (f32, f32)>,
 }
 
 impl<K> Default for Flip<K> {
@@ -492,6 +496,8 @@ impl<K> Default for Flip<K> {
                 before: None,
                 slides: std::collections::HashMap::new(),
                 settle: None,
+                #[cfg(any(test, feature = "test-support"))]
+                started: std::collections::HashMap::new(),
             }),
         }
     }
@@ -548,6 +554,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
         if !st.drawn.is_empty() {
             st.before = Some((st.drawn.clone(), false));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        st.started.clear();
     }
 
     /// Item `key` was let go with the pointer at `mouse`, its copy taken hold of at `grab` and
@@ -616,6 +624,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
             .and_then(|(before, _)| before.remove(key));
         if let Some((wx, wy)) = was {
             if (wx - x).abs() > 0.5 || (wy - y).abs() > 0.5 {
+                #[cfg(any(test, feature = "test-support"))]
+                st.started.insert(key.clone(), (wx - x, wy - y));
                 st.slides.insert(
                     key.clone(),
                     Slide {
@@ -632,6 +642,8 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
         {
             let from = settle_offset(settle.mouse, settle.grab, bounds, settle.scale);
             if from.0.abs() > 0.5 || from.1.abs() > 0.5 {
+                #[cfg(any(test, feature = "test-support"))]
+                st.started.insert(key.clone(), from);
                 st.slides.insert(key.clone(), Slide { from, started: now });
             }
         }
@@ -646,29 +658,17 @@ impl<K: Eq + std::hash::Hash + Clone + 'static> Flip<K> {
         (dx, dy)
     }
 
-    /// Tests: where the item `key` is sliding from, if it is sliding.
+    /// Tests: where the item `key` slid from after the last change of order, if it moved. Kept
+    /// however long ago it started, so a slow test machine sees the same as a fast one.
     #[cfg(any(test, feature = "test-support"))]
     pub fn sliding_from(&self, key: &K) -> Option<(f32, f32)> {
-        let now = Instant::now();
-        self.state
-            .borrow()
-            .slides
-            .get(key)
-            .filter(|s| s.live(now))
-            .map(|s| s.from)
+        self.state.borrow().started.get(key).copied()
     }
 
-    /// Tests: the items sliding now.
+    /// Tests: the items that slid after the last change of order (see [`Self::sliding_from`]).
     #[cfg(any(test, feature = "test-support"))]
     pub fn sliding(&self) -> Vec<K> {
-        let now = Instant::now();
-        self.state
-            .borrow()
-            .slides
-            .iter()
-            .filter(|(_, s)| s.live(now))
-            .map(|(k, _)| k.clone())
-            .collect()
+        self.state.borrow().started.keys().cloned().collect()
     }
 }
 

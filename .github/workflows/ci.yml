@@ -38,22 +38,37 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # A PR that only touches docs skips the Rust jobs (they show as skipped, which counts as passed).
+      # A PR that only touches docs, or the comment guard (tested by the workflows job below),
+      # skips the Rust jobs (they show as skipped, which counts as passed).
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          docs='^(README[^/]*\.md|CONTRIBUTING\.md|SECURITY\.md|\.github/assets/.*|\.github/ISSUE_TEMPLATE/.*)$'
+          docs='^(README[^/]*\.md|docs/.*\.md|CONTRIBUTING\.md|SECURITY\.md|\.github/assets/.*|\.github/ISSUE_TEMPLATE/.*|\.github/(comment-guard|close-stale)(\.test)?\.mjs|\.github/workflows/(comment-guard|close-stale)\.yml)$'
           if [ "$EVENT" != pull_request ] || git diff --name-only "$BASE...$HEAD" | grep -qvE "$docs"; then
             echo code=true >> "$GITHUB_OUTPUT"
           else
             echo code=false >> "$GITHUB_OUTPUT"
           fi
 
+  # Spelling covers the docs too, so it runs on every PR, docs-only ones included.
+  typos:
+    name: typos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: typos-cli
+      - name: typos
+        run: typos
+
   lint:
-    name: fmt · typos · clippy
+    name: fmt · shear · clippy
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
@@ -70,7 +85,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: cargo-shear,typos-cli
+          tool: cargo-shear
       # Before any cargo command: RUSTC_WRAPPER names it for the whole job (cargo shear runs
       # `cargo metadata`, which asks rustc through the wrapper).
       # It keeps what rust-cache can't (rust-cache drops path dependencies such as
@@ -78,8 +93,6 @@ jobs:
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - name: fmt
         run: cargo fmt --all --check
-      - name: typos
-        run: typos
       - name: unused dependencies
         run: cargo shear
       - name: clippy
@@ -118,9 +131,9 @@ jobs:
 
   # These crates keep their Windows code behind `#[cfg(windows)]`, so they must still build on
   # Linux: Windows-only code slipping into shared code turns this red long before a Linux or
-  # macOS port would trip over it (docs/architecture.md). Not checked yet: the app (its build
-  # script stops on other systems), arke-ui (GPUI needs the desktop libraries there) and
-  # arke-indexd (NTFS only).
+  # macOS port would trip over it (docs/architecture.md). The app is linted too: `ARKE_UNPORTED`
+  # lets its build script past the Windows-only stop. arke-indexd builds its Linux service here
+  # (its tests that need root return early on the runner).
   portable:
     name: portable crates (linux)
     needs: changes
@@ -134,10 +147,36 @@ jobs:
         with:
           shared-key: portable
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # GPUI's Linux platform (for arke-ui) links these system libraries, and the video host
+      # (arke-video-host) GStreamer's.
+      - name: system libraries
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          libasound2-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+          libxcb1-dev libvulkan-dev libssl-dev libzstd-dev pkg-config
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
       - name: check
         run: >
           cargo check --locked -p arke-core -p arke-formats -p arke-notes -p arke-remote
-          -p arke-platform
+          -p arke-platform -p arke-ui -p arke-video -p arke-video-host
+      # The lint job runs on Windows, where everything behind `#[cfg(not(windows))]` (the Linux
+      # port) isn't compiled: clippy runs here too, for that code, the app's included.
+      - name: clippy
+        env:
+          ARKE_UNPORTED: "1"
+        run: >
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest
+      # Tests written around Windows (drive letters, UNC paths, the registry) are ignored here
+      # with the reason; the rest of these suites must pass on Linux too.
+      - name: test
+        env:
+          ARKE_UNPORTED: "1"
+        run: >
+          cargo nextest run --locked --profile ci -p arke-core -p arke-formats
+          -p arke-platform -p arke-app -p arke-video -p arke-video-host -p arke-indexd
 
   # The `#[ignore]` tests don't run in `test`. These do: the fast Recycle Bin writes the
   # undocumented `$I` records itself, so a Windows update that changes them must turn this red.
@@ -210,8 +249,12 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+  # Skipped on docs-only PRs like the Rust jobs; pushes to main and the nightly run always check,
+  # so newly published advisories are still caught.
   deny:
     name: licenses · advisories · bans
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -236,6 +279,8 @@ jobs:
           tool: zizmor
       - name: zizmor
         run: zizmor .github/workflows/
+      - name: comment guard and stale issue tests
+        run: node --test .github/comment-guard.test.mjs .github/close-stale.test.mjs
 
   # Dependabot's grouped update titles run past the 72-character limit.
   commits:

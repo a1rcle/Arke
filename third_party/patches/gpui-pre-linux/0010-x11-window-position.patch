@@ -1,0 +1,44 @@
+Arke: X11 windows open where they are asked to. WM_NORMAL_HINTS says the position is the program's (PPosition), which Mutter otherwise ignores and places the window by its own rules, so a window reopened at its last place lands elsewhere. The 2 px nudge is only for a window asked for at the screen's corner, or a window reopened where it was would creep right each time.
+
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index 2dcc2c64099a43810b60ebedc4c0e0dfea31fd9c..f9e3b54499561449e9d77951f43f9d1ce9d3a118 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -18,7 +18,7 @@ use x11rb::{
+     connection::Connection,
+     cookie::{Cookie, VoidCookie},
+     errors::ConnectionError,
+-    properties::{WmHints, WmSizeHints},
++    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
+     protocol::{
+         sync,
+         xinput::{self, ConnectionExt as _},
+@@ -544,8 +544,11 @@ impl X11WindowState {
+         // puts it, and the keyboard stays with its parent. Made hidden (`show: false`), it is
+         // mapped by whoever places it, so it never shows where it was made.
+         let anchored_popup = matches!(params.kind, WindowKind::AnchoredPopup(_));
+-        // Normal windows get 2 px more on x (the workaround below); a popup is exactly placed.
+-        let x_nudge = if anchored_popup { 0 } else { 2 };
++        // A normal window asked for at the screen's corner gets 2 px more on x (the workaround
++        // below); one asked for elsewhere, and a popup, are exactly placed, or a window reopened
++        // where it was would creep 2 px right each time.
++        let at_corner = params.bounds.origin.x == px(0.) && params.bounds.origin.y == px(0.);
++        let x_nudge = if anchored_popup || !at_corner { 0 } else { 2 };
+ 
+         let x_screen_index = params
+             .display_id
+@@ -892,6 +895,14 @@ impl X11WindowState {
+                     Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+             }
+             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
++            // Arke: the position is the program's (PPosition), so the window manager opens the
++            // window where it was asked (a place restored from the last session) instead of
++            // placing it by its own rules, as Mutter does with a window without the hint.
++            size_hints.position = Some((
++                WmSizeHintsSpecification::ProgramSpecified,
++                bounds.origin.x.0 + x_nudge,
++                bounds.origin.y.0,
++            ));
+             check_reply(
+                 || {
+                     format!(

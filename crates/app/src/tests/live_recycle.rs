@@ -115,14 +115,12 @@ fn delete_and_undo_through_arke_with_the_switch_on_and_off(cx: &mut TestAppConte
     );
     assert!(recycled_from(&sb.0).is_empty(), "and gone from the bin");
 
-    // Settings › Files: the switch is on; clicking it turns the fast path off. (It is the last
-    // card on the page, so the window is tall enough to show it without scrolling.)
+    // Settings › File operations: the switch is on; clicking it turns the fast path off. (It is in
+    // the page's last group, so the window is tall enough to show it without scrolling.)
     cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.files"), cx);
-    });
+    settings_category(cx, &t!("settings.page_file_ops"));
     cx.run_until_parked();
     let bounds = cx
         .debug_bounds("fast-recycle")
@@ -131,7 +129,7 @@ fn delete_and_undo_through_arke_with_the_switch_on_and_off(cx: &mut TestAppConte
     cx.run_until_parked();
     assert!(!settings(cx).fast_recycle, "switched off");
     assert!(!enabled(), "and applied");
-    ws.update_in(cx, Workspace::close_settings_for_test);
+    close_settings(cx);
     cx.run_until_parked();
 
     // Now the Windows engine does it, and Ctrl+Z still brings it back.

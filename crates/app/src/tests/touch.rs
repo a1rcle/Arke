@@ -86,7 +86,8 @@ fn a_finger_drag_scrolls_the_list_and_draws_no_marquee(cx: &mut TestAppContext) 
 fn a_tap_selects_and_a_double_tap_opens(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![dir("sub"), file("a.txt", 1)]);
-    fs.insert_dir(r"C:\t\sub", vec![file("inside.txt", 1)]);
+    let sub = Path::new(r"C:\t").join("sub");
+    fs.insert_dir(&sub, vec![file("inside.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\t"));
@@ -102,10 +103,11 @@ fn a_tap_selects_and_a_double_tap_opens(cx: &mut TestAppContext) {
         touch(cx, id, TouchPhase::Started, on_sub);
         touch(cx, id, TouchPhase::Ended, on_sub);
     }
-    wait_until(cx, &view, "sub opened", loaded(r"C:\t\sub"));
+    wait_until(cx, &view, "sub opened", loaded(&sub.to_string_lossy()));
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn holding_then_dragging_moves_files(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![dir("sub"), file("a.txt", 1)]);
@@ -210,9 +212,9 @@ fn the_icons_grid_scrolls_and_taps_too(cx: &mut TestAppContext) {
         view.update(cx, |v, _| v.view_mode),
         crate::explorer::ViewMode::Icons
     );
-    let tile = view.update(cx, |v, _| v.tile());
+    let (tile, grid_left) = view.update(cx, |v, _| (v.tile(), v.measured.grid_left));
     let second = point(
-        bounds.left() + crate::theme::s_8() + tile.w * 1.5,
+        bounds.left() + grid_left + tile.w * 1.5,
         bounds.top() + crate::theme::s_4() + tile.h * 0.5,
     );
     touch(cx, 2, TouchPhase::Started, second);

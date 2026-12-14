@@ -1,0 +1,344 @@
+_version: 2
+# UI text: the Linux wording of the texts that name the Recycle Bin. Linux desktops call it the
+# Trash (GNOME's and KDE's own word in each language), so on Linux `texts.rs` shows `<key>_trash`
+# in place of `<key>` when this file has one; Windows never reads these. A key here holds the same
+# text as its base key with the bin's name changed, and the same %{placeholders}; languages that
+# already use the desktops' word (de, fr, ko, pt-BR, ru, zh-CN) repeat the text so every key has
+# every language. Not here, on purpose: fail.bad_name*, fail.why_bad_name (Windows file name
+# rules) and settings.show_protected_desc ($Recycle.Bin is a folder name).
+confirm.recycle_title_trash:
+  en: "Move to Trash?"
+  zh-TW: "移到垃圾桶？"
+  zh-CN: "移到回收站？"
+  de: In den Papierkorb verschieben?
+  es: "¿Mover a la Papelera?"
+  pt-BR: Mover para a Lixeira?
+  ja: ゴミ箱に移動しますか?
+  ru: "Переместить в корзину?"
+  fr: "Déplacer vers la Corbeille ?"
+  ko: "휴지통으로 이동하시겠습니까?"
+  th: "ย้ายไปยังถังขยะหรือไม่?"
+confirm.recycle_one_trash:
+  en: "“%{name}” will be moved to the Trash."
+  zh-TW: "「%{name}」會移到垃圾桶。"
+  zh-CN: "“%{name}”将移到回收站。"
+  de: "„%{name}“ wird in den Papierkorb verschoben."
+  es: "“%{name}” se moverá a la Papelera."
+  pt-BR: "“%{name}” será movido para a Lixeira."
+  ja: "「%{name}」をゴミ箱に移動します。"
+  ru: "«%{name}» будет перемещен в корзину."
+  fr: "« %{name} » sera déplacé vers la Corbeille."
+  ko: "“%{name}”을(를) 휴지통으로 이동합니다."
+  th: "“%{name}” จะถูกย้ายไปยังถังขยะ"
+confirm.recycle_many_trash:
+  en: "%{count} items will be moved to the Trash."
+  zh-TW: "%{count} 個項目會移到垃圾桶。"
+  zh-CN: "%{count} 个项目将移到回收站。"
+  de: "%{count} Elemente werden in den Papierkorb verschoben."
+  es: "%{count} elementos se moverán a la Papelera."
+  pt-BR: "%{count} itens serão movidos para a Lixeira."
+  ja: "%{count} 個の項目をゴミ箱に移動します。"
+  ru: "Элементов, которые будут перемещены в корзину: %{count}."
+  fr: "%{count} éléments seront déplacés vers la Corbeille."
+  ko: "항목 %{count}개를 휴지통으로 이동합니다."
+  th: "%{count} รายการจะถูกย้ายไปยังถังขยะ"
+confirm.recycle_ok_trash:
+  en: "Move to Trash"
+  zh-TW: "移到垃圾桶"
+  zh-CN: "移到回收站"
+  de: In den Papierkorb verschieben
+  es: Mover a la Papelera
+  pt-BR: Mover para a Lixeira
+  ja: ゴミ箱に移動
+  ru: "Переместить в корзину"
+  fr: "Déplacer vers la Corbeille"
+  ko: "휴지통으로 이동"
+  th: "ย้ายไปยังถังขยะ"
+fail.no_recycle_bin_trash:
+  en: "“%{name}” can't go to the Trash"
+  zh-TW: "「%{name}」無法移到垃圾桶"
+  zh-CN: "“%{name}”无法移到回收站"
+  de: "„%{name}“ kann nicht in den Papierkorb verschoben werden"
+  es: "“%{name}” no se puede enviar a la Papelera"
+  pt-BR: "“%{name}” não pode ir para a Lixeira"
+  ja: "「%{name}」はゴミ箱に移動できません"
+  ru: "«%{name}» нельзя поместить в корзину"
+  fr: "« %{name} » ne peut pas aller dans la Corbeille"
+  ko: "“%{name}”은(는) 휴지통으로 이동할 수 없습니다"
+  th: "“%{name}” ไม่สามารถย้ายไปยังถังขยะได้"
+fail.too_big_for_bin_trash:
+  en: "“%{name}” is too big for the Trash"
+  zh-TW: "「%{name}」太大，無法放進垃圾桶"
+  zh-CN: "“%{name}”太大，无法放入回收站"
+  de: "„%{name}“ ist zu groß für den Papierkorb"
+  es: "“%{name}” es demasiado grande para la Papelera"
+  pt-BR: "“%{name}” é grande demais para a Lixeira"
+  ja: "「%{name}」はゴミ箱に入れるには大きすぎます"
+  ru: "Элемент «%{name}» слишком велик для корзины"
+  fr: "« %{name} » est trop volumineux pour la Corbeille"
+  ko: "“%{name}”은(는) 휴지통에 넣기에는 너무 큽니다"
+  th: "“%{name}” ใหญ่เกินกว่าจะใส่ในถังขยะ"
+fail.partly_deleted_trash:
+  en: "“%{name}” was only partly deleted; what's left of it is still in the Trash"
+  zh-TW: "「%{name}」只刪了一部分，剩下的仍在垃圾桶中"
+  zh-CN: "“%{name}”只删除了一部分，剩下的仍在回收站中"
+  de: "„%{name}“ wurde nur teilweise gelöscht; der Rest befindet sich noch im Papierkorb"
+  es: "“%{name}” solo se eliminó en parte; lo que queda sigue en la Papelera"
+  pt-BR: "“%{name}” foi excluído só em parte; o que sobrou ainda está na Lixeira"
+  ja: "「%{name}」は一部しか削除されませんでした。残りはゴミ箱に残っています"
+  ru: "Элемент «%{name}» удален лишь частично; то, что от него осталось, по-прежнему в корзине"
+  fr: "« %{name} » n'a été que partiellement supprimé ; ce qu'il en reste est toujours dans la Corbeille"
+  ko: "“%{name}”은(는) 일부만 삭제되었습니다. 남은 항목은 휴지통에 있습니다"
+  th: "“%{name}” ถูกลบไปเพียงบางส่วน ส่วนที่เหลือยังอยู่ในถังขยะ"
+fail.why_no_bin_trash:
+  en: can't go to the Trash
+  zh-TW: 無法移到垃圾桶
+  zh-CN: 无法移到回收站
+  de: kann nicht in den Papierkorb verschoben werden
+  es: no se puede enviar a la Papelera
+  pt-BR: não pode ir para a Lixeira
+  ja: ゴミ箱に移動できません
+  ru: "нельзя поместить в корзину"
+  fr: "ne peut pas aller dans la Corbeille"
+  ko: "휴지통으로 이동할 수 없음"
+  th: "ย้ายไปยังถังขยะไม่ได้"
+confirm.no_bin_one_trash:
+  en: "“%{name}” is on a drive without Trash, so it will be permanently deleted. This can't be undone."
+  zh-TW: "「%{name}」所在的磁碟沒有垃圾桶，會永久刪除，無法復原。"
+  zh-CN: "“%{name}”所在的磁盘没有回收站，将永久删除，无法恢复。"
+  de: "„%{name}“ befindet sich auf einem Laufwerk ohne Papierkorb und wird endgültig gelöscht. Dies kann nicht rückgängig gemacht werden."
+  es: "“%{name}” está en una unidad sin Papelera, por lo que se eliminará permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "“%{name}” está em uma unidade sem Lixeira, então será excluído permanentemente. Isso não pode ser desfeito."
+  ja: "「%{name}」はゴミ箱のないドライブにあるため、完全に削除されます。この操作は元に戻せません。"
+  ru: "Элемент «%{name}» находится на диске без корзины, поэтому он будет удален окончательно. Это нельзя отменить."
+  fr: "« %{name} » se trouve sur un lecteur sans Corbeille ; il sera donc supprimé définitivement. Cette action est irréversible."
+  ko: "“%{name}”은(는) 휴지통이 없는 드라이브에 있으므로 영구적으로 삭제됩니다. 이 작업은 되돌릴 수 없습니다."
+  th: "“%{name}” อยู่บนไดรฟ์ที่ไม่มีถังขยะ จึงจะถูกลบถาวร ไม่สามารถเลิกทำได้"
+confirm.no_bin_many_trash:
+  en: "%{count} items are on a drive without Trash, so they will be permanently deleted. This can't be undone."
+  zh-TW: "有 %{count} 個項目所在的磁碟沒有垃圾桶，會永久刪除，無法復原。"
+  zh-CN: "有 %{count} 个项目所在的磁盘没有回收站，将永久删除，无法恢复。"
+  de: "%{count} Elemente befinden sich auf einem Laufwerk ohne Papierkorb und werden endgültig gelöscht. Dies kann nicht rückgängig gemacht werden."
+  es: "%{count} elementos están en una unidad sin Papelera, por lo que se eliminarán permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "%{count} itens estão em uma unidade sem Lixeira, então serão excluídos permanentemente. Isso não pode ser desfeito."
+  ja: "%{count} 個の項目はゴミ箱のないドライブにあるため、完全に削除されます。この操作は元に戻せません。"
+  ru: "Элементы (%{count}) находятся на диске без корзины, поэтому они будут удалены окончательно. Это нельзя отменить."
+  fr: "%{count} éléments se trouvent sur un lecteur sans Corbeille ; ils seront donc supprimés définitivement. Cette action est irréversible."
+  ko: "항목 %{count}개가 휴지통이 없는 드라이브에 있으므로 영구적으로 삭제됩니다. 이 작업은 되돌릴 수 없습니다."
+  th: "%{count} รายการอยู่บนไดรฟ์ที่ไม่มีถังขยะ จึงจะถูกลบถาวร ไม่สามารถเลิกทำได้"
+confirm.too_big_one_trash:
+  en: "“%{name}” is too big for the Trash, so it can only be deleted permanently. This can't be undone."
+  zh-TW: "「%{name}」太大，無法放進垃圾桶，只能永久刪除，無法復原。"
+  zh-CN: "“%{name}”太大，无法放入回收站，只能永久删除，无法恢复。"
+  de: "„%{name}“ ist zu groß für den Papierkorb und kann nur endgültig gelöscht werden. Dies kann nicht rückgängig gemacht werden."
+  es: "“%{name}” es demasiado grande para la Papelera, por lo que solo se puede eliminar permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "“%{name}” é grande demais para a Lixeira, então só pode ser excluído permanentemente. Isso não pode ser desfeito."
+  ja: "「%{name}」はゴミ箱に入れるには大きすぎるため、完全に削除するしかありません。この操作は元に戻せません。"
+  ru: "Элемент «%{name}» слишком велик для корзины, поэтому его можно только удалить окончательно. Это нельзя отменить."
+  fr: "« %{name} » est trop volumineux pour la Corbeille ; il ne peut être supprimé que définitivement. Cette action est irréversible."
+  ko: "“%{name}”은(는) 휴지통에 넣기에는 너무 커서 영구적으로만 삭제할 수 있습니다. 이 작업은 되돌릴 수 없습니다."
+  th: "“%{name}” ใหญ่เกินกว่าจะใส่ในถังขยะ จึงลบได้แบบถาวรเท่านั้น ไม่สามารถเลิกทำได้"
+confirm.too_big_many_trash:
+  en: "%{count} items are too big for the Trash, so they can only be deleted permanently. This can't be undone."
+  zh-TW: "有 %{count} 個項目太大，無法放進垃圾桶，只能永久刪除，無法復原。"
+  zh-CN: "有 %{count} 个项目太大，无法放入回收站，只能永久删除，无法恢复。"
+  de: "%{count} Elemente sind zu groß für den Papierkorb und können nur endgültig gelöscht werden. Dies kann nicht rückgängig gemacht werden."
+  es: "%{count} elementos son demasiado grandes para la Papelera, por lo que solo se pueden eliminar permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "%{count} itens são grandes demais para a Lixeira, então só podem ser excluídos permanentemente. Isso não pode ser desfeito."
+  ja: "%{count} 個の項目はゴミ箱に入れるには大きすぎるため、完全に削除するしかありません。この操作は元に戻せません。"
+  ru: "Элементы (%{count}) слишком велики для корзины, поэтому их можно только удалить окончательно. Это нельзя отменить."
+  fr: "%{count} éléments sont trop volumineux pour la Corbeille ; ils ne peuvent être supprimés que définitivement. Cette action est irréversible."
+  ko: "항목 %{count}개가 휴지통에 넣기에는 너무 커서 영구적으로만 삭제할 수 있습니다. 이 작업은 되돌릴 수 없습니다."
+  th: "%{count} รายการใหญ่เกินกว่าจะใส่ในถังขยะ จึงลบได้แบบถาวรเท่านั้น ไม่สามารถเลิกทำได้"
+confirm.no_bin_others_one_trash:
+  en: "The other item goes to the Trash."
+  zh-TW: "另外 %{count} 個項目會移到垃圾桶。"
+  zh-CN: "另外 %{count} 个项目将移到回收站。"
+  de: Das andere Element kommt in den Papierkorb.
+  es: El otro elemento va a la Papelera.
+  pt-BR: O outro item vai para a Lixeira.
+  ja: ほかの項目はゴミ箱に移動します。
+  ru: "Другой элемент отправляется в корзину."
+  fr: "L'autre élément va dans la Corbeille."
+  ko: "나머지 항목은 휴지통으로 이동합니다."
+  th: "อีกรายการหนึ่งจะถูกย้ายไปยังถังขยะ"
+confirm.no_bin_others_other_trash:
+  en: "The other %{count} items go to the Trash."
+  zh-TW: "另外 %{count} 個項目會移到垃圾桶。"
+  zh-CN: "另外 %{count} 个项目将移到回收站。"
+  de: Die anderen %{count} Elemente kommen in den Papierkorb.
+  es: Los otros %{count} elementos van a la Papelera.
+  pt-BR: Os outros %{count} itens vão para a Lixeira.
+  ja: ほかの %{count} 個の項目はゴミ箱に移動します。
+  ru: "Остальные элементы (%{count}) отправляются в корзину."
+  fr: "Les %{count} autres éléments vont dans la Corbeille."
+  ko: "나머지 항목 %{count}개는 휴지통으로 이동합니다."
+  th: "อีก %{count} รายการจะถูกย้ายไปยังถังขยะ"
+notice.recycled_one_trash:
+  en: "Moved to Trash"
+  zh-TW: "已移到垃圾桶"
+  zh-CN: "已移到回收站"
+  de: In den Papierkorb verschoben
+  es: Movido a la Papelera
+  pt-BR: Movido para a Lixeira
+  ja: ゴミ箱に移動しました
+  ru: "Перемещено в корзину"
+  fr: "Déplacé vers la Corbeille"
+  ko: "휴지통으로 이동했습니다"
+  th: "ย้ายไปยังถังขยะแล้ว"
+notice.recycled_other_trash:
+  en: "Moved %{count} items to Trash"
+  zh-TW: "已將 %{count} 個項目移到垃圾桶"
+  zh-CN: "已将 %{count} 个项目移到回收站"
+  de: "%{count} Elemente in den Papierkorb verschoben"
+  es: "%{count} elementos movidos a la Papelera"
+  pt-BR: "%{count} itens movidos para a Lixeira"
+  ja: "%{count} 個の項目をゴミ箱に移動しました"
+  ru: "В корзину перемещено элементов: %{count}"
+  fr: "%{count} éléments déplacés vers la Corbeille"
+  ko: "항목 %{count}개를 휴지통으로 이동했습니다"
+  th: "ย้าย %{count} รายการไปยังถังขยะแล้ว"
+op.recycle_trash:
+  en: "Move to Trash"
+  zh-TW: "移到垃圾桶"
+  zh-CN: "移到回收站"
+  de: In den Papierkorb verschieben
+  es: Mover a la Papelera
+  pt-BR: Mover para a Lixeira
+  ja: ゴミ箱に移動
+  ru: "Переместить в корзину"
+  fr: "Déplacer vers la Corbeille"
+  ko: "휴지통으로 이동"
+  th: "ย้ายไปยังถังขยะ"
+recycle.title_trash:
+  en: "Trash"
+  zh-TW: "垃圾桶"
+  zh-CN: "回收站"
+  de: Papierkorb
+  es: Papelera
+  pt-BR: Lixeira
+  ja: ゴミ箱
+  ru: "Корзина"
+  fr: "Corbeille"
+  ko: "휴지통"
+  th: "ถังขยะ"
+recycle.search_placeholder_trash:
+  en: "Search Trash (Ctrl+F)"
+  zh-TW: "搜尋垃圾桶（Ctrl+F）"
+  zh-CN: "搜索回收站（Ctrl+F）"
+  de: "Papierkorb durchsuchen (Strg+F)"
+  es: "Buscar en la Papelera (Ctrl+F)"
+  pt-BR: "Pesquisar na Lixeira (Ctrl+F)"
+  ja: "ゴミ箱を検索 (Ctrl+F)"
+  ru: "Поиск в корзине (Ctrl+F)"
+  fr: "Rechercher dans la Corbeille (Ctrl+F)"
+  ko: "휴지통 검색 (Ctrl+F)"
+  th: "ค้นหาในถังขยะ (Ctrl+F)"
+recycle.empty_trash:
+  en: "The Trash is empty"
+  zh-TW: "垃圾桶是空的"
+  zh-CN: "回收站为空"
+  de: Der Papierkorb ist leer
+  es: La Papelera está vacía
+  pt-BR: A Lixeira está vazia
+  ja: ゴミ箱は空です
+  ru: "Корзина пуста"
+  fr: "La Corbeille est vide"
+  ko: "휴지통이 비어 있습니다"
+  th: "ถังขยะว่างเปล่า"
+recycle.empty_bin_trash:
+  en: "Empty Trash"
+  zh-TW: "清空垃圾桶"
+  zh-CN: "清空回收站"
+  de: Papierkorb leeren
+  es: Vaciar la Papelera
+  pt-BR: Esvaziar Lixeira
+  ja: ゴミ箱を空にする
+  ru: "Очистить корзину"
+  fr: "Vider la Corbeille"
+  ko: "휴지통 비우기"
+  th: "ล้างถังขยะ"
+recycle.confirm_empty_title_trash:
+  en: "Empty the Trash?"
+  zh-TW: "清空垃圾桶？"
+  zh-CN: "清空回收站？"
+  de: Papierkorb leeren?
+  es: "¿Vaciar la Papelera?"
+  pt-BR: Esvaziar a Lixeira?
+  ja: ゴミ箱を空にしますか?
+  ru: "Очистить корзину?"
+  fr: "Vider la Corbeille ?"
+  ko: "휴지통을 비우시겠습니까?"
+  th: "ล้างถังขยะหรือไม่"
+ops.recycle_one_trash:
+  en: "Move “%{name}” to Trash"
+  zh-TW: "將「%{name}」移到垃圾桶"
+  zh-CN: "将“%{name}”移到回收站"
+  de: "„%{name}“ in den Papierkorb verschieben"
+  es: Mover “%{name}” a la Papelera
+  pt-BR: Mover “%{name}” para a Lixeira
+  ja: "「%{name}」をゴミ箱に移動"
+  ru: "Переместить «%{name}» в корзину"
+  fr: "Déplacer « %{name} » vers la Corbeille"
+  ko: "“%{name}”을(를) 휴지통으로 이동"
+  th: "ย้าย “%{name}” ไปยังถังขยะ"
+ops.recycle_many_trash:
+  en: "Move “%{name}” and others to Trash (%{count} items)"
+  zh-TW: "將「%{name}」等 %{count} 項移到垃圾桶"
+  zh-CN: "将“%{name}”等 %{count} 项移到回收站"
+  de: "„%{name}“ und weitere in den Papierkorb verschieben (%{count} Elemente)"
+  es: Mover “%{name}” y otros a la Papelera (%{count} elementos)
+  pt-BR: Mover “%{name}” e outros para a Lixeira (%{count} itens)
+  ja: "「%{name}」ほかをゴミ箱に移動 (%{count} 個の項目)"
+  ru: "Переместить «%{name}» и другие в корзину (элементов: %{count})"
+  fr: "Déplacer « %{name} » et autres vers la Corbeille (%{count} éléments)"
+  ko: "“%{name}” 외 항목을 휴지통으로 이동(항목 %{count}개)"
+  th: "ย้าย “%{name}” และอื่นๆ ไปยังถังขยะ (%{count} รายการ)"
+settings.fast_recycle_trash:
+  en: "Fast Trash"
+  zh-TW: "快速丟垃圾桶"
+  zh-CN: "快速丢回收站"
+  de: Schneller Papierkorb
+  es: Papelera rápida
+  pt-BR: Lixeira rápida
+  ja: 高速ゴミ箱
+  ru: "Быстрая корзина"
+  fr: "Corbeille rapide"
+  ko: "빠른 휴지통"
+  th: "ถังขยะแบบเร็ว"
+settings.confirm_recycle_trash:
+  en: "Ask before moving to the Trash"
+  zh-TW: "移到垃圾桶前先確認"
+  zh-CN: "移到回收站前先确认"
+  de: Vor dem Verschieben in den Papierkorb fragen
+  es: Preguntar antes de mover a la Papelera
+  pt-BR: Perguntar antes de mover para a Lixeira
+  ja: ゴミ箱に移動する前に確認
+  ru: "Спрашивать перед перемещением в корзину"
+  fr: "Demander avant de déplacer vers la Corbeille"
+  ko: "휴지통으로 이동하기 전에 확인"
+  th: "ถามก่อนย้ายไปยังถังขยะ"
+settings.recycle_pinned_trash:
+  en: "Trash in favorites"
+  zh-TW: "垃圾桶放在最愛"
+  zh-CN: "回收站放在收藏夹"
+  de: "Papierkorb in den Favoriten"
+  es: "Papelera en favoritos"
+  pt-BR: "Lixeira nos favoritos"
+  ja: "お気に入りにゴミ箱を表示"
+  ru: "Корзина в избранном"
+  fr: "Corbeille dans les favoris"
+  ko: "즐겨찾기에 휴지통 표시"
+  th: "ถังขยะในแถบด้านข้าง"
+sidebar.recycle_on_home_trash:
+  en: "The Trash is on the Home page now, next to the drives."
+  zh-TW: "垃圾桶現在在首頁，就在磁碟旁邊。"
+  zh-CN: "回收站现在在主页上，就在驱动器旁边。"
+  de: Der Papierkorb befindet sich jetzt auf der Startseite, neben den Laufwerken.
+  es: La Papelera ahora está en la página Inicio, junto a las unidades.
+  pt-BR: A Lixeira agora fica na Página Inicial, ao lado das unidades.
+  ja: ゴミ箱は、ホーム ページのドライブの隣に移動しました。
+  ru: "Корзина теперь на главной странице, рядом с дисками."
+  fr: "La Corbeille est maintenant sur la page Accueil, à côté des lecteurs."
+  ko: "휴지통은 이제 홈 페이지의 드라이브 옆에 있습니다."
+  th: "ถังขยะอยู่ในหน้าแรกแล้ว ถัดจากไดรฟ์"

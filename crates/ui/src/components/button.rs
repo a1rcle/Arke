@@ -2,7 +2,7 @@
 //! larger ones of dialogs, the quiet ones of the context bar and the subtle ones of lists.
 
 use gpui::{
-    AnyView, App, ClickEvent, Div, ElementId, Pixels, Rgba, SharedString, Stateful,
+    AnyView, App, ClickEvent, Div, ElementId, FocusHandle, Pixels, Rgba, SharedString, Stateful,
     StyleRefinement, Window, div, prelude::*, svg,
 };
 
@@ -74,11 +74,12 @@ pub enum ButtonSize {
 pub struct Button {
     id: ElementId,
     label: SharedString,
-    icon: Option<Icon>,
+    lead: Option<Lead>,
     variant: ButtonVariant,
     size: ButtonSize,
     disabled: bool,
     key_stop: bool,
+    focus: Option<FocusHandle>,
     in_row: bool,
     selector: Option<String>,
     on_click: Option<ClickHandler>,
@@ -92,11 +93,12 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
-            icon: None,
+            lead: None,
             variant: ButtonVariant::default(),
             size: ButtonSize::default(),
             disabled: false,
             key_stop: false,
+            focus: None,
             in_row: false,
             selector: None,
             on_click: None,
@@ -119,7 +121,14 @@ impl Button {
 
     /// An icon before the text.
     pub fn icon(mut self, icon: Icon) -> Self {
-        self.icon = Some(icon);
+        self.lead = Some(Lead::Icon(icon));
+        self
+    }
+
+    /// The UAC shield before the text: what the button runs asks for administrator permission,
+    /// as Windows marks such buttons ([`uac_shield`]).
+    pub fn uac_shield(mut self) -> Self {
+        self.lead = Some(Lead::UacShield);
         self
     }
 
@@ -133,6 +142,14 @@ impl Button {
     /// shows when it has the keyboard. Settings pages and their dialogs use this.
     pub fn key_stop(mut self) -> Self {
         self.key_stop = true;
+        self
+    }
+
+    /// Uses `focus` as its focus handle, so the caller can give it the keyboard (a dialog that
+    /// opens with the keyboard on its action). While disabled it keeps the keyboard it has, but
+    /// Tab passes it by.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
         self
     }
 
@@ -177,11 +194,12 @@ impl Button {
         let Self {
             id,
             label,
-            icon,
+            lead,
             variant: style,
             size,
             disabled,
             key_stop,
+            focus,
             in_row,
             selector,
             on_click,
@@ -192,6 +210,11 @@ impl Button {
         let selector = selector.unwrap_or_else(|| id.to_string());
         let look = Look::of(style, size, disabled);
         // The icon lights up with the text under the pointer.
+        let icon = match lead {
+            Some(Lead::Icon(icon)) => Some(icon),
+            _ => None,
+        };
+        let uac = lead == Some(Lead::UacShield);
         let group = icon.map(|_| SharedString::from(format!("button-{selector}")));
         let mut el = div().id(id).debug_selector(move || selector);
         el = if in_row {
@@ -208,13 +231,21 @@ impl Button {
         };
         // A little less room before an icon, so the icon and the text look centered; a subtle
         // button's padding is small already.
-        let pad = if icon.is_some() && style != ButtonVariant::Subtle {
+        let pad = if lead.is_some() && style != ButtonVariant::Subtle {
             look.pad - theme::s_4()
         } else {
             look.pad
         };
         let mut el = el
             .when(key_stop && enabled, KeyStop::key_stop)
+            // Disabled with the keyboard on it (a Fix that starts a prompt): it keeps the
+            // keyboard, out of Tab's way, rather than leaving nothing focused (#795).
+            .when(key_stop && !enabled, |d| d.tab_index(0).tab_stop(false))
+            // GPUI makes its own handles Tab stops each frame, not a caller's: the same here.
+            // Disabled, it still holds the keyboard it has (out of Tab's way), as above.
+            .when_some(focus, |d, focus| {
+                d.track_focus(&focus.tab_stop(key_stop && enabled))
+            })
             .when_some(group.clone(), InteractiveElement::group)
             .h(look.height)
             .px(pad)
@@ -262,6 +293,7 @@ impl Button {
                         s.group_hover(group, move |s| s.text_color(look.hover_text))
                     })
             }))
+            .when(uac, |d| d.child(uac_shield(look.icon_size)))
             .child(div().min_w_0().truncate().child(label))
             .when_some(tooltip, |d, build| {
                 d.tooltip(move |window, cx| build(window, cx))
@@ -269,6 +301,35 @@ impl Button {
         el.style().refine(&refine);
         el
     }
+}
+
+/// The UAC shield, `size` square: its blue and gold quarters on a light edge, so it stays
+/// readable on an accent fill as on the card. Its colors are Windows', the same in every theme.
+pub fn uac_shield(size: Pixels) -> impl IntoElement {
+    let layer = |icon: Icon, color: Rgba| {
+        svg()
+            .absolute()
+            .inset_0()
+            .size(size)
+            .path(icon.path())
+            .text_color(color)
+    };
+    div()
+        .relative()
+        .flex_none()
+        .size(size)
+        .child(layer(Icon::UacShieldBase, theme::uac_edge()))
+        .child(layer(Icon::UacShieldBlue, theme::uac_blue()))
+        .child(layer(Icon::UacShieldGold, theme::uac_gold()))
+}
+
+/// What a [`Button`] shows before its text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    /// An icon in the text's color.
+    Icon(Icon),
+    /// The UAC shield, in its own colors.
+    UacShield,
 }
 
 /// What a [`Button`] looks like, from its variant, size and state.

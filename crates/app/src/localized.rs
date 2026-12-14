@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::shell::KnownFolder;
+
 /// Windows `FILE_ATTRIBUTE_READONLY` and `FILE_ATTRIBUTE_SYSTEM`: a folder with either may have a
 /// `desktop.ini` Windows reads.
 const MARKED: u32 = 0x1 | 0x4;
@@ -37,11 +39,87 @@ pub(crate) struct IconSpec {
     pub(crate) index: i32,
 }
 
-/// The custom icon the `desktop.ini` of the folder `dir` names; `None` without one. Reads the
-/// disk: background thread.
-pub(crate) fn read_icon(fs: &dyn arke_core::Fs, dir: &Path) -> Option<IconSpec> {
+/// The custom icon the `desktop.ini` of the folder `dir` names, and its `LocalizedResourceName`
+/// as written (`@%SystemRoot%\system32\shell32.dll,-21798`), from one read; `None` without a
+/// `desktop.ini`. Reads the disk: background thread.
+pub(crate) fn read_look(
+    fs: &dyn arke_core::Fs,
+    dir: &Path,
+) -> Option<(Option<IconSpec>, Option<String>)> {
     let bytes = fs.read(&dir.join("desktop.ini"), MAX_INI).ok()?;
-    icon_in(&decode(&bytes, ANSI).0)
+    let ini = decode(&bytes, ANSI).0;
+    Some((icon_in(&ini), name_in(&ini)))
+}
+
+/// The icons Windows writes in the `desktop.ini` of the folders it makes, by library and
+/// resource id, as Windows 11 writes them (`IconResource`) and older Windows did (`IconFile` and
+/// `IconIndex`, in shell32). Only those Arke has an icon for (#915).
+const KNOWN_ICONS: [(&str, i32, KnownFolder); 10] = [
+    ("imageres.dll", -183, KnownFolder::Desktop),
+    ("imageres.dll", -184, KnownFolder::Downloads),
+    ("imageres.dll", -112, KnownFolder::Documents),
+    ("imageres.dll", -113, KnownFolder::Pictures),
+    ("imageres.dll", -108, KnownFolder::Music),
+    ("imageres.dll", -189, KnownFolder::Videos),
+    ("shell32.dll", -235, KnownFolder::Documents),
+    ("shell32.dll", -236, KnownFolder::Pictures),
+    ("shell32.dll", -237, KnownFolder::Music),
+    ("shell32.dll", -238, KnownFolder::Videos),
+];
+
+/// The names Windows writes in the `desktop.ini` of the folders it makes
+/// (`LocalizedResourceName=@%SystemRoot%\system32\shell32.dll,-21769`), by resource id in
+/// shell32. Only those Arke has an icon for (#915).
+const KNOWN_NAMES: [(i32, KnownFolder); 6] = [
+    (-21769, KnownFolder::Desktop),
+    (-21798, KnownFolder::Downloads),
+    (-21770, KnownFolder::Documents),
+    (-21779, KnownFolder::Pictures),
+    (-21790, KnownFolder::Music),
+    (-21791, KnownFolder::Videos),
+];
+
+/// Either slash Windows takes between a path's parts.
+const SLASHES: [char; 2] = ['\\', '/'];
+
+/// Whether `file` is the library `name` (any case).
+fn is_library(file: &Path, name: &str) -> bool {
+    let text = file.to_string_lossy();
+    text.rsplit(SLASHES)
+        .next()
+        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Which folder Windows made `file` and `index` are the icon of, for an icon
+/// [`is_windows_default`] says is one of Windows' own; `None` for one Arke has no icon for.
+pub(crate) fn known_by_icon(file: &Path, index: i32) -> Option<KnownFolder> {
+    KNOWN_ICONS
+        .iter()
+        .find(|&&(library, id, _)| id == index && is_library(file, library))
+        .map(|&(.., kind)| kind)
+}
+
+/// Which folder Windows made the `LocalizedResourceName` `value` names: a string of shell32
+/// (`@%SystemRoot%\system32\shell32.dll,-21798`, variables expanded by `expand`), in the Windows
+/// folder `windows` or named bare (`@shell32.dll,-21798`, which Windows looks for there too).
+/// `None` for any other name.
+pub(crate) fn known_by_name(
+    value: &str,
+    expand: impl Fn(&str) -> String,
+    windows: &Path,
+) -> Option<KnownFolder> {
+    let (file, index) = value.trim().strip_prefix('@')?.rsplit_once(',')?;
+    let index: i32 = index.trim().parse().ok()?;
+    let expanded = expand(file.trim().trim_matches('"'));
+    let file = Path::new(expanded.trim());
+    let bare = !expanded.contains(SLASHES);
+    if !is_library(file, "shell32.dll") || !(bare || is_windows_default(file, index, windows)) {
+        return None;
+    }
+    KNOWN_NAMES
+        .iter()
+        .find(|&&(id, _)| id == index)
+        .map(|&(_, kind)| kind)
 }
 
 /// The icon file of `spec_file` for the folder `dir`: environment variables expanded by `expand`
@@ -61,16 +139,11 @@ pub(crate) fn icon_file(dir: &Path, spec_file: &str, expand: impl Fn(&str) -> St
 /// Those keep Arke's own icons; an icon the user picked, even from a Windows library (a positive
 /// index, as the Change Icon dialog writes it), is shown.
 pub(crate) fn is_windows_default(file: &Path, index: i32, windows: &Path) -> bool {
-    let windows = windows
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .to_lowercase();
-    if index >= 0 || windows.is_empty() {
+    if index >= 0 {
         return false;
     }
-    let file = file.to_string_lossy().to_lowercase();
-    file.strip_prefix(&windows)
-        .is_some_and(|rest| rest.starts_with('\\'))
+    let (file, windows) = (arke_core::path::key(file), arke_core::path::key(windows));
+    file != windows && arke_core::path::key_within(&file, &windows)
 }
 
 /// The icon named in the `[.ShellClassInfo]` section: `IconResource=file,index`, else the older
@@ -380,6 +453,7 @@ mod tests {
     /// The icons Windows gives its own folders (a resource id in a library of its own) are told
     /// apart from icons the user picked.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn windows_own_folder_icons_are_told_apart() {
         let windows = Path::new(r"C:\WINDOWS");
         let imageres = Path::new(r"C:\Windows\System32\imageres.dll");
@@ -399,6 +473,86 @@ mod tests {
             windows
         ));
         assert!(!is_windows_default(imageres, -184, Path::new("")));
+    }
+
+    /// The icons Windows 11 and older Windows write for the six folders Arke has icons for are
+    /// told apart (#915); any other one of Windows' own icons is none of them.
+    #[test]
+    fn windows_own_folder_icons_name_their_folder() {
+        let imageres = Path::new(r"C:\Windows\System32\imageres.dll");
+        let shell32 = Path::new(r"C:\WINDOWS\system32\SHELL32.dll");
+        for (file, index, kind) in [
+            (imageres, -183, KnownFolder::Desktop),
+            (imageres, -184, KnownFolder::Downloads),
+            (imageres, -112, KnownFolder::Documents),
+            (imageres, -113, KnownFolder::Pictures),
+            (imageres, -108, KnownFolder::Music),
+            (imageres, -189, KnownFolder::Videos),
+            (shell32, -235, KnownFolder::Documents),
+            (shell32, -236, KnownFolder::Pictures),
+            (shell32, -237, KnownFolder::Music),
+            (shell32, -238, KnownFolder::Videos),
+        ] {
+            assert_eq!(known_by_icon(file, index), Some(kind), "{file:?} {index}");
+        }
+        // An id of no folder Arke draws, an id of the other library, another
+        // file. (That the library is Windows' own, the caller checks: `is_windows_default`.)
+        assert_eq!(known_by_icon(imageres, -186), None);
+        assert_eq!(known_by_icon(shell32, -184), None);
+        assert_eq!(known_by_icon(imageres, -235), None);
+        assert_eq!(known_by_icon(Path::new(r"D:\icons\cover.ico"), -184), None);
+        assert_eq!(
+            known_by_icon(imageres, 184),
+            None,
+            "an index, not a resource id"
+        );
+    }
+
+    /// The names Windows writes for the six folders are told apart, written with the path or
+    /// bare; anything else is none of them.
+    #[test]
+    fn windows_own_folder_names_name_their_folder() {
+        let windows = Path::new(r"C:\Windows");
+        let expand = |s: &str| s.replace("%SystemRoot%", r"C:\Windows");
+        let bare = |id: i32| known_by_name(&format!("@shell32.dll,{id}"), expand, windows);
+        assert_eq!(bare(-21769), Some(KnownFolder::Desktop));
+        assert_eq!(bare(-21798), Some(KnownFolder::Downloads));
+        assert_eq!(bare(-21770), Some(KnownFolder::Documents));
+        assert_eq!(bare(-21779), Some(KnownFolder::Pictures));
+        assert_eq!(bare(-21790), Some(KnownFolder::Music));
+        assert_eq!(bare(-21791), Some(KnownFolder::Videos));
+        assert_eq!(bare(-21813), None, "no folder Arke draws");
+        assert_eq!(known_by_name("Downloads", expand, windows), None);
+        assert_eq!(known_by_name("@imageres.dll,-21798", expand, windows), None);
+        assert_eq!(known_by_name("@shell32.dll,x", expand, windows), None);
+    }
+
+    /// A name with its path counts only in the Windows folder.
+    #[cfg(windows)]
+    #[test]
+    fn windows_own_folder_names_count_only_from_windows() {
+        let windows = Path::new(r"C:\Windows");
+        let expand = |s: &str| s.replace("%SystemRoot%", r"C:\Windows");
+        assert_eq!(
+            known_by_name(
+                r"@%SystemRoot%\system32\shell32.dll,-21798",
+                expand,
+                windows
+            ),
+            Some(KnownFolder::Downloads)
+        );
+        assert_eq!(
+            known_by_name(
+                r" @C:\WINDOWS\System32\shell32.dll, -21770 ",
+                expand,
+                windows
+            ),
+            Some(KnownFolder::Documents)
+        );
+        assert_eq!(
+            known_by_name(r"@D:\tools\shell32.dll,-21798", expand, windows),
+            None
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@ use super::*;
 /// position while closed, the next start resumes from the checkpoint instead of rebuilding,
 /// and earlier recorded changes are kept.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn checkpoints_avoid_rebuilding_after_the_journal_wraps() {
     let (dir, cache, _tmp) = temp_cache("checkpoint");
     let fs = FakeFs::new();
@@ -57,6 +58,7 @@ fn checkpoints_avoid_rebuilding_after_the_journal_wraps() {
 /// With the journal: a merge saves an index that already holds the changes, a checkpoint for
 /// it follows, and a restart after the journal wrapped picks both up without a rewalk.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn merged_changes_survive_a_restart() {
     let (_, cache, _tmp) = temp_cache("merge");
     let a = Path::new(r"C:\a");
@@ -110,6 +112,7 @@ fn merged_changes_survive_a_restart() {
 /// checkpoint at every tick: it is written once enough changed or the last one is old
 /// enough, and the final state still makes it to disk.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn checkpoints_are_spaced_out_under_steady_churn() {
     let (_, cache, _tmp) = temp_cache("churn");
     let a = Path::new(r"C:\a");
@@ -163,6 +166,122 @@ fn checkpoints_are_spaced_out_under_steady_churn() {
     assert_eq!(fs.read_dir_calls(), walked, "no rewalk");
     assert_eq!(found(&svc, "last-report"), [r"C:\a\last-report.txt"]);
     assert_eq!(svc.last_rebuild(), None);
+    drop(svc);
+}
+
+/// Changes to a few files in `dir`, one every few ms (faster than they settle), until dropped:
+/// a busy system drive, where the queue of changes to stat is hardly ever empty.
+struct Churn {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Churn {
+    fn start(fs: &Arc<FakeFs>, journal: &Arc<FakeJournal>, dir: &Path) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (fs, journal, dir, stopped) = (
+            Arc::clone(fs),
+            Arc::clone(journal),
+            dir.to_path_buf(),
+            Arc::clone(&stop),
+        );
+        let thread = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stopped.load(Ordering::Relaxed) {
+                let name = format!("tmp-{}.obj", i % 5);
+                fs.add_file(&dir, &name, i);
+                journal.push(dir.join(&name), false);
+                i += 1;
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Churn {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// #1389: with changes coming faster than they settle, the queue was never empty when a
+/// checkpoint was due, so none was written: the one on disk kept its old position, and every
+/// start replayed from there. Now the checkpoint moves on while changes keep coming, a restart
+/// resumes from it and finds what changed while closed (even after the journal wrapped past the
+/// build-time position), and the checkpoint moves on again.
+#[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn checkpoints_move_on_while_changes_keep_coming() {
+    let (_, cache, _tmp) = temp_cache("busy");
+    let root = Path::new(r"C:\");
+    let a = Path::new(r"C:\a");
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        a,
+        vec![Entry::new("old-report.txt", EntryKind::File, 1, None, 0)],
+    );
+    let journal = FakeJournal::new(6);
+    {
+        let svc = IndexService::start(
+            Arc::clone(&fs) as Arc<dyn Fs>,
+            journal_opts(&cache, &journal),
+            || {},
+        );
+        wait("first build", || ready(&svc) && svc.status().live);
+        let churn = Churn::start(&fs, &journal, a);
+        fs.add_file(a, "kept-report.txt", 1);
+        journal.push(a.join("kept-report.txt"), false);
+        let after_kept = journal.cursor(root).expect("position");
+        wait("followed", || found(&svc, "kept-report").len() == 1);
+        wait(
+            "checkpoint past the change while changes keep coming",
+            || svc.checkpointed(0).is_some_and(|c| c.usn >= after_kept.usn),
+        );
+        drop(churn);
+        wait("checkpoint with the last change", || {
+            svc.checkpoint_is_current()
+        });
+    }
+    // While closed: the journal wraps past the build-time position, and a file is added.
+    journal.forget_all();
+    fs.add_file(a, "closed-report.txt", 1);
+    journal.push(a.join("closed-report.txt"), false);
+    let after_closed = journal.cursor(root).expect("position");
+
+    let svc = IndexService::start(
+        Arc::clone(&fs) as Arc<dyn Fs>,
+        journal_opts(&cache, &journal),
+        || {},
+    );
+    wait("resumed from the checkpoint", || {
+        ready(&svc) && svc.status().live
+    });
+    wait("the change made while closed replayed", || {
+        found(&svc, "closed-report").len() == 1
+    });
+    assert_eq!(found(&svc, "closed-report"), [r"C:\a\closed-report.txt"]);
+    assert_eq!(found(&svc, "kept-report"), [r"C:\a\kept-report.txt"]);
+    assert_eq!(svc.last_rebuild(), None, "no rebuild");
+    let churn = Churn::start(&fs, &journal, a);
+    fs.add_file(a, "later-report.txt", 1);
+    journal.push(a.join("later-report.txt"), false);
+    let after_later = journal.cursor(root).expect("position");
+    assert!(after_later.usn > after_closed.usn);
+    wait("followed after the restart", || {
+        found(&svc, "later-report").len() == 1
+    });
+    wait("checkpoint moves on after the restart", || {
+        svc.checkpointed(0)
+            .is_some_and(|c| c.usn >= after_later.usn)
+    });
+    drop(churn);
     drop(svc);
 }
 

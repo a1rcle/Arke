@@ -85,6 +85,7 @@ impl Explorer {
             .cursor_pointer()
             .child(
                 check_box(state, picking)
+                    .debug_selector(move || format!("item-check-{ix}"))
                     .group_hover(Self::check_group(ix), gpui::Styled::visible),
             )
             // Handle it here so the row never sees it: no select-only, no drag, no open on double
@@ -104,7 +105,7 @@ impl Explorer {
         if let Some(view) = self.view() {
             self.selection.toggle(&view, ix);
             self.cursor = Some(ix);
-            self.press.narrow_to = None;
+            self.press.on_release = None;
             cx.notify();
         }
     }

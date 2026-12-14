@@ -250,7 +250,7 @@ mod fake {
 
         /// Makes [`Journal::list`] return for `root` what the index service lists of what `fs`
         /// holds there: breadth first, each folder's items together, nothing from inside the
-        /// folders it doesn't go into ([`crate::index::descends_into`]).
+        /// folders it doesn't go into ([`crate::index::lists_into`]).
         pub fn set_listing_from(&self, fs: &dyn crate::fs::Fs, root: impl Into<PathBuf>) {
             let root = root.into();
             let mut listing: Vec<Listed> = Vec::new();
@@ -270,7 +270,7 @@ mod fake {
                         mtime: 0,
                         link: matches!(entry.kind, crate::entry::EntryKind::Link { .. }),
                     });
-                    if crate::index::descends_into(&entry) {
+                    if crate::index::lists_into(&entry) {
                         queue.push_back((dir.join(&*entry.name), ix));
                     }
                 }

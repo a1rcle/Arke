@@ -27,13 +27,9 @@ fn shown_text(v: &Explorer, cx: &App) -> Option<String> {
     v.preview.read(cx).shown()?.body.text()
 }
 
-fn size_row(v: &Explorer, cx: &App) -> Option<String> {
-    let label = t!("col.size").to_string();
-    v.preview
-        .read(cx)
-        .preview_info_for_test()
-        .into_iter()
-        .find_map(|(k, value)| (k == label).then_some(value))
+/// The Info list's size, as a screen reader reads it.
+fn size_row(cx: &mut VisualTestContext) -> Option<String> {
+    super::preview_info::info_value(cx, &t!("col.size"))
 }
 
 /// Notepad writing in place: truncates, then writes.
@@ -111,12 +107,12 @@ fn save_and_check(tag: &str, save: fn(&Path, &str), cx: &mut TestAppContext) {
     wait_until_app(cx, &view, "previewed", |v, cx| {
         shown_text(v, cx).is_some_and(|t| t.contains("old"))
     });
-    let before = view.update(cx, |v, cx| {
-        (
-            size_row(v, cx),
-            v.preview.read(cx).shown().map(|p| p.entry.modified),
-        )
-    });
+    let before = (
+        size_row(cx),
+        view.update(cx, |v, cx| {
+            v.preview.read(cx).shown().map(|p| p.entry.modified)
+        }),
+    );
     // Different write times even on a coarse clock.
     std::thread::sleep(Duration::from_millis(50));
     let text = "the saved text, longer than before";
@@ -125,12 +121,12 @@ fn save_and_check(tag: &str, save: fn(&Path, &str), cx: &mut TestAppContext) {
     wait_until_app(cx, &view, "the saved text", |v, cx| {
         shown_text(v, cx).is_some_and(|t| t.contains(text))
     });
-    let after = view.update(cx, |v, cx| {
-        (
-            size_row(v, cx),
-            v.preview.read(cx).shown().map(|p| p.entry.modified),
-        )
-    });
+    let after = (
+        size_row(cx),
+        view.update(cx, |v, cx| {
+            v.preview.read(cx).shown().map(|p| p.entry.modified)
+        }),
+    );
     assert_ne!(before.0, after.0, "{tag}: the size row stayed");
     assert_ne!(before.1, after.1, "{tag}: the modified time stayed");
     eprintln!(

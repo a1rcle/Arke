@@ -2,9 +2,11 @@
 //! The page itself is in `home.rs`; this handles open/close, the top bar, and yielding on navigation.
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*, px, svg,
+    AnyElement, App, ClickEvent, Context, Entity, Subscription, Window, div, prelude::*, px,
 };
 use rust_i18n::t;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::Workspace;
@@ -31,17 +33,23 @@ fn sidebar_favorites(places: &[crate::shell::Place], cx: &mut App) -> Vec<Favori
 /// The Home row at the top of the sidebar.
 impl super::sidebar::Sidebar {
     /// Sidebar Home button. Shows as selected while open; clicking again closes it. `None` while
-    /// Home is hidden (#323): a right click on it offers that.
-    pub(super) fn render_home_button(&self, cx: &App) -> Option<gpui::Stateful<gpui::Div>> {
+    /// Home is hidden (#323): a right click on it offers that. `in_list`: drawn among the places,
+    /// where the sections were arranged to put it (R-10), rather than above them.
+    pub(super) fn render_home_button(
+        &self,
+        in_list: bool,
+        cx: &App,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         use crate::settings::SidebarSection;
         if super::sidebar::section_hidden(SidebarSection::Home, cx) {
             return None;
         }
         let open = self.props.home_open;
         // Lined up with the first row beside it, under the title row both share (#574): the tab
-        // strip with tabs on top, the pane's row of buttons with tabs in the sidebar. Centered
-        // on that row, so its text sits on the same line as the tabs' or the path bar's.
-        let beside = if Workspace::horizontal_tabs(cx) {
+        // strip with tabs on top in their own row, the pane's row of buttons with tabs in the
+        // sidebar or in the title bar. Centered on that row, so its text sits on the same line
+        // as the tabs' or the path bar's.
+        let beside = if Workspace::strip_own_row(cx) {
             theme::h_bar()
         } else {
             theme::h_ctx()
@@ -51,12 +59,23 @@ impl super::sidebar::Sidebar {
             .id("open-home")
             .debug_selector(|| "open-home".to_owned())
             .a11y(gpui::Role::Link, t!("home.title"))
+            // Where the layout editor finds Home's section (`layout/marks.rs`).
+            .map(|d| {
+                use crate::layout::marks::{Mark, mark};
+                mark(d, Mark::Item(crate::layout::Item::Home))
+            })
             .relative()
             .flex_none()
             .h(theme::h_row_side())
-            .mt(lead)
-            .mx(theme::s_8())
-            .mb(theme::s_4())
+            // Among the places it is one of their rows, inside their padding.
+            .when(!in_list, |d| {
+                d.mt(lead)
+                    // The places and tabs' left edge, so its icon and text line up with theirs
+                    // (#686).
+                    .ml(theme::s_12())
+                    .mr(theme::s_8())
+                    .mb(theme::s_4())
+            })
             .pl(theme::s_8())
             .flex()
             .items_center()
@@ -73,13 +92,15 @@ impl super::sidebar::Sidebar {
             .on_click(self.on_window(move |this, e: &ClickEvent, window, cx| {
                 // Home while it is shown stays: closing it would close the tab that was
                 // opened for it (#581), and File Explorer's Home doesn't toggle either.
-                this.open_home(e.modifiers().control, window, cx);
+                if !this.ctrl_clicked_page(super::pages::PageKind::Home, e.modifiers(), window, cx) {
+                    this.open_home(false, window, cx);
+                }
             }))
             // Middle click opens it in a new tab behind.
             .on_mouse_down(
                 gpui::MouseButton::Middle,
-                self.on_window(|this, _: &gpui::MouseDownEvent, window, cx| {
-                    this.open_page_in_background(super::pages::PageKind::Home, window, cx);
+                self.on_window(|this, e: &gpui::MouseDownEvent, window, cx| {
+                    this.open_page_in_background(super::pages::PageKind::Home, e.modifiers.control, window, cx);
                 }),
             )
             .on_mouse_down(
@@ -191,6 +212,21 @@ impl Workspace {
         self.open_home_as(new_tab, new_tab, window, cx);
     }
 
+    /// Up from the root of `drive` (#878): Home opens in this tab, as the path bar's Home item
+    /// opens it, with the keyboard on the card of the drive that was left, so a screen reader
+    /// says where it landed.
+    pub(super) fn open_home_from_drive(
+        &mut self,
+        drive: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_home(false, window, cx);
+        if let Some(page) = self.home_here() {
+            page.view.update(cx, |home, cx| home.pick_drive(drive, cx));
+        }
+    }
+
     /// Ctrl+T (and the New tab buttons) set to Home: always a new tab with Home, even when Home
     /// is already open somewhere. Every tab has its own Home page, so the others stay as they are.
     pub(super) fn open_home_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -275,20 +311,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// What a folder tile on Home does (tests drive it without the page's own events).
-    #[cfg(test)]
-    pub(super) fn home_opens_folder(
-        &mut self,
-        path: std::path::PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(page) = self.home_here() {
-            let view = page.view.clone();
-            self.on_home_event(&view, &HomeEvent::OpenFolder(path), window, cx);
-        }
-    }
-
     pub(super) fn close_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.take_home_here() {
             self.dismiss_page(&page.owner, window, cx);
@@ -317,6 +339,11 @@ impl Workspace {
             HomeEvent::FileMenu { path, position } => {
                 let items = super::sidebar::file_menu(path);
                 self.open_sidebar_menu(*position, items, cx);
+                return;
+            }
+            HomeEvent::RenameFavorite(path) => {
+                let action = super::sidebar::SidebarAction::RenameFavorite(path.clone());
+                self.run_sidebar_action(action, window, cx);
                 return;
             }
             // Home's favorites are the sidebar's: reordering them on Home saves the same order.
@@ -364,6 +391,7 @@ impl Workspace {
             | HomeEvent::PlaceMenu { .. }
             | HomeEvent::FavoriteMenu { .. }
             | HomeEvent::FileMenu { .. }
+            | HomeEvent::RenameFavorite(_)
             | HomeEvent::MoveFavorite { .. }
             | HomeEvent::Search { .. } => {}
             HomeEvent::Reveal(path) => {
@@ -418,6 +446,7 @@ impl Workspace {
             | HomeEvent::PlaceMenu { .. }
             | HomeEvent::FavoriteMenu { .. }
             | HomeEvent::FileMenu { .. }
+            | HomeEvent::RenameFavorite(_)
             | HomeEvent::MoveFavorite { .. }
             | HomeEvent::Search { .. } => {
                 return false;
@@ -486,26 +515,68 @@ impl Workspace {
         });
     }
 
+    /// Gives the Home page shown the custom icons of the favorites that have one (#274), at the
+    /// size its cards draw them, asked of the media cache each frame it is drawn (so it keeps
+    /// them) as the sidebar's tiles ask for theirs. None while the favorites are hidden.
+    pub(super) fn home_sync_favorite_images(&self, window: &Window, cx: &mut Context<Self>) {
+        let Some(page) = self.home_here() else {
+            return;
+        };
+        let places = Arc::clone(&self.active_view().read(cx).places);
+        let favorites = sidebar_favorites(&places, cx);
+        let images = self.home_favorite_images(&favorites, window.scale_factor(), cx);
+        page.view
+            .update(cx, |home, cx| home.set_favorite_images(images, cx));
+    }
+
+    fn home_favorite_images(
+        &self,
+        favorites: &[Favorite],
+        scale: f32,
+        cx: &mut Context<Self>,
+    ) -> HashMap<PathBuf, Arc<gpui::RenderImage>> {
+        use crate::media::MediaKey;
+        if favorites.is_empty()
+            || super::sidebar::section_hidden(crate::settings::SidebarSection::Favorites, cx)
+        {
+            return HashMap::new();
+        }
+        let media = self.active_view().read(cx).media.clone();
+        let px = crate::media::icon_source_px(f32::from(crate::home::card_icon()), scale);
+        let keys: Vec<(PathBuf, MediaKey)> = media.update(cx, |m, _| {
+            favorites
+                .iter()
+                // Drive roots have no desktop.ini of their own to show.
+                .filter(|(path, ..)| path.parent().is_some() && m.media_allowed(path))
+                .map(|(path, ..)| (path.clone(), MediaKey::favorite_icon(path.clone(), px)))
+                .collect()
+        });
+        let workspace = cx.entity_id();
+        let wanted: Vec<MediaKey> = keys.iter().map(|(_, key)| key.clone()).collect();
+        media.update(cx, |m, cx| m.want(workspace, wanted, cx));
+        let store = media.read(cx);
+        keys.into_iter()
+            .filter_map(|(path, key)| Some((path, store.get(&key)?)))
+            .collect()
+    }
+
+    /// "Remove from recent files" (#696): the row goes at once, the shortcut after it.
+    pub(in crate::workspace) fn remove_recent_on_home(
+        &self,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(page) = self.home_here() {
+            page.view
+                .update(cx, |home, cx| home.remove_recent(path, cx));
+        }
+    }
+
     /// Reloads on window activation; recent files may have changed.
     pub(super) fn home_refresh(&self, cx: &mut App) {
         for page in &self.pages.homes {
             page.view.update(cx, HomePage::reload);
         }
-    }
-
-    /// Recent files the Home page lists (`None` while loading or closed).
-    #[cfg(test)]
-    pub(crate) fn home_recent_for_test(&self, cx: &App) -> Option<Vec<std::path::PathBuf>> {
-        self.home_here()?.view.read(cx).recent_for_test()
-    }
-
-    /// The favorites Home lists, as `(path, name)` (`None` while closed).
-    #[cfg(test)]
-    pub(crate) fn home_favorites_for_test(
-        &self,
-        cx: &App,
-    ) -> Option<Vec<(std::path::PathBuf, String)>> {
-        Some(self.home_here()?.view.read(cx).favorites_for_test())
     }
 
     /// Home's favorite card `path` during a drag: whether it is the one lifted, and where it
@@ -517,19 +588,6 @@ impl Workspace {
         cx: &App,
     ) -> Option<(bool, Option<(f32, f32)>)> {
         Some(self.home_here()?.view.read(cx).card_drag_for_test(path))
-    }
-
-    /// The card under Home's keyboard cursor (`None` while closed or with no ring and nothing
-    /// picked).
-    #[cfg(test)]
-    pub(crate) fn home_cursor_for_test(&self, cx: &App) -> Option<String> {
-        self.home_here()?.view.read(cx).cursor_for_test()
-    }
-
-    /// Whether Home draws its recent files section (tests).
-    #[cfg(test)]
-    pub(crate) fn home_recent_shown_for_test(&self, cx: &App) -> Option<bool> {
-        Some(self.home_here()?.view.read(cx).recent_shown_for_test())
     }
 
     /// Home page for the content area, or `None` when closed.
@@ -545,37 +603,40 @@ impl Workspace {
         // keyboard back to the page when done.
         let focus = self.home_focus(cx)?;
         let view = self.active_view().clone();
-        let path_row = view.update(cx, |e, cx| e.render_home_path_row(focus, window, cx));
-        let top_bar = div()
-            .h(theme::h_bar())
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(theme::s_2())
-            .pr(theme::s_8())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .px(theme::s_8())
-                    .child(
-                        svg()
-                            .path(Icon::KfHome.path())
-                            .size(theme::icon())
-                            .text_color(theme::text_muted()),
-                    )
-                    .child(
-                        div()
-                            .font_weight(theme::FW_STRONG)
-                            .child(t!("home.title").into_owned()),
-                    ),
-            )
-            .child(super::drag_area("home-drag", cx).flex_1().h_full())
-            .children(search.map(crate::page_filter::title_slot))
-            .child(super::drag_area("home-drag-end", cx).flex_1().h_full())
-            .child(crate::explorer::caption_buttons(window));
+        // Tabs in the title bar: no title row of the page's own (the window's has the tabs); the
+        // search box ends the path row, after the path box, as in File Explorer.
+        let in_title = Self::tabs_in_title(cx);
+        let in_row = search
+            .clone()
+            .filter(|_| in_title)
+            .map(IntoElement::into_any_element);
+        let path_row = view.update(cx, |e, cx| {
+            e.render_home_path_row(focus, in_row, window, cx)
+        });
+        // The pane's notices, which Home covers: one about a drive ejected from its card, a
+        // favorite taken off, or anything else done from here shows on Home too.
+        let toasts = view.update(cx, |e, cx| e.render_toast_stack(cx));
+        let top_bar = (!in_title).then(|| {
+            let middle = Self::page_title_middle(
+                t!("home.title").into_owned(),
+                Icon::KfHome,
+                search.map(IntoElement::into_any_element),
+                ["home-drag", "home-drag-end"],
+                &cx.entity().downgrade(),
+                window,
+                cx,
+            );
+            div()
+                .h(theme::h_bar())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(theme::s_2())
+                .pr(theme::s_8())
+                .children(Self::page_lead(cx))
+                .children(middle)
+                .children(Self::page_caption(window, cx))
+        });
         Some(
             div()
                 .id("home-page")
@@ -584,7 +645,7 @@ impl Workspace {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(top_bar)
+                .children(top_bar)
                 .children(self.tab_strip_under_bar(window, cx))
                 .child(
                     div()
@@ -600,7 +661,8 @@ impl Workspace {
                         .shadow(theme::elev_2())
                         .overflow_hidden()
                         .child(path_row)
-                        .child(div().flex().flex_1().min_h_0().child(page.view.clone())),
+                        .child(div().flex().flex_1().min_h_0().child(page.view.clone()))
+                        .children(toasts),
                 )
                 .into_any_element(),
         )

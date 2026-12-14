@@ -8,6 +8,7 @@ use gpui::{App, ClickEvent, Context, FocusHandle, KeyBinding, Window, actions, d
 use rust_i18n::t;
 
 use super::settings_panel::{SettingsPanel, card};
+use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::components::{Button, ButtonVariant, Dialog, DialogButtons, DialogWidth, error_line};
 use crate::motion::Leaving;
@@ -119,18 +120,6 @@ impl SettingsPanel {
         }
     }
 
-    /// Opens the confirmation as the About page's button does (tests).
-    #[cfg(test)]
-    pub(crate) fn open_uninstall_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ask_uninstall(window, cx);
-    }
-
-    /// Whether the confirmation is open, and with "Keep my settings" ticked (tests).
-    #[cfg(test)]
-    pub(crate) fn uninstall_ask_for_test(&self) -> Option<bool> {
-        self.uninstall.as_ref().map(|a| a.keep_settings)
-    }
-
     /// The confirmation over the settings page (or one cancelled, fading out), or `None` when
     /// closed.
     pub(super) fn render_uninstall_dialog(
@@ -217,7 +206,12 @@ impl SettingsPanel {
                 })
                 .child(div().child(t!("uninstall.closes_note").into_owned())),
         )
-        .children(ask.error.clone().map(error_line))
+        // Read out as it appears: the keyboard stays on the button.
+        .children(ask.error.clone().map(|error| {
+            error_line(error.clone())
+                .id("uninstall-error")
+                .a11y_live(gpui::Role::Alert, error)
+        }))
         .buttons(
             DialogButtons::new(
                 Button::new("uninstall-cancel", t!("confirm.cancel").into_owned()).on_click(

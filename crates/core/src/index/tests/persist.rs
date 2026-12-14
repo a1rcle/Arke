@@ -130,6 +130,7 @@ fn reads_ahead_only_with_memory_to_spare() {
 /// Sizes take 4 bytes; 4 GiB - 1 and more go to a table of their own and come back exact,
 /// in memory, read back and mapped, for searches and size filters alike.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn big_sizes_round_trip() {
     const GIB4: u64 = 1 << 32;
     let edge = [0, 1, GIB4 - 2, GIB4 - 1, GIB4, GIB4 + 1, 5 << 40, u64::MAX];

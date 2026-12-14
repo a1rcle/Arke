@@ -4,6 +4,7 @@ use super::*;
 use crate::index_service::journal::gap_wait;
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn journal_catches_up_on_changes_made_while_closed() {
     let (_, cache, _tmp) = temp_cache("catchup");
     let me = Path::new(r"C:\Users\me");
@@ -61,6 +62,7 @@ fn journal_catches_up_on_changes_made_while_closed() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn journal_gaps_trigger_a_rebuild() {
     let (_, cache, _tmp) = temp_cache("gap");
     let fs = FakeFs::new();
@@ -101,6 +103,7 @@ fn journal_gaps_trigger_a_rebuild() {
 /// starts again from the last position, which still gets the changes made meanwhile, and
 /// nothing is walked again.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_service_going_away_is_followed_again_not_rebuilt() {
     let (_, cache, _tmp) = temp_cache("refollow");
     let fs = FakeFs::new();

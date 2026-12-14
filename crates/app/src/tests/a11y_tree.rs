@@ -149,6 +149,7 @@ fn window_following(
 /// Every control of the main window, Settings (with every section opened the way a screen reader
 /// does, through Expand), the command palette and Quick look has a name.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn every_control_is_named(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     let main = tree(cx);
@@ -212,6 +213,7 @@ fn every_control_is_named(cx: &mut TestAppContext) {
 
 /// F6 takes the focus round the areas, and a screen reader is told where it is each time.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn f6_names_each_area(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     // The tree shows "w" once its parents are read on a background thread; F6 before that has
@@ -252,6 +254,7 @@ fn f6_names_each_area(cx: &mut TestAppContext) {
 /// still reaches the sidebar, on the nearest row above the folder (File Explorer lands on its own
 /// row), and the arrows move on to rows a screen reader can name.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_sidebar_is_usable_from_the_keyboard_when_the_tree_does_not_follow(cx: &mut TestAppContext) {
     let (_ws, cx) = window_following(cx, false);
     cx.simulate_keystrokes("f6");
@@ -276,7 +279,7 @@ fn the_sidebar_is_usable_from_the_keyboard_when_the_tree_does_not_follow(cx: &mu
 /// Escape goes back to the list (#322).
 #[gpui::test]
 fn the_pane_row_works_from_the_keyboard(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    let (_ws, cx) = window(cx);
     // The list, the sidebar, the path bar, then the row.
     for _ in 0..3 {
         cx.simulate_keystrokes("f6");
@@ -334,41 +337,113 @@ fn the_pane_row_works_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(focused(&tree(cx)), first, "Home goes to the first");
 
     cx.simulate_keystrokes("escape");
-    let region = cx.update(|window, cx| ws.read(cx).region_for_test(window, cx));
+    let region = super::sidebar_keys::keyboard_region(cx);
     assert_eq!(region, "list", "Escape goes back to the list");
 }
 
-/// The search panel (scope, filters, contents) and the pane row (sort, view, preview, split...)
-/// are one Tab stop each: from the search box a single Tab enters the panel, a second one leaves it
-/// for the list, and the arrows reach every control inside. Tab goes over the row's buttons in one
-/// step (#322).
+/// The search panel (scope, filters, contents) is no Tab stop: Tab goes from the search box to
+/// the list, as in File Explorer (#795), Alt+Down enters the panel, the arrows reach every
+/// control inside and Tab leaves it. The pane row (sort, view, preview, split...) is one Tab stop:
+/// Tab goes over its buttons in one step (#322).
+/// With subfolders as the default scope, the box still shows the folder until something is typed,
+/// as File Explorer's does: Tab goes on from the empty box to the folder's own files, not to an
+/// empty list of results, and the first character starts the subfolder search (#795).
 #[gpui::test]
-fn the_search_panel_and_the_pane_row_are_one_tab_stop_each(cx: &mut TestAppContext) {
-    use crate::explorer::scope::{PanelItem, Scope};
-    use arke_core::index_query::Facet;
-    let (ws, cx) = window(cx);
+fn an_empty_search_box_leaves_the_folder_in_the_list(cx: &mut TestAppContext) {
+    use crate::explorer::scope::Scope;
+    let (_ws, cx) = window(cx);
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.search_default = Scope::Subfolders, cx);
+        });
+    });
     let stop = |cx: &mut VisualTestContext| {
         tree(cx);
-        cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx))
+        super::sidebar_keys::keyboard_stop(cx)
     };
-    let view = ws.update(cx, |ws, _| ws.active_view().clone());
-    let panel = |cx: &mut VisualTestContext| {
-        cx.update(|window, cx| view.update(cx, |v, _| v.panel_state_for_test(window)))
+    // The list's name and how many rows it has.
+    let list = |cx: &mut VisualTestContext| {
+        super::screen::connect(cx);
+        let screen = super::screen::Screen::read(cx);
+        let node = screen
+            .nodes()
+            .find(|n| n.made_as("file-list"))
+            .expect("a file list");
+        let rows = node
+            .descendants()
+            .iter()
+            .filter(|n| n.role() == "ListBoxOption")
+            .count();
+        (node.label().to_owned(), rows)
     };
+    let folder = list(cx);
+    assert!(folder.1 > 0, "{folder:?}");
+
+    let mut tabs = 0;
+    while stop(cx) != "search" {
+        cx.simulate_keystrokes("tab");
+        tabs += 1;
+        assert!(tabs < 10, "Tab never reaches the search box");
+    }
+    let focused = super::screen::Screen::read(cx)
+        .focused()
+        .map_or_else(String::new, |n| n.label().to_owned());
+    assert!(
+        focused.contains("subfolders"),
+        "the box says where it will search: {focused}"
+    );
+    assert_eq!(
+        list(cx),
+        folder,
+        "the list stays the folder's while the box is empty"
+    );
+
+    cx.simulate_keystrokes("tab");
+    assert_eq!(stop(cx), "list0");
+    assert_eq!(list(cx), folder, "Tab reaches the folder's files");
+
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(stop(cx), "search");
+    cx.simulate_input("a");
+    let searching = list(cx).0;
+    assert!(
+        searching.contains("subfolders"),
+        "the first character searches the subfolders: {searching}"
+    );
+}
+
+#[gpui::test]
+fn tab_passes_the_search_panel_and_crosses_the_pane_row(cx: &mut TestAppContext) {
+    use crate::explorer::scope::{PanelItem, Scope};
+    use arke_core::index_query::Facet;
+    let (_ws, cx) = window(cx);
+    let stop = |cx: &mut VisualTestContext| {
+        tree(cx);
+        super::sidebar_keys::keyboard_stop(cx)
+    };
+    let panel = super::search::panel_read;
+    let on = super::search::panel_name;
 
     cx.simulate_keystrokes("ctrl-f");
     assert_eq!(stop(cx), "search");
     assert!(!panel(cx).0, "the box has the keyboard");
     cx.simulate_keystrokes("tab");
+    assert_eq!(stop(cx), "list0", "Tab passes the panel by");
+    cx.simulate_keystrokes("shift-tab");
     assert_eq!(stop(cx), "search");
-    assert_eq!(panel(cx), (true, PanelItem::Scope(Scope::Here), None));
+    cx.simulate_keystrokes("alt-down");
+    assert_eq!(stop(cx), "search");
+    assert_eq!(
+        panel(cx),
+        (true, Some(on(PanelItem::Scope(Scope::Here))), None)
+    );
     // Every control of the panel is reached with the arrows, not with more Tabs.
     cx.simulate_keystrokes("down");
-    assert_eq!(panel(cx).1, PanelItem::Filter(Facet::Type));
+    assert_eq!(panel(cx).1, Some(on(PanelItem::Filter(Facet::Type))));
     cx.simulate_keystrokes("down");
-    assert_eq!(panel(cx).1, PanelItem::Contents);
+    assert_eq!(panel(cx).1, Some(on(PanelItem::Contents)));
     cx.simulate_keystrokes("tab");
-    assert_eq!(stop(cx), "list0", "the second Tab leaves the panel");
+    assert_eq!(stop(cx), "list0", "Tab leaves the panel");
 
     // Backwards: the box, then the row.
     cx.simulate_keystrokes("shift-tab");
@@ -403,7 +478,7 @@ fn a_screen_reader_can_press_and_open(cx: &mut TestAppContext) {
         gpui::AccessibleAction::Click,
     );
     assert_eq!(
-        ws.update(cx, |ws, cx| ws.all_paths_for_test(cx))[0].len(),
+        ws.update(cx, |ws, cx| all_pane_paths(ws, cx))[0].len(),
         2,
         "split by Click"
     );
@@ -422,15 +497,16 @@ fn a_screen_reader_can_press_and_open(cx: &mut TestAppContext) {
 /// header buttons (there even while nothing has finished) and a running job's Cancel.
 #[gpui::test]
 fn the_ops_list_is_named(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    let (_ws, cx) = window(cx);
     let _running = cx.update(|_, cx| {
         crate::op_center::OpCenter::begin(cx, "op.copy", Some(("a.txt".to_owned(), 4))).1
     });
-    let view = ws.update(cx, |ws, _| ws.active_view().clone());
-    view.update(cx, |v, cx| {
-        v.ops_list.open_for_test();
-        cx.notify();
-    });
+    // Its button pressed where it is drawn.
+    tree(cx);
+    let button = cx
+        .debug_bounds("op-center")
+        .expect("the operation center's button");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
     let t = tree(cx);
     assert_eq!(unnamed(&t), Vec::<String>::new(), "operation center open");
     assert_eq!(role(named(&t, &t!("ops.center_title"))), "List");
@@ -487,6 +563,7 @@ fn a_pinned_drive_is_named_like_the_drive(cx: &mut TestAppContext) {
 /// and only the current folder's row says it is selected, so a screen reader doesn't call every
 /// row "not selected" (#322).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn sidebar_tree_rows_tell_their_level(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     let t = tree_with_here(cx);
@@ -542,6 +619,7 @@ fn parent_key<'a>(tree: &'a Value, key: &str) -> Option<&'a str> {
 /// row in the tree: NVDA counts a row's level from the rows it is under, and read every row as
 /// "level 1" (#322).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn sidebar_tree_rows_sit_under_their_parent(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     let t = tree_with_here(cx);
@@ -575,6 +653,7 @@ fn sidebar_tree_rows_sit_under_their_parent(cx: &mut TestAppContext) {
 /// languages, is shown (and read out) by that name; a folder without the read-only or system
 /// attribute keeps its own, as in File Explorer (#370).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "desktop.ini names")]
 fn a_folder_shows_the_name_its_desktop_ini_gives(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -641,6 +720,7 @@ fn the_context_menu_tells_its_highlighted_row(cx: &mut TestAppContext) {
 /// keyboard is on it, tells whether it is open, and opens by Enter and by a screen reader's
 /// Expand.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_similar_results_row_reads_as_the_focused_item(cx: &mut TestAppContext) {
     use crate::explorer::similar::SimilarRow;
     let fs = FakeFs::new();
@@ -710,6 +790,8 @@ const KEYED: &[&str] = &[
     "CheckBox",
     "ComboBox",
     "Link",
+    // A row of the keyboard shortcuts list is a stop of its own (#881).
+    "ListItem",
     "RadioButton",
     "Slider",
     "Switch",
@@ -733,6 +815,8 @@ fn settings_controls(tree: &Value) -> std::collections::BTreeSet<String> {
                 label(node),
                 "Minimize" | "Maximize" | "Restore" | "Close window"
             )
+            // A control that can't be used isn't a stop ("Reset all" with nothing to reset).
+            && node["aria"]["disabled"] != Value::Bool(true)
             && !(role(node) == "RadioButton"
                 && node["aria"]["toggled"] != Value::String("True".into()))
         {
@@ -753,6 +837,7 @@ fn settings_controls(tree: &Value) -> std::collections::BTreeSet<String> {
 /// Tab reaches every control of Settings, on every page with every section open, and goes round
 /// to the categories after the last one (#322).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tab_reaches_every_settings_control(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     cx.dispatch_action(crate::workspace::OpenSettings);
@@ -851,9 +936,9 @@ fn settings_at(cx: &mut VisualTestContext, down: usize) {
 #[gpui::test]
 fn settings_work_from_the_keyboard(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
-    settings_at(cx, 1);
+    settings_at(cx, 2);
     let t = tree(cx);
-    assert_eq!(focus_desc(&t).as_deref(), Some("Tab Files and folders"));
+    assert_eq!(focus_desc(&t).as_deref(), Some("Tab Browsing"));
 
     cx.simulate_keystrokes("tab");
     assert_eq!(
@@ -875,72 +960,77 @@ fn settings_work_from_the_keyboard(cx: &mut TestAppContext) {
         on_categories(&tree(cx)),
         "Shift+Tab goes back to the categories"
     );
-    cx.simulate_keystrokes("down tab");
-    assert_eq!(focus_desc(&tree(cx)).as_deref(), Some("ComboBox View"));
-    let before = settings_now(cx).default_view;
+    // File operations, whose first control is a dropdown.
+    cx.simulate_keystrokes("down down down tab");
+    assert_eq!(focus_desc(&tree(cx)).as_deref(), Some(DRAG_COMBO));
+    let before = settings_now(cx).drag_default;
     press(cx, "enter");
     assert_eq!(
-        named(&tree(cx), "View")["aria"]["expanded"],
+        named(&tree(cx), DRAG)["aria"]["expanded"],
         Value::Bool(true),
         "Enter opens the list"
     );
     cx.simulate_keystrokes("down");
     press(cx, "enter");
     assert_ne!(
-        settings_now(cx).default_view,
+        settings_now(cx).drag_default,
         before,
-        "Down and Enter pick the next view"
+        "Down and Enter pick the next choice"
     );
     assert_eq!(
         focus_desc(&tree(cx)).as_deref(),
-        Some("ComboBox View"),
+        Some(DRAG_COMBO),
         "the focus stays"
     );
 }
+
+/// Settings › File operations' first control: what a drag with no key held does.
+const DRAG: &str = "Dragging files with no key held";
+const DRAG_COMBO: &str = "ComboBox Dragging files with no key held";
 
 /// A closed dropdown changes its value with the arrows, Home and End, as a Windows combo box
 /// does, and Alt+Down opens the list (#322).
 #[gpui::test]
 fn arrows_change_a_closed_dropdown(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
-    settings_at(cx, 1);
-    cx.simulate_keystrokes("down tab");
-    assert_eq!(focus_desc(&tree(cx)).as_deref(), Some("ComboBox View"));
-    let combo = |t: &Value| named_as(t, "ComboBox", "View")["aria"]["value"].clone();
-    let first = settings_now(cx).default_view;
+    settings_at(cx, 5);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus_desc(&tree(cx)).as_deref(), Some(DRAG_COMBO));
+    let combo = |t: &Value| named_as(t, "ComboBox", DRAG)["aria"]["value"].clone();
+    let first = settings_now(cx).drag_default;
     cx.simulate_keystrokes("end");
-    let last = settings_now(cx).default_view;
-    assert_ne!(last, first, "End picks the last view");
+    let last = settings_now(cx).drag_default;
+    assert_ne!(last, first, "End picks the last choice");
     let t = tree(cx);
     assert_eq!(
-        named_as(&t, "ComboBox", "View")["aria"]["expanded"],
+        named_as(&t, "ComboBox", DRAG)["aria"]["expanded"],
         Value::Bool(false),
         "the list stays closed"
     );
     assert_eq!(
         focus_desc(&t).as_deref(),
-        Some("ComboBox View"),
+        Some(DRAG_COMBO),
         "the focus stays"
     );
     let at_end = combo(&t);
     cx.simulate_keystrokes("down");
     assert_eq!(
-        settings_now(cx).default_view,
+        settings_now(cx).drag_default,
         last,
         "Down stops at the last"
     );
     cx.simulate_keystrokes("up");
     assert_ne!(
-        settings_now(cx).default_view,
+        settings_now(cx).drag_default,
         last,
         "Up picks the one before"
     );
     assert_ne!(combo(&tree(cx)), at_end, "and the value is read as it");
     cx.simulate_keystrokes("home");
-    assert_eq!(settings_now(cx).default_view, first, "Home picks the first");
+    assert_eq!(settings_now(cx).drag_default, first, "Home picks the first");
     cx.simulate_keystrokes("alt-down");
     assert_eq!(
-        named_as(&tree(cx), "ComboBox", "View")["aria"]["expanded"],
+        named_as(&tree(cx), "ComboBox", DRAG)["aria"]["expanded"],
         Value::Bool(true),
         "Alt+Down opens the list"
     );
@@ -951,9 +1041,9 @@ fn arrows_change_a_closed_dropdown(cx: &mut TestAppContext) {
 #[gpui::test]
 fn arrows_pick_a_theme(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
-    settings_at(cx, 0);
-    // The Theme section is open from the start: its header, then its tiles.
-    cx.simulate_keystrokes("tab tab");
+    settings_at(cx, 1);
+    // The theme's tiles are the page's first stop.
+    cx.simulate_keystrokes("tab");
     let first = focus_desc(&tree(cx)).expect("a tile has the focus");
     assert!(first.starts_with("RadioButton "), "{first}");
     let before = settings_now(cx).theme;
@@ -975,33 +1065,160 @@ fn arrows_pick_a_theme(cx: &mut TestAppContext) {
     );
 }
 
+/// The theme is three tiles (Light, Dark, System) and the dark theme a line of its own under
+/// them: settings saved with dark gray show Dark picked and "Dark gray" as the dark style, picking
+/// a tile keeps the dark style, and each is marked and reset on its own.
+#[gpui::test]
+fn the_theme_is_a_mode_and_a_dark_style(cx: &mut TestAppContext) {
+    use crate::settings::{DarkShade, SettingsStore, ThemeMode};
+    let (_ws, cx) = window(cx);
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.theme = ThemeMode::Dark;
+                    st.dark_shade = DarkShade::Gray;
+                },
+                cx,
+            );
+        });
+    });
+    settings_at(cx, 1);
+    let dark = t!("settings.theme_dark").into_owned();
+    let gray = t!("settings.theme_gray").into_owned();
+    let style = t!("settings.dark_style").into_owned();
+    let names = [
+        t!("settings.theme_light").into_owned(),
+        dark.clone(),
+        gray.clone(),
+        t!("settings.theme_system").into_owned(),
+    ];
+    let t = tree(cx);
+    let tiles: Vec<String> = nodes(&t)
+        .filter(|n| role(n) == "RadioButton" && names.iter().any(|name| name == label(n)))
+        .map(|n| label(n).to_owned())
+        .collect();
+    assert_eq!(tiles.len(), 3, "Light, Dark and System: {tiles:?}");
+    assert!(!tiles.contains(&gray), "{tiles:?}");
+    assert_eq!(
+        named_as(&t, "RadioButton", &dark)["aria"]["toggled"],
+        Value::String("True".into()),
+        "Dark is picked"
+    );
+    assert_eq!(
+        named_as(&t, "ComboBox", &style)["aria"]["value"],
+        Value::String(gray),
+        "the dark style is dark gray"
+    );
+
+    press_as(cx, "RadioButton", &t!("settings.theme_system"));
+    assert_eq!(settings_now(cx).theme, ThemeMode::System);
+    press_as(cx, "RadioButton", &dark);
+    let s = settings_now(cx);
+    assert_eq!(
+        (s.theme, s.dark_shade),
+        (ThemeMode::Dark, DarkShade::Gray),
+        "picking Dark keeps the dark style"
+    );
+
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("modified theme").is_some());
+    assert!(cx.debug_bounds("modified dark-style").is_some());
+    press_as(
+        cx,
+        "Button",
+        &t!("settings.reset_row", name = t!("settings.dark_style")),
+    );
+    let s = settings_now(cx);
+    assert_eq!(
+        (s.theme, s.dark_shade),
+        (ThemeMode::Dark, DarkShade::Black),
+        "its reset leaves the theme"
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("modified theme").is_some());
+    assert!(cx.debug_bounds("modified dark-style").is_none());
+}
+
+/// The accent is a row of round swatches, one stop whose arrows pick; "Custom" beside them opens
+/// the hue strip and the code, which are closed until then.
+#[gpui::test]
+fn accent_swatches_and_custom(cx: &mut TestAppContext) {
+    use crate::settings::Accent;
+    let (_ws, cx) = window(cx);
+    settings_at(cx, 1);
+    let arke = t!("accent.arke").into_owned();
+    let custom = t!("settings.custom").into_owned();
+    let t = tree(cx);
+    assert_eq!(
+        named_as(&t, "RadioButton", &arke)["aria"]["toggled"],
+        Value::String("True".into())
+    );
+    assert_eq!(
+        named_as(&t, "Button", &custom)["aria"]["expanded"],
+        Value::Bool(false)
+    );
+    assert!(
+        cx.debug_bounds("accent-code").is_none(),
+        "the code waits for Custom"
+    );
+    // The theme's tiles, the dark style, then the swatches.
+    cx.simulate_keystrokes("tab tab tab");
+    assert_eq!(focus_desc(&tree(cx)), Some(format!("RadioButton {arke}")));
+    cx.simulate_keystrokes("right");
+    assert_eq!(
+        settings_now(cx).accent,
+        Accent::Color(crate::theme::ACCENT_PRESETS[0].1),
+        "Right picks the next swatch"
+    );
+    assert_eq!(
+        focus_desc(&tree(cx)),
+        Some(format!("RadioButton {}", t!("accent.blue")))
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focus_desc(&tree(cx)), Some(format!("Button {custom}")));
+    press(cx, "enter");
+    assert_eq!(
+        named_as(&tree(cx), "Button", &custom)["aria"]["expanded"],
+        Value::Bool(true)
+    );
+    assert!(cx.debug_bounds("accent-code").is_some(), "Custom opens it");
+    cx.simulate_keystrokes("tab");
+    assert!(
+        focus_desc(&tree(cx)).is_some_and(|d| d.starts_with("TextInput ")),
+        "the code comes next"
+    );
+}
+
 /// A control Tab moves to below the end of the view comes into view (#322).
 #[gpui::test]
 fn tab_brings_the_control_into_view(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(420.)));
-    settings_at(cx, 1);
+    // Browsing, whose last control is far down.
+    settings_at(cx, 2);
     let view = cx.update(|window, _| window.viewport_size());
-    let out = cx.debug_bounds("fast-copy").expect("the switch is drawn");
+    let out = cx
+        .debug_bounds("details-tree")
+        .expect("the switch is drawn");
     assert!(
         out.bottom() > view.height,
         "it starts below the view: {out:?}"
     );
+    let last = "Switch Expand folders in the list";
     let mut path = Vec::new();
     while path.len() < 60 {
         cx.simulate_keystrokes("tab");
         let at = focus_desc(&tree(cx)).unwrap_or_default();
         path.push(at.clone());
-        if at == "Switch Fast copy" {
+        if at == last {
             break;
         }
     }
-    assert_eq!(
-        path.last().map(String::as_str),
-        Some("Switch Fast copy"),
-        "{path:?}"
-    );
-    let now = cx.debug_bounds("fast-copy").expect("the switch is drawn");
+    assert_eq!(path.last().map(String::as_str), Some(last), "{path:?}");
+    let now = cx
+        .debug_bounds("details-tree")
+        .expect("the switch is drawn");
     assert!(
         now.top() >= gpui::px(0.) && now.bottom() <= view.height,
         "in view: {now:?} in {view:?}"
@@ -1010,11 +1227,15 @@ fn tab_brings_the_control_into_view(cx: &mut TestAppContext) {
 
 /// Tab and Shift+Tab stay in the "Remove Arke" dialog over Settings (#322).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Remove Arke is Windows only")]
 fn tab_stays_in_the_remove_dialog(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     cx.dispatch_action(crate::workspace::OpenSettings);
     let t = tree(cx);
-    cx.simulate_a11y_action(node_id(&t, "About"), gpui::AccessibleAction::Click);
+    cx.simulate_a11y_action(
+        node_id(&t, "About and updates"),
+        gpui::AccessibleAction::Click,
+    );
     let t = tree(cx);
     cx.simulate_a11y_action(node_id(&t, "Remove…"), gpui::AccessibleAction::Click);
     let t = tree(cx);
@@ -1062,8 +1283,17 @@ fn tab_stays_in_the_remove_dialog(cx: &mut TestAppContext) {
 #[gpui::test]
 fn tab_brings_a_text_field_into_view(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
-    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(520.)));
-    settings_at(cx, 0);
+    // A color of the user's own: the accent's code shows from the start.
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| st.accent = crate::settings::Accent::Color(0x12_3456),
+                cx,
+            );
+        });
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(420.)));
+    settings_at(cx, 1);
     let view = cx.update(|window, _| window.viewport_size());
     let out = cx.debug_bounds("accent-code").expect("the field is drawn");
     assert!(
@@ -1130,6 +1360,7 @@ fn whats_new_links_work_from_the_keyboard(cx: &mut TestAppContext) {
 /// #424: the current folder is a favorite: its row is the one read as selected, not the same
 /// folder's row under This PC.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_favorite_that_is_the_current_folder_is_the_selected_row(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     cx.update(|_, cx| {
@@ -1167,7 +1398,8 @@ fn the_settings_search_is_named(cx: &mut TestAppContext) {
         nodes(&found).any(|n| role(n) == "ListBox" && label(n) == t!("a11y.results")),
         "the hits are a named list"
     );
-    let item = crate::a11y::item_label(&t!("settings.show_hidden"), &[t!("settings.files")]);
+    let item =
+        crate::a11y::item_label(&t!("settings.show_hidden"), &[t!("settings.page_browsing")]);
     assert!(
         nodes(&found).any(|n| role(n) == "ListBoxOption" && label(n) == item),
         "{item:?} is listed"
@@ -1181,16 +1413,15 @@ fn the_settings_search_is_named(cx: &mut TestAppContext) {
 /// Home's cards are links named like the places they open (#322), and the card under the
 /// keyboard's ring is what a screen reader reads as focused as the arrow keys move it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn home_cards_are_named_and_read_as_the_keyboard_moves(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    let (_ws, cx) = window(cx);
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
             s.update(|st| st.favorites = Some(vec![PathBuf::from(r"C:\w")]), cx);
         });
     });
-    ws.update_in(cx, |ws, window, cx| {
-        ws.open_home_for_test(false, window, cx);
-    });
+    open_home(cx, false);
     let home = tree(cx);
     assert_eq!(unnamed(&home), Vec::<String>::new(), "Home");
     let link = |t: &Value, name: &str| nodes(t).any(|n| role(n) == "Button" && label(n) == name);
@@ -1215,15 +1446,13 @@ fn home_cards_are_named_and_read_as_the_keyboard_moves(cx: &mut TestAppContext) 
 /// between two elements (#322).
 #[gpui::test]
 fn tab_from_the_first_home_card_walks_on(cx: &mut TestAppContext) {
-    let (ws, cx) = window(cx);
+    let (_ws, cx) = window(cx);
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
             s.update(|st| st.favorites = Some(vec![PathBuf::from(r"C:\w")]), cx);
         });
     });
-    ws.update_in(cx, |ws, window, cx| {
-        ws.open_home_for_test(false, window, cx);
-    });
+    open_home(cx, false);
     let start = focused(&tree(cx));
     assert_eq!(start.0, "Button", "{start:?}");
     let mut went = vec![start.clone()];
@@ -1231,7 +1460,7 @@ fn tab_from_the_first_home_card_walks_on(cx: &mut TestAppContext) {
     for _ in 0..8 {
         cx.simulate_keystrokes("tab");
         went.push(focused(&tree(cx)));
-        sidebar |= cx.update(|window, cx| ws.read(cx).stop_for_test(window, cx)) == "sidebar";
+        sidebar |= super::sidebar_keys::keyboard_stop(cx) == "sidebar";
     }
     let mut distinct = went.clone();
     distinct.sort();
@@ -1248,29 +1477,62 @@ fn tab_from_the_first_home_card_walks_on(cx: &mut TestAppContext) {
     assert!(went[1..].contains(&start), "and comes back: {went:?}");
 }
 
+/// #34: turning off "Keep running" also stops folders opening in Arke, which its row says while
+/// they do; Win+E, which does nothing then, shows as off. Turned on there, all three are on.
+#[gpui::test]
+#[cfg_attr(
+    not(windows),
+    ignore = "Win+E is Windows' own; other systems don't show its switch"
+)]
+fn win_e_shows_off_while_folders_dont_open_in_arke(cx: &mut TestAppContext) {
+    use crate::settings::SettingsStore;
+    let (_ws, cx) = window(cx);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.keep_running = true;
+                    st.open_folders_in_arke = true;
+                    st.win_e_opens_arke = true;
+                },
+                cx,
+            );
+        });
+    });
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    let warning = t!("settings.keep_running_takeover");
+    let press = |cx: &mut VisualTestContext, page: &str, id: &'static str| {
+        settings_category(cx, page);
+        cx.run_until_parked();
+        let said = tree(cx).to_string().contains(&*warning);
+        let at = cx.debug_bounds(id).expect(id).center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        said
+    };
+    let win_e = |cx: &mut VisualTestContext| {
+        settings_category(cx, &t!("settings.page_integration"));
+        cx.run_until_parked();
+        named_as(&tree(cx), "Switch", &t!("settings.win_e"))["aria"]["toggled"].clone()
+    };
+    assert_eq!(win_e(cx), Value::String("True".into()));
+    let general = t!("settings.page_general").into_owned();
+    assert!(press(cx, &general, "keep-running"), "said before it's off");
+    let s = settings(cx);
+    assert!(!s.keep_running && !s.open_folders_in_arke);
+    assert_eq!(win_e(cx), Value::String("False".into()));
+    press(cx, &t!("settings.page_integration"), "win-e");
+    let s = settings(cx);
+    assert!(s.keep_running && s.open_folders_in_arke && s.win_e_opens_arke);
+    assert_eq!(win_e(cx), Value::String("True".into()));
+}
+
 /// The node with role `role` named `name`.
 fn named_as<'a>(tree: &'a Value, role_is: &str, name: &str) -> &'a Value {
     nodes(tree)
         .find(|n| role(n) == role_is && label(n) == name)
         .unwrap_or_else(|| panic!("no {role_is} named {name:?}"))
-}
-
-/// The nodes under `node` (itself included) as "Role label".
-fn subtree(tree: &Value, node: &Value) -> std::collections::BTreeSet<String> {
-    let mut inside = std::collections::BTreeSet::new();
-    let mut stack = vec![node];
-    while let Some(node) = stack.pop() {
-        inside.insert(format!("{} {}", role(node), label(node)));
-        if let Some(children) = node["children"].as_array() {
-            stack.extend(
-                children
-                    .iter()
-                    .filter_map(|c| c.as_str())
-                    .map(|k| &tree["nodes"][k]),
-            );
-        }
-    }
-    inside
 }
 
 /// The node the keyboard focus is on (not an active item under it).
@@ -1360,15 +1622,18 @@ fn whats_new_versions_open_from_the_keyboard(cx: &mut TestAppContext) {
     );
 }
 
-/// The setup guide opened from Settings › About takes the focus, so a screen reader reads it out
-/// (its step as the description); Tab stays in it; Esc closes it and the focus goes back to the
-/// button that opened it (#322).
+/// The welcome page opened from Settings › About is a tab of its own with the keyboard on Get
+/// started, so a screen reader reads it out; Tab goes down the page; Esc closes it and the
+/// Settings tab comes back with the keyboard in it (#322).
 #[gpui::test]
-fn the_setup_guide_takes_the_focus_and_gives_it_back(cx: &mut TestAppContext) {
+fn the_welcome_page_takes_the_focus_and_gives_it_back(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     cx.dispatch_action(crate::workspace::OpenSettings);
     let t = tree(cx);
-    cx.simulate_a11y_action(node_id(&t, "About"), gpui::AccessibleAction::Click);
+    cx.simulate_a11y_action(
+        node_id(&t, "About and updates"),
+        gpui::AccessibleAction::Click,
+    );
     if !on_categories(&tree(cx)) {
         cx.simulate_keystrokes("f6");
     }
@@ -1396,49 +1661,36 @@ fn the_setup_guide_takes_the_focus_and_gives_it_back(cx: &mut TestAppContext) {
         "Tab reaches the button; went {path:#?}"
     );
     press(cx, "enter");
-    assert_eq!(
-        cx.update(|_, cx| Workspace::guide_step_for_test(cx)),
-        Some(0),
-        "the guide opens"
-    );
-    let t = tree(cx);
-    let card = gpui_focused(&t);
-    assert_eq!(
-        (role(card), label(card)),
-        ("Dialog", &*t!("onboarding.welcome")),
-        "the guide has the focus"
-    );
-    assert!(
-        card["aria"]["description"]
-            .as_str()
-            .is_some_and(|d| d.contains(&*t!("onboarding.source_title"))),
-        "its step is read with it: {card}"
-    );
-    let inside = subtree(&t, card);
-    let mut went = Vec::new();
-    for key in ["tab", "tab", "tab", "tab", "tab", "shift-tab", "shift-tab"] {
-        cx.simulate_keystrokes(key);
-        went.push(focus_desc(&tree(cx)).unwrap_or_default());
-    }
-    assert!(
-        went.iter().all(|d| inside.contains(d)),
-        "Tab stays in the guide: {went:?} in {inside:?}"
-    );
-    assert!(
-        went.iter().collect::<std::collections::BTreeSet<_>>().len() > 1,
-        "Tab moves between its controls: {went:?}"
-    );
-    cx.simulate_keystrokes("escape");
-    assert_eq!(
-        cx.update(|_, cx| Workspace::guide_step_for_test(cx)),
-        None,
-        "Esc closes it"
-    );
+    let get_started = format!("Button {}", t!("welcome.start"));
     assert_eq!(
         focus_desc(&tree(cx)).as_deref(),
-        Some(opener.as_str()),
-        "the focus goes back to the button"
+        Some(get_started.as_str()),
+        "the page opens with the keyboard on Get started"
     );
+    let t = tree(cx);
+    assert!(
+        nodes(&t).any(|n| role(n) == "Heading" && label(n) == t!("onboarding.welcome")),
+        "its title is a heading"
+    );
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        focus_desc(&tree(cx)),
+        Some(format!("Button {}", t!("welcome.customize"))),
+        "Tab goes down the page"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focus_desc(&tree(cx)).as_deref(), Some(get_started.as_str()));
+    cx.simulate_keystrokes("escape");
+    let t = tree(cx);
+    assert!(
+        !nodes(&t).any(|n| role(n) == "Heading" && label(n) == t!("onboarding.welcome")),
+        "Esc closes it"
+    );
+    assert!(
+        nodes(&t).any(|n| format!("{} {}", role(n), label(n)) == opener),
+        "the Settings tab is back, with the button that opened it"
+    );
+    assert!(focus_desc(&t).is_some(), "with the keyboard in it");
 }
 
 /// From the pane row, the keyboard goes to `name` (Right from the first button).
@@ -1516,7 +1768,8 @@ fn the_sort_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
         "the flyout stays, the focus too"
     );
     cx.simulate_keystrokes("end");
-    assert_eq!(choice(cx).1, t!("settings.descending"), "End: the last");
+    // The grouping column's last row (#995).
+    assert_eq!(choice(cx).1, t!("menu.folders_own_group"), "End: the last");
     cx.simulate_keystrokes("escape");
     assert!(
         !view.update(cx, |v, _| v.sort_options.is_open()),
@@ -1530,8 +1783,26 @@ fn the_sort_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(role(gpui_focused(&tree(cx))), "Toolbar", "in the pane row");
 }
 
-/// The View options flyout from the keyboard: Space opens it on the current layout; Down and
-/// Enter pick Icons; the slider's Right makes the icons bigger; Space flips a switch; Esc goes
+/// Tab at the last choice of the View options flyout goes round to the first, and Shift+Tab at
+/// the first to the last, instead of stopping at the ends (#795).
+#[gpui::test]
+fn tab_goes_round_the_view_options_flyout(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    row_to(cx, &t!("view.options"));
+    press(cx, "space");
+    let first = choice(cx);
+    cx.simulate_keystrokes("end");
+    let last = choice(cx);
+    assert_ne!(first.1, last.1);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(choice(cx), first, "Tab at the last goes to the first");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(choice(cx), last, "Shift+Tab at the first goes to the last");
+    cx.simulate_keystrokes("escape");
+}
+
+/// The View options flyout from the keyboard: Space opens it on the current layout; Down past List
+/// and Enter pick Icons; the slider's Right makes the icons bigger; Space flips a switch; Esc goes
 /// back to the button. Opened with the mouse, it leaves the focus in the list (#322).
 #[gpui::test]
 fn the_view_options_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
@@ -1554,6 +1825,16 @@ fn the_view_options_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
         "the focus is on the current layout"
     );
     cx.simulate_keystrokes("down");
+    assert_eq!(
+        choice(cx),
+        (
+            "RadioButton".to_owned(),
+            t!("view.list").into_owned(),
+            "False".to_owned()
+        ),
+        "List comes next"
+    );
+    cx.simulate_keystrokes("down");
     press(cx, "enter");
     assert_eq!(
         view.update(cx, |v, _| v.view_mode),
@@ -1568,7 +1849,8 @@ fn the_view_options_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
             "True".to_owned()
         )
     );
-    cx.simulate_keystrokes("down down");
+    // Past Columns and Photos to the slider.
+    cx.simulate_keystrokes("down down down");
     assert_eq!(
         focused(&tree(cx)),
         ("Slider".to_owned(), t!("view.icon_size").into_owned())
@@ -1584,9 +1866,16 @@ fn the_view_options_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
         focused(&tree(cx)),
         ("Switch".to_owned(), t!("settings.group_rows").into_owned())
     );
-    let grouped = settings_now(cx).group_rows;
+    // Grouping is the folder's own (#478): the setting stays the default.
+    let setting = settings_now(cx).group_rows;
+    let grouped = view.update(cx, |v, _| v.group_choice().on);
     press(cx, "space");
-    assert_eq!(settings_now(cx).group_rows, !grouped, "Space flips it");
+    assert_eq!(
+        view.update(cx, |v, _| v.group_choice().on),
+        !grouped,
+        "Space flips it"
+    );
+    assert_eq!(settings_now(cx).group_rows, setting);
     cx.simulate_keystrokes("escape");
     assert!(
         !view.update(cx, |v, _| v.view_options.is_open()),
@@ -1614,6 +1903,703 @@ fn the_view_options_flyout_works_from_the_keyboard(cx: &mut TestAppContext) {
         "Dialog",
         "a click doesn't take the keyboard"
     );
-    let region = cx.update(|window, cx| ws.read(cx).region_for_test(window, cx));
+    let region = super::sidebar_keys::keyboard_region(cx);
     assert_eq!(region, "list", "it stays in the list");
+}
+
+/// The favorites on Home are `C:\w`, Home is shown and the keyboard is on its first card.
+fn home_on_the_first_card(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.favorites = Some(vec![PathBuf::from(r"C:\w")]), cx);
+        });
+    });
+    open_home(cx, false);
+    cx.simulate_keystrokes("home");
+    assert_eq!(focused(&tree(cx)), ("Button".to_owned(), "w".to_owned()));
+}
+
+/// The labels of the open tab, sidebar or Home menu.
+fn ws_menu(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<String>> {
+    ws.update(cx, |ws, _| ws.menu_labels())
+}
+
+/// A card's menu on Home (Shift+F10) takes the keyboard: a screen reader is in a menu, the
+/// arrows walk its rows round the ends and read each as focused, Esc closes it and gives the
+/// keys back to the card, and Enter runs a row (#795).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_home_menu_takes_the_keyboard_and_gives_it_back(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    home_on_the_first_card(cx);
+
+    cx.simulate_keystrokes("shift-f10");
+    let labels = ws_menu(&ws, cx).expect("the card's menu is open");
+    assert!(labels.len() > 2, "{labels:?}");
+    let t = tree(cx);
+    let menu = gpui_focused(&t);
+    assert_eq!(role(menu), "Menu", "the menu has the keys");
+    assert!(!label(menu).is_empty(), "and a name");
+    let items: Vec<&str> = nodes(&t)
+        .filter(|n| role(n) == "MenuItem")
+        .map(label)
+        .collect();
+    for row in &labels {
+        assert!(items.contains(&row.as_str()), "{row} is told: {items:?}");
+    }
+
+    let item = |cx: &mut VisualTestContext| focused(&tree(cx));
+    let row = |ix: usize| ("MenuItem".to_owned(), labels[ix].clone());
+    let last = labels.len() - 1;
+    cx.simulate_keystrokes("down");
+    assert_eq!(item(cx), row(0));
+    cx.simulate_keystrokes("down");
+    assert_eq!(item(cx), row(1));
+    cx.simulate_keystrokes("end");
+    assert_eq!(item(cx), row(last));
+    cx.simulate_keystrokes("down");
+    assert_eq!(item(cx), row(0), "round the end");
+    cx.simulate_keystrokes("up");
+    assert_eq!(item(cx), row(last), "and back");
+    cx.simulate_keystrokes("home");
+    assert_eq!(item(cx), row(0));
+    // No submenus: Left and Right stay in the menu.
+    cx.simulate_keystrokes("right left");
+    assert_eq!(item(cx), row(0));
+    assert_eq!(ws.update(cx, |ws, _| ws.menu_highlighted()), Some(0));
+
+    cx.simulate_keystrokes("escape");
+    assert_eq!(ws_menu(&ws, cx), None, "Esc closes it");
+    assert_eq!(
+        focused(&tree(cx)),
+        ("Button".to_owned(), "w".to_owned()),
+        "the keys are back on the card"
+    );
+
+    // Enter runs the row: the first is "Open in new tab".
+    assert_eq!(labels[0], t!("sidebar.open_in_new_tab"));
+    let tabs = ws.update(cx, |ws, _| ws.tab_views().count());
+    cx.simulate_keystrokes("shift-f10");
+    // Drawn once, which gives it the keys.
+    tree(cx);
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(ws_menu(&ws, cx), None, "Enter closes it");
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), tabs + 1);
+}
+
+/// Ctrl, Shift or Alt pressed on its own leaves Home's menu open, as the file list's menu does:
+/// a screen reader user presses Ctrl to quiet the speech (#795).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_modifier_on_its_own_leaves_the_home_menu_open(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    home_on_the_first_card(cx);
+    cx.simulate_keystrokes("shift-f10");
+    tree(cx);
+    cx.simulate_keystrokes("down");
+    for (key, mods) in [
+        ("control", gpui::Modifiers::control()),
+        ("shift", gpui::Modifiers::shift()),
+        ("alt", gpui::Modifiers::alt()),
+    ] {
+        cx.simulate_modifiers_change(mods);
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert!(ws_menu(&ws, cx).is_some(), "{key} closed the menu");
+    }
+    assert_eq!(ws.update(cx, |ws, _| ws.menu_highlighted()), Some(0));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(ws_menu(&ws, cx), None, "Esc still closes it");
+}
+
+/// Rename in a favorite's menu on Home, and F2 on its card, open the rename box with the sidebar
+/// collapsed too: the full sidebar opens over the content for it and goes again once the name is
+/// in (#795).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_favorite_on_home_is_renamed_with_the_sidebar_collapsed(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    home_on_the_first_card(cx);
+    cx.simulate_keystrokes("ctrl-b");
+    let rename = t!("menu.rename").into_owned();
+    cx.simulate_keystrokes("shift-f10");
+    let labels = ws_menu(&ws, cx).expect("the card's menu is open");
+    let row = labels
+        .iter()
+        .position(|l| *l == rename)
+        .expect("Rename is in the menu");
+    cx.simulate_keystrokes("home");
+    for _ in 0..row {
+        cx.simulate_keystrokes("down");
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        focused(&tree(cx)),
+        ("TextInput".to_owned(), rename.clone()),
+        "the rename box has the keys"
+    );
+    cx.simulate_input("work");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let name = cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .favorite_name(Path::new(r"C:\w"))
+            .map(str::to_owned)
+    });
+    assert_eq!(name.as_deref(), Some("work"));
+    let t = tree(cx);
+    assert!(
+        !nodes(&t).any(|n| role(n) == "TextInput" && label(n) == rename),
+        "the box went"
+    );
+    assert_ne!(role(gpui_focused(&t)), "", "the keyboard is somewhere");
+
+    // F2 on the card: the same box.
+    cx.simulate_keystrokes("home f2");
+    cx.run_until_parked();
+    assert_eq!(focused(&tree(cx)), ("TextInput".to_owned(), rename.clone()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // With Favorites folded to its heading too (wmhn, 12-05): the box shows all the same, and
+    // the section stays folded after.
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| st.toggle_collapsed(crate::settings::SidebarSection::Favorites),
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("home f2");
+    cx.run_until_parked();
+    assert_eq!(
+        focused(&tree(cx)),
+        ("TextInput".to_owned(), rename),
+        "folded Favorites"
+    );
+    cx.simulate_input("songs");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (name, folded) = cx.update(|_, cx| {
+        let st = &crate::settings::SettingsStore::global(cx).read(cx).settings;
+        (
+            st.favorite_name(Path::new(r"C:\w")).map(str::to_owned),
+            st.is_collapsed(crate::settings::SidebarSection::Favorites),
+        )
+    });
+    assert_eq!(name.as_deref(), Some("songs"));
+    assert!(folded, "still folded");
+}
+
+/// Every menu the keyboard opens stays open, on the same row, when Ctrl, Shift or Alt is pressed
+/// and let go on its own (a screen reader user quiets the speech with Ctrl), and Esc still
+/// closes it: the file list's, a tab's, a sidebar row's and a text box's (#795).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn every_menu_stays_open_when_a_modifier_is_tapped(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    let in_menu = |cx: &mut VisualTestContext| {
+        let at = focused(&tree(cx));
+        assert!(
+            matches!(at.0.as_str(), "Menu" | "MenuItem"),
+            "a menu has the keys: {at:?}"
+        );
+        at
+    };
+    let taps = |cx: &mut VisualTestContext, which: &str| {
+        cx.simulate_keystrokes("down");
+        let row = in_menu(cx);
+        for (key, mods) in [
+            ("control", gpui::Modifiers::control()),
+            ("shift", gpui::Modifiers::shift()),
+            ("alt", gpui::Modifiers::alt()),
+        ] {
+            cx.simulate_modifiers_change(mods);
+            cx.simulate_modifiers_change(gpui::Modifiers::none());
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(focused(&tree(cx)), row, "{which}: {key} on its own");
+        }
+        cx.simulate_keystrokes("escape");
+        let after = focused(&tree(cx));
+        assert!(
+            !matches!(after.0.as_str(), "Menu" | "MenuItem"),
+            "{which}: Esc closes it, {after:?}"
+        );
+    };
+
+    // The file list's.
+    cx.simulate_keystrokes("down shift-f10");
+    in_menu(cx);
+    taps(cx, "file list");
+
+    // A tab's.
+    super::side_menus::open_tab_menu(cx, 0);
+    in_menu(cx);
+    taps(cx, "tab");
+
+    // A sidebar row's.
+    let stop = |cx: &mut VisualTestContext| {
+        tree(cx);
+        super::sidebar_keys::keyboard_stop(cx)
+    };
+    while stop(cx) != "sidebar" {
+        cx.simulate_keystrokes("tab");
+    }
+    cx.simulate_keystrokes("shift-f10");
+    in_menu(cx);
+    taps(cx, "sidebar row");
+
+    // A text box's (the path bar).
+    cx.simulate_keystrokes("ctrl-l shift-f10");
+    in_menu(cx);
+    taps(cx, "path bar");
+}
+
+/// Ctrl+B with the keyboard in the sidebar: the keyboard goes to the folder, not nowhere (#795).
+#[gpui::test]
+fn collapsing_the_sidebar_gives_the_keyboard_to_the_folder(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    let stop = |cx: &mut VisualTestContext| {
+        tree(cx);
+        super::sidebar_keys::keyboard_stop(cx)
+    };
+    assert_eq!(stop(cx), "list0");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(stop(cx), "sidebar");
+    cx.simulate_keystrokes("ctrl-b");
+    assert_eq!(stop(cx), "list0");
+}
+
+/// Shift with the menu key opens the card's menu, as Shift+F10 does (#795).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn shift_and_the_menu_key_open_the_home_menu(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    home_on_the_first_card(cx);
+    cx.simulate_keystrokes("shift-menu");
+    assert!(ws_menu(&ws, cx).is_some());
+    assert_eq!(role(gpui_focused(&tree(cx))), "Menu");
+}
+
+/// A tab's menu opened with the mouse takes the keyboard too, and a click outside it gives the
+/// keys back to where they were (#795).
+#[gpui::test]
+fn a_clicked_tab_menu_gives_the_keys_back(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    cx.simulate_keystrokes("down");
+    let file = focused(&tree(cx));
+    assert_eq!(file.0, "ListBoxOption", "{file:?}");
+    super::side_menus::open_tab_menu(cx, 0);
+    assert!(ws_menu(&ws, cx).is_some(), "the tab's menu is open");
+    assert_eq!(role(gpui_focused(&tree(cx))), "Menu");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(ws_menu(&ws, cx), None);
+    assert_eq!(focused(&tree(cx)), file, "back on the file");
+}
+
+/// #880: a file is read by the name the list shows, without its extension while extensions are
+/// hidden.
+#[gpui::test]
+fn a_file_is_read_without_a_hidden_extension(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down");
+    let name = |cx: &mut VisualTestContext| {
+        let (_, label) = focused(&tree(cx));
+        label.split(", ").next().unwrap_or_default().to_owned()
+    };
+    let whole = name(cx);
+    let (stem, _) = whole.rsplit_once('.').expect("a name with an extension");
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.show_extensions = false, cx));
+    });
+    assert_eq!(name(cx), stem);
+}
+
+/// Quick look is read as what is focused while it is open, with its details (type, size) as the
+/// description; the arrows still move the list and the card follows, and once it closes the file
+/// under the cursor is read again (#795).
+#[gpui::test]
+fn quick_look_is_read_while_it_is_open(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down");
+    let file = focused(&tree(cx));
+    assert_eq!(file.0, "ListBoxOption", "{file:?}");
+
+    cx.simulate_keystrokes("space");
+    let t = tree(cx);
+    let look = focused(&t);
+    assert_eq!(
+        look.0, "Application",
+        "not a dialog or document, so NVDA stays in focus mode: {look:?}"
+    );
+    assert!(
+        !look.1.is_empty() && file.1.starts_with(&look.1),
+        "{look:?} for {file:?}"
+    );
+    let card = named_as(&t, "Application", &look.1);
+    assert!(
+        card["aria"]["description"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty()),
+        "its details: {card}"
+    );
+
+    cx.simulate_keystrokes("down");
+    let next = focused(&tree(cx));
+    assert_eq!(next.0, "Application", "{next:?}");
+    assert_ne!(next.1, look.1, "the next file");
+
+    cx.simulate_keystrokes("escape");
+    let back = focused(&tree(cx));
+    assert_eq!(back.0, "ListBoxOption", "{back:?}");
+    assert!(back.1.starts_with(&next.1), "{back:?} after {next:?}");
+}
+
+/// What Quick Look's card tells besides its name and description: the status line under it,
+/// read as it changes.
+fn look_said(t: &Value) -> Option<String> {
+    let (role_is, name) = focused(t);
+    assert_eq!(role_is, "Application", "Quick Look has the keys");
+    let card = named_as(t, "Application", &name);
+    card["children"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| c.as_str())
+        .map(|k| &t["nodes"][k])
+        .find(|n| role(n) == "Status")
+        .map(|n| label(n).to_owned())
+}
+
+/// Quick Look moved to another file with the arrows tells that file's details (type, size) as
+/// well as its name, as when it opened: a screen reader read only the name (#795). Opening it
+/// tells them once, as the card's description.
+#[gpui::test]
+fn quick_look_tells_the_details_of_the_next_file(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down space");
+    let t = tree(cx);
+    assert_eq!(look_said(&t), None, "opening: the description says it");
+
+    for _ in 0..2 {
+        cx.simulate_keystrokes("down");
+        let t = tree(cx);
+        let (_, name) = focused(&t);
+        let details = named_as(&t, "Application", &name)["aria"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!details.is_empty(), "{name} has its details");
+        assert_eq!(look_said(&t), Some(details), "{name}: its details are told");
+    }
+    cx.simulate_keystrokes("escape");
+}
+
+/// Every node under `key` (itself included), by walking the tree's `children`.
+fn subtree<'a>(t: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    let node = &t["nodes"][key];
+    out.push(node);
+    for child in node["children"].as_array().into_iter().flatten() {
+        if let Some(k) = child.as_str() {
+            subtree(t, k, out);
+        }
+    }
+}
+
+/// Nothing inside Quick Look's card is a document, dialog, scroll area or text field: those are
+/// what make NVDA switch to browse mode (or move into a field) and eat Up/Down, so the arrows
+/// stop changing files. The card is the one thing read as focused, an application, and the
+/// arrows still change the file (#795).
+#[gpui::test]
+fn quick_look_exposes_nothing_that_makes_nvda_browse(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down space");
+    for _ in 0..2 {
+        let t = tree(cx);
+        let (role_is, name) = focused(&t);
+        assert_eq!(role_is, "Application", "{name:?} has the keys");
+        let card = nodes(&t)
+            .find(|n| role(n) == "Application" && label(n) == name)
+            .expect("the card");
+        let key = t["nodes"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, n)| std::ptr::eq(*n, card))
+            .map(|(k, _)| k.clone())
+            .expect("the card's key");
+        let mut under = Vec::new();
+        subtree(&t, &key, &mut under);
+        let browsable: Vec<_> = under
+            .iter()
+            .map(|n| role(n))
+            .filter(|r| {
+                matches!(
+                    *r,
+                    "Document"
+                        | "Terminal"
+                        | "Dialog"
+                        | "AlertDialog"
+                        | "ScrollView"
+                        | "TextInput"
+                        | "MultilineTextInput"
+                        | "Article"
+                )
+            })
+            .collect();
+        assert!(browsable.is_empty(), "{name:?} holds {browsable:?}");
+        cx.simulate_keystrokes("down");
+        assert_ne!(focused(&tree(cx)).1, name, "the arrow changed the file");
+    }
+    cx.simulate_keystrokes("escape");
+}
+
+/// The rows of the file list's menu tell their key and their access key, as a Windows menu's
+/// rows do (UI Automation's AcceleratorKey and AccessKey, #795).
+#[gpui::test]
+fn the_context_menu_rows_tell_their_keys(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down shift-f10");
+    let t = tree(cx);
+    let props = named_as(&t, "MenuItem", &t!("menu.properties"));
+    assert_eq!(props["aria"]["keyboard_shortcut"], "Alt+Enter", "{props}");
+    assert_eq!(
+        props["aria"]["access_key"].as_str(),
+        Some(t!("access.props").to_uppercase().as_str()),
+        "{props}"
+    );
+    cx.simulate_keystrokes("escape");
+}
+
+/// The access key each row of the open tab, sidebar or Home menu tells, as UI Automation's
+/// AccessKey; panics on a row that tells none.
+fn told_access_keys(t: &Value, labels: &[String]) -> Vec<String> {
+    labels
+        .iter()
+        .map(|row| {
+            let item = named_as(t, "MenuItem", row);
+            item["aria"]["access_key"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{row} tells no access key: {item}"))
+                .to_lowercase()
+        })
+        .collect()
+}
+
+/// The rows of the tab strip's menu tell their access keys, one letter to a row (#795).
+#[gpui::test]
+fn the_tab_menu_rows_tell_their_access_keys(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    super::side_menus::open_tab_menu(cx, 0);
+    let labels = ws_menu(&ws, cx).expect("the tab's menu is open");
+    assert!(labels.len() > 3, "{labels:?}");
+    let keys = told_access_keys(&tree(cx), &labels);
+    let mut unique = keys.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), keys.len(), "{labels:?} tell {keys:?}");
+    let ix = labels
+        .iter()
+        .position(|l| *l == t!("sidebar.duplicate_tab"))
+        .expect("Duplicate tab is in it");
+    assert_eq!(keys[ix], t!("access.dup_tab").to_lowercase());
+    cx.simulate_keystrokes("escape");
+}
+
+/// Home's menus tell their access keys too, and the letter runs its row: the card's "Open in new
+/// tab" opens a tab, and a letter nothing has does nothing (#795).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_letter_runs_its_row_of_the_home_menu(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    home_on_the_first_card(cx);
+    cx.simulate_keystrokes("shift-f10");
+    let labels = ws_menu(&ws, cx).expect("the card's menu is open");
+    let t = tree(cx);
+    let keys = told_access_keys(&t, &labels);
+    let mut unique = keys.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), keys.len(), "{labels:?} tell {keys:?}");
+    let props = named_as(&t, "MenuItem", &t!("menu.properties"));
+    assert_eq!(
+        props["aria"]["access_key"].as_str(),
+        Some(t!("access.props").to_uppercase().as_str()),
+        "{props}"
+    );
+
+    // A letter no row has: the menu stays.
+    let spare = ('a'..='z')
+        .find(|c| !keys.contains(&c.to_string()))
+        .expect("a spare letter");
+    cx.simulate_keystrokes(&spare.to_string());
+    assert!(
+        ws_menu(&ws, cx).is_some(),
+        "nothing has {spare}: {labels:?} {keys:?}"
+    );
+
+    let tabs = ws.update(cx, |ws, _| ws.tab_views().count());
+    cx.simulate_keystrokes(&t!("access.open_tab").to_lowercase());
+    cx.run_until_parked();
+    assert_eq!(ws_menu(&ws, cx), None, "the key ran its row");
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), tabs + 1);
+}
+
+/// Quick Look's Open, Open with and Close buttons tell the keys that do the same, as UI
+/// Automation's AcceleratorKey (#795).
+#[gpui::test]
+fn quick_look_buttons_tell_their_keys(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    cx.simulate_keystrokes("down space");
+    let t = tree(cx);
+    // By element id: the selection bar has an Open button too.
+    let button = |id: &str| {
+        let element = format!("Name(\"{id}\")");
+        nodes(&t)
+            .find(|n| role(n) == "Button" && n["element_id"] == element.as_str())
+            .unwrap_or_else(|| panic!("no button {id:?}"))
+    };
+    for (id, keys) in [
+        ("ql-open", "Enter"),
+        ("ql-open-with", "Ctrl+Shift+Enter"),
+        ("quick-look-close", "Esc"),
+    ] {
+        let node = button(id);
+        assert_eq!(node["aria"]["keyboard_shortcut"], keys, "{id}: {node}");
+    }
+}
+
+/// The window's status bar, where NVDA's "read status bar" (NVDA+End) looks: one along the
+/// window's bottom edge, from its left edge (left of the sidebar), with the active pane's status
+/// text; none while a page is shown (#795).
+#[gpui::test]
+fn the_window_has_a_status_bar_along_its_bottom(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    let line = ws
+        .update(cx, |ws, cx| ws.active_view().read(cx).status_line(cx))
+        .expect("the pane has a status");
+    let t = tree(cx);
+    let bar = nodes(&t)
+        .find(|n| {
+            n["element_id"]
+                .as_str()
+                .is_some_and(|e| e.contains("\"window-status\""))
+        })
+        .expect("the window's status bar is in the tree");
+    assert_eq!(role(bar), "Status");
+    assert_eq!(label(bar), line);
+
+    let at = cx
+        .debug_bounds("window-status")
+        .expect("the status bar is laid out");
+    let size = cx.update(|window, _| window.viewport_size());
+    assert!(at.left() < gpui::px(0.), "from the left edge: {at:?}");
+    assert!(at.right() > size.width, "to the right edge: {at:?}");
+    assert!(
+        at.top() < size.height && at.bottom() > size.height,
+        "across the bottom edge: {at:?} in {size:?}"
+    );
+
+    // It follows the selection.
+    cx.simulate_keystrokes("down");
+    let selected = ws
+        .update(cx, |ws, cx| ws.active_view().read(cx).status_line(cx))
+        .expect("the pane has a status");
+    assert_ne!(selected, line);
+    let t = tree(cx);
+    assert!(
+        nodes(&t).any(|n| role(n) == "Status" && label(n) == selected),
+        "{selected}"
+    );
+
+    open_home(cx, false);
+    tree(cx);
+    assert!(cx.debug_bounds("window-status").is_none(), "none on Home");
+}
+
+/// Signing in to a share: the dialog has the keyboard from the start, on the user name, and a
+/// screen reader is in it (#795).
+#[gpui::test]
+fn the_sign_in_dialog_has_the_keyboard(cx: &mut TestAppContext) {
+    use crate::net_dialog::NetDialogKind;
+    let (ws, cx) = window(cx);
+    cx.simulate_keystrokes("down");
+    assert_eq!(focused(&tree(cx)).0, "ListBoxOption");
+    cx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.open_net_dialog(
+                NetDialogKind::Login {
+                    share: PathBuf::from(r"\\server\share"),
+                },
+                None,
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    let t = tree(cx);
+    let on = focused(&t);
+    assert_eq!(on.0, "TextInput", "{on:?}");
+    assert!(!on.1.is_empty(), "{on:?}");
+}
+
+/// A folder that can't be opened, with nothing to stay on: the page that says so takes the place
+/// of the list and has the keyboard, on Retry (Sign in when signing in would help), a screen
+/// reader in it; Tab and the arrows go round its buttons, and once the folder opens the keyboard
+/// is back on the list (#795).
+#[gpui::test]
+fn the_page_of_a_folder_that_cant_be_opened_has_the_keyboard(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\", vec![dir("w")]);
+    fs.insert_dir(r"C:\w", Vec::new());
+    let shell = Arc::new(FakeShell::default());
+    let (ws, cx) = setup_workspace_with(cx, Arc::clone(&fs), shell, r"C:\w\gone");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "the failure", |v| v.failed.is_some());
+    cx.simulate_a11y_activation();
+    let retry = t!("toast.retry").into_owned();
+    let (up, edit) = (
+        t!("nav.up").into_owned(),
+        t!("list.failed_edit").into_owned(),
+    );
+    assert_eq!(focused(&tree(cx)), ("Button".to_owned(), retry.clone()));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(&tree(cx)), ("Button".to_owned(), up.clone()));
+    cx.simulate_keystrokes("right");
+    assert_eq!(focused(&tree(cx)), ("Button".to_owned(), edit));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        focused(&tree(cx)),
+        ("Button".to_owned(), retry.clone()),
+        "round"
+    );
+    cx.simulate_keystrokes("shift-tab left");
+    assert_eq!(focused(&tree(cx)), ("Button".to_owned(), up));
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused(&tree(cx)), ("Button".to_owned(), retry));
+
+    // Retry once the folder is there: it opens and the list has the keyboard.
+    fs.insert_dir(r"C:\w", vec![dir("gone")]);
+    fs.insert_dir(r"C:\w\gone", vec![file("a.txt", 1)]);
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &view, "load", loaded(r"C:\w\gone"));
+    cx.run_until_parked();
+    let on = focused(&tree(cx));
+    assert!(
+        view.read_with(cx, |v, _| v.failed.is_none()),
+        "the page is gone"
+    );
+    assert!(
+        ["ListBox", "ListBoxOption"].contains(&on.0.as_str()),
+        "back on the list: {on:?}"
+    );
 }

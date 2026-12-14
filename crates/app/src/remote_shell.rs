@@ -23,6 +23,7 @@ use arke_core::remote::RemoteUrl;
 use arke_core::{Entry, EntryKind};
 use arke_remote::{RemoteError, Remotes, TransferSink};
 use parking_lot::Mutex;
+use rust_i18n::t;
 
 use crate::shell::WindowRef;
 use crate::shell::{
@@ -45,7 +46,9 @@ fn remote(path: &Path) -> Option<RemoteUrl> {
 struct Sink<'a>(&'a OpProgress);
 
 impl TransferSink for Sink<'_> {
+    /// Asked before each item and between the pieces of a transfer: a paused job waits here.
     fn cancelled(&self) -> bool {
+        self.0.wait_if_paused();
         self.0.cancel.load(Ordering::Relaxed)
     }
     fn add_bytes(&self, n: u64) {
@@ -92,13 +95,14 @@ fn local_size(path: &Path) -> u64 {
     }
 }
 
-/// Copies a local file or folder to `url` (which must not exist yet).
+/// Copies a local file or folder to `url` (which must not exist yet). Whether nothing was left
+/// out: folder links aren't followed, so what they are in must not be deleted after a move.
 fn upload_tree(
     remotes: &Remotes,
     local: &Path,
     url: &RemoteUrl,
     sink: &Sink<'_>,
-) -> Result<(), RemoteError> {
+) -> Result<bool, RemoteError> {
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
@@ -108,61 +112,177 @@ fn upload_tree(
             Ok(()) | Err(RemoteError::Exists) => {}
             Err(e) => return Err(e),
         }
+        let mut whole = true;
         for item in std::fs::read_dir(local)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            upload_tree(remotes, &item.path(), &url.join(&name), sink)?;
+            whole &= upload_tree(remotes, &item.path(), &url.join(&name), sink)?;
         }
         sink.item_done();
-        return Ok(());
+        return Ok(whole);
     }
     if meta.is_symlink() && std::fs::metadata(local).is_ok_and(|m| m.is_dir()) {
         // A folder link: skipped rather than followed (it may loop).
-        return Ok(());
+        return Ok(false);
     }
     let mut file = std::fs::File::open(local)?;
     let len = file.metadata()?.len();
     remotes.upload_file(local, url, &mut file, len, sink)?;
     sink.item_done();
-    Ok(())
+    Ok(true)
 }
 
-/// Copies a remote file or folder to `local` (which must not exist yet).
+/// Copies a remote file or folder to `local` (which must not exist yet). Names a server keeps
+/// apart can be one name here (`A.txt` and `a.txt`, `a:b` and `a?b`): each item in a folder gets
+/// a name of its own, so none is written over another. Whether nothing was left out, as for
+/// [`upload_tree`].
 fn download_tree(
     remotes: &Remotes,
     url: &RemoteUrl,
     entry: &Entry,
     local: &Path,
     sink: &Sink<'_>,
-) -> Result<(), RemoteError> {
+) -> Result<bool, RemoteError> {
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
+    let mut whole = true;
     match entry.kind {
         EntryKind::Dir => {
             std::fs::create_dir_all(local)?;
+            let mut taken = local_names(local);
             for child in remotes.list(url)? {
                 if child.kind == EntryKind::File {
                     sink.add_total(child.size);
                 }
-                let name = arke_remote::hub::local_name(&child.name);
-                download_tree(
-                    remotes,
-                    &url.join(&child.name),
-                    &child,
-                    &local.join(name),
-                    sink,
-                )?;
+                let place = own_place(&child, local, &mut taken);
+                whole &= download_tree(remotes, &url.join(&child.name), &child, &place, sink)?;
             }
         }
         // A folder link on the server is not followed (it may loop).
-        EntryKind::Link { is_dir: true } => return Ok(()),
+        EntryKind::Link { is_dir: true } => return Ok(false),
         EntryKind::File | EntryKind::Link { is_dir: false } => {
             remotes.download_file(url, local, sink)?;
         }
     }
     sink.item_done();
-    Ok(())
+    Ok(whole)
+}
+
+/// Where the server's `entry` goes in the local folder `dir`: under a Windows name that isn't in
+/// `taken` (lowercase names), which it is added to, and that nothing there has (Windows may hold
+/// two names for one that differ in lowercase).
+fn own_place(entry: &Entry, dir: &Path, taken: &mut HashSet<String>) -> PathBuf {
+    loop {
+        let name = free_name(
+            &arke_remote::hub::local_name(&entry.name),
+            entry.is_dir_like(),
+            taken,
+        );
+        taken.insert(name.to_lowercase());
+        let place = dir.join(name);
+        if std::fs::symlink_metadata(&place).is_err() {
+            return place;
+        }
+    }
+}
+
+/// Copies a remote file or folder to `to` on a server (which must not exist yet), each file
+/// through the local folder `stage`, so every item keeps the name the server gave it. Whether
+/// nothing was left out, as for [`upload_tree`].
+fn copy_between(
+    remotes: &Remotes,
+    from: &RemoteUrl,
+    entry: &Entry,
+    to: &RemoteUrl,
+    stage: &Path,
+    sink: &Sink<'_>,
+) -> Result<bool, RemoteError> {
+    if sink.cancelled() {
+        return Err(RemoteError::Cancelled);
+    }
+    match entry.kind {
+        EntryKind::Dir => {
+            match remotes.mkdir(to) {
+                Ok(()) | Err(RemoteError::Exists) => {}
+                Err(e) => return Err(e),
+            }
+            let mut whole = true;
+            for child in remotes.list(from)? {
+                if child.kind == EntryKind::File {
+                    sink.add_total(child.size);
+                }
+                let (from, to) = (from.join(&child.name), to.join(&child.name));
+                whole &= copy_between(remotes, &from, &child, &to, stage, sink)?;
+            }
+            sink.item_done();
+            Ok(whole)
+        }
+        // Not followed (it may loop).
+        EntryKind::Link { is_dir: true } => Ok(false),
+        EntryKind::File | EntryKind::Link { is_dir: false } => {
+            let local = stage.join("file");
+            remotes.download_file(from, &local, sink)?;
+            let whole = upload_tree(remotes, &local, to, sink)?;
+            std::fs::remove_file(&local)?;
+            Ok(whole)
+        }
+    }
+}
+
+/// A name beside `url` nothing else uses, for something on its way in or out.
+fn beside(url: &RemoteUrl, what: &str) -> Result<RemoteUrl, RemoteError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let folder = url.parent().ok_or(RemoteError::NotFound)?;
+    Ok(folder.join(&format!("arke-{what}-{stamp}-{n}.tmp")))
+}
+
+/// Puts `new`, already on the server, in the place of what is at `url`. That is renamed out of
+/// the way first and deleted last, and put back if `new` can't take its place.
+fn swap_in(remotes: &Remotes, new: &RemoteUrl, url: &RemoteUrl) -> Result<(), RemoteError> {
+    let old = beside(url, "old")?;
+    remotes.rename(url, &old)?;
+    if let Err(e) = remotes.rename(new, url) {
+        if let Err(back) = remotes.rename(&old, url) {
+            log::error!("{url} could not be put back, it is now {old}: {back}");
+        }
+        return Err(e);
+    }
+    // Not stopped by a cancel: half of the old folder would stay under its odd name.
+    remotes.delete(&old, &arke_remote::hub::NoProgress)
+}
+
+/// Writes to `url` with `put`; with something there to replace (`replace`), to a name beside it
+/// first, so a transfer that fails or is cancelled leaves the old one as it was.
+fn put_remote(
+    remotes: &Remotes,
+    url: &RemoteUrl,
+    replace: bool,
+    put: impl FnOnce(&RemoteUrl) -> Result<bool, RemoteError>,
+) -> Result<bool, RemoteError> {
+    if !replace {
+        return put(url);
+    }
+    let part = beside(url, "new")?;
+    let result = put(&part).and_then(|whole| swap_in(remotes, &part, url).map(|()| whole));
+    if result.is_err() {
+        // Nothing there any more when it took its place.
+        let _ = remotes.delete(&part, &arke_remote::hub::NoProgress);
+    }
+    result
+}
+
+/// A moved item whose original stays: folder links in it weren't copied.
+fn kept_for_links(source: &Path) -> ItemFailure {
+    ItemFailure::new(
+        source.to_path_buf(),
+        FailReason::Other,
+        t!("error.links_not_copied").into_owned(),
+    )
 }
 
 /// Lowercase names already in a local folder.
@@ -199,6 +319,13 @@ impl VirtualItem {
 
 /// An item given, and the part of [`Listing::items`] it is.
 #[derive(Debug)]
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "virtual files for other programs are Windows only (#529)"
+    )
+)]
 pub(crate) struct Top {
     pub(crate) url: RemoteUrl,
     /// The item as it was given (the path the panes show it under).
@@ -216,11 +343,25 @@ pub(crate) struct Listing {
     /// Per item: a program read all of its bytes (folders: from the start).
     read: Vec<std::sync::atomic::AtomicBool>,
     /// A program said it moved the items (a cut): each original goes once it is read in full.
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        expect(
+            dead_code,
+            reason = "virtual files for other programs are Windows only (#529)"
+        )
+    )]
     moved_out: std::sync::atomic::AtomicBool,
     /// Per top: its original was handed over for deletion already.
     taken: Vec<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(
+        dead_code,
+        reason = "virtual files for other programs are Windows only (#529)"
+    )
+)]
 impl Listing {
     /// A program read all of item `index`.
     pub(crate) fn mark_read(&self, index: usize) {
@@ -364,6 +505,13 @@ pub(crate) struct RemoteItems {
     /// The items given (remote paths), in order.
     pub(crate) sources: Vec<PathBuf>,
     /// Cut: a program that moves them may have the originals deleted.
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        expect(
+            dead_code,
+            reason = "virtual files for other programs are Windows only (#529)"
+        )
+    )]
     pub(crate) cut: bool,
     listing: Mutex<Option<Arc<Listing>>>,
 }
@@ -395,8 +543,93 @@ impl RemoteItems {
     }
 
     /// The listing if it is made already; never waits.
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        expect(
+            dead_code,
+            reason = "virtual files for other programs are Windows only (#529)"
+        )
+    )]
     pub(crate) fn listed(&self) -> Option<Arc<Listing>> {
         self.listing.try_lock().and_then(|slot| slot.clone())
+    }
+}
+
+/// What is said about remote items downloaded for a program they were dropped on, which only
+/// takes files with a path (#1433).
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "drags of remote items are Windows only (#529)")
+)]
+pub(crate) enum DropCopy {
+    /// The download started; the progress can cancel it.
+    Started(Arc<OpProgress>),
+    Ended(Result<OpOutcome, ShellError>),
+}
+
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "drags of remote items are Windows only (#529)")
+)]
+impl RemoteItems {
+    /// A new staging folder and where the items' copies go in it; `None` without a listing or the
+    /// folder.
+    pub(crate) fn drop_places(&self) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let listing = self.listed()?;
+        let dir = stage_dir(&self.remotes)
+            .inspect_err(|err| log::warn!("no staging folder for a drop: {err}"))
+            .ok()?;
+        let paths = listing
+            .tops
+            .iter()
+            .filter(|top| !top.range.is_empty())
+            .filter_map(|top| listing.items.get(top.range.start))
+            .map(|item| dir.join(&item.rel))
+            .collect();
+        Some((dir, paths))
+    }
+
+    /// Whether the items can be downloaded for a program that wants files: something is there,
+    /// and no more than a file opened from a server may have.
+    pub(crate) fn fit_a_drop(&self) -> bool {
+        self.listed().is_some_and(|listing| {
+            let bytes: u64 = listing.items.iter().filter_map(|item| item.size).sum();
+            !listing.items.is_empty() && bytes <= OPEN_MAX
+        })
+    }
+
+    /// Downloads the items to `paths` (from [`Self::drop_places`]). Background thread.
+    pub(crate) fn download_for_drop(
+        &self,
+        paths: &[PathBuf],
+        progress: &OpProgress,
+    ) -> Result<(), RemoteError> {
+        let listing = self.listed().ok_or(RemoteError::NotFound)?;
+        let sink = Sink(progress);
+        let bytes = listing.items.iter().filter_map(|item| item.size).sum();
+        sink.add_total(bytes);
+        let tops = listing.tops.iter().filter(|top| !top.range.is_empty());
+        for (top, path) in tops.zip(paths) {
+            for index in top.range.clone() {
+                let item = &listing.items[index];
+                if sink.cancelled() {
+                    return Err(RemoteError::Cancelled);
+                }
+                // `rel` starts with the name `path` ends with.
+                let below = item.rel.split_once('\\').map_or("", |(_, below)| below);
+                let place = if below.is_empty() {
+                    path.clone()
+                } else {
+                    path.join(below)
+                };
+                match &item.url {
+                    None => std::fs::create_dir_all(&place)?,
+                    Some(url) => self.remotes.download_file(url, &place, &sink)?,
+                }
+                sink.item_done();
+            }
+        }
+        Ok(())
     }
 }
 
@@ -448,6 +681,7 @@ pub(crate) fn stage_local_copies(
     let progress = OpProgress::default();
     let sink = Sink(&progress);
     let mut staged = StageGuard(None);
+    let mut taken = HashSet::new();
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
         let Some(url) = remote(path) else {
@@ -465,7 +699,7 @@ pub(crate) fn stage_local_copies(
             staged.0 = Some(d.clone());
             d
         };
-        let local = dir.join(arke_remote::hub::local_name(&entry.name));
+        let local = own_place(&entry, &dir, &mut taken);
         download_tree(remotes, &url, &entry, &local, &sink)?;
         if progress.bytes.load(Ordering::Relaxed) > max {
             return Err(RemoteError::TooLarge);
@@ -609,14 +843,28 @@ pub(crate) fn start(
         transport,
         portable: Arc::new(crate::platform::sys::SystemPortable::new()),
     });
+    let mut places = Vec::new();
     for place in &store.read(cx).settings.remote_places {
         if let Some(url) = remote(&place.url) {
             remotes.set_key_file(&url, place.key_file.clone());
+            places.push(url);
         }
     }
+    // Passwords saved by host alone, before 0.12.3, go under their location's name.
+    crate::explorer::spawn_thread("remote-saved-passwords", move || {
+        use arke_remote::creds::SecretStore as _;
+        crate::platform::sys::SystemSecrets.adopt_host_passwords(&places);
+    });
     for origin in &store.read(cx).settings.insecure_http {
         if let Some(url) = remote(Path::new(origin)) {
             remotes.set_insecure_allowed(&url, true);
+        }
+    }
+    for (origin, servers) in &store.read(cx).settings.dav_redirects {
+        if let Some(url) = remote(Path::new(origin)) {
+            for server in servers {
+                remotes.set_redirect_allowed(&url, server, true);
+            }
         }
     }
     let cache = remotes.cache_dir().to_path_buf();
@@ -641,6 +889,13 @@ static CHANGED: std::sync::OnceLock<flume::Sender<PathBuf>> = std::sync::OnceLoc
 /// A remote folder changed outside Arke's own operations: a program moved cut items out of it
 /// (#529). Servers send no change notifications, so the panes showing it relist, as after an
 /// operation of Arke's. Any thread.
+#[cfg_attr(
+    not(windows),
+    expect(
+        dead_code,
+        reason = "virtual files for other programs are Windows only (#529)"
+    )
+)]
 pub(crate) fn changed_elsewhere(folder: PathBuf) {
     if let Some(changed) = CHANGED.get() {
         let _ = changed.send(folder);
@@ -663,6 +918,23 @@ pub(crate) fn revoke_insecure_http(remotes: &Remotes, path: &Path, cx: &mut gpui
     let origin = url.origin();
     crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
         s.update(|st| st.set_insecure_http(&origin, false), cx);
+    });
+}
+
+/// Lets the location of `path` be sent on to `server` from now on, as the user agreed (#381):
+/// followed without the sign-in, and remembered in the settings.
+pub(crate) fn allow_redirect(remotes: &Remotes, path: &Path, server: &str, cx: &mut gpui::App) {
+    let Some(url) = remote(path) else {
+        return;
+    };
+    remotes.set_redirect_allowed(&url, server, true);
+    let origin = url.origin();
+    log::info!(
+        "redirects from {} allowed to {server}",
+        arke_remote::redirect::shown_server(&origin)
+    );
+    crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+        s.update(|st| st.set_dav_redirect(&origin, server, true), cx);
     });
 }
 
@@ -907,7 +1179,7 @@ impl RemoteShell {
                 Landing::Renamed(name) => name.clone(),
                 Landing::Duplicate => {
                     let taken = names
-                        .entry(arke_core::path::compare_key(&item.folder))
+                        .entry(arke_core::path::key(&item.folder))
                         .or_insert_with(|| self.names_in(&item.folder));
                     let name = free_name(&own, is_dir, taken);
                     taken.insert(name.to_lowercase());
@@ -930,21 +1202,24 @@ impl RemoteShell {
             match (remote(&item.source), to_server, entry) {
                 (None, Some(folder), _) => {
                     let url = folder.join(&name);
-                    if replacing && found.is_some() {
-                        remotes.delete(&url, &sink)?;
-                    }
-                    upload_tree(remotes, &item.source, &url, &sink)?;
-                    if is_move {
+                    let whole = put_remote(remotes, &url, replacing && found.is_some(), |to| {
+                        upload_tree(remotes, &item.source, to, &sink)
+                    })?;
+                    if is_move && whole {
                         moved_local.push(item.source.clone());
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
                     }
                 }
                 (Some(from), Some(folder), Some(entry)) => {
                     let url = folder.join(&name);
-                    if replacing && found.is_some() {
-                        remotes.delete(&url, &sink)?;
-                    }
+                    let replace = replacing && found.is_some();
                     if is_move && from.same_origin(&folder) {
-                        remotes.rename(&from, &url)?;
+                        if replace {
+                            swap_in(remotes, &from, &url)?;
+                        } else {
+                            remotes.rename(&from, &url)?;
+                        }
                         sink.item_done();
                         continue;
                     }
@@ -952,20 +1227,24 @@ impl RemoteShell {
                     // through a local staging folder.
                     let stage = stage_dir(remotes)?;
                     let cleanup = StageGuard(Some(stage.clone()));
-                    let local = stage.join(arke_remote::hub::local_name(&entry.name));
-                    let result = download_tree(remotes, &from, &entry, &local, &sink)
-                        .and_then(|()| upload_tree(remotes, &local, &url, &sink));
+                    let result = put_remote(remotes, &url, replace, |to| {
+                        copy_between(remotes, &from, &entry, to, &stage, &sink)
+                    });
                     drop(cleanup);
-                    result?;
-                    if is_move {
+                    let whole = result?;
+                    if is_move && whole {
                         remotes.delete(&from, &sink)?;
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
                     }
                 }
                 (Some(from), None, Some(entry)) => {
-                    // Replacing a file here writes over it (only once it is checked above).
-                    download_tree(remotes, &from, &entry, &target, &sink)?;
-                    if is_move {
+                    // A file here is replaced once the new one is complete (`download_file`).
+                    let whole = download_tree(remotes, &from, &entry, &target, &sink)?;
+                    if is_move && whole {
                         remotes.delete(&from, &sink)?;
+                    } else if is_move {
+                        failed.push(kept_for_links(&item.source));
                     }
                 }
                 // From here to here goes through the shell (`local`); a remote item that
@@ -1039,17 +1318,28 @@ impl Shell for RemoteShell {
         match remote(path) {
             // A downloaded copy has no folder to step through.
             Some(url) => {
-                let local = self.remotes.fetch(&url, OPEN_MAX)?;
+                let local = self.remotes.fetch(&url, OPEN_MAX).map_err(|e| match e {
+                    // The user is asked before it goes on there (#381, #1404).
+                    RemoteError::Elsewhere(server) => ShellError::Elsewhere(server),
+                    other => ShellError::from(std::io::Error::from(other)),
+                })?;
                 self.inner.open(&local, None)
             }
             None => self.inner.open(path, sort),
         }
+    }
+    fn opens_with_arke(&self, path: &Path) -> bool {
+        // By its type: a downloaded copy of it would open the same way.
+        self.inner.opens_with_arke(path)
     }
     fn expand_env(&self, input: &str) -> String {
         self.inner.expand_env(input)
     }
     fn format_time(&self, time: SystemTime) -> String {
         self.inner.format_time(time)
+    }
+    fn format_time_long(&self, time: SystemTime) -> String {
+        self.inner.format_time_long(time)
     }
     fn format_time_short(&self, time: SystemTime) -> String {
         self.inner.format_time_short(time)
@@ -1123,13 +1413,33 @@ impl Shell for RemoteShell {
         }
         self.inner.drag_out(paths, offers, image, after_lost_press)
     }
+    fn start_drag_out(
+        &self,
+        paths: &[PathBuf],
+        offers: crate::shell::DragOffers,
+        after_lost_press: bool,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Option<flume::Receiver<DragOutEnd>> {
+        // As `drag_out`: remote items go as virtual files, which only `drag_out_remote` has.
+        if paths.iter().any(|p| remote(p).is_some()) {
+            return None;
+        }
+        self.inner
+            .start_drag_out(paths, offers, after_lost_press, window, cx)
+    }
     fn drag_out_remote(
         &self,
         items: &Arc<RemoteItems>,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        copies: &flume::Sender<DropCopy>,
     ) -> Result<DragOutEnd, ShellError> {
-        self.inner.drag_out_remote(items, image, after_lost_press)
+        self.inner
+            .drag_out_remote(items, image, after_lost_press, copies)
+    }
+    fn escape_pressed(&self) -> bool {
+        self.inner.escape_pressed()
     }
     fn covered_at_cursor(&self, owner: Option<WindowRef>) -> bool {
         self.inner.covered_at_cursor(owner)
@@ -1171,6 +1481,28 @@ impl Shell for RemoteShell {
         owner: Option<WindowRef>,
     ) -> Result<OpOutcome, ShellError> {
         self.inner.recycle_restore(items, owner)
+    }
+    fn recycle_restore_to(
+        &self,
+        items: &[RecycledItem],
+        dest: &Path,
+        owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        self.inner.recycle_restore_to(items, dest, owner)
+    }
+    fn recycle_drag_ids(
+        &self,
+        items: &[RecycledItem],
+    ) -> Result<crate::shell::RecycleIds, ShellError> {
+        self.inner.recycle_drag_ids(items)
+    }
+    fn drag_out_recycled(
+        &self,
+        ids: &crate::shell::RecycleIds,
+        image: Option<&DragImage>,
+        after_lost_press: bool,
+    ) -> Result<DragOutEnd, ShellError> {
+        self.inner.drag_out_recycled(ids, image, after_lost_press)
     }
     fn recycle_purge(
         &self,
@@ -1229,6 +1561,12 @@ impl Shell for RemoteShell {
     fn clipboard_has_files(&self) -> bool {
         self.inner.clipboard_has_files()
     }
+    fn clipboard_has_data(&self) -> bool {
+        self.inner.clipboard_has_data()
+    }
+    fn clipboard_data(&self) -> Result<Option<crate::shell::ClipboardData>, ShellError> {
+        self.inner.clipboard_data()
+    }
     fn is_local_disk(&self, path: &Path) -> bool {
         remote(path).is_none() && self.inner.is_local_disk(path)
     }
@@ -1247,6 +1585,9 @@ impl Shell for RemoteShell {
     fn type_icon(&self, ext: &str, px: u32) -> Option<arke_core::thumbs::Thumbnail> {
         self.inner.type_icon(ext, px)
     }
+    fn app_icon(&self, ext: &str, px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+        self.inner.app_icon(ext, px)
+    }
     fn video_thumbnail(
         &self,
         path: &Path,
@@ -1256,6 +1597,9 @@ impl Shell for RemoteShell {
             return Ok(None);
         }
         self.inner.video_thumbnail(path, max_side)
+    }
+    fn device_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
+        remote(path).map_or(Ok(None), |url| Ok(self.remotes.thumbnail(&url)?))
     }
     fn media_details(
         &self,
@@ -1294,6 +1638,10 @@ impl Shell for RemoteShell {
         }
         self.inner.shell_menu(paths, background, extended)
     }
+    fn has_shell_menu(&self, items: &[(PathBuf, bool)], background: bool) -> bool {
+        items.iter().all(|(p, _)| remote(p).is_none())
+            && self.inner.has_shell_menu(items, background)
+    }
     fn shell_menu_prefetch(&self) -> bool {
         self.inner.shell_menu_prefetch()
     }
@@ -1328,6 +1676,21 @@ impl Shell for RemoteShell {
     }
     fn packaged_commands(&self, kind: &str) -> Vec<String> {
         self.inner.packaged_commands(kind)
+    }
+    fn packaged_commands_of_type(&self, kind: &str) -> Vec<String> {
+        self.inner.packaged_commands_of_type(kind)
+    }
+    fn blocked_shell_extensions(&self) -> Arc<[String]> {
+        self.inner.blocked_shell_extensions()
+    }
+    fn new_file_types(&self) -> crate::shell::NewTypes {
+        self.inner.new_file_types()
+    }
+    fn fill_new_file(&self, path: &Path, fill: &crate::shell::NewFill) -> Result<(), ShellError> {
+        if remote(path).is_some() {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.fill_new_file(path, fill)
     }
     fn shell_menu_handlers(
         &self,
@@ -1382,6 +1745,12 @@ impl Shell for RemoteShell {
             return Err(ShellError::NotOnRemote);
         }
         self.inner.reveal_in_explorer(path, select)
+    }
+    fn is_namespace_path(&self, text: &str) -> bool {
+        self.inner.is_namespace_path(text)
+    }
+    fn open_namespace_in_explorer(&self, target: &str) -> Result<(), ShellError> {
+        self.inner.open_namespace_in_explorer(target)
     }
     fn file_details(&self, path: &Path) -> crate::shell::FileDetails {
         if remote(path).is_some() {
@@ -1451,6 +1820,9 @@ impl Shell for RemoteShell {
     fn recent_files(&self, limit: usize) -> Vec<crate::home::RecentFile> {
         self.inner.recent_files(limit)
     }
+    fn remove_recent_file(&self, path: &Path) -> Result<(), ShellError> {
+        self.inner.remove_recent_file(path)
+    }
     fn is_ejectable(&self, root: &Path) -> bool {
         remote(root).is_none() && self.inner.is_ejectable(root)
     }
@@ -1465,6 +1837,34 @@ impl Shell for RemoteShell {
     }
     fn eject_drive(&self, root: &Path) -> Result<(), ShellError> {
         self.inner.eject_drive(root)
+    }
+    fn eject_with_windows(&self, root: &Path) -> Result<(), ShellError> {
+        self.inner.eject_with_windows(root)
+    }
+    fn is_drive_locked(&self, root: &Path) -> bool {
+        remote(root).is_none() && self.inner.is_drive_locked(root)
+    }
+    fn unlock_drive(&self, root: &Path) -> Result<bool, ShellError> {
+        if remote(root).is_some() {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.unlock_drive(root)
+    }
+    fn folder_access(&self, path: &Path) -> crate::shell::FolderAccess {
+        // Servers and phones have permissions of their own.
+        if remote(path).is_some() {
+            return crate::shell::FolderAccess::NotDenied;
+        }
+        self.inner.folder_access(path)
+    }
+    fn grant_folder_access(&self, path: &Path) -> Result<crate::shell::AccessGrant, ShellError> {
+        if remote(path).is_some() {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.grant_folder_access(path)
+    }
+    fn ejects_with_windows(&self) -> bool {
+        self.inner.ejects_with_windows()
     }
     fn format_drive(&self, root: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         if remote(root).is_some() {
@@ -1483,6 +1883,24 @@ impl Shell for RemoteShell {
             return Err(ShellError::NotOnRemote);
         }
         self.inner.choose_app(path, owner)
+    }
+    fn type_apps(&self, path: &Path, icon_px: u32) -> Vec<crate::shell::TypeApp> {
+        if remote(path).is_some() {
+            return Vec::new();
+        }
+        self.inner.type_apps(path, icon_px)
+    }
+    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
+        if remote(path).is_some() {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.open_with_type_app(path, id)
+    }
+    fn set_default_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
+        if remote(path).is_some() {
+            return Err(ShellError::NotOnRemote);
+        }
+        self.inner.set_default_app(path, owner)
     }
     fn open_terminal(&self, dir: &Path) -> Result<(), ShellError> {
         if remote(dir).is_some() {
@@ -1654,7 +2072,7 @@ pub(crate) fn refresh_phones(remotes: Arc<Remotes>, cx: &mut gpui::App) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arke_remote::testing_mtp::{FakeDevices, Node};
 
@@ -1690,6 +2108,117 @@ mod tests {
 
     fn entries(dir: &Path) -> usize {
         std::fs::read_dir(dir).map_or(0, Iterator::count)
+    }
+
+    /// The test SFTP server on `root`, signed in to: its address and the hub.
+    pub(crate) fn server(root: &Path, cache: &Path) -> (RemoteUrl, Arc<Remotes>) {
+        use arke_remote::testing::{PASSWORD, USER, serve_sftp};
+        let port = serve_sftp(root.to_path_buf(), 5);
+        let remotes = test_remotes_with(Arc::new(arke_remote::mtp::NoDevices), cache.to_path_buf());
+        let url =
+            RemoteUrl::from_path(Path::new(&format!("sftp://{USER}@127.0.0.1:{port}/"))).unwrap();
+        match remotes.list(&url) {
+            Err(RemoteError::HostKeyUnknown(key)) => remotes.trust(&key).unwrap(),
+            other => panic!("expected an unknown host key, got {other:?}"),
+        }
+        remotes.sign_in(&url, Some(PASSWORD.into()), false).unwrap();
+        (url, remotes)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Names a server keeps apart that are one name on Windows: every file arrives, under a name
+    /// of its own.
+    #[test]
+    fn names_that_are_one_on_windows_all_arrive() {
+        let devices = Arc::new(FakeDevices::default());
+        let files: [(&str, &[u8]); 6] = [
+            ("A.txt", b"1"),
+            ("a.txt", b"2"),
+            ("a:b", b"3"),
+            ("a?b", b"4"),
+            ("end", b"5"),
+            ("end.", b"6"),
+        ];
+        devices.plug(
+            "phone",
+            "Phone",
+            Node::folder([("Dir", Node::folder(files.map(|(n, b)| (n, Node::file(b)))))]),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let remotes = test_remotes_with(
+            devices as Arc<dyn arke_remote::mtp::Portable>,
+            tmp.path().join("cache"),
+        );
+        let url = RemoteUrl::from_path(Path::new("mtp://phone/Dir")).unwrap();
+        let entry = remotes.stat(&url).unwrap();
+        let local = tmp.path().join("Dir");
+        let progress = OpProgress::default();
+        assert!(download_tree(&remotes, &url, &entry, &local, &Sink(&progress)).unwrap());
+        let mut bodies: Vec<Vec<u8>> = names(&local)
+            .iter()
+            .map(|n| std::fs::read(local.join(n)).unwrap())
+            .collect();
+        bodies.sort();
+        assert_eq!(bodies, [b"1", b"2", b"3", b"4", b"5", b"6"]);
+    }
+
+    /// Replacing on a server or here keeps the old file until the new one is complete: a transfer
+    /// that fails leaves it as it was, and nothing beside it.
+    #[test]
+    fn a_failed_replace_keeps_the_old_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "old").unwrap();
+        std::fs::write(root.join("b.txt"), "other").unwrap();
+        let (url, remotes) = server(&root, &tmp.path().join("cache"));
+        let a = url.join("a.txt");
+        let write = |to: &RemoteUrl, text: &str| {
+            let mut bytes = text.as_bytes();
+            let len = bytes.len() as u64;
+            remotes.upload_file(Path::new(""), to, &mut bytes, len, &arke_remote::NoProgress)
+        };
+        let failed = put_remote(&remotes, &a, true, |to| {
+            write(to, "half")?;
+            Err(RemoteError::Cancelled)
+        });
+        assert!(matches!(failed, Err(RemoteError::Cancelled)), "{failed:?}");
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"old");
+        assert_eq!(names(&root), ["a.txt", "b.txt"]);
+
+        assert!(put_remote(&remotes, &a, true, |to| write(to, "new").map(|()| true)).unwrap());
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"new");
+        assert_eq!(names(&root), ["a.txt", "b.txt"]);
+
+        // A move on the server: what isn't there to take its place leaves it.
+        assert!(swap_in(&remotes, &url.join("gone.txt"), &a).is_err());
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"new");
+        swap_in(&remotes, &url.join("b.txt"), &a).unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"other");
+        assert_eq!(names(&root), ["a.txt"]);
+
+        // Downloading over a file here.
+        let here = tmp.path().join("here");
+        std::fs::create_dir(&here).unwrap();
+        let dest = here.join("a.txt");
+        std::fs::write(&dest, "mine").unwrap();
+        let gone = remotes.download_file(&url.join("gone.txt"), &dest, &arke_remote::NoProgress);
+        assert!(gone.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"mine");
+        assert_eq!(names(&here), ["a.txt"]);
+        remotes
+            .download_file(&a, &dest, &arke_remote::NoProgress)
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"other");
+        assert_eq!(names(&here), ["a.txt"]);
     }
 
     /// A staging that fails partway, or goes over the limit, deletes its folder again (#529).
@@ -1786,6 +2315,7 @@ mod tests {
     /// At start, old staging folders and old downloads go; recent ones, a download open in a
     /// program and folders Arke doesn't make stay (#529).
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows creation times and sharing modes")]
     fn old_copies_are_pruned_and_recent_or_open_ones_kept() {
         let dir = tempfile::Builder::new()
             .prefix("arke-prune-test-")

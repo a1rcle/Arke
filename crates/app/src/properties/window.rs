@@ -39,20 +39,29 @@ pub(crate) fn open(
     // The window this one was opened from: the Properties window goes on its monitor.
     let source = cx.active_window().and_then(|handle| {
         handle
-            .update(cx, |_, window, _| (window.bounds(), window.scale_factor()))
+            .update(cx, |_, window, cx| Source {
+                bounds: window.bounds(),
+                scale: window.scale_factor(),
+                display: window.display(cx).map(|d| d.id()),
+            })
             .ok()
     });
-    let bounds = start_bounds(source, cx);
+    let bounds = start_bounds(source.as_ref(), cx);
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // The bounds are in that monitor's pixels (#466). Without it gpui reads them as the main
+            // monitor's, and with another scale the window opens there or at a wrong size.
+            display_id: source.as_ref().and_then(|s| s.display),
             // Like the main window: the title bar is drawn by us.
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
+            window_decorations: Some(crate::chrome::DECORATIONS),
             focus: true,
+            app_id: crate::app_windows::window_app_id(),
             window_min_size: Some(size(px(sc(MIN_WIDTH)), px(sc(MIN_HEIGHT)))),
             window_background: if theme::mica() {
                 gpui::WindowBackgroundAppearance::MicaBackdrop
@@ -78,12 +87,17 @@ pub(crate) fn open(
     }
 }
 
-/// Where a new window goes: on the monitor of the window it was opened from (`source`: its bounds
-/// and scale), where the last one was if that is on the same monitor, else centered on the source.
-pub(crate) fn start_bounds(
-    source: Option<(Bounds<gpui::Pixels>, f32)>,
-    cx: &mut App,
-) -> Bounds<gpui::Pixels> {
+/// The window a Properties window is opened from.
+pub(crate) struct Source {
+    pub(crate) bounds: Bounds<gpui::Pixels>,
+    pub(crate) scale: f32,
+    /// Its monitor, which the Properties window opens on.
+    pub(crate) display: Option<gpui::DisplayId>,
+}
+
+/// Where a new window goes: on the monitor of the window it was opened from (else the main one),
+/// where the last one was if that is on the same monitor, else centered on the source.
+pub(crate) fn start_bounds(source: Option<&Source>, cx: &mut App) -> Bounds<gpui::Pixels> {
     let saved = SettingsStore::global(cx)
         .read(cx)
         .settings
@@ -100,7 +114,14 @@ pub(crate) fn start_bounds(
         .filter(|p| !narrow && p.width >= sc(MIN_WIDTH))
         .map_or_else(|| sc(WIDTH), |p| p.width.min(sc(1200.)));
     let fresh = size(px(width), px(height));
-    let displays: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+    // Only the monitor `open` passes to gpui. Each monitor has its own logical pixels, so the
+    // bounds of two can overlap and a search by position may pick the wrong one.
+    let screen = source
+        .and_then(|s| s.display)
+        .and_then(|id| cx.find_display(id))
+        .or_else(|| crate::window_place::main_display(cx));
+    let displays: Vec<_> = screen.map(|d| d.bounds()).into_iter().collect();
+    let source = source.map(|s| (s.bounds, s.scale));
     let saved = saved.map(|p| Saved {
         origin: gpui::point(px(p.x), px(p.y)),
         size: fresh,
@@ -211,7 +232,9 @@ impl Properties {
         if self.user_sized || self.loaded.is_none() {
             return;
         }
-        let screen = window.display(cx).or_else(|| cx.primary_display());
+        let screen = window
+            .display(cx)
+            .or_else(|| crate::window_place::main_display(cx));
         let area = screen.as_ref().map(|d| d.visible_bounds());
         let room = area.map_or(1000., |a| f32::from(a.size.height)) - SCREEN_MARGIN;
         let want = self

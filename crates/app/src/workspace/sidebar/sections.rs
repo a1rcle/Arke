@@ -13,9 +13,12 @@ use rust_i18n::t;
 use super::{Sidebar, SidebarAction, SidebarEvent, SidebarRow, row};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::layout::Item;
+use crate::layout::marks::Mark;
 use crate::settings::{SettingsStore, SidebarSection};
 use crate::theme;
 use crate::workspace::Workspace;
+use crate::workspace::arrange;
 use crate::workspace::sidebar_keys::NavRow;
 
 impl Sidebar {
@@ -82,6 +85,8 @@ impl Sidebar {
                 this.toggle_section(section, cx);
             })
             .group(id)
+            // Where the layout editor finds the section (`layout/marks.rs`).
+            .map(|d| crate::layout::marks::mark(d, Mark::Item(Item::of_section(section))))
             .relative()
             .flex()
             .flex_none()
@@ -123,36 +128,25 @@ impl Sidebar {
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.toggle_section(section, cx);
             }))
-            // Home, Favorites, This PC and Network can be hidden (#323, #387); the menu also
-            // brings them back (#465), as a right click elsewhere on the sidebar does.
-            .when(HIDEABLE.contains(&section), |d| {
-                d.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |_, e: &MouseDownEvent, _, cx| {
-                        // Taken here, as opening the menu took it: the press is this heading's.
-                        cx.stop_propagation();
-                        let items = section_menu(section, cx);
-                        cx.emit(SidebarEvent::OpenMenu {
-                            position: e.position,
-                            items,
-                        });
-                    }),
-                )
-            });
+            // Hide it, move it among the sections, or bring back a hidden one (#323, #387,
+            // #465), as a right click elsewhere on the sidebar does.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                    // Taken here, as opening the menu took it: the press is this heading's.
+                    cx.stop_propagation();
+                    let items = section_menu(section, cx);
+                    cx.emit(SidebarEvent::OpenMenu {
+                        position: e.position,
+                        items,
+                    });
+                }),
+            );
         self.nav_row(
             header,
             SharedString::from(format!("section-{id}")),
             false,
-            move || NavRow {
-                depth: 0,
-                expanded: Some(!collapsed),
-                open: Rc::new(move |this, _, cx| this.toggle_section(section, cx)),
-                expand: Some(Rc::new(move |this, want, cx| {
-                    if want == collapsed {
-                        this.toggle_section(section, cx);
-                    }
-                })),
-            },
+            move || heading_row(section, collapsed),
             self.workspace.clone(),
         )
     }
@@ -227,6 +221,8 @@ pub(super) fn section_id(section: SidebarSection) -> (&'static str, SharedString
         SidebarSection::Network => ("network-header", t!("sidebar.network")),
         // The Shelf's row, not a heading; the name is what the menu of the empty space lists.
         SidebarSection::Shelf => ("shelf-row", t!("shelf.title")),
+        // The Recycle Bin's row, not a heading, as for the Shelf.
+        SidebarSection::RecycleBin => ("open-recycle", t!("recycle.title")),
     };
     (id, title.into_owned().into())
 }
@@ -240,26 +236,59 @@ const fn section_icon(section: SidebarSection) -> Icon {
         SidebarSection::ThisPc => Icon::Drive,
         SidebarSection::Network => Icon::Globe,
         SidebarSection::Shelf => Icon::Shelf,
+        SidebarSection::RecycleBin => Icon::Trash,
     }
 }
 
-/// The sections that can be hidden (#323, #387), in the order the menu of the sidebar's empty
-/// space lists them.
-const HIDEABLE: [SidebarSection; 5] = [
-    SidebarSection::Home,
-    SidebarSection::Favorites,
-    SidebarSection::Shelf,
-    SidebarSection::ThisPc,
-    SidebarSection::Network,
-];
+/// What a heading does for the keyboard and screen readers: Enter collapses or expands it,
+/// Shift+F10 opens its menu and Shift+Alt with Up or Down moves its section (R-2).
+fn heading_row(section: SidebarSection, collapsed: bool) -> NavRow {
+    NavRow {
+        depth: 0,
+        expanded: Some(!collapsed),
+        open: Rc::new(move |this, _, cx| this.toggle_section(section, cx)),
+        expand: Some(Rc::new(move |this, want, cx| {
+            if want == collapsed {
+                this.toggle_section(section, cx);
+            }
+        })),
+        menu: Some(Rc::new(move |_, cx| section_menu(section, cx))),
+        pin: None,
+        section: Some(Item::of_section(section)),
+    }
+}
 
-/// The menu of a hideable section's heading (or Home's row): Hide, then the menu of the
-/// sidebar's empty space, so a hidden section can be brought back from any heading (#465).
+/// The menu of a section's heading (or Home's row, or the Shelf's): Hide, Move up and Move down
+/// where it can (R-2), then the menu of the sidebar's empty space, so a hidden section can be
+/// brought back from any heading (#465).
 pub(in crate::workspace) fn section_menu(section: SidebarSection, cx: &App) -> Vec<SidebarRow> {
-    let mut items = vec![row(
-        t!("sidebar.hide_section"),
-        SidebarAction::HideSection(section),
-    )];
+    item_menu(Item::of_section(section), cx)
+}
+
+/// [`section_menu`] for any of the sidebar's sections, the tabs too.
+pub(in crate::workspace) fn item_menu(item: Item, cx: &App) -> Vec<SidebarRow> {
+    let shown = arrange::sidebar_shown(cx);
+    let mut items = Vec::new();
+    // The Favorites heading offers the compact list that was there all along but hard to find
+    // (#924, #829, #522): every favorite a row, checked while they are.
+    if item == Item::Favorites
+        && let Some(store) = SettingsStore::try_global(cx)
+    {
+        let settings = &store.read(cx).settings;
+        items.push(row(
+            t!("sidebar.show_all_as_list"),
+            SidebarAction::FavoritesAsList(settings.favorites_in_list()),
+        ));
+        // Desktop, Downloads and the others, taken off by mistake or long ago, come back from
+        // here, where Windows has them (#1081).
+        if !crate::quick_access::default_folders_missing(settings, cx).is_empty() {
+            items.push(row(
+                t!("sidebar.add_back_defaults"),
+                SidebarAction::Layout(super::super::arrange::LayoutAction::DefaultFolders),
+            ));
+        }
+    }
+    items.extend(arrange::item_rows(item, &shown));
     items.extend(Workspace::sidebar_space_menu(cx));
     items
 }
@@ -270,38 +299,18 @@ pub(in crate::workspace) fn section_hidden(section: SidebarSection, cx: &App) ->
 }
 
 impl Workspace {
-    /// Hides a section of the sidebar or shows it again (#323). Its room goes to the tabs below.
-    pub(super) fn show_section(section: SidebarSection, shown: bool, cx: &mut App) {
-        SettingsStore::global(cx).update(cx, |s, cx| {
-            s.update(|st| st.set_hidden(section, !shown), cx);
-        });
-    }
-
-    /// The menu of the sidebar's empty space (#323): the sections that can be hidden, checked
-    /// while shown, then "Expand to open folder" (#416), then the Recycle Bin once it was removed
-    /// from the favorites, which had no way back there but its page's pin button (#308).
+    /// The menu of the sidebar's empty space (#323): "Show hidden items ›" while a section is
+    /// hidden and "Reset sidebar sections" while they aren't as built (R-12), then "Expand to open
+    /// folder" (#416). The Recycle Bin, a section of its own since 0.13 (#1026), comes back from
+    /// "Show hidden items" like the others (#308).
     pub(super) fn sidebar_space_menu(cx: &App) -> Vec<SidebarRow> {
-        let mut items: Vec<SidebarRow> = HIDEABLE
-            .into_iter()
-            .map(|section| {
-                (
-                    section_id(section).1,
-                    SidebarAction::ShowSection(section, !section_hidden(section, cx)),
-                )
-            })
-            .collect();
+        let mut items = arrange::area_rows(crate::layout::Area::Sidebar, cx);
         let follow =
             SettingsStore::try_global(cx).is_some_and(|s| s.read(cx).settings.sidebar_follow);
         items.push(row(
             t!("sidebar.follow_folder"),
             SidebarAction::ToggleFollow(follow),
         ));
-        if SettingsStore::try_global(cx).is_some_and(|s| !s.read(cx).settings.recycle_pinned) {
-            items.push(row(
-                t!("sidebar.add_recycle"),
-                SidebarAction::SetRecyclePinned(true),
-            ));
-        }
         items
     }
 

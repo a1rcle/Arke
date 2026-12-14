@@ -59,6 +59,10 @@ pub(super) fn read_items(
         .filter(|r| r.entry.extension().eq_ignore_ascii_case("lnk"))
         .and_then(|r| shell.shortcut_target(&r.path))
         .map(|(target, _)| target);
+    // A symbolic link or junction: where it points (`Fs::read_link`, which never follows it).
+    let link_target = single
+        .filter(|r| r.entry.is_link())
+        .and_then(|r| services.fs.read_link(&r.path).ok());
     let app = single
         .filter(|r| !r.entry.is_dir_like())
         .and_then(|r| shell.default_app(&r.path));
@@ -90,6 +94,7 @@ pub(super) fn read_items(
         unreadable,
         details,
         target,
+        link_target,
         app,
         drive,
         cluster,
@@ -123,7 +128,11 @@ fn hero_of(services: &Services, row: &Row) -> (Option<Arc<RenderImage>>, bool, O
             }),
         );
     }
-    if can_video_thumbnail(entry)
+    // A `.ts` file shows a frame if it is a recording (D703).
+    if (can_video_thumbnail(entry)
+        || (arke_core::filetype::maybe_transport_stream(entry)
+            && arke_core::filetype::sniffed_kind(services.fs.as_ref(), &row.path, entry)
+                == arke_core::filetype::FileKind::Video))
         && let Ok(Some(frame)) = services.shell.video_thumbnail(&row.path, HERO_DECODE)
     {
         let image = crate::media::to_render_image(frame);

@@ -3,7 +3,10 @@
 //!
 //! - [`scan`] reads, on the job's background thread, what is in the destination: an item that
 //!   meets a folder of its name and is a folder too merges into it without a question, and the
-//!   names inside are checked the same way, at any depth. Every other item whose name is taken is
+//!   names inside are checked the same way, at any depth. A link to a folder there (a junction or
+//!   symlink, as tools that share folders make) counts as that folder, as in File Explorer, unless
+//!   it points at the folder being copied or moved or around it (#713); a link being copied or
+//!   moved is the link itself and is never merged. Every other item whose name is taken is
 //!   a [`Conflict`]: a file against a file can be kept as both, replaced or skipped; a file
 //!   against a folder (or anything with a link) only kept as both or skipped. A copy into the
 //!   item's own folder keeps both without asking; a move into it has nothing to do.
@@ -22,14 +25,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use arke_core::fs::Fs;
-use arke_core::path::compare_key;
+use arke_core::path::{is_within, key as path_key};
 use arke_core::{Entry, EntryKind};
 
 use super::AppEvent;
 use crate::shell::{FileOp, Landing, OpOutcome, OpProgress, Placed, Seen, SettledOp};
 
 /// What the user chose for one conflicting item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Choice {
     /// It lands under a free name ("a (2).txt"), beside what is there.
     KeepBoth,
@@ -124,18 +127,56 @@ pub(crate) struct Scan {
     pub(crate) conflicts: Vec<Conflict>,
     /// Some folder merges into a folder of the same name.
     pub(crate) merges: bool,
-    /// The names in each folder items land in (by [`compare_key`]), lowercased: what is there
-    /// and what the operation puts there under the items' own names.
+    /// The names in each folder items land in (by [`arke_core::path::key`]), lowercased: what is
+    /// there and what the operation puts there under the items' own names.
     taken: HashMap<String, HashSet<String>>,
 }
 
-/// The names in `folder`, lowercased, with their entries; `None` when it can't be read.
-fn listing(fs: &dyn Fs, folder: &Path) -> Option<HashMap<String, Entry>> {
+/// What a folder holds, by name as the folder matches names: whatever their case on Windows, as
+/// written on most Linux file systems ([`Fs::folds_case`]), where `a.txt` and `A.TXT` are two
+/// items and a copy of one must never replace the other.
+#[derive(Default)]
+struct Listing {
+    folds: bool,
+    entries: HashMap<String, Entry>,
+}
+
+impl Listing {
+    /// An empty folder that matches names as `folder` does.
+    fn empty(fs: &dyn Fs, folder: &Path) -> Self {
+        Self {
+            folds: fs.folds_case(folder),
+            entries: HashMap::new(),
+        }
+    }
+
+    /// `name` as the folder matches it.
+    fn key(&self, name: &str) -> String {
+        if self.folds {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// The item there that `name` would land on.
+    fn get(&self, name: &str) -> Option<&Entry> {
+        self.entries.get(&self.key(name))
+    }
+
+    /// The names there, lowercased, as [`Scan::taken`] holds them.
+    fn lowered(&self) -> impl Iterator<Item = String> + '_ {
+        self.entries.values().map(|e| e.name.to_lowercase())
+    }
+}
+
+/// The items in `folder` by name; `None` when it can't be read.
+fn listing(fs: &dyn Fs, folder: &Path) -> Option<Listing> {
     let entries = fs.read_dir(folder).ok()?;
-    let mut out = HashMap::new();
+    let mut out = Listing::empty(fs, folder);
     for entry in entries {
         let entry = entry.ok()?;
-        out.insert(entry.name.to_lowercase(), entry);
+        out.entries.insert(out.key(&entry.name), entry);
     }
     Some(out)
 }
@@ -151,10 +192,11 @@ fn items(fs: &dyn Fs, folder: &Path) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
-/// Whether two items of the same name merge: both are plain folders (a link is never merged into
-/// or followed).
+/// Whether two items of the same name merge: the item is a plain folder (a link being copied or
+/// moved is the link, never what it points at) and what is there is a folder or a link to one.
+/// Users see both as folders, so a link there must not turn the row into a question (#713).
 fn merges(incoming: &Entry, existing: &Entry) -> bool {
-    incoming.kind == EntryKind::Dir && existing.kind == EntryKind::Dir
+    incoming.kind == EntryKind::Dir && existing.is_dir_like()
 }
 
 /// The scan in progress.
@@ -180,10 +222,21 @@ impl Scanner<'_> {
         }
     }
 
+    /// Whether the items of the folder `source` may go into `target`, which holds `existing`:
+    /// always for a folder. A link only when where it points is known and is neither `source`,
+    /// inside it nor around it: the items would land on themselves or inside themselves.
+    fn may_enter(&self, source: &Path, target: &Path, existing: &Entry) -> bool {
+        existing.kind == EntryKind::Dir
+            || self
+                .fs
+                .read_link(target)
+                .is_ok_and(|points| !is_within(&points, source) && !is_within(source, &points))
+    }
+
     /// `name` is put into `folder` under its own name.
     fn take(&mut self, folder: &Path, name: &str) {
         self.taken
-            .entry(compare_key(folder))
+            .entry(path_key(folder))
             .or_default()
             .insert(name.to_lowercase());
     }
@@ -198,8 +251,8 @@ impl Scanner<'_> {
         existing: &Entry,
         folder: &Path,
     ) -> Option<Node> {
-        if merges(incoming, existing) {
-            let target = folder.join(&*existing.name);
+        let target = folder.join(&*existing.name);
+        if merges(incoming, existing) && self.may_enter(source, &target, existing) {
             // Both folders must be read to know what meets what inside; one that can't be read
             // is asked about as a whole instead (kept as both or skipped).
             if let (Some(there), Some(inside)) = (listing(self.fs, &target), items(self.fs, source))
@@ -232,13 +285,13 @@ impl Scanner<'_> {
         source: &Path,
         target: &Path,
         rel: &str,
-        there: &HashMap<String, Entry>,
+        there: &Listing,
         inside: &[Entry],
     ) -> Option<Vec<Node>> {
         self.taken
-            .entry(compare_key(target))
+            .entry(path_key(target))
             .or_default()
-            .extend(there.keys().cloned());
+            .extend(there.lowered());
         let mut nodes = Vec::with_capacity(inside.len());
         for entry in inside {
             if self.cancelled() {
@@ -247,7 +300,7 @@ impl Scanner<'_> {
             let child = source.join(&*entry.name);
             let child_rel = Path::new(rel).join(&*entry.name);
             let child_rel = child_rel.to_string_lossy();
-            match there.get(&entry.name.to_lowercase()) {
+            match there.get(&entry.name) {
                 None => {
                     self.take(target, &entry.name);
                     nodes.push(Node::Free {
@@ -279,16 +332,16 @@ pub(crate) fn scan(fs: &dyn Fs, op: &FileOp, cancel: &AtomicBool) -> Option<Scan
         });
     };
     let is_copy = matches!(op, FileOp::Copy { .. });
-    let home = compare_key(dest);
-    let there = listing(fs, dest).unwrap_or_default();
+    let home = path_key(dest);
+    let there = listing(fs, dest).unwrap_or_else(|| Listing::empty(fs, dest));
     let mut scanner = Scanner {
         fs,
         cancel,
         conflicts: Vec::new(),
         merges: false,
-        taken: HashMap::from([(home.clone(), there.keys().cloned().collect())]),
+        taken: HashMap::from([(home.clone(), there.lowered().collect())]),
     };
-    // What earlier items of this operation put into the destination, by name.
+    // What earlier items of this operation put into the destination, by name as it matches them.
     let mut given: HashMap<String, Side> = HashMap::new();
     let mut nodes = Vec::new();
     for source in sources {
@@ -298,7 +351,7 @@ pub(crate) fn scan(fs: &dyn Fs, op: &FileOp, cancel: &AtomicBool) -> Option<Scan
         let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        let own = source.parent().is_some_and(|p| compare_key(p) == home);
+        let own = source.parent().is_some_and(|p| path_key(p) == home);
         if own {
             // Into its own folder: a copy keeps both, a move has nothing to do.
             if is_copy {
@@ -311,8 +364,8 @@ pub(crate) fn scan(fs: &dyn Fs, op: &FileOp, cancel: &AtomicBool) -> Option<Scan
         }
         let entry = fs.stat(source).ok();
         let side = entry.as_ref().map_or(Side::UNKNOWN, Side::of);
-        let lower = name.to_lowercase();
-        if let Some(earlier) = given.get(&lower).copied() {
+        let key = there.key(&name);
+        if let Some(earlier) = given.get(&key).copied() {
             // Another item of this operation takes the name first.
             let conflict = Conflict {
                 source: source.clone(),
@@ -324,8 +377,8 @@ pub(crate) fn scan(fs: &dyn Fs, op: &FileOp, cancel: &AtomicBool) -> Option<Scan
             nodes.push(scanner.ask(conflict, dest));
             continue;
         }
-        given.insert(lower.clone(), side);
-        match (there.get(&lower), &entry) {
+        given.insert(key, side);
+        match (there.get(&name), &entry) {
             (None, _) => {
                 scanner.take(dest, &name);
                 nodes.push(Node::Free {
@@ -379,7 +432,7 @@ pub(crate) fn settle(scan: &Scan, choices: &[Choice]) -> Option<SettledOp> {
     let mut kept: HashSet<String> = HashSet::new();
     for node in &scan.nodes {
         if let Some(source) = settling.place(node) {
-            kept.insert(compare_key(source));
+            kept.insert(path_key(source));
         }
     }
     if settling.items.is_empty() {
@@ -387,7 +440,7 @@ pub(crate) fn settle(scan: &Scan, choices: &[Choice]) -> Option<SettledOp> {
     }
     let sources: Vec<PathBuf> = sources
         .iter()
-        .filter(|s| kept.contains(&compare_key(s)))
+        .filter(|s| kept.contains(&path_key(s)))
         .cloned()
         .collect();
     let dest = dest.clone();
@@ -447,7 +500,7 @@ impl<'a> Settling<'a> {
                 match choice {
                     Choice::Skip => return None,
                     Choice::KeepBoth => {
-                        let names = self.taken.entry(compare_key(folder)).or_default();
+                        let names = self.taken.entry(path_key(folder)).or_default();
                         let free =
                             crate::remote_shell::free_name(&name, conflict.incoming.is_dir, names);
                         names.insert(free.to_lowercase());
@@ -488,18 +541,38 @@ pub(crate) struct Ask {
     pub(crate) reply: flume::Sender<Option<Vec<Choice>>>,
 }
 
+/// What the user chose for each conflict a job asked about, with the conflict as it was then.
+pub(crate) type Answers = Vec<(Conflict, Choice)>;
+
+/// The choices for `conflicts` when every one of them was answered before, exactly as it is now
+/// (same item, same place, both sides as they were): a job run again as administrator settles
+/// them as the user said instead of asking again (#586). `None` when any is new or has changed.
+fn answered_before(conflicts: &[Conflict], earlier: &[(Conflict, Choice)]) -> Option<Vec<Choice>> {
+    conflicts
+        .iter()
+        .map(|c| {
+            earlier
+                .iter()
+                .find(|(before, _)| before == c)
+                .map(|(_, choice)| *choice)
+        })
+        .collect()
+}
+
 /// How often a job waiting for the user's answer looks at its Cancel.
 const ANSWER_POLL: Duration = Duration::from_millis(50);
 
 /// Settles the name conflicts of `op` (a copy or move) before it runs, on the job's own thread:
 /// reads the destination (the job's progress says it is checking), and when names are taken,
-/// asks the user through `ask` and waits for the answer. `Err` when the user or the job's Cancel
-/// stopped it; `Ok(None)` when nothing is left to do. Background thread.
+/// asks the user through `ask` and waits for the answer, unless `earlier` already holds the
+/// answer to each of them ([`answered_before`]). `Err` when the user or the job's Cancel stopped
+/// it; `Ok(None)` when nothing is left to do. Background thread.
 pub(crate) fn settle_with_user(
     op: &FileOp,
     fs: &dyn Fs,
     progress: &Arc<OpProgress>,
     ask: &flume::Sender<AppEvent>,
+    earlier: &[(Conflict, Choice)],
 ) -> Result<Option<SettledOp>, OpOutcome> {
     progress.checking.store(true, Ordering::Relaxed);
     let started = std::time::Instant::now();
@@ -514,17 +587,18 @@ pub(crate) fn settle_with_user(
     if scan.conflicts.is_empty() {
         return Ok(settle(&scan, &[]));
     }
+    if let Some(choices) = answered_before(&scan.conflicts, earlier) {
+        return Ok(settle(&scan, &choices));
+    }
     let (reply, answer) = flume::bounded(1);
     progress.asking.store(true, Ordering::Relaxed);
-    let sent = ask.send(AppEvent::ConflictAsk(Box::new(Ask {
+    let question = AppEvent::ConflictAsk(Box::new(Ask {
         scan: Arc::clone(&scan),
         progress: Arc::clone(progress),
         reply,
-    })));
-    let choices = if sent.is_err() {
-        // The tab is gone: nobody can answer.
-        None
-    } else {
+    }));
+    // Asked in another window when the tab is gone.
+    let choices = if crate::finish_first::deliver(ask, question) {
         loop {
             match answer.recv_timeout(ANSWER_POLL) {
                 Ok(choices) => break choices,
@@ -534,6 +608,8 @@ pub(crate) fn settle_with_user(
                 Err(_) => break None,
             }
         }
+    } else {
+        None
     };
     progress.asking.store(false, Ordering::Relaxed);
     let choices = choices.ok_or(OpOutcome::Cancelled)?;
@@ -621,6 +697,7 @@ mod tests {
     /// is asked about at any depth with its path; a file against a folder can't be replaced;
     /// free items aren't asked about.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn folders_merge_and_conflicts_inside_them_are_asked() {
         let fs = tree();
         let op = copy(
@@ -652,6 +729,7 @@ mod tests {
     /// whole operation, Replace on the file the user saw, Skip left out. Inside a merging folder
     /// the items are placed one by one into the folder they merge with.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn each_choice_reaches_the_engine_as_its_landing() {
         let fs = tree();
         let op = copy(
@@ -719,6 +797,7 @@ mod tests {
     /// Replace for a file against a folder isn't allowed: it is kept as both instead. A missing
     /// answer is Keep both too, so nothing is ever replaced without a choice.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn replace_is_never_made_where_it_isnt_offered() {
         let fs = tree();
         let op = copy(&[r"C:\src\Report"], r"C:\dst");
@@ -744,6 +823,7 @@ mod tests {
     /// A move that merges removes the folders it emptied afterwards, deepest first; Skip on
     /// everything leaves nothing to run.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn a_merging_move_lists_the_folders_it_empties() {
         let fs = tree();
         let op = moving(&[r"C:\src\Docs"], r"C:\dst");
@@ -765,6 +845,7 @@ mod tests {
     /// A copy into the item's own folder keeps both without asking; a move into it has nothing to
     /// do. Two items of the same name in one operation: the second is asked about.
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows folder names ignore case")]
     fn own_folder_and_same_names_within_the_operation() {
         let fs = tree();
         let own = copy(&[r"C:\DST\A.TXT"], r"C:\dst");
@@ -791,6 +872,42 @@ mod tests {
         );
     }
 
+    /// Where the destination tells case apart, as most Linux file systems do, `a.txt` and `A.TXT`
+    /// are two items: nothing is asked, so Replace can never remove the other one. A folder only
+    /// merges into the folder spelled the same, and two items of the operation whose names differ
+    /// in case both land. Keep both still picks a name no item there has in any case.
+    #[test]
+    fn names_differing_in_case_are_two_items_where_case_counts() {
+        let fs = FakeFs::new();
+        fs.set_folds_case(false);
+        fs.insert_dir("/src", vec![file("a.txt", 5, 20), dir("Docs")]);
+        fs.insert_dir("/src/Docs", vec![file("new.txt", 1, 10)]);
+        fs.insert_dir("/other", vec![file("A.TXT", 2, 10)]);
+        fs.insert_dir("/dst/docs", Vec::new());
+        fs.insert_dir(
+            "/dst",
+            vec![file("A.TXT", 4, 10), dir("docs"), file("a (2).txt", 1, 1)],
+        );
+        let op = copy(&["/src/a.txt", "/src/Docs", "/other/A.TXT"], "/dst");
+        let scan = scanned(&fs, &op);
+        assert_eq!(rels(&scan), ["A.TXT"]);
+        assert!(!scan.merges);
+        let settled = settle(&scan, &[Choice::KeepBoth]).unwrap();
+        assert_eq!(
+            settled.items,
+            [
+                placed("/src/a.txt", "/dst", Landing::Free),
+                placed("/src/Docs", "/dst", Landing::Free),
+                placed("/other/A.TXT", "/dst", Landing::Renamed("A (3).TXT".into())),
+            ]
+        );
+        // Where case doesn't count, the same copy meets both, and the folder merges.
+        fs.set_folds_case(true);
+        let scan = scanned(&fs, &op);
+        assert_eq!(rels(&scan), ["a.txt", "A.TXT"]);
+        assert!(scan.merges);
+    }
+
     /// Thousands of conflicts are found and settled, each to a name of its own.
     #[test]
     fn thousands_of_conflicts_get_names_of_their_own() {
@@ -804,7 +921,10 @@ mod tests {
             r"C:\to",
             names.iter().map(|n| file(n, 1, 10)).collect::<Vec<_>>(),
         );
-        let sources: Vec<String> = names.iter().map(|n| format!(r"C:\big\{n}")).collect();
+        let sources: Vec<String> = names
+            .iter()
+            .map(|n| Path::new(r"C:\big").join(n).to_string_lossy().into_owned())
+            .collect();
         let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
         let scan = scanned(&fs, &copy(&sources, r"C:\to"));
         assert_eq!(scan.conflicts.len(), 3000);
@@ -817,11 +937,119 @@ mod tests {
         assert_eq!(unique.len(), 3000);
     }
 
+    fn dir_link(name: &str) -> Entry {
+        Entry::new(name, EntryKind::Link { is_dir: true }, 0, None, 0)
+    }
+
+    /// `C:\src\Skill` with two files, and `C:\dst\Skill`, a junction to `C:\store\Skill` holding
+    /// one of them.
+    fn linked_tree() -> Arc<FakeFs> {
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\src", vec![dir("Skill"), dir_link("Shared")]);
+        fs.insert_dir(
+            r"C:\src\Skill",
+            vec![file("SKILL.md", 2, 20), file("new.md", 1, 10)],
+        );
+        fs.insert_dir(r"C:\dst", vec![dir_link("Skill"), dir("Shared")]);
+        // A listing through a junction shows what it points at.
+        fs.insert_dir(r"C:\dst\Skill", vec![file("SKILL.md", 1, 10)]);
+        fs.insert_link(r"C:\dst\Skill", r"C:\store\Skill");
+        fs
+    }
+
+    /// A folder meeting a link to a folder merges into it like into a folder (#713): only the file
+    /// of the same name inside is asked about, and it may be replaced.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn a_folder_merges_into_a_link_to_a_folder() {
+        let fs = linked_tree();
+        let op = moving(&[r"C:\src\Skill"], r"C:\dst");
+        let scan = scanned(&fs, &op);
+        assert!(scan.merges);
+        assert_eq!(rels(&scan), [r"Skill\SKILL.md"]);
+        assert!(scan.conflicts[0].replaceable);
+        let settled = settle(&scan, &[Choice::Replace]).unwrap();
+        assert_eq!(
+            settled.items,
+            [
+                placed(r"C:\src\Skill\new.md", r"C:\dst\Skill", Landing::Free),
+                placed(r"C:\src\Skill\SKILL.md", r"C:\dst\Skill", Landing::Replaces),
+            ]
+        );
+        assert_eq!(
+            settled.replaced[0].path,
+            Path::new(r"C:\dst\Skill\SKILL.md")
+        );
+        assert_eq!(settled.emptied, [PathBuf::from(r"C:\src\Skill")]);
+    }
+
+    /// A link that points at the folder being moved, or one whose target can't be read, is not
+    /// merged into: the items would land on themselves. A link being copied is the link itself,
+    /// never merged either. Each is asked about as a whole, without Replace.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn links_that_cant_be_merged_are_asked_about_as_a_whole() {
+        let fs = linked_tree();
+        fs.insert_link(r"C:\dst\Skill", r"C:\SRC\Skill\");
+        let scan = scanned(&fs, &moving(&[r"C:\src\Skill"], r"C:\dst"));
+        assert!(!scan.merges);
+        assert_eq!(rels(&scan), ["Skill"]);
+        assert!(!scan.conflicts[0].allows(Choice::Replace));
+
+        let fs = linked_tree();
+        fs.insert_dir(r"C:\dst\Shared", vec![file("a.md", 1, 10)]);
+        fs.insert_dir(r"C:\src\Shared", vec![file("a.md", 1, 10)]);
+        let scan = scanned(&fs, &copy(&[r"C:\src\Shared"], r"C:\dst"));
+        assert!(!scan.merges);
+        assert_eq!(rels(&scan), ["Shared"]);
+        assert!(!scan.conflicts[0].replaceable);
+
+        let fs = FakeFs::new();
+        fs.insert_dir(r"C:\src\Skill", vec![file("SKILL.md", 2, 20)]);
+        fs.insert_dir(r"C:\dst", vec![dir_link("Skill")]);
+        fs.insert_dir(r"C:\dst\Skill", vec![file("SKILL.md", 1, 10)]);
+        let scan = scanned(&fs, &copy(&[r"C:\src\Skill"], r"C:\dst"));
+        assert_eq!(rels(&scan), ["Skill"], "where the link points is unknown");
+    }
+
     /// The scan stops when its job is cancelled.
     #[test]
     fn a_cancelled_scan_stops() {
         let fs = tree();
         let op = copy(&[r"C:\src\Docs"], r"C:\dst");
         assert!(scan(&*fs, &op, &AtomicBool::new(true)).is_none());
+    }
+
+    /// Answers from before settle the same conflicts again only while each is as it was: a
+    /// conflict never answered, or whose file there changed since (size or time), is asked again.
+    #[test]
+    fn earlier_answers_hold_only_for_the_same_conflicts() {
+        let conflict = |size: u64| Conflict {
+            source: PathBuf::from(r"C:\src\a.txt"),
+            rel: Arc::from("a.txt"),
+            incoming: Side::of(&file("a.txt", 1, 10)),
+            existing: Side::of(&file("a.txt", size, 20)),
+            replaceable: true,
+        };
+        let earlier = vec![(conflict(7), Choice::Replace)];
+        assert_eq!(
+            answered_before(&[conflict(7)], &earlier),
+            Some(vec![Choice::Replace])
+        );
+        assert_eq!(
+            answered_before(&[conflict(8)], &earlier),
+            None,
+            "changed since"
+        );
+        let other = Conflict {
+            source: PathBuf::from(r"C:\src\b.txt"),
+            rel: Arc::from("b.txt"),
+            ..conflict(7)
+        };
+        assert_eq!(
+            answered_before(&[conflict(7), other], &earlier),
+            None,
+            "one is new"
+        );
     }
 }

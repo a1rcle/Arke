@@ -6,8 +6,9 @@
 //! - **Compare folders** (Ctrl+Shift+D): marks items that only one side has or that differ in size
 //!   or modified time (`arke_core::compare`, run off the UI thread). Stops when either pane goes
 //!   to another folder; refreshes when a listing changes.
-//! - **Saved workspaces**: the open tabs, with their splits and folders, saved under a name
-//!   (`saved_workspaces.rs`). Opening one replaces the open tabs; pinned tabs stay.
+//! - **Saved workspaces**: the open tabs, with their splits, folders and the folders expanded in
+//!   their lists, saved under a name (`saved_workspaces.rs`). Opening one replaces the open tabs;
+//!   pinned tabs stay. One is changed only when asked ("Update with current tabs", #445).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -255,13 +256,16 @@ impl Workspace {
 
     // --- Saved workspaces ---
 
-    /// Opens the Workspaces panel: save the open tabs, open, rename or delete saved ones.
+    /// Opens the Workspaces panel: save the open tabs (under a name made from them), open, update,
+    /// rename or delete saved ones.
     pub(crate) fn open_workspaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saved.panel.is_some() {
             return;
         }
-        let snapshot = self.session_snapshot(cx);
-        let panel = cx.new(|cx| WorkspacesPanel::new(snapshot.tabs, snapshot.active, window, cx));
+        let snapshot = self.workspace_snapshot(cx);
+        let base = self.name_from_tabs(snapshot.tabs.len(), cx);
+        let panel =
+            cx.new(|cx| WorkspacesPanel::new(snapshot.tabs, snapshot.active, &base, window, cx));
         let events = cx.subscribe_in(&panel, window, |this, panel, event, window, cx| {
             if let PanelEvent::Renamed { from, to } = event {
                 // The panel stays open; the name shown beside the tabs follows.
@@ -281,6 +285,13 @@ impl Workspace {
                         name: name.clone(),
                         tabs: this.tabs.iter().map(|t| t.id).collect(),
                     });
+                }
+                PanelEvent::Updated(before) => {
+                    this.saved.shown = Some(ShownWorkspace {
+                        name: before.name.clone(),
+                        tabs: this.tabs.iter().map(|t| t.id).collect(),
+                    });
+                    this.offer_update_undo(before.clone(), cx);
                 }
                 PanelEvent::Deleted { ix, saved } => {
                     this.offer_workspace_undo(*ix, saved.clone(), cx);
@@ -309,7 +320,7 @@ impl Workspace {
         let text = t!("workspaces.deleted", name = saved.name.as_str()).into_owned();
         self.active_view().update(cx, |view, cx| {
             view.notice.text = Some(text.clone());
-            view.notice.action = Some(crate::explorer::NoticeAction {
+            view.notice.actions = vec![crate::explorer::NoticeAction {
                 text,
                 label: t!("toast.undo").into_owned().into(),
                 run: std::rc::Rc::new(move |cx: &mut App| {
@@ -317,9 +328,58 @@ impl Workspace {
                         store.update(|w| w.restore(ix, saved.clone()), cx);
                     });
                 }),
-            });
+            }];
             cx.notify();
         });
+    }
+
+    /// A saved workspace was updated with the open tabs in the panel, which closed (#445): the
+    /// toast says so and offers Undo for a while, which puts back the tabs it had (`before`).
+    fn offer_update_undo(&self, before: SavedWorkspace, cx: &mut Context<Self>) {
+        let text = t!("workspaces.updated", name = before.name.as_str()).into_owned();
+        self.active_view().update(cx, |view, cx| {
+            view.notice.text = Some(text.clone());
+            view.notice.actions = vec![crate::explorer::NoticeAction {
+                text,
+                label: t!("toast.undo").into_owned().into(),
+                run: std::rc::Rc::new(move |cx: &mut App| {
+                    WorkspaceStore::global(cx).update(cx, |store, cx| {
+                        store.update(|w| w.put_back(before.clone()), cx);
+                    });
+                }),
+            }];
+            cx.notify();
+        });
+    }
+
+    /// The name a new workspace is offered under (#829): the title of the first tab that isn't
+    /// pinned (pinned tabs stay in every workspace, so they don't tell one apart), and how many
+    /// tabs come with it, as in "Downloads + 2". `count` is the number of tabs saved. "Workspace"
+    /// when no tab has a title.
+    fn name_from_tabs(&self, count: usize, cx: &App) -> String {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| !t.pinned)
+            .or_else(|| self.tabs.first());
+        let title = tab.map(|tab| {
+            let view = tab.view();
+            tab.name
+                .clone()
+                .filter(|_| tab.pinned)
+                .or_else(|| self.page_title(view.entity_id()).map(|(title, _)| title))
+                .unwrap_or_else(|| view.read(cx).folder_title().to_string())
+        });
+        match title.as_deref().map(clean_name).filter(|t| !t.is_empty()) {
+            Some(title) if count > 1 => t!(
+                "workspaces.name_more",
+                name = title,
+                count = arke_core::format::format_count(count - 1)
+            )
+            .into_owned(),
+            Some(title) => title,
+            None => t!("workspaces.default_name").into_owned(),
+        }
     }
 
     /// Opens the saved workspace `name`: its tabs replace the open ones, except pinned tabs,
@@ -422,6 +482,18 @@ impl Workspace {
             tab.synced = saved.synced;
         }
         tab.pinned = saved.pinned;
+        tab.name = saved.name.clone().filter(|_| saved.pinned);
+        // The folders that were expanded in each side's list open again once it is listed (#760).
+        for (pane, (path, names)) in tab
+            .panes
+            .iter()
+            .zip(saved.panes.iter().zip(&saved.expanded))
+        {
+            if !names.is_empty() {
+                pane.view
+                    .update(cx, |e, _| e.restore_expanded(path.clone(), names));
+            }
+        }
         Some(tab.id)
     }
 }
@@ -520,11 +592,6 @@ impl Workspace {
         })
         .tooltip_below(t!("workspaces.title").into_owned())
     }
-
-    #[cfg(test)]
-    pub(crate) fn workspaces_panel_for_test(&self) -> Option<Entity<WorkspacesPanel>> {
-        self.saved.panel()
-    }
 }
 
 /// The name of the saved workspace a window shows (`name`), small and muted, after the Tabs
@@ -557,6 +624,9 @@ pub(crate) enum PanelEvent {
     Open(String),
     /// The open tabs were saved under this name (the panel closes).
     Saved(String),
+    /// A saved workspace now holds the open tabs instead of these (the panel closes): the window
+    /// offers to undo it (#445).
+    Updated(SavedWorkspace),
     /// A saved workspace was renamed (the panel stays open).
     Renamed {
         from: String,
@@ -572,13 +642,16 @@ pub(crate) enum PanelEvent {
 }
 
 /// The Workspaces panel: a name field to save the open tabs, then the saved workspaces, each
-/// opened with a click and renamed or deleted from its row. It saves and edits the list itself;
-/// only opening one, and Undo after deleting one, go back to the window.
+/// opened with a click and updated with the open tabs, renamed or deleted from its row. It saves
+/// and edits the list itself; only opening one, and Undo after updating or deleting one, go back
+/// to the window.
 pub(crate) struct WorkspacesPanel {
     /// The open tabs when the panel opened (it is modal, so they can't change meanwhile).
     tabs: Vec<SessionTab>,
     active: usize,
     name: Entity<TextInput>,
+    /// The dialog's own focus, which keeps Tab inside it (#795).
+    focus: gpui::FocusHandle,
     error: Option<SharedString>,
     /// Row being renamed: its current name and the input.
     renaming: Option<(String, Entity<TextInput>, Subscription)>,
@@ -591,18 +664,21 @@ pub(crate) struct WorkspacesPanel {
 impl EventEmitter<PanelEvent> for WorkspacesPanel {}
 
 impl WorkspacesPanel {
+    /// `base`: the name offered for the open tabs, made free of the saved ones' names.
     fn new(
         tabs: Vec<SessionTab>,
         active: usize,
+        base: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let name = cx.new(|cx| TextInput::new(t!("workspaces.name_hint").into_owned(), cx));
+        let name =
+            cx.new(|cx| TextInput::new(t!("workspaces.name_hint").into_owned(), cx).key_stop());
         // A free name ready to keep or type over.
         let suggested = WorkspaceStore::global(cx)
             .read(cx)
             .workspaces()
-            .free_name(&t!("workspaces.default_name"));
+            .free_name(&clean_name(base));
         name.update(cx, |input, cx| {
             input.set_text(suggested, cx);
             input.select_all_text(cx);
@@ -623,6 +699,7 @@ impl WorkspacesPanel {
             tabs,
             active,
             name,
+            focus: cx.focus_handle(),
             error: None,
             renaming: None,
             rename_error: None,
@@ -655,7 +732,7 @@ impl WorkspacesPanel {
     }
 
     fn start_rename(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| TextInput::new(String::new(), cx));
+        let input = cx.new(|cx| TextInput::new(String::new(), cx).key_stop());
         input.update(cx, |input, cx| {
             input.set_text(name.clone(), cx);
             input.select_all_text(cx);
@@ -702,6 +779,23 @@ impl WorkspacesPanel {
         cx.notify();
     }
 
+    /// Puts the open tabs in the workspace `name` in place of the tabs it had, keeping its name
+    /// and its place in the list (#445). Only when asked: a workspace is a starting point that
+    /// stays as saved. Undo is offered on the toast, as for deleting.
+    fn update_with_tabs(&mut self, name: &str, cx: &mut Context<Self>) {
+        let (tabs, active) = (self.tabs.clone(), self.active);
+        let before = WorkspaceStore::global(cx).update(cx, |store, cx| {
+            let before = store.workspaces().get(name).cloned()?;
+            store
+                .update(|w| w.save(&before.name, tabs, active), cx)
+                .ok()?;
+            Some(before)
+        });
+        if let Some(before) = before {
+            cx.emit(PanelEvent::Updated(before));
+        }
+    }
+
     /// Deletes the workspace `name`. Undo is offered on the toast, not asked first: it can be
     /// put back as it was.
     fn delete(name: &str, cx: &mut Context<Self>) {
@@ -710,33 +804,6 @@ impl WorkspacesPanel {
         if let Some((ix, saved)) = taken {
             cx.emit(PanelEvent::Deleted { ix, saved });
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn type_name_for_test(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.name
-            .update(cx, |input, cx| input.set_text(name.to_owned(), cx));
-        self.save(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rename_for_test(
-        &mut self,
-        from: &str,
-        to: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_rename(from.to_owned(), window, cx);
-        if let Some((_, input, _)) = &self.renaming {
-            input.update(cx, |input, cx| input.set_text(to.to_owned(), cx));
-        }
-        self.finish_rename(window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn error_for_test(&self) -> Option<String> {
-        self.error.as_ref().map(ToString::to_string)
     }
 
     fn render_row(
@@ -762,6 +829,7 @@ impl WorkspacesPanel {
         }
         let group = SharedString::from(format!("ws-row-{ix}"));
         let open = saved.name.clone();
+        let update = saved.name.clone();
         let rename = saved.name.clone();
         let delete = saved.name.clone();
         let panes: usize = saved.tabs.iter().map(|t| t.panes.len()).sum();
@@ -773,6 +841,7 @@ impl WorkspacesPanel {
         let spoken = (saved.name.clone(), detail.clone());
         div()
             .id(("ws-row", ix))
+            .debug_selector(move || format!("ws-row-{ix}"))
             .a11y_lazy(gpui::Role::ListItem, move || {
                 crate::a11y::item_label(&spoken.0, &[&spoken.1])
             })
@@ -814,6 +883,13 @@ impl WorkspacesPanel {
                     .invisible()
                     .group_hover(group, gpui::Styled::visible)
                     .child(
+                        row_button(("ws-update", ix), Icon::Refresh, t!("workspaces.update"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.update_with_tabs(&update, cx);
+                            })),
+                    )
+                    .child(
                         row_button(("ws-rename", ix), Icon::Rename, t!("workspaces.rename"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
@@ -842,7 +918,7 @@ fn field(input: &Entity<TextInput>, window: &Window, cx: &App) -> impl IntoEleme
         .min_w_0()
 }
 
-/// A saved workspace's rename and delete buttons: 24 px icon buttons with their tooltip.
+/// A saved workspace's update, rename and delete buttons: 24 px icon buttons with their tooltip.
 fn row_button(
     id: impl Into<gpui::ElementId>,
     icon: Icon,
@@ -877,6 +953,7 @@ impl Render for WorkspacesPanel {
             .width(crate::components::DialogWidth::Form)
             .message(t!("workspaces.intro").into_owned())
             .leaving(self.leaving.then(|| "workspaces-leave".into()))
+            .focus_scope(&self.focus)
             .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.close(cx)))
             .child(
                 div()
@@ -900,7 +977,13 @@ impl Render for WorkspacesPanel {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
                     ),
             )
-            .children(self.error.clone().map(crate::components::error_line))
+            // Read out as it appears: a screen reader hears why the name was refused.
+            .children(self.error.clone().map(|error| {
+                div()
+                    .id("workspaces-error")
+                    .a11y_live(gpui::Role::Alert, error.clone())
+                    .child(crate::components::error_line(error))
+            }))
             .child(
                 theme::type_panel_label(div().pt(theme::s_4()))
                     .child(t!("workspaces.saved").into_owned()),
@@ -932,39 +1015,5 @@ impl Render for WorkspacesPanel {
 impl Focusable for WorkspacesPanel {
     fn focus_handle(&self, cx: &App) -> gpui::FocusHandle {
         self.name.read(cx).focus_handle(cx)
-    }
-}
-
-#[cfg(test)]
-impl Workspace {
-    /// Pinned flag of each tab, in order.
-    pub(crate) fn pinned_for_test(&self) -> Vec<bool> {
-        self.tabs.iter().map(|t| t.pinned).collect()
-    }
-
-    /// Synchronized browsing flag of each tab, in order.
-    pub(crate) fn synced_for_test(&self) -> Vec<bool> {
-        self.tabs.iter().map(|t| t.synced).collect()
-    }
-
-    /// Folders of every pane of every tab.
-    pub(crate) fn all_paths_for_test(&self, cx: &App) -> Vec<Vec<PathBuf>> {
-        self.tabs.iter().map(|t| tab_paths(t, cx)).collect()
-    }
-
-    pub(crate) fn move_tab_for_test(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        self.move_tab(from, to, cx);
-    }
-
-    /// The saved workspace's name shown beside the tabs.
-    pub(crate) fn shown_workspace_for_test(&self, cx: &mut App) -> Option<String> {
-        self.shown_workspace_name(cx)
-    }
-
-    /// The Workspaces panel's Delete on the row of `name`, while the panel is open.
-    pub(crate) fn delete_saved_workspace_for_test(&self, name: &str, cx: &mut Context<Self>) {
-        if let Some(panel) = self.saved.panel() {
-            panel.update(cx, |_, cx| WorkspacesPanel::delete(name, cx));
-        }
     }
 }

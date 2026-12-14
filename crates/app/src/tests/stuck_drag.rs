@@ -139,6 +139,7 @@ fn a_new_press_ends_a_drag_whose_release_was_lost(cx: &mut TestAppContext) {
 /// Esc ends a right-button drag completely: the next left drag moves as usual rather than
 /// asking what to do.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn escape_ends_a_right_drag_and_the_next_drag_does_not_ask(cx: &mut TestAppContext) {
     let (shell, view, cx, on_sub, on_file) = obsidian_folder(cx);
     press(cx, on_file, MouseButton::Right, 1);

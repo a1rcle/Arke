@@ -8,6 +8,7 @@ use crate::index::storage::{MASK_BYTES, NAME_CHUNK, pool_entry, push_entry};
 
 /// Identical names are stored once in the pool and paths stay correct.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn identical_names_are_stored_once() {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\", vec![dir("a"), dir("b")]);
@@ -121,6 +122,7 @@ fn names_round_trip_through_the_pool() {
 /// The pool is split into pieces of NAME_CHUNK names; a failed listing that cuts the pool
 /// back counts its names again, so later names still land in the right piece.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn name_marks_follow_the_pool() {
     let mut index = flat(3 * NAME_CHUNK as u32 + 5);
     assert_eq!(index.name_count, 3 * NAME_CHUNK + 6, "root and files");

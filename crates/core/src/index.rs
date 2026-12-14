@@ -5,7 +5,8 @@
 //! rights. Instead:
 //! - **Build**: several background threads walk directories (`Fs::read_dir` returns name, size,
 //!   mtime and attributes without opening files). Symlinks and junctions are not followed
-//!   (cycles), and a few system folders are skipped.
+//!   (cycles), and a few system folders are skipped. A hard disk is walked by one thread of its
+//!   own, depth first ([`RootDrive`]).
 //! - **Storage**: each node holds its parent with the flags in its top bits and a name offset in
 //!   a string pool (8 bytes); size and mtime live in separate columns (8 bytes; the few sizes
 //!   of 4 GiB and more in a small table of their own). The pool is one big string holding each
@@ -35,11 +36,13 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::entry::{Entry, EntryKind};
 use crate::journal::{Cursor, ListSink};
+// `build` compares folders with it too.
+use crate::path::key as path_key;
 use storage::{Column, Names, name_entry, push_name};
 use tree::Children;
 
@@ -50,6 +53,8 @@ pub use search::{Search, SearchResult};
 pub use sizes::IndexedDirSize;
 
 mod build;
+#[cfg(target_os = "linux")]
+pub(crate) use build::Boundary;
 mod merge;
 mod overlay;
 mod persist;
@@ -171,6 +176,15 @@ const SKIP_DIRS: [&str; 14] = [
 /// and each is a whole copy of the share.
 pub fn is_skipped_dir(name_lower: &str) -> bool {
     SKIP_DIRS.contains(&name_lower) || is_snapshot_name(name_lower)
+}
+
+/// Whether `path` is inside a share's previous version: one of its folders is the
+/// `@GMT-yyyy.mm.dd-hh.mm.ss` token Windows' Previous Versions opens (#1125).
+pub fn in_previous_version(path: &std::path::Path) -> bool {
+    path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        name.starts_with("@gmt") && is_snapshot_name(&name)
+    })
 }
 
 /// `[@]gmt[±hh[:mm]]-yyyy.mm.dd-hh.mm.ss` (lowercase).
@@ -422,18 +436,15 @@ pub struct BuildRules {
     pub max_items: Option<usize>,
 }
 
-/// Path comparison key: lowercase, no trailing `\`.
-pub(crate) fn path_key(path: &Path) -> String {
-    let mut s = path.to_string_lossy().to_lowercase();
-    while s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
-        s.pop();
-    }
-    s
-}
-
 impl BuildRules {
     /// Fingerprint of the exclusion list, stored in the saved index so changing the list
     /// invalidates it. 0 when nothing is excluded (also what older saves have).
+    ///
+    /// Hashes the folders' [`crate::path::key`]s, so a change to the key that changes them
+    /// rebuilds the index once. Keys of the usual `C:\Folder` exclusions came out the same under
+    /// the old index key (lowercase, trailing separators trimmed); only an exclusion saved with
+    /// `/`, a `\\?\` prefix, as a remote URL or as a bare drive (`E:`, made `E:\` by the settings
+    /// migration) hashes differently now.
     pub fn fingerprint(&self) -> u32 {
         if self.excluded.is_empty() {
             return 0;
@@ -473,9 +484,7 @@ impl BuildRules {
             .iter()
             .find(|e| {
                 let e = path_key(e);
-                key.len() > e.len()
-                    && key.starts_with(&e)
-                    && (e.ends_with('\\') || key.as_bytes()[e.len()] == b'\\')
+                key != e && crate::path::key_within(&key, &e)
             })
             .map(PathBuf::as_path)
     }
@@ -483,6 +492,20 @@ impl BuildRules {
 
 /// Lists a whole root in one go (see [`crate::journal::Journal::list`]).
 pub type Lister<'a> = &'a (dyn Fn(&Path, ListSink) -> io::Result<()> + Sync);
+
+/// The drive a root is on, which decides how a walk lists its folders (#1329).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RootDrive {
+    /// No seek penalty (an SSD), or not known: its folders go to the threads all such roots
+    /// share, several listed at once.
+    #[default]
+    Parallel,
+    /// A drive with a seek penalty (a hard disk), named by its physical disk (`disk2`): one thread
+    /// of its own lists its folders one at a time, depth first, so the heads move along instead
+    /// of back and forth between folders far apart. Roots on the same disk (two partitions) are
+    /// walked one after the other, never at once.
+    Seeking(String),
+}
 
 /// A built index. Immutable once built; changes go into the [`Overlay`].
 #[derive(Default, Debug)]
@@ -550,6 +573,82 @@ pub struct BuildProgress {
     pub want_partial: AtomicBool,
     /// What the walk has so far (see `want_partial`); emptied when it ends.
     pub partial: parking_lot::Mutex<Option<Arc<Index>>>,
+    /// Bytes the build may hold at most (0: no limit), set before it starts ([`build_budget`]):
+    /// past it the build stops, so a rebuild can't take the whole system's memory (#1242).
+    pub memory_budget: AtomicUsize,
+    /// The build stopped at [`Self::memory_budget`]: what it made is incomplete, and the index it
+    /// was to replace stays.
+    pub over_budget: AtomicBool,
+}
+
+impl BuildProgress {
+    /// Whether a build holding `bytes` is past its [`Self::memory_budget`]; the first time, marks
+    /// it [`Self::over_budget`]. Asked as the build goes (each listed batch or folder), so it costs
+    /// a comparison, no timer.
+    pub(crate) fn past_budget(&self, bytes: usize) -> bool {
+        let budget = self.memory_budget.load(Ordering::Relaxed);
+        if budget == 0 || bytes <= budget {
+            return false;
+        }
+        if !self.over_budget.swap(true, Ordering::Relaxed) {
+            log::warn!(
+                "global search: the build reached its memory budget ({} MB of {} MB), stopping it",
+                bytes >> 20,
+                budget >> 20
+            );
+        }
+        true
+    }
+}
+
+/// Least memory budget a rebuild gets when it replaces an index ([`build_budget`]).
+const REBUILD_BUDGET_MIN: usize = 2 << 30;
+
+/// The memory a build may use, asked once as it starts: half of what the system has free (in
+/// memory, and to commit with the page file), so other programs keep the rest; and for a rebuild,
+/// at most 8 times what the index it replaces holds (`replaced`, bytes), though 2 GB at least: a
+/// drive doesn't grow eightfold between two builds. 0 (no limit) where memory can't be read.
+pub fn build_budget(replaced: usize) -> usize {
+    // For trying the limit out: the budget in MB.
+    if let Some(mb) = std::env::var("ARKE_INDEX_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return mb << 20;
+    }
+    budget_from(free_memory(), replaced)
+}
+
+/// [`build_budget`] with `free` bytes free.
+fn budget_from(free: usize, replaced: usize) -> usize {
+    if free == 0 {
+        return 0;
+    }
+    let budget = free / 2;
+    if replaced == 0 {
+        budget
+    } else {
+        budget.min(replaced.saturating_mul(8).max(REBUILD_BUDGET_MIN))
+    }
+}
+
+/// Memory free now: the smaller of free physical memory and what can still be committed. 0 where
+/// it can't be read.
+fn free_memory() -> usize {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).unwrap_or(0),
+            ..MEMORYSTATUSEX::default()
+        };
+        // SAFETY: dwLength is set and the struct outlives the call.
+        if unsafe { GlobalMemoryStatusEx(&raw mut status) }.is_ok() {
+            let free = status.ullAvailPhys.min(status.ullAvailPageFile);
+            return usize::try_from(free).unwrap_or(usize::MAX);
+        }
+    }
+    0
 }
 
 /// Receives the items of [`Index::items_under`] one at a time: the path relative to the folder
@@ -595,6 +694,33 @@ impl Index {
         &self.roots
     }
 
+    /// Items under each root (the root itself included), in the order of [`Self::roots`]; 0 for
+    /// a root the build couldn't list. One pass over the nodes, so not for the UI thread.
+    pub fn count_per_root(&self) -> Vec<usize> {
+        // A parent always comes before its children, so each node's top folder is its parent's.
+        let mut top: Vec<u32> = Vec::with_capacity(self.nodes.len());
+        let mut tops: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (id, node) in self.nodes.iter().enumerate() {
+            let id = u32::try_from(id).unwrap_or(u32::MAX);
+            let parent = node.parent();
+            let root = if parent == NO_PARENT {
+                id
+            } else {
+                top.get(parent as usize).copied().unwrap_or(id)
+            };
+            top.push(root);
+            *tops.entry(root).or_default() += 1;
+        }
+        let mut counts = vec![0; self.roots.len()];
+        for (id, count) in tops {
+            let path = self.path_of(id);
+            if let Some(i) = self.roots.iter().position(|r| crate::path::same(r, &path)) {
+                counts[i] += count;
+            }
+        }
+        counts
+    }
+
     /// When building this index started.
     pub fn built_at(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(self.built_at)
@@ -634,6 +760,30 @@ impl Index {
             + self.name_marks.heap_capacity() * 4
             + self.skipped_ids.heap_capacity() * 4
             + self.skipped.heap_capacity() * 8
+    }
+
+    /// Bytes of its data, held in memory or mapped from its file: about what building it again
+    /// takes ([`build_budget`]).
+    pub fn size_bytes(&self) -> usize {
+        self.names.len()
+            + self.nodes.len() * size_of::<Node>()
+            + self.sizes.len() * 4
+            + self.big_ids.len() * 4
+            + self.big_sizes.len() * 8
+            + self.mtimes.len() * 4
+            + self.attrs.len()
+            + self.name_marks.len() * 4
+            + self.skipped_ids.len() * 4
+            + self.skipped.len() * 8
+    }
+
+    /// What a build in progress holds: [`Self::heap_bytes`] plus its name dedup table.
+    fn building_bytes(&self) -> usize {
+        self.heap_bytes()
+            + self
+                .dedup
+                .as_ref()
+                .map_or(0, |d| d.capacity() * size_of::<u32>())
     }
 
     fn name(&self, node: &Node) -> &str {
@@ -827,9 +977,16 @@ pub fn roots_label(roots: &[PathBuf]) -> String {
 /// duplicates), not cloud placeholder folders (listing recalls from the cloud), not
 /// hidden+system folders or the recycle bin.
 pub fn descends_into(entry: &Entry) -> bool {
+    lists_into(entry) && !entry.is_cloud_placeholder()
+}
+
+/// Whether a whole-volume listing (the index service reads the NTFS MFT) keeps what is inside
+/// this folder: the same folders as [`descends_into`] plus cloud placeholder folders (OneDrive,
+/// Dropbox). The listing only reads file system metadata, so nothing is fetched from the cloud,
+/// and the placeholders inside are found by name like any other item (#827).
+pub fn lists_into(entry: &Entry) -> bool {
     entry.kind == EntryKind::Dir
         && !is_skipped_dir(&entry.sort_key)
-        && !entry.is_cloud_placeholder()
         && (!entry.is_hidden() || !entry.is_system())
 }
 

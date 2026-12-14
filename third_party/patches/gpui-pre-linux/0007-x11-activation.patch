@@ -1,0 +1,153 @@
+Arke: X11 activation. The client keeps the startup id (DESKTOP_STARTUP_ID) set_activation_token passes on, and the next window activated takes the focus with its time; windows set _NET_WM_USER_TIME from the last user input, and activate asks the window manager through _NET_ACTIVE_WINDOW instead of only raising the window, so a second launch brings Arke's window forward.
+
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+index 8b3899765d470f533b4f04666b15ef1f947bfe9e..89c0dcc64e04f87666d70541dab3e0cc83dc232f 100644
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -239,8 +239,15 @@ pub struct X11ClientState {
+     pub(crate) clipboard: Clipboard,
+     pub(crate) clipboard_item: Option<ClipboardItem>,
+     pub(crate) xdnd_state: Xdnd,
++    /// Arke: the startup id another process passed on (`X11Client::set_activation_token`), for
++    /// the next window activated to take the focus with, and when it came.
++    activation_token: Option<(String, Instant)>,
+ }
+ 
++/// Arke: how long a startup id passed on stays good. Its time is the launch's: later, the window
++/// manager would weigh a window's activation against a user action long gone.
++const ACTIVATION_TOKEN_LIFE: Duration = Duration::from_secs(10);
++
+ #[derive(Clone)]
+ pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
+ 
+@@ -249,6 +256,15 @@ impl X11ClientStatePtr {
+         self.0.upgrade().map(X11Client)
+     }
+ 
++    /// Arke: takes the startup id kept for the next window activated
++    /// (`X11Client::set_activation_token`), if there is one still good.
++    pub fn take_activation_token(&self) -> Option<String> {
++        let client = self.0.upgrade()?;
++        let mut state = client.try_borrow_mut().ok()?;
++        let (token, given) = state.activation_token.take()?;
++        (given.elapsed() < ACTIVATION_TOKEN_LIFE).then_some(token)
++    }
++
+     pub fn drop_window(&self, x_window: u32) {
+         let Some(client) = self.get_client() else {
+             return;
+@@ -554,6 +570,7 @@ impl X11Connection {
+                 clipboard,
+                 clipboard_item: None,
+                 xdnd_state: Xdnd::default(),
++                activation_token: None,
+             })
+         })));
+         // From here on, `Drop` removes whatever was registered if a later step fails.
+@@ -649,9 +666,12 @@ impl X11Client {
+         self.0.borrow().graphical_environment.clone()
+     }
+ 
+-    /// Arke: X11 has no activation tokens; its startup notification (`DESKTOP_STARTUP_ID`)
+-    /// isn't implemented, so the token is dropped.
+-    pub(crate) fn set_activation_token(&self, _token: String) {}
++    /// Arke: keeps another process's startup id (X11's startup notification id,
++    /// `DESKTOP_STARTUP_ID`) for the next window activated: the time in it lets that window take
++    /// the focus (`X11Window::activate`). Replaces one not used yet.
++    pub(crate) fn set_activation_token(&self, token: String) {
++        self.0.borrow_mut().activation_token = Some((token, Instant::now()));
++    }
+ 
+     pub fn process_x11_events(
+         &self,
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index 999c769cc12464f22ffa88a2e4900de44bcc6fa4..136a4dc6a2bda6dfe53219e9531299afaf513c64 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -68,6 +68,7 @@ x11rb::atom_manager! {
+         _NET_WM_STATE_HIDDEN,
+         _NET_WM_STATE_FOCUSED,
+         _NET_ACTIVE_WINDOW,
++        _NET_WM_USER_TIME,
+         _NET_WM_SYNC_REQUEST,
+         _NET_WM_SYNC_REQUEST_COUNTER,
+         _NET_WM_BYPASS_COMPOSITOR,
+@@ -87,6 +88,17 @@ x11rb::atom_manager! {
+     }
+ }
+ 
++/// Arke: the X server time a startup notification id holds (`<anything>_TIME<time>`, the time of
++/// the user action that launched the program), if it does.
++fn startup_time(startup_id: &str) -> Option<u32> {
++    let at = startup_id.rfind("_TIME")?;
++    let digits = &startup_id[at + "_TIME".len()..];
++    let end = digits
++        .find(|c: char| !c.is_ascii_digit())
++        .unwrap_or(digits.len());
++    digits[..end].parse().ok().filter(|&time| time != 0)
++}
++
+ fn query_render_extent(
+     xcb: &Rc<XCBConnection>,
+     x_window: xproto::Window,
+@@ -1655,11 +1667,40 @@ impl PlatformWindow for X11Window {
+             xcb_flush(&self.0.xcb);
+             return;
+         }
+-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
++        // Arke: a startup id another process passed on (`App::set_activation_token`, its
++        // `DESKTOP_STARTUP_ID`) holds the time of the user action that launched it. Given as the
++        // window's user time and the request's, the window manager lets the window take the
++        // focus. Without one the request is made as a pager's (source 2), which window managers
++        // honour as the user's own.
++        let launched_at = self
++            .0
++            .state
++            .borrow()
++            .client
++            .take_activation_token()
++            .as_deref()
++            .and_then(startup_time);
++        let atoms = self.0.state.borrow().atoms;
++        let data: [u32; 5] = match launched_at {
++            Some(time) => {
++                self.0
++                    .xcb
++                    .change_property32(
++                        xproto::PropMode::REPLACE,
++                        self.0.x_window,
++                        atoms._NET_WM_USER_TIME,
++                        xproto::AtomEnum::CARDINAL,
++                        &[time],
++                    )
++                    .log_err();
++                [1, time, 0, 0, 0]
++            }
++            None => [2, u32::from(xproto::Time::CURRENT_TIME), 0, 0, 0],
++        };
+         let message = xproto::ClientMessageEvent::new(
+             32,
+             self.0.x_window,
+-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
++            atoms._NET_ACTIVE_WINDOW,
+             data,
+         );
+         self.0
+@@ -2195,3 +2236,17 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
+         (self.callback)();
+     }
+ }
++
++#[cfg(test)]
++mod startup_id_tests {
++    use super::startup_time;
++
++    #[test]
++    fn startup_ids_give_the_launch_time() {
++        assert_eq!(startup_time("gnome-shell-1234-host-arke-1_TIME98765"), Some(98765));
++        assert_eq!(startup_time("kwin-x_TIME12_TIME34"), Some(34));
++        assert_eq!(startup_time("no-time-here"), None);
++        assert_eq!(startup_time("x_TIME0"), None);
++        assert_eq!(startup_time("x_TIME"), None);
++    }
++}

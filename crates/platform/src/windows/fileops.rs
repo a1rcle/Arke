@@ -27,7 +27,7 @@ use crate::windows::long_path;
 
 pub mod lazy_clipboard;
 
-mod clipboard;
+pub(crate) mod clipboard;
 mod drag;
 mod engine;
 mod perform;
@@ -43,12 +43,20 @@ mod tests;
 mod undo;
 
 pub use clipboard::{
-    Global, clear_clipboard_if, clipboard_files, clipboard_has_files, clipboard_seq,
-    render_clipboard_on_quit, set_clipboard_files, set_clipboard_text,
+    Global, clear_clipboard_if, clipboard_data, clipboard_files, clipboard_has_data,
+    clipboard_has_files, clipboard_seq, hdrop_bytes, render_clipboard_on_quit, set_clipboard_files,
+    set_clipboard_text,
 };
-pub use drag::{DragOutcome, drag_object_out, drag_out, other_window_at_cursor, window_at_cursor};
-use engine::{long_form, recycled_key};
-pub use perform::{perform, perform_elevated, perform_settled, perform_tracked, perform_undoable};
+pub use drag::{
+    DragOutcome, DragWatch, Over, drag_object_out, drag_object_out_watched, drag_out,
+    drag_out_recycled, escape_pressed, other_window_at_cursor, recycle_ids, window_at_cursor,
+};
+pub(crate) use engine::long_form;
+use engine::recycled_key;
+pub use perform::{
+    perform, perform_clipboard_paste, perform_elevated, perform_settled, perform_tracked,
+    perform_undoable,
+};
 pub(crate) use recycle_bin::in_recycle_bin;
 pub use recycle_bin::purge_recycled;
 pub use undo::{undo, undo_tracked};
@@ -215,6 +223,7 @@ fn failures(failed: Vec<(Option<PathBuf>, String, HRESULT)>) -> Vec<ItemFailure>
                 arke_core::failure::from_hresult(hr.0),
                 message(&windows::core::Error::from(hr)),
             )
+            .with_code(hr.0.cast_unsigned())
         })
         .collect()
 }
@@ -261,10 +270,10 @@ thread_local! {
 /// What the progress sink checks before each item it is about to write ([`guard`]).
 struct Guard {
     /// The files the user chose to replace, as they saw them, by
-    /// [`arke_core::path::compare_key`]: looked up once per item, so thousands of them cost no
+    /// [`arke_core::path::key`]: looked up once per item, so thousands of them cost no
     /// more per item than one (#642).
     replaced: std::collections::HashMap<String, Seen>,
-    /// Targets found free so far ([`arke_core::path::compare_key`]). The operation makes them,
+    /// Targets found free so far ([`arke_core::path::key`]). The operation makes them,
     /// so nothing but what it puts there can be inside one yet: items going into one need no
     /// look (one per file in a folder tree copied whole, a network round trip on a share).
     made: std::cell::RefCell<std::collections::HashSet<String>>,
@@ -275,7 +284,7 @@ impl Guard {
         Self {
             replaced: replaced
                 .into_iter()
-                .map(|seen| (arke_core::path::compare_key(&seen.path), seen))
+                .map(|seen| (arke_core::path::key(&seen.path), seen))
                 .collect(),
             made: std::cell::RefCell::default(),
         }
@@ -284,16 +293,16 @@ impl Guard {
     /// The file the user chose to replace at `target`, if any. Past `MAX_PATH` the engine
     /// reports folders by their 8.3 names (#645), which are read back to the long ones.
     fn replaced_at(&self, target: &Path) -> Option<&Seen> {
-        use arke_core::path::compare_key;
+        use arke_core::path::key as path_key;
         if self.replaced.is_empty() {
             return None;
         }
-        self.replaced.get(&compare_key(target)).or_else(|| {
+        self.replaced.get(&path_key(target)).or_else(|| {
             target
                 .to_string_lossy()
                 .contains('~')
                 .then(|| long_form(target))
-                .and_then(|long| self.replaced.get(&compare_key(&long)))
+                .and_then(|long| self.replaced.get(&path_key(&long)))
         })
     }
 
@@ -312,15 +321,15 @@ impl Guard {
         folder: Option<&Path>,
         name: Option<&str>,
     ) -> bool {
-        use arke_core::path::compare_key;
+        use arke_core::path::key as path_key;
         let Some(folder) = folder else {
             return false;
         };
-        if !self.made.borrow().contains(&compare_key(folder)) {
+        if !self.made.borrow().contains(&path_key(folder)) {
             return false;
         }
         if let Some(target) = Self::target(source, folder, name) {
-            self.made.borrow_mut().insert(compare_key(&target));
+            self.made.borrow_mut().insert(path_key(&target));
         }
         true
     }
@@ -328,9 +337,7 @@ impl Guard {
     /// Notes a target found free (`free` from [`guard`]).
     fn note_free(&self, free: Option<PathBuf>) {
         if let Some(target) = free {
-            self.made
-                .borrow_mut()
-                .insert(arke_core::path::compare_key(&target));
+            self.made.borrow_mut().insert(arke_core::path::key(&target));
         }
     }
 }

@@ -18,7 +18,7 @@ impl Shared {
         let Some(path) = &self.opts.cache else {
             return;
         };
-        let fingerprint = self.rules.fingerprint();
+        let fingerprint = self.rules().fingerprint();
         // Roots or the skip-build-dirs setting changed: the old index is unusable.
         let (candidates, mut missing) = usable_caches(path, |header| {
             header.roots == self.opts.roots

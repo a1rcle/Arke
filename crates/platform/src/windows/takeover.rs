@@ -66,8 +66,10 @@ use windows::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
 };
 use windows::Win32::Foundation::{
-    FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, NTSTATUS, UNICODE_STRING, WPARAM,
+    FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, NTSTATUS, UNICODE_STRING, WAIT_FAILED,
+    WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{
@@ -83,7 +85,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_BASIC_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, RegisterWaitForSingleObject, TerminateProcess, UnregisterWaitEx,
-    WT_EXECUTEONLYONCE,
+    WT_EXECUTEONLYONCE, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -94,13 +96,15 @@ use windows::Win32::UI::Shell::{
     SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_CREATE, GetClassNameW, GetMessageW, GetShellWindow,
-    GetWindowThreadProcessId, IsWindow, KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SW_HIDE,
-    SW_SHOWNA, SetTimer, ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_NULL, WM_QUIT, WM_TIMER,
+    DispatchMessageW, EVENT_OBJECT_CREATE, GW_HWNDNEXT, GetClassNameW, GetForegroundWindow,
+    GetMessageW, GetShellWindow, GetWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    KillTimer, MSG, OBJID_WINDOW, PostThreadMessageW, SW_HIDE, SW_SHOWNA, SetTimer,
+    ShowWindowAsync, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_NULL, WM_QUIT, WM_TIMER,
 };
 use windows::core::{GUID, Interface, Owned, PCWSTR, PWSTR, implement};
 
+use super::to_explorer::ItemId;
 use crate::error::PlatformError;
 use crate::takeover::OpenRequest;
 
@@ -121,6 +125,22 @@ const REGISTERED_LOOK: Duration = Duration::from_secs(2);
 
 /// Folders Arke itself handed to Explorer.
 static BYPASS: LazyLock<Mutex<Bypass>> = LazyLock::new(|| Mutex::new(Bypass::default()));
+
+/// Drives Arke handed to File Explorer (a blank disc to burn, #470).
+static HANDOFF: LazyLock<Mutex<takeover::DriveHandoff>> =
+    LazyLock::new(|| Mutex::new(takeover::DriveHandoff::default()));
+
+/// Hands the drive at `root` to File Explorer (a blank disc to burn, #470): while File Explorer
+/// keeps opening folders on it, none is taken over or opened in Arke.
+pub fn hand_drive_to_explorer(root: &Path) {
+    HANDOFF.lock().add(root, Instant::now());
+}
+
+/// Whether `path` is on a drive handed to File Explorer ([`hand_drive_to_explorer`]); asking
+/// keeps it handed over a while longer.
+pub fn handed_to_explorer(path: &Path) -> bool {
+    HANDOFF.lock().covers(path, Instant::now())
+}
 
 /// Arke is about to open `path` in Explorer ("Show in File Explorer"); that window is not taken
 /// over.
@@ -266,6 +286,8 @@ enum Stage {
     /// Arke was asked to open it; waiting for the answer.
     Opening {
         reply: flume::Receiver<bool>,
+        /// The request's [`OpenRequest::explorer_kept`]: set when the wait is given up.
+        kept: Arc<AtomicBool>,
         since: Instant,
         shown: Duration,
         selected: usize,
@@ -275,6 +297,9 @@ enum Stage {
 struct Watch {
     windows: IShellWindows,
     seen: HashSet<isize>,
+    /// How many tabs the Explorer windows had at the last scan: more without a new window means a
+    /// tab opened in a window already open, which is never taken over, only logged (#1336).
+    tabs: usize,
     candidates: Vec<Candidate>,
     tx: flume::Sender<OpenRequest>,
     test_root: Option<PathBuf>,
@@ -314,6 +339,7 @@ fn run(tx: &flume::Sender<OpenRequest>, thread_id: &AtomicU32, stopped: &AtomicB
     let mut watch = Watch {
         windows: windows.clone(),
         seen: HashSet::new(),
+        tabs: 0,
         candidates: Vec::new(),
         tx: tx.clone(),
         test_root,
@@ -446,9 +472,20 @@ fn class_name(hwnd: HWND) -> String {
 /// next to a normal Arke), or one that can't be inspected: not ours to touch. With UAC turned off
 /// every program, Arke included, runs at the same high level, and those windows are Arke's (#343).
 fn above_us(hwnd: HWND) -> bool {
+    let (theirs, ours) = levels(window_pid(hwnd));
+    leaves_to_explorer(theirs, ours)
+}
+
+/// The process that owns `hwnd`; 0 for a window that is gone.
+fn window_pid(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     // SAFETY: valid out pointer.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&raw mut pid)) };
+    pid
+}
+
+/// The integrity levels of process `pid` and of Arke, `None` where one can't be read.
+fn levels(pid: u32) -> (Option<u32>, Option<u32>) {
     // SAFETY: opens a query-only handle, closed by the Owned below.
     let theirs = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(process) => {
@@ -460,7 +497,78 @@ fn above_us(hwnd: HWND) -> bool {
     };
     // SAFETY: the pseudo handle of this process needs no closing.
     let ours = integrity_level(unsafe { windows::Win32::System::Threading::GetCurrentProcess() });
-    leaves_to_explorer(theirs, ours)
+    (theirs, ours)
+}
+
+/// The program in use before `opened` came up, for the log line of a Win+E that went to File
+/// Explorer (`e_hook::refresh`): whether it runs above Arke's level, where Windows passes none of
+/// its keys to Arke's hook, and then its file name, so a report says which program it was
+/// (#1410). Only then: the programs in use at Arke's level are nobody else's business.
+fn describe_used_before(opened: HWND) -> String {
+    let Some(window) = used_before(opened) else {
+        return used_before_text(None, None);
+    };
+    let pid = window_pid(window);
+    let (theirs, ours) = levels(pid);
+    let exe = if leaves_to_explorer(theirs, ours) {
+        super::inuse::exe_name(pid)
+    } else {
+        None
+    };
+    used_before_text(Some((theirs, ours)), exe.as_deref())
+}
+
+/// The words of [`describe_used_before`]: `found` are the program's and Arke's integrity levels
+/// (`None` when no program was found), `exe` its file name.
+fn used_before_text(found: Option<(Option<u32>, Option<u32>)>, exe: Option<&str>) -> String {
+    let named = exe.map_or_else(String::new, |exe| format!(" ({exe})"));
+    match found {
+        None => "no program in use before found".to_owned(),
+        Some((theirs, ours)) if !leaves_to_explorer(theirs, ours) => {
+            "program in use before not above Arke's level".to_owned()
+        }
+        Some((Some(_), Some(_))) => format!("program in use before{named} above Arke's level"),
+        Some(_) => {
+            format!("program in use before{named} of a level Arke can't read, counted as above")
+        }
+    }
+}
+
+/// The window in use before `opened` came up: the foreground window while `opened` isn't it yet,
+/// otherwise the next one the user can see below it.
+fn used_before(opened: HWND) -> Option<HWND> {
+    // SAFETY: plain Win32 call without pointers.
+    let front = unsafe { GetForegroundWindow() };
+    if front != opened && !front.is_invalid() {
+        return Some(front);
+    }
+    let mut window = opened;
+    // Bounded: the order can change while it is walked.
+    for _ in 0..512 {
+        // SAFETY: GetWindow fails on a window that is gone; no pointers.
+        window = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok()?;
+        // SAFETY: plain Win32 call without pointers.
+        if unsafe { IsWindowVisible(window) }.as_bool() && !cloaked(window) {
+            return Some(window);
+        }
+    }
+    None
+}
+
+/// Whether Windows keeps the window off the screen though it counts as visible (a suspended Store
+/// app, another virtual desktop).
+fn cloaked(hwnd: HWND) -> bool {
+    let mut value = 0u32;
+    // SAFETY: value is a valid u32 out buffer of the size passed.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut value).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    read.is_ok() && value != 0
 }
 
 /// Unknown levels count as above.
@@ -602,7 +710,9 @@ fn read_selection(browser: &IWebBrowser2) -> Vec<String> {
 impl Watch {
     /// Notes every Explorer window that already exists, so only later ones are taken over.
     fn seed(&mut self) {
-        for (hwnd, _) in self.list() {
+        let listed = self.list();
+        self.tabs = listed.len();
+        for (hwnd, _) in listed {
             self.seen.insert(hwnd);
         }
     }
@@ -656,7 +766,9 @@ impl Watch {
             .retain(|&h| unsafe { IsWindow(Some(HWND(h as *mut _))) }.as_bool());
         let now = Instant::now();
         let mut found = false;
-        for (hwnd, browser) in self.list() {
+        let listed = self.list();
+        let tabs = listed.len();
+        for (hwnd, browser) in listed {
             if self.seen.insert(hwnd) {
                 found = true;
                 log::info!("takeover: new Explorer window {hwnd:x}");
@@ -669,6 +781,13 @@ impl Watch {
                 });
             }
         }
+        if !found && tabs > self.tabs {
+            log::info!(
+                "takeover: {} new tab(s) in Explorer windows already open, left alone",
+                tabs - self.tabs
+            );
+        }
+        self.tabs = tabs;
         self.step();
         Ok(found)
     }
@@ -687,6 +806,11 @@ impl Watch {
         let hwnd = HWND(c.hwnd as *mut _);
         // SAFETY: IsWindow only inspects the handle.
         if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            // Only noted: a window that goes while hidden (File Explorer moved its folder into a
+            // window already open, say) is what tells such a case apart in a log (#1336).
+            if !matches!(c.stage, Stage::Looking) {
+                log::info!("takeover: window {:x} went away while hidden", c.hwnd);
+            }
             return true;
         }
         let now = Instant::now();
@@ -768,6 +892,7 @@ impl Watch {
                 };
                 let selected = select.len();
                 let (reply, answer) = flume::bounded(1);
+                let kept = Arc::new(AtomicBool::new(false));
                 // SAFETY: only reads the window's thread id.
                 let explorer_thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
                 let request = OpenRequest {
@@ -777,6 +902,7 @@ impl Watch {
                     early: false,
                     unchecked: false,
                     reply,
+                    explorer_kept: Arc::clone(&kept),
                 };
                 if self.tx.send(request).is_err() {
                     // Arke is shutting down.
@@ -786,6 +912,7 @@ impl Watch {
                 }
                 c.stage = Stage::Opening {
                     reply: answer,
+                    kept,
                     since: now,
                     shown: *hidden_after,
                     selected,
@@ -794,6 +921,7 @@ impl Watch {
             }
             Stage::Opening {
                 reply,
+                kept,
                 since,
                 shown,
                 selected,
@@ -822,6 +950,14 @@ impl Watch {
                 }
                 Err(flume::TryRecvError::Empty) => {
                     if now.duration_since(*since) > OPEN_TIMEOUT {
+                        // Before the window shows: Arke, answering late, then leaves the folder to
+                        // it instead of showing it as well (#1336).
+                        kept.store(true, Ordering::SeqCst);
+                        log::warn!(
+                            "takeover: no answer from Arke within {} ms, showing Explorer's \
+                             window again",
+                            OPEN_TIMEOUT.as_millis()
+                        );
                         // SAFETY: asynchronous post to a window handle.
                         let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) };
                         return true;
@@ -846,6 +982,10 @@ impl Watch {
         };
         if !takeover::watcher_takes(&target) {
             log::info!("takeover: File Explorer opened at {parsing}, leaving it");
+            // Where Windows sends Win+E straight to File Explorer, this is what a Win+E looks like
+            // when Windows removed the Win+E hook: the hook (if one runs) installs itself again,
+            // so the next Win+E opens Arke (#34). With no hook running, it logs why none runs.
+            super::e_hook::refresh(|| describe_used_before(hwnd));
             return None;
         }
         if !takeover::allowed_by_test_root(&target, self.test_root.as_deref()) {
@@ -865,6 +1005,12 @@ impl Watch {
             && BYPASS.lock().take(folder, Instant::now())
         {
             log::info!("takeover: Arke asked for this window, leaving {parsing} to Explorer");
+            return None;
+        }
+        if let Target::Folder(folder) = &target
+            && handed_to_explorer(folder)
+        {
+            log::info!("takeover: {parsing} is on a drive handed to Explorer, leaving it");
             return None;
         }
         Some(target)
@@ -1005,10 +1151,17 @@ fn open_kept(pid: u32) -> Option<Process> {
 }
 
 /// Registers a wait on `handle` that posts [`WM_PROCESS_EXITED`] with `serial` to `thread` once,
-/// when it is signaled (a process: when it ends).
+/// when it is signaled (a process: when it ends). `None` for one that can't be waited for.
 fn watch_exit(handle: &Process, thread: u32, serial: u32) -> Option<ExitWait> {
     // The thread and the serial travel as the context value; nothing is allocated or shared.
     let context = usize::try_from((u64::from(thread) << 32) | u64::from(serial)).ok()?;
+    // Tried first: the thread pool doesn't refuse a handle that can't be waited for, it raises
+    // 0xC000070A, which ended Arke (#1410). Asking for `SYNCHRONIZE` doesn't settle it either:
+    // security software may take it out of a handle that opened fine.
+    // SAFETY: an open handle and no waiting; a process that can't be waited for gives WAIT_FAILED.
+    if unsafe { WaitForSingleObject(*handle.0, 0) } == WAIT_FAILED {
+        return None;
+    }
     let mut wait = HANDLE::default();
     // SAFETY: `wait` is a valid out pointer; `handle` stays open until the wait is unregistered
     // (`Kept` drops the wait first). The callback only reads the context value and posts.
@@ -1309,7 +1462,7 @@ impl Early {
         }
         // Arke's own request that didn't come from Arke's process; the watcher uses up the mark.
         if let Target::Folder(folder) = target
-            && BYPASS.lock().holds(folder, Instant::now())
+            && (BYPASS.lock().holds(folder, Instant::now()) || handed_to_explorer(folder))
         {
             return None;
         }
@@ -1366,6 +1519,8 @@ impl Early {
             early: true,
             unchecked,
             reply,
+            // Never set: no window of File Explorer's waits for the answer.
+            explorer_kept: Arc::default(),
         };
         // Arke shutting down drops the request; `poll` then sees no answer and gives the folder
         // back to File Explorer.
@@ -1474,6 +1629,241 @@ pub fn reveal_in_explorer(path: &Path, select: bool) -> Result<(), PlatformError
     };
     let file = windows::core::HSTRING::from("explorer.exe");
     let params = windows::core::HSTRING::from(params);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC,
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the string pointers in info are valid for the call. Only launches explorer.exe.
+    Ok(unsafe { ShellExecuteExW(&raw mut info) }?)
+}
+
+/// What text typed in the path bar names in the shell's namespace (#504).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Place {
+    /// A place that is not a file-system folder (Control Panel and its pages, a virtual `shell:`
+    /// folder, a `::{CLSID}` object): its desktop-absolute parsing name, and the place itself.
+    Shell(String, ItemId),
+    /// A file-system folder or file.
+    FileSystem,
+    /// Its first names are a place of the shell's, a later one is nowhere in it (a page Windows
+    /// lists nowhere, a typo): a place was meant, and isn't there.
+    Missing,
+    /// Not a place the shell knows.
+    Unknown,
+}
+
+/// The text last asked about and what it named: the path bar asks whether text is a place, then
+/// opens it, and walking the namespace twice would double the wait.
+static LAST_PLACE: LazyLock<Mutex<Option<(String, Place)>>> = LazyLock::new(Mutex::default);
+
+/// The most names a typed place is walked through.
+const PLACE_DEPTH: usize = 16;
+
+/// What `text` names (#504). The shell parses `shell:...`, `::{CLSID}` and file-system paths
+/// itself. A place typed as File Explorer's address bar shows it (`Control Panel\Hardware and
+/// Sound`, in the language Windows shows) it doesn't, so that is walked a name at a time, as the
+/// address bar does: each name among the items of the place before it, by their display names,
+/// else as that place parses it. Reads the namespace only; nothing is opened or changed.
+/// Background thread.
+fn shell_place(text: &str) -> Place {
+    debug_assert!(!arke_core::fs::is_ui_thread());
+    if let Some((typed, place)) = LAST_PLACE.lock().as_ref()
+        && typed == text
+    {
+        return place.clone();
+    }
+    // SAFETY: initializes COM on this thread; undone below when it succeeded (it fails when the
+    // thread is set up another way already, which is as good).
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let place = parsed_place(text).unwrap_or_else(|| walked_place(text));
+    if com.is_ok() {
+        // SAFETY: pairs with the successful CoInitializeEx above.
+        unsafe { CoUninitialize() };
+    }
+    *LAST_PLACE.lock() = Some((text.to_owned(), place.clone()));
+    place
+}
+
+/// An absolute or relative item ID list the shell allocated, freed on drop.
+struct IdList(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+
+impl Drop for IdList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: allocated by the shell with the COM task allocator; freed once, here.
+            unsafe { CoTaskMemFree(Some(self.0.cast_const().cast())) };
+        }
+    }
+}
+
+/// What the absolute ID list `list` is. `None` when the shell can't say.
+fn place_of(list: &IdList) -> Option<Place> {
+    // SAFETY: a valid absolute id list, alive through the call.
+    let item: IShellItem = unsafe { SHCreateItemFromIDList(list.0.cast_const()) }.ok()?;
+    // SAFETY: a valid interface pointer.
+    let flags = unsafe { item.GetAttributes(SFGAO_FILESYSTEM) }.unwrap_or_default();
+    if flags.0 & SFGAO_FILESYSTEM.0 != 0 {
+        return Some(Place::FileSystem);
+    }
+    // SAFETY: a valid interface pointer; the string is ours and freed below.
+    let name = unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }.ok()?;
+    // SAFETY: name is the NUL-terminated string just returned, not freed yet.
+    let parsing = unsafe { name.to_string() }.ok();
+    // SAFETY: allocated by the shell with the COM task allocator; freed once, here.
+    unsafe { CoTaskMemFree(Some(name.0.cast_const().cast())) };
+    // SAFETY: a valid absolute id list, alive through the call.
+    let id = unsafe { ItemId::copy(list.0.cast_const()) };
+    Some(Place::Shell(parsing?, id?))
+}
+
+/// What the shell parses `text` as, `None` when it can't. COM must be initialized.
+fn parsed_place(text: &str) -> Option<Place> {
+    use windows::Win32::UI::Shell::SHParseDisplayName;
+    let name = arke_core::wide(text);
+    let mut list = IdList(std::ptr::null_mut());
+    // SAFETY: name is NUL-terminated; the list receives an allocated id list, freed on drop.
+    unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &raw mut list.0, 0, None) }.ok()?;
+    if list.0.is_null() {
+        return None;
+    }
+    place_of(&list)
+}
+
+/// `text` walked a name at a time from the desktop, by display names ([`shell_place`]). COM must
+/// be initialized.
+fn walked_place(text: &str) -> Place {
+    use windows::Win32::UI::Shell::{ILCombine, IShellFolder, SHGetDesktopFolder};
+    let names: Vec<&str> = text
+        .split(['\\', '/'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() || names.len() > PLACE_DEPTH {
+        return Place::Unknown;
+    }
+    // SAFETY: no arguments; COM is initialized by the caller.
+    let Ok(mut folder) = (unsafe { SHGetDesktopFolder() }) else {
+        return Place::Unknown;
+    };
+    let mut item = IdList(std::ptr::null_mut());
+    for (ix, name) in names.iter().enumerate() {
+        let Some(child) = child_named(&folder, name) else {
+            return if ix == 0 {
+                Place::Unknown
+            } else {
+                Place::Missing
+            };
+        };
+        let first = (!item.0.is_null()).then_some(item.0.cast_const());
+        // SAFETY: both lists are valid (no first one is the desktop itself); the result is a new
+        // allocation, owned by the new item.
+        let combined = unsafe { ILCombine(first, Some(child.0.cast_const())) };
+        if combined.is_null() {
+            return Place::Unknown;
+        }
+        item = IdList(combined);
+        if ix + 1 < names.len() {
+            // SAFETY: child is a valid relative id list of `folder`, alive through the call.
+            match unsafe { folder.BindToObject::<_, IShellFolder>(child.0.cast_const(), None) } {
+                Ok(next) => folder = next,
+                Err(_) => return Place::Missing,
+            }
+        }
+    }
+    place_of(&item).unwrap_or(Place::Unknown)
+}
+
+/// The item of `folder` named `name` (any case): one it lists under that display name, else one
+/// it parses by that name. `None` when it has none.
+fn child_named(folder: &windows::Win32::UI::Shell::IShellFolder, name: &str) -> Option<IdList> {
+    use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
+    use windows::Win32::UI::Shell::{
+        IEnumIDList, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHGDN_INFOLDER, StrRetToStrW,
+    };
+    let wanted = name.to_lowercase();
+    let mut list: Option<IEnumIDList> = None;
+    let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0).cast_unsigned();
+    // SAFETY: list is a valid out pointer.
+    let listed = unsafe { folder.EnumObjects(HWND::default(), flags, &raw mut list) }.is_ok();
+    if listed && let Some(list) = list {
+        loop {
+            let mut child = [std::ptr::null_mut::<ITEMIDLIST>()];
+            let mut got = 0u32;
+            // SAFETY: one slot to fill and a count, both ours; the child id is freed on drop.
+            if unsafe { list.Next(&mut child, Some(&raw mut got)) }.is_err() || got == 0 {
+                break;
+            }
+            let child = IdList(child[0]);
+            let mut shown = STRRET::default();
+            let mut text = PWSTR::null();
+            // SAFETY: child is a valid child id of folder; the out pointers are ours.
+            let named = unsafe { folder.GetDisplayNameOf(child.0, SHGDN_INFOLDER, &raw mut shown) }
+                .is_ok()
+                // SAFETY: as above; StrRetToStrW frees the STRRET's own string.
+                && unsafe { StrRetToStrW(&raw mut shown, Some(child.0.cast_const()), &raw mut text) }
+                    .is_ok();
+            if !named {
+                continue;
+            }
+            // SAFETY: a NUL-terminated string the call allocated.
+            let display = unsafe { text.to_string() }.ok();
+            // SAFETY: allocated with CoTaskMemAlloc for this caller; not used after this.
+            unsafe { CoTaskMemFree(Some(text.0.cast_const().cast())) };
+            if display.is_some_and(|display| display.to_lowercase() == wanted) {
+                return Some(child);
+            }
+        }
+    }
+    // A place the folder doesn't list may still be one it parses by name.
+    let mut child = IdList(std::ptr::null_mut());
+    // SAFETY: the name is NUL-terminated; child receives an id list, freed on drop.
+    unsafe {
+        folder.ParseDisplayName(
+            HWND::default(),
+            None,
+            &windows::core::HSTRING::from(name),
+            None,
+            &raw mut child.0,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    (!child.0.is_null()).then_some(child)
+}
+
+/// Whether the path bar should hand `text` to File Explorer (#504): it names a place of the
+/// shell's that is not a file-system folder, or starts like one and then names something not in
+/// it ([`open_namespace_in_explorer`] reports that). `false` for a file-system path and for text
+/// that names nothing (a command). Reads the namespace only. Background thread.
+pub fn is_shell_namespace_path(text: &str) -> bool {
+    matches!(shell_place(text), Place::Shell(..) | Place::Missing)
+}
+
+/// Opens `target` (a Control Panel path as File Explorer shows it, `shell:...`, `::{CLSID}`) in
+/// File Explorer, past the folder verb ([`super::to_explorer`]); if that can't be, by starting
+/// `explorer.exe` with the shell's own parsing name, which is all it understands. A path whose
+/// last names are nowhere fails with "not found". What is opened is not a file-system folder, so
+/// "Open folders in Arke" leaves it alone. Background thread.
+pub fn open_namespace_in_explorer(target: &str) -> Result<(), PlatformError> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    debug_assert!(!arke_core::fs::is_ui_thread());
+    let place = shell_place(target);
+    let target = match &place {
+        Place::Shell(_, id) if id.clone().open() => return Ok(()),
+        Place::Shell(parsing, _) => parsing.as_str(),
+        Place::Missing => {
+            return Err(windows::core::Error::from(ERROR_FILE_NOT_FOUND.to_hresult()).into());
+        }
+        Place::FileSystem | Place::Unknown => target,
+    };
+    let file = windows::core::HSTRING::from("explorer.exe");
+    let params = windows::core::HSTRING::from(format!("\"{target}\""));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC,
@@ -1696,6 +2086,68 @@ const fn lower(c: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #504: Control Panel typed by the name Windows shows for it (in whatever language this
+    /// Windows shows) is found by walking the desktop's items, as File Explorer's address bar does,
+    /// and comes out as the shell's own parsing name; a page under it that isn't there is
+    /// "missing", and a name that is nowhere is unknown (a command).
+    #[test]
+    fn places_are_found_by_the_names_windows_shows() {
+        use windows::Win32::UI::Shell::SIGDN_NORMALDISPLAY;
+        // SAFETY: initializes COM on this test thread; undone at the end when it succeeded.
+        let com =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        // Control Panel as the desktop holds it (its category view; `shell:ControlPanelFolder` is
+        // "All Control Panel Items" under it).
+        let panel = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+        let parsed = parsed_place(panel);
+        let Some(Place::Shell(parsing, _)) = parsed else {
+            panic!("Control Panel parses: {parsed:?}");
+        };
+        let wide = arke_core::wide(panel);
+        let mut list = IdList(std::ptr::null_mut());
+        // SAFETY: NUL-terminated; the list is freed on drop.
+        unsafe {
+            windows::Win32::UI::Shell::SHParseDisplayName(
+                PCWSTR(wide.as_ptr()),
+                None,
+                &raw mut list.0,
+                0,
+                None,
+            )
+        }
+        .expect("parses");
+        // SAFETY: a valid absolute id list.
+        let item: IShellItem =
+            unsafe { SHCreateItemFromIDList(list.0.cast_const()) }.expect("an item");
+        // SAFETY: a valid interface pointer; the string is freed below.
+        let shown = unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.expect("a name");
+        // SAFETY: the NUL-terminated string just returned.
+        let name = unsafe { shown.to_string() }.expect("text");
+        // SAFETY: allocated by the shell for this caller; freed once.
+        unsafe { CoTaskMemFree(Some(shown.0.cast_const().cast())) };
+
+        for (typed, why) in [
+            (name.clone(), "as shown"),
+            (name.to_uppercase(), "any case"),
+        ] {
+            let walked = walked_place(&typed);
+            assert!(
+                matches!(&walked, Place::Shell(found, _) if *found == parsing),
+                "{why}: {walked:?}"
+            );
+        }
+        assert_eq!(
+            walked_place(&format!(r"{name}\arke-no-such-page-504")),
+            Place::Missing
+        );
+        assert_eq!(walked_place("arke-no-such-place-504"), Place::Unknown);
+        assert_eq!(walked_place(r"notepad C:\a.txt"), Place::Unknown);
+        if com.is_ok() {
+            // SAFETY: pairs with the successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        }
+    }
 
     #[test]
     fn only_file_explorer_in_the_windows_folder_counts() {
@@ -1965,6 +2417,17 @@ mod tests {
         drop(event);
     }
 
+    /// #1410: a program that lets Arke look but not wait is noted without a wait. Asking the thread
+    /// pool to wait on such a handle ended Arke (`0xC000070A`), and with it "open folders in Arke"
+    /// and Win+E.
+    #[test]
+    fn a_process_that_cannot_be_waited_for_is_noted_without_a_wait() {
+        assert!(watch_exit(&own_process(), 0, 7).is_none());
+        // Arke may wait for itself: that handle is made for it.
+        let waitable = open_kept(std::process::id()).expect("this process can be opened");
+        assert!(watch_exit(&waitable, 0, 7).is_some());
+    }
+
     /// On a thread without the early path (or with it off) nothing is awaited.
     #[test]
     fn without_the_early_path_nothing_is_awaited() {
@@ -1984,5 +2447,32 @@ mod tests {
         let ours =
             integrity_level(unsafe { windows::Win32::System::Threading::GetCurrentProcess() });
         assert!(ours.is_some_and(|level| level >= 0x1000), "{ours:?}");
+    }
+
+    /// #1410: the log line of a Win+E that went to File Explorer names the program in front only
+    /// when it is above Arke's level, where Arke's hook gets none of its keys.
+    #[test]
+    fn the_program_before_is_named_only_above_arkes_level() {
+        let (medium, high) = (Some(0x2000), Some(0x3000));
+        assert_eq!(
+            used_before_text(Some((high, medium)), Some("Tool.exe")),
+            "program in use before (Tool.exe) above Arke's level"
+        );
+        assert_eq!(
+            used_before_text(Some((medium, medium)), None),
+            "program in use before not above Arke's level"
+        );
+        assert_eq!(
+            used_before_text(Some((None, medium)), Some("Tool.exe")),
+            "program in use before (Tool.exe) of a level Arke can't read, counted as above"
+        );
+        assert_eq!(
+            used_before_text(Some((None, medium)), None),
+            "program in use before of a level Arke can't read, counted as above"
+        );
+        assert_eq!(
+            used_before_text(None, None),
+            "no program in use before found"
+        );
     }
 }

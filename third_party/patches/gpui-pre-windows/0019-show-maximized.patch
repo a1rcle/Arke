@@ -1,0 +1,17 @@
+diff --git a/src/window.rs b/src/window.rs
+index 2e4c13f6149dedde441280460376acb0d22d1b5b..95f44ce62d090ae6ded64e282fb9c27463b70aa1 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -708,7 +708,11 @@ impl WindowsWindow {
+             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+         if params.show {
+             let mut placement = placement;
+-            if !params.focus {
++            if params.maximized && params.focus {
++                // Arke: shown maximized from the first frame (placement's normal rect is the
++                // restore bounds), not shown at those bounds and maximized by `zoom` after (#244).
++                placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
++            } else if !params.focus {
+                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+             }
+             unsafe { SetWindowPlacement(hwnd, &placement)? };

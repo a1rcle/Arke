@@ -42,9 +42,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
 
-use arke_core::takeover::{Route, Target};
+use arke_core::takeover::{Repeat, Route, Target};
 
 use crate::instance::{self, OpenRequest, Page, Request, SendOutcome};
+use crate::platform::windows::to_explorer::ItemId;
 
 /// `arke.exe --com-check`: asks COM for Arke's class and exits 0 when it got it ([`works`]).
 pub(crate) const CHECK_ARG: &str = "--com-check";
@@ -71,8 +72,18 @@ fn touch() {
     LAST_CALL_MS.store(ms, Ordering::Relaxed);
 }
 
+/// A folder `Execute` was called for.
+struct Asked {
+    /// Its desktop parsing name: the path of a file-system folder, `::{CLSID}` for This PC, the
+    /// Recycle Bin and other virtual folders; what the shell passes as `%1`. Some virtual folders
+    /// have none, or one the shell itself can't read back.
+    name: String,
+    /// The folder itself, to hand to File Explorer.
+    id: Option<ItemId>,
+}
+
 /// The worker that routes queued folders; started with the first [`serve`].
-static QUEUE: std::sync::OnceLock<flume::Sender<Vec<String>>> = std::sync::OnceLock::new();
+static QUEUE: std::sync::OnceLock<flume::Sender<Vec<Asked>>> = std::sync::OnceLock::new();
 
 #[implement(IExecuteCommand, IObjectWithSelection)]
 struct FolderOpen {
@@ -103,13 +114,13 @@ impl IExecuteCommand_Impl for FolderOpen_Impl {
         let Some(items) = self.selection.lock().clone() else {
             return Err(E_FAIL.into());
         };
-        let names = parsing_names(&items);
-        log::info!("folder COM: execute for {} items", names.len());
-        if names.is_empty() {
+        let folders = asked(&items);
+        log::info!("folder COM: execute for {} items", folders.len());
+        if folders.is_empty() {
             return Err(E_FAIL.into());
         }
         match QUEUE.get() {
-            Some(queue) if queue.send(names).is_ok() => Ok(()),
+            Some(queue) if queue.send(folders).is_ok() => Ok(()),
             _ => Err(E_FAIL.into()),
         }
     }
@@ -134,9 +145,8 @@ impl IObjectWithSelection_Impl for FolderOpen_Impl {
     }
 }
 
-/// Each item's desktop parsing name: the path of a file-system folder, `::{CLSID}` for This PC,
-/// the Recycle Bin and other virtual folders; what the shell passes as `%1`.
-fn parsing_names(items: &IShellItemArray) -> Vec<String> {
+/// The folders in the selection.
+fn asked(items: &IShellItemArray) -> Vec<Asked> {
     let mut out = Vec::new();
     // SAFETY: a plain call on a live item array.
     let count = unsafe { items.GetCount() }.unwrap_or(0);
@@ -147,11 +157,23 @@ fn parsing_names(items: &IShellItemArray) -> Vec<String> {
         };
         // SAFETY: a plain call on a live item.
         let Ok(name) = (unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }) else {
+            // `shell:::{BD84B380-...}` (Fonts) has no name at all.
+            let id = ItemId::of(&item);
+            out.extend(id.map(|id| Asked {
+                name: String::new(),
+                id: Some(id),
+            }));
             continue;
         };
         // SAFETY: a NUL-terminated string the call allocated.
-        if let Ok(text) = unsafe { name.to_string() } {
-            out.push(text);
+        if let Ok(name) = unsafe { name.to_string() } {
+            // Only what may go to File Explorer needs it; an ordinary folder doesn't wait for it.
+            let id = matches!(
+                arke_core::takeover::route_argument(&name),
+                Route::Explorer(_) | Route::Arke(Target::Home)
+            ) || name.is_empty();
+            let id = id.then(|| ItemId::of(&item)).flatten();
+            out.push(Asked { name, id });
         }
         // SAFETY: the name was allocated with CoTaskMemAlloc for this caller and is not used
         // after this.
@@ -191,15 +213,15 @@ impl IClassFactory_Impl for Factory_Impl {
 /// that stays for that long. Doesn't wait: the receiver says whether it worked.
 pub(crate) fn serve() -> flume::Receiver<bool> {
     let (done_tx, done) = flume::bounded::<bool>(1);
-    let (queue, folders) = flume::unbounded::<Vec<String>>();
+    let (queue, folders) = flume::unbounded::<Vec<Asked>>();
     if QUEUE.set(queue).is_err() {
         let _ = done_tx.send(true);
         return done;
     }
     crate::platform::spawn_thread("folder-com-open", move || {
-        while let Ok(names) = folders.recv() {
-            for name in names {
-                open(&name);
+        while let Ok(folders) = folders.recv() {
+            for folder in folders {
+                open(folder);
             }
         }
     });
@@ -252,20 +274,55 @@ pub(crate) fn forward_until_idle() {
     }
 }
 
+/// Hands the folder `id` to File Explorer (by its name `target` if that can't be), unless it keeps
+/// coming back to Arke through the folder verb (`open_request::hand_back`, #913): then it is left
+/// alone, and that is logged once.
+fn hand_to_explorer(target: &str, id: Option<ItemId>) {
+    match crate::open_request::hand_back(target) {
+        Repeat::Go => {
+            if !id.is_some_and(ItemId::open) {
+                log::info!("folder COM: handing {target} to File Explorer by name");
+                crate::platform::windows::open_in_explorer(target);
+            }
+        }
+        Repeat::Stop { first } => {
+            if first {
+                log::warn!("folder COM: {}", crate::open_request::stopped_text(target));
+            }
+        }
+    }
+}
+
 /// Routes one folder from `Execute` like a folder argument (`lib.rs`) and hands it to the
 /// resident Arke.
-fn open(name: &str) {
+fn open(Asked { name, id }: Asked) {
+    let name = name.as_str();
     let (path, page) = match arke_core::takeover::route_argument(name) {
+        // A virtual folder without a name.
+        _ if name.is_empty() => {
+            hand_to_explorer(name, id);
+            return;
+        }
         Route::Explorer(target) => {
-            crate::platform::windows::open_in_explorer(&target);
+            hand_to_explorer(&target, id);
             return;
         }
         Route::Arke(Target::Home) if !crate::settings::home_opens_arke() => {
-            crate::platform::windows::open_in_explorer(name);
+            hand_to_explorer(name, id);
             return;
         }
         Route::Arke(Target::Home) => (None, None),
         Route::Arke(Target::RecycleBin) => (None, Some(Page::RecycleBin)),
+        // A drive Arke handed to File Explorer (a blank disc it burns, #470) stays there.
+        Route::Arke(Target::Folder(path))
+            if crate::platform::windows::takeover::handed_to_explorer(&path) =>
+        {
+            log::info!("folder COM: {name} is on a drive handed to Explorer, opening it there");
+            // Not counted: File Explorer opens folders on it many times while it burns, and a
+            // drive folder opened through `explorer.exe` doesn't come back.
+            crate::platform::windows::open_in_explorer(name);
+            return;
+        }
         Route::Arke(Target::Folder(path)) => (Some(path), None),
     };
     // "Show in folder" looks the folder's window up next: the stand-in collects what it selects.
@@ -273,7 +330,7 @@ fn open(name: &str) {
         let _ = crate::platform::windows::openinfolder::start(folder, |folder, items| {
             let count = items.len();
             let outcome =
-                instance::send(&Request::Select { folder, items }, instance::CLIENT_TIMEOUT);
+                instance::send(&Request::Select { folder, items }, instance::OPEN_TIMEOUT);
             log::info!("shell window: {count} selected items forwarded: {outcome:?}");
         });
     }
@@ -284,11 +341,12 @@ fn open(name: &str) {
         launched_unix_ms: crate::open_request::unix_ms_now(),
         page,
         new_window: false,
+        from_handler: true,
     });
     let deadline = Instant::now() + PIPE_WAIT;
     loop {
         touch();
-        match instance::send(&request, instance::CLIENT_TIMEOUT) {
+        match instance::send(&request, instance::OPEN_TIMEOUT) {
             SendOutcome::NoServer if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(100));
             }

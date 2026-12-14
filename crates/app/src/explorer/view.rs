@@ -29,8 +29,13 @@ use crate::theme::{self, UiFont as _};
 pub(super) mod buttons;
 pub(super) mod cells;
 mod context_bar;
-mod list;
+mod flow;
+pub(super) mod list;
+mod photo_scrubber;
+mod photos;
 pub(super) mod toasts;
+
+pub(crate) use photo_scrubber::ScrubberState;
 
 /// Above this many selected items their totals aren't computed (total size, the preview's
 /// summary): only the count is shown
@@ -56,6 +61,18 @@ fn active_outline() -> impl IntoElement {
         .rounded(theme::r_paper())
         .border_1()
         .border_color(theme::signal_line())
+}
+
+/// Split view: a faint wash of the accent over the active pane's paper, drawn under everything
+/// on it (D779): the edge alone was easy to miss. Over the background image, if there is one.
+/// It takes no clicks.
+fn active_tint() -> impl IntoElement {
+    div()
+        .debug_selector(|| "active-pane-tint".to_owned())
+        .absolute()
+        .inset_0()
+        .rounded(theme::r_paper())
+        .bg(theme::active_paper_tint())
 }
 
 fn search_outline() -> impl IntoElement {
@@ -94,6 +111,15 @@ pub(crate) struct Measured {
     pub(super) ui_scale: f32,
     /// The grid's column count, from its width.
     pub(crate) grid_cols: usize,
+    /// Space left of the grid's first column ([`list::grid_columns`], the same on the right,
+    /// #854). Drawing, the marquee and tests all read this one value.
+    pub(crate) grid_left: Pixels,
+    /// Extra space between two of the grid's columns: what they leave over, spread between them.
+    pub(crate) grid_gap: Pixels,
+    /// How many items the list shown was given on its last render (rows, or the icon grid's rows
+    /// or slots, plus the tail). Its laid-out height over it is the pitch it really draws at
+    /// (`laid_out_item_height`, #1270, #1449).
+    pub(crate) laid_items: usize,
 }
 
 impl Measured {
@@ -111,6 +137,9 @@ impl Measured {
             header_x: Rc::default(),
             ui_scale: 1.,
             grid_cols: 1,
+            grid_left: theme::s_8(),
+            grid_gap: Pixels::ZERO,
+            laid_items: 0,
         }
     }
 }
@@ -198,6 +227,8 @@ impl Explorer {
         }
         self.track_notice_exit(cx);
         self.track_progress_toasts(cx);
+        self.sync_error_keys(window, cx);
+        self.sync_failed_keys(window, cx);
         self.measured.screen = (window.viewport_size(), window.scale_factor());
         let window_w = window.viewport_size().width;
         // A split tab's shared preview takes its room first; the panes share the rest.
@@ -229,6 +260,8 @@ impl Explorer {
         self.poll_pending_create(cx);
         self.poll_pending_rename(window, cx);
         self.poll_too_big_ask(window, cx);
+        self.poll_redirect_ask(window, cx);
+        self.poll_admin_ask(window, cx);
         self.poll_properties_ask(window, cx);
         self.poll_conflict_ask(window, cx);
         self.schedule_notice_dismiss(cx);
@@ -236,7 +269,10 @@ impl Explorer {
         self.sync_video(window, cx);
         self.sync_parent_column();
         self.sync_link_targets();
+        self.sync_dimensions(cx);
         self.sync_folder_sizes(cx);
+        self.sync_status_total();
+        self.sync_asked_sizes();
         self.sync_cloud_states(window, cx);
     }
 }
@@ -265,11 +301,18 @@ impl Render for Explorer {
             .ui_font()
             .text_size(theme::fs_14())
             .map(|d| Self::root_actions(d, cx))
-            // Split view: clicking a side makes it active.
-            .on_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            // Split view: clicking a side makes it active. A press anywhere but on the
+            // preview's text drops what is selected of it, so Ctrl+C copies files again (#273).
+            .on_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
                 this.activate_on_press(cx);
+                this.preview.update(cx, |p, cx| p.pressed_at(e.position, cx));
             }))
             .map(|d| Self::mouse_navigation(d, cx))
+            // The layout editor arranges the active pane's bar; the other side of a split tab
+            // draws the same arrangement, faded (`workspace/edit_layout.rs`).
+            .when(!self.marks_here() && crate::layout::marks::on(), |d| {
+                d.opacity(0.45)
+            })
             .child(
                 // The paper: the single sheet holding the list
                 div()
@@ -285,7 +328,10 @@ impl Render for Explorer {
                     .bg(theme::paper())
                     .shadow(theme::elev_2())
                     .children(backdrop_layer())
-                    .child(self.render_pane_row(window, cx))
+                    // Split view: the active side's paper is faintly tinted too, under its rows,
+                    // beside its accent edge (D779).
+                    .children((self.pane.split && self.pane.active).then(active_tint))
+                    .child(self.render_pane_bar(window, cx))
                     .child(
                         div()
                             .flex()
@@ -343,6 +389,11 @@ impl Explorer {
             .on_action(cx.listener(Self::copy_as_path))
             .on_action(cx.listener(Self::add_to_shelf))
             .on_action(cx.listener(Self::toggle_hidden))
+            .on_action(cx.listener(Self::toggle_extensions))
+            .on_action(cx.listener(Self::toggle_preview_details))
+            .on_action(cx.listener(Self::collapse_all_groups_action))
+            .on_action(cx.listener(Self::expand_all_groups_action))
+            .on_action(cx.listener(Self::fit_columns))
             .on_action(cx.listener(Self::copy_files))
             .on_action(cx.listener(Self::cut_files))
             .on_action(cx.listener(Self::paste_files))
@@ -412,6 +463,12 @@ impl Explorer {
         layout::bare_list(&self.fit_input(self.measured.paper_width, self.measured.screen.0.width))
     }
 
+    /// This pane's list at the width that shows all its columns: a split tab's shared preview
+    /// narrows to its minimum to leave the panes this much before they shrink (#1006).
+    pub(crate) fn comfy_list_width(&self) -> Pixels {
+        layout::comfy_list(&self.fit_input(self.measured.paper_width, self.measured.screen.0.width))
+    }
+
     /// What [`layout::fit`] needs to know about this pane.
     pub(super) fn fit_input(&self, bar: Pixels, window: Pixels) -> layout::FitInput {
         let mut input = layout::FitInput {
@@ -431,13 +488,14 @@ impl Explorer {
                 // Search results always show modified and size.
                 let on = match col {
                     crate::prefs::Col::Modified | crate::prefs::Col::Size => {
-                        col.shown() || self.search.mode
+                        self.col_shown(col) || self.search.mode
                     }
-                    crate::prefs::Col::Created => col.shown() && !self.search.mode,
-                    _ => col.shown(),
+                    crate::prefs::Col::Created => self.col_shown(col) && !self.search.mode,
+                    _ => self.col_shown(col),
                 };
-                on.then(|| crate::prefs::width(col))
+                on.then(|| self.col_width(col))
             }),
+            name_w: self.col_user_width(crate::prefs::Col::Name),
         };
         // The parent column's width is shared by all panes: never more than this one leaves it.
         input.parent_w = input.parent_w.min(layout::parent_room(&input));

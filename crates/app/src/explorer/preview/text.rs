@@ -30,6 +30,7 @@ use arke_core::text_lines::{LineIndex, read_lines};
 use gpui::{AnyElement, Pixels, ScrollHandle, SharedString, canvas, div, point, prelude::*, px};
 
 use super::super::{AppEvent, spawn_thread};
+use super::select::{Spot, TextSelect, select_highlights};
 use super::{CodeLine, lines_with_marks};
 use crate::shell::Shell;
 use crate::theme;
@@ -60,6 +61,12 @@ const QUEUE_KEEP: usize = 8;
 const LOOK_LINE_HEIGHT: f32 = 1.6;
 /// Advance of a Cascadia Mono character in ems, for estimating where lines wrap.
 const CHAR_EM: f32 = 0.6;
+/// A wrapped line longer than this, in bytes, is cut into rows by width alone and only its rows on
+/// screen are laid out ([`long_line`]). Laid out whole, a JSON file that is one line of 60 KB
+/// shaped and painted all of it, in thousands of colored runs, every frame (#951).
+const LONG_LINE: usize = 4096;
+/// Characters per row of a long line while the view's width isn't known yet.
+const FIRST_PER_ROW: usize = 80;
 
 #[cfg(test)]
 thread_local! {
@@ -307,11 +314,210 @@ impl TextDoc {
     pub(crate) fn line_for_test(&self, ix: usize) -> Option<String> {
         self.line(ix).map(|(text, _)| text.to_string())
     }
+
+    /// What copying the selection from `from` to `to` (lines and offsets in them) puts on the
+    /// clipboard: the lines in memory now, and where the rest of a long file is read from. Goes
+    /// through the file a block at a time, not a line at a time.
+    pub(crate) fn copy_job(&self, from: Spot, to: Spot) -> CopyJob {
+        let count = self.count();
+        let (parts, file) = self.copy_parts(from, to, count);
+        CopyJob {
+            from,
+            to,
+            parts,
+            file,
+        }
+    }
+
+    /// [`Self::copy_job`]'s lines from `from` to `to` of the `count` there are, and the file to
+    /// read those not in memory from.
+    fn copy_parts(&self, from: Spot, to: Spot, count: usize) -> (Vec<CopyPart>, Option<CopyFile>) {
+        let state = self.file.borrow();
+        let indexed = match &*state {
+            FileState::Indexed(indexed) => Some(indexed),
+            _ => None,
+        };
+        // Lines below this come from the head.
+        let head_end = if indexed.is_some() {
+            self.head_whole
+        } else {
+            self.head.len()
+        };
+        let last = to.piece.min(count.saturating_sub(1));
+        let mut parts = Vec::new();
+        let mut ix = from.piece;
+        while count > 0 && ix <= last {
+            if ix < head_end {
+                let end = head_end.min(last + 1);
+                push_lines(
+                    &mut parts,
+                    self.head[ix..end].iter().map(|l| l.text.clone()),
+                );
+                ix = end;
+                continue;
+            }
+            let Some(indexed) = indexed else {
+                break;
+            };
+            let block = ix / BLOCK;
+            let end = ((block + 1) * BLOCK).min(last + 1);
+            match indexed.blocks.get(&block) {
+                Some(Slot::Ready { lines, .. }) => push_lines(
+                    &mut parts,
+                    (ix..end).map(|i| {
+                        lines
+                            .get(i % BLOCK)
+                            .map_or_else(SharedString::default, |l| l.text.clone())
+                    }),
+                ),
+                _ => push_read(&mut parts, ix..end),
+            }
+            ix = end;
+        }
+        (
+            parts,
+            indexed
+                .zip(self.source.as_ref())
+                .zip(self.reader.as_ref())
+                .map(|((indexed, source), reader)| CopyFile {
+                    fs: Arc::clone(&reader.fs),
+                    shell: Arc::clone(&reader.shell),
+                    path: source.path.clone(),
+                    index: Arc::clone(&indexed.index),
+                }),
+        )
+    }
 }
 
 impl Drop for TextDoc {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Lines read from the file at a time while copying.
+const COPY_CHUNK: usize = 4096;
+
+/// What a copy of selected text puts on the clipboard: the lines in memory, and those of a long
+/// file still to be read, which the copying thread reads.
+pub(crate) struct CopyJob {
+    /// Where the selection starts and ends.
+    from: Spot,
+    to: Spot,
+    /// The selected lines in order, from `from`'s on.
+    parts: Vec<CopyPart>,
+    /// Where the lines to read are.
+    file: Option<CopyFile>,
+}
+
+enum CopyPart {
+    /// Text as it goes on the clipboard (a document's selection)
+    Text(String),
+    /// Lines in memory
+    Lines(Vec<SharedString>),
+    /// Lines to read from the file
+    Read(Range<usize>),
+}
+
+/// The file a copy reads lines from.
+struct CopyFile {
+    fs: Arc<dyn Fs>,
+    shell: Arc<dyn Shell>,
+    path: PathBuf,
+    index: Arc<LineIndex>,
+}
+
+/// Adds `lines` after the parts so far.
+fn push_lines(parts: &mut Vec<CopyPart>, lines: impl Iterator<Item = SharedString>) {
+    if let Some(CopyPart::Lines(last)) = parts.last_mut() {
+        last.extend(lines);
+    } else {
+        parts.push(CopyPart::Lines(lines.collect()));
+    }
+}
+
+/// Adds lines `range`, to be read, after the parts so far.
+fn push_read(parts: &mut Vec<CopyPart>, range: Range<usize>) {
+    if let Some(CopyPart::Read(last)) = parts.last_mut()
+        && last.end == range.start
+    {
+        last.end = range.end;
+    } else {
+        parts.push(CopyPart::Read(range));
+    }
+}
+
+impl CopyJob {
+    /// Text that goes on the clipboard as it is.
+    pub(crate) fn ready(text: String) -> Self {
+        Self {
+            from: Spot::default(),
+            to: Spot::default(),
+            parts: vec![CopyPart::Text(text)],
+            file: None,
+        }
+    }
+
+    /// The text, lines ending in CRLF as Windows programs paste them. Background thread: it may
+    /// read the file.
+    pub(crate) fn run(self) -> String {
+        let mut out = String::new();
+        let mut ix = self.from.piece;
+        for part in &self.parts {
+            match part {
+                CopyPart::Text(text) => out.push_str(text),
+                CopyPart::Lines(lines) => {
+                    for line in lines {
+                        self.push(&mut out, ix, line);
+                        ix += 1;
+                    }
+                }
+                CopyPart::Read(range) => {
+                    for start in range.clone().step_by(COPY_CHUNK) {
+                        let chunk = start..(start + COPY_CHUNK).min(range.end);
+                        let lines = self.read(chunk.clone());
+                        for (k, line) in chunk.enumerate() {
+                            self.push(&mut out, line, lines.get(k).map_or("", String::as_str));
+                        }
+                    }
+                    ix = range.end;
+                }
+            }
+        }
+        out
+    }
+
+    /// Line `ix`, `line`, cut where the selection starts or ends in it.
+    fn push(&self, out: &mut String, ix: usize, line: &str) {
+        let start = if ix == self.from.piece {
+            line.floor_char_boundary(self.from.offset.min(line.len()))
+        } else {
+            0
+        };
+        let end = if ix == self.to.piece {
+            line.floor_char_boundary(self.to.offset.min(line.len()))
+        } else {
+            line.len()
+        };
+        if ix > self.from.piece {
+            out.push_str("\r\n");
+        }
+        out.push_str(line.get(start..end.max(start)).unwrap_or_default());
+    }
+
+    /// Lines `lines` of the file; none when it can't be read.
+    fn read(&self, lines: Range<usize>) -> Vec<String> {
+        let Some(file) = &self.file else {
+            return Vec::new();
+        };
+        let legacy = |bytes: &[u8]| file.shell.decode_ansi(bytes);
+        file.fs
+            .open(&file.path)
+            .and_then(|mut reader| read_lines(&mut *reader, &file.index, lines, LINE_MAX, &legacy))
+            .unwrap_or_else(|err| {
+                log::warn!("preview: couldn't read the lines to copy: {err}");
+                Vec::new()
+            })
     }
 }
 
@@ -582,6 +788,8 @@ pub(crate) struct TextLayout {
     shift: i64,
     /// Without wrapping: the widest text laid out, so the sideways range only grows
     widest: Pixels,
+    /// Long lines laid out at this width: their text and where its rows start
+    long: HashMap<usize, (SharedString, Rc<[usize]>)>,
 }
 
 /// The lines a frame lays out.
@@ -595,6 +803,8 @@ struct Plan {
     end: usize,
     /// Rows of the whole text
     total: u64,
+    /// The rows on screen, and a few around them
+    seen: Range<u64>,
 }
 
 impl TextLayout {
@@ -637,6 +847,7 @@ impl TextLayout {
         self.key = Some(key);
         self.per_row = if key.wrap { per_row } else { 0 };
         self.measured.clear();
+        self.long.clear();
         // Unwrapped (or before the width is known) every line is one row: no need to look at
         // each line's length. Wrapped, this goes through every line once per width.
         self.runs = (0..key.count.div_ceil(LAYOUT_RUN))
@@ -752,7 +963,29 @@ impl TextLayout {
             anchor_y: y,
             end,
             total,
+            seen: row_at.saturating_sub(OVERSCAN)..row_at + view_rows + OVERSCAN,
         }
+    }
+
+    /// Where the rows of long line `ix` start ([`row_starts`]), worked out once per width.
+    fn long_starts(&mut self, ix: usize, line: &SharedString) -> Rc<[usize]> {
+        if let Some((text, starts)) = self.long.get(&ix)
+            && text == line
+        {
+            return Rc::clone(starts);
+        }
+        let per_row = if self.per_row == 0 {
+            FIRST_PER_ROW
+        } else {
+            self.per_row
+        };
+        let starts: Rc<[usize]> = row_starts(line, per_row).into();
+        // Only the ones around the screen are asked for again.
+        if self.long.len() >= BLOCK {
+            self.long.clear();
+        }
+        self.long.insert(ix, (line.clone(), Rc::clone(&starts)));
+        starts
     }
 }
 
@@ -783,14 +1016,91 @@ impl RowLook {
     }
 }
 
-/// One line's row: its number, and its text (empty while its block is read). `model_rows` is
-/// what the model has for it, `est` its estimate.
+/// Where each row of `text` starts, cut at `per_row` characters. Wide characters (CJK, emoji)
+/// count for more, so no row is wider than the view.
+fn row_starts(text: &str, per_row: usize) -> Vec<usize> {
+    let wide = 1. / CHAR_EM;
+    let room = per_row.max(2) as f32;
+    let mut starts = vec![0];
+    let mut used = 0.;
+    for (at, c) in text.char_indices() {
+        let width = if u32::from(c) < 0x1100 { 1. } else { wide };
+        if used + width > room {
+            starts.push(at);
+            used = 0.;
+        }
+        used += width;
+    }
+    starts
+}
+
+/// `marks` (in order, apart) within `row`, counted from its start.
+fn marks_in(
+    marks: &[(Range<usize>, gpui::HighlightStyle)],
+    row: &Range<usize>,
+) -> Vec<(Range<usize>, gpui::HighlightStyle)> {
+    let first = marks.partition_point(|(range, _)| range.end <= row.start);
+    marks[first..]
+        .iter()
+        .take_while(|(range, _)| range.start < row.end)
+        .map(|(range, style)| {
+            let start = range.start.max(row.start) - row.start;
+            (start..range.end.min(row.end) - row.start, *style)
+        })
+        .collect()
+}
+
+/// A long line's text: as tall as all its rows (`starts`), with only those in `seen` in it.
+fn long_line(
+    ix: usize,
+    (line, marks): (SharedString, Vec<(Range<usize>, gpui::HighlightStyle)>),
+    starts: &[usize],
+    seen: Range<usize>,
+    line_h: Pixels,
+    select: &TextSelect,
+) -> gpui::Div {
+    let selected = select.range_in(ix, &line);
+    let seen = seen.start.min(starts.len())..seen.end.min(starts.len());
+    let top = line_h * seen.start as f32;
+    let rows = seen.map(|row| {
+        let range = starts[row]..starts.get(row + 1).copied().unwrap_or(line.len());
+        let text = SharedString::from(line[range.clone()].to_owned());
+        let selected = selected.as_ref().and_then(|s| {
+            let part = s.start.max(range.start)..s.end.min(range.end);
+            (part.start < part.end).then(|| part.start - range.start..part.end - range.start)
+        });
+        let styled = gpui::StyledText::new(text.clone())
+            .with_highlights(select_highlights(marks_in(&marks, &range), selected));
+        let probe = select.probe_row(ix, line.clone(), range.start, text, styled.layout().clone());
+        div()
+            .relative()
+            .h(line_h)
+            .whitespace_nowrap()
+            .child(styled)
+            .child(probe)
+    });
+    div().h(line_h * starts.len() as f32).child(
+        div()
+            .absolute()
+            .top(top)
+            .flex()
+            .flex_col()
+            .items_start()
+            .children(rows),
+    )
+}
+
+/// One line's row: its number, and its text (empty while its block is read), which can be
+/// selected on `select`'s surface. `model_rows` is what the model has for it, `est` its estimate;
+/// `seen` the rows of it on screen, for a long line.
 fn line_row(
     ix: usize,
     line: Option<Line>,
     look: RowLook,
     layout: &Rc<RefCell<TextLayout>>,
     (model_rows, est): (u32, u32),
+    seen: Range<usize>,
+    select: &TextSelect,
 ) -> AnyElement {
     #[cfg(test)]
     BUILT.with(|built| built.set(built.get() + 1));
@@ -806,16 +1116,35 @@ fn line_row(
         .when(look.wrap, |d| d.flex_1().min_w_0())
         .when(!look.wrap, |d| d.flex_none().whitespace_nowrap());
     if let Some((line, marks)) = line {
-        let marks = marks.into_iter().map(|(range, token)| {
-            (
-                range,
-                gpui::HighlightStyle {
-                    color: Some(theme::code_color(token).into()),
-                    ..gpui::HighlightStyle::default()
-                },
-            )
-        });
-        text = text.child(gpui::StyledText::new(line).with_highlights(marks));
+        let marks = marks
+            .into_iter()
+            .map(|(range, token)| {
+                (
+                    range,
+                    gpui::HighlightStyle {
+                        color: Some(theme::code_color(token).into()),
+                        ..gpui::HighlightStyle::default()
+                    },
+                )
+            })
+            .collect();
+        if look.wrap && line.len() > LONG_LINE {
+            let starts = layout.borrow_mut().long_starts(ix, &line);
+            text = text.child(long_line(
+                ix,
+                (line, marks),
+                &starts,
+                seen,
+                look.line_h,
+                select,
+            ));
+        } else {
+            let selected = select.range_in(ix, &line);
+            let styled = gpui::StyledText::new(line.clone())
+                .with_highlights(select_highlights(marks, selected));
+            let probe = select.probe(ix, line, styled.layout().clone());
+            text = text.child(styled).child(probe);
+        }
         if !look.wrap {
             text = text.child(widest_probe(Rc::clone(layout)));
         }
@@ -891,12 +1220,14 @@ fn widest_probe(layout: Rc<RefCell<TextLayout>>) -> impl IntoElement {
 
 /// Text and code: line numbers on the left; long lines wrap and the number stays aligned to the
 /// first row. `zoom` is Quick Look's text scale (`None` in the pane, which is smaller and drawn on
-/// a sheet). Without `wrap` (tables) lines stay whole and the view scrolls sideways.
+/// a sheet). Without `wrap` (tables) lines stay whole and the view scrolls sideways. Its lines are
+/// the pieces of `select`'s surface, by line number.
 pub(super) fn code_view(
     doc: &Rc<TextDoc>,
     zoom: Option<f32>,
     wrap: bool,
     scroll: &ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let large = zoom.is_some();
     let zoom = zoom.unwrap_or(1.);
@@ -924,11 +1255,27 @@ pub(super) fn code_view(
     let layout = Rc::clone(doc.layout(large));
     let (plan, sizes, widest) = plan_frame(doc, &layout, look, font, scroll);
     doc.want(plan.start..plan.end);
+    // The row each line laid out starts at.
+    let above: u64 = sizes[..plan.anchor - plan.start]
+        .iter()
+        .map(|(rows, _)| u64::from(*rows))
+        .sum();
+    let mut y = plan.anchor_y.saturating_sub(above);
+    let tops: Vec<u64> = sizes
+        .iter()
+        .map(|(rows, _)| {
+            let top = y;
+            y += u64::from(*rows);
+            top
+        })
+        .collect();
     let rows = |lines: Range<usize>| -> Vec<AnyElement> {
         lines
             .map(|ix| {
-                let size = sizes[ix - plan.start];
-                line_row(ix, doc.line(ix), look, &layout, size)
+                let at = ix - plan.start;
+                let within = |row: u64| row.saturating_sub(tops[at]) as usize;
+                let seen = within(plan.seen.start)..within(plan.seen.end);
+                line_row(ix, doc.line(ix), look, &layout, sizes[at], seen, select)
             })
             .collect()
     };
@@ -950,7 +1297,7 @@ pub(super) fn code_view(
         area.overflow_scroll().flex().items_start()
     };
     area.track_scroll(scroll)
-        .font_family(theme::MONO_FONT)
+        .font_family(theme::mono_font())
         .text_size(font)
         .line_height(line_h)
         .when(large, |d| d.py(theme::s_12()))
@@ -1086,6 +1433,29 @@ mod tests {
         );
         assert_eq!(lines[1].marks, [(0..7, Token::Comment)]);
         assert!(code_lines(vec!["let".into()], None)[0].marks.is_empty());
+    }
+
+    /// A long line's rows (#951): `per_row` characters each, fewer where they are wide, and each
+    /// row with its own part of the line's colors.
+    #[test]
+    fn a_long_line_is_cut_into_rows() {
+        assert_eq!(row_starts("", 10), [0]);
+        assert_eq!(row_starts("abcdefghij", 5), [0, 5]);
+        assert_eq!(row_starts("abcdefghijk", 5), [0, 5, 10]);
+        // Three wide characters (nine bytes) fill five columns.
+        assert_eq!(row_starts("測試測試ab", 5), [0, 9]);
+        let style = gpui::HighlightStyle::default();
+        let marks = [(0..3, style), (4..12, style), (20..22, style)];
+        let part = |row: Range<usize>| -> Vec<(usize, usize)> {
+            marks_in(&marks, &row)
+                .into_iter()
+                .map(|(range, _)| (range.start, range.end))
+                .collect()
+        };
+        assert_eq!(part(0..5), [(0, 3), (4, 5)]);
+        assert_eq!(part(5..10), [(0, 5)]);
+        assert_eq!(part(10..15), [(0, 2)]);
+        assert!(part(15..20).is_empty());
     }
 
     /// A line above the screen laid out taller than estimated scrolls the next frame by the

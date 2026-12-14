@@ -1,0 +1,33 @@
+Arke: X11 windows get their WM_CLASS from the app id when they are created, not only through set_app_id after they exist, so the dock and the application menu match even the first window to Arke's desktop entry (StartupWMClass).
+
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index 640cceda3801fd2175bbee1e43cb0d536c6bdf2a..999c769cc12464f22ffa88a2e4900de44bcc6fa4 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -665,6 +665,26 @@ impl X11WindowState {
+                 )?;
+             }
+ 
++            // The window's class, which the dock and the application menu match to a desktop
++            // entry (`StartupWMClass`); `set_app_id` writes the same after the window exists.
++            if let Some(app_id) = params.app_id.as_ref() {
++                let mut data = Vec::with_capacity(app_id.len() * 2 + 2);
++                data.extend(app_id.bytes());
++                data.push(b'\0');
++                data.extend(app_id.bytes());
++                data.push(b'\0');
++                check_reply(
++                    || "X11 ChangeProperty8 on WM_CLASS failed.",
++                    xcb.change_property8(
++                        xproto::PropMode::REPLACE,
++                        x_window,
++                        xproto::AtomEnum::WM_CLASS,
++                        xproto::AtomEnum::STRING,
++                        &data,
++                    ),
++                )?;
++            }
++
+             if params.kind == WindowKind::PopUp {
+                 check_reply(
+                     || "X11 ChangeProperty32 setting window type for pop-up failed.",

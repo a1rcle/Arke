@@ -48,6 +48,10 @@
 //! above, used when the pipe isn't there (the program isn't running), so that it gets started.
 //! Paths can't contain `|`, so nothing in a path can be taken for it. Without a fallback, a missing
 //! pipe is an error like a command that doesn't start, and Arke shows its own Quick Look.
+//!
+//! A second setting, the message on selection change (empty: off), is written to the same pipe
+//! while the preview is believed open and the selection moves to another item: a line with the
+//! same `{file}` and `{sid}`, ended with CR LF. It never starts the program.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write as _};
@@ -392,22 +396,45 @@ impl PipeLine {
     }
 
     /// The pipe's name and the line to write to it for `item`: the message and a CR LF.
+    #[cfg(test)]
     fn render(&self, item: &Path, sid: Option<&str>) -> Result<(String, String), TemplateError> {
+        self.render_with(&self.message, item, sid)
+    }
+
+    /// [`Self::render`] with another message for the same pipe.
+    fn render_with(
+        &self,
+        message: &[Piece],
+        item: &Path,
+        sid: Option<&str>,
+    ) -> Result<(String, String), TemplateError> {
         let paths = Paths {
             file: Some(item),
             sid,
             ..Paths::default()
         };
         let name = plain(&self.name, &paths)?;
-        let mut line = plain(&self.message, &paths)?;
+        let mut line = plain(message, &paths)?;
         line.push_str("\r\n");
         Ok((name, line))
     }
 
     /// Writes the line for `item` to the pipe. Background thread.
     fn write(&self, shell: &dyn Shell, item: &Path) -> Result<(), ShellError> {
-        let sid = self.needs_sid().then(current_sid).flatten();
-        let (name, line) = self.render(item, sid)?;
+        self.write_with(shell, &self.message, item)
+    }
+
+    /// [`Self::write`] with another message for the same pipe. Background thread.
+    fn write_with(
+        &self,
+        shell: &dyn Shell,
+        message: &[Piece],
+        item: &Path,
+    ) -> Result<(), ShellError> {
+        let sid = (self.needs_sid() || message.contains(&Piece::Sid))
+            .then(current_sid)
+            .flatten();
+        let (name, line) = self.render_with(message, item, sid)?;
         shell.write_pipe(&name, &line)
     }
 }
@@ -472,9 +499,30 @@ impl Preview {
             None => Err(io::Error::from(io::ErrorKind::NotFound).into()),
         }
     }
+
+    /// Tells the running preview that the selection moved to `item`: writes `message` (a line
+    /// with `{file}` and `{sid}`, as in the pipe form) to the setting's pipe. Never starts
+    /// anything; a setting without a pipe, or a pipe that isn't there, is an error. Background
+    /// thread.
+    pub(crate) fn switch(
+        &self,
+        shell: &dyn Shell,
+        message: &str,
+        item: &Path,
+    ) -> Result<(), ShellError> {
+        let Some(pipe) = &self.pipe else {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        };
+        let message = template(message.trim(), Use::Preview)?;
+        pipe.write_with(shell, &message, item)
+    }
 }
 
 /// A command line for `program` with `args`, as the setting stores it.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only the Windows settings migration writes one")
+)]
 pub(crate) fn command_line(program: &Path, args: &str) -> String {
     format!("\"{}\" {args}", program.display())
 }
@@ -937,10 +985,15 @@ mod tests {
             pipe.render(Path::new(r"D:\"), None),
             Err(TemplateError::NoSid)
         );
+        // A lone surrogate on Windows, a byte that isn't UTF-8 elsewhere.
+        #[cfg(windows)]
         let odd = PathBuf::from(crate::platform::sys::os_string_from_wide(&[
             u16::from(b'C'),
             0xD800,
         ]));
+        #[cfg(not(windows))]
+        let odd =
+            PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"C\xFF"));
         let plain = look(r"pipe:\\.\pipe\x {file}").pipe.expect("a pipe");
         assert!(matches!(
             plain.render(&odd, None),

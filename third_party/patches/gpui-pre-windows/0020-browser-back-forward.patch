@@ -1,0 +1,64 @@
+diff --git a/src/events.rs b/src/events.rs
+index 5720f2dae4ddb883c26555d86ce752b1e588ae96..9c83cce02899fb2181e5213d03fd2e42d3477704 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -37,6 +37,13 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
++/// Arke: `WM_APPCOMMAND` and the parts of its `lparam` (`GET_DEVICE_LPARAM`, `GET_APPCOMMAND_LPARAM`).
++const WM_APPCOMMAND_MSG: u32 = 0x0319;
++const APPCOMMAND_DEVICE_MASK: u32 = 0xF000;
++const APPCOMMAND_DEVICE_KEY: u32 = 0;
++const APPCOMMAND_BACK: u32 = 1;
++const APPCOMMAND_FORWARD: u32 = 2;
++
+ /// zed#63821: height of the border DWM draws along the top edge of a window. It
+ /// is one physical pixel at every DPI, which is why this is not scaled.
+ const TOP_BORDER_HEIGHT: u32 = 1;
+@@ -173,6 +180,8 @@ impl WindowsWindowInner {
+             WM_CHAR => self.handle_char_msg(wparam),
+             // Arke: clipboard managers that paste by sending `WM_PASTE` (see `handle_paste_msg`).
+             WM_PASTE => self.handle_paste_msg(),
++            // Arke: Browser Back / Forward sent by gesture and mouse software (see `handle_appcommand_msg`).
++            WM_APPCOMMAND_MSG => self.handle_appcommand_msg(lparam),
+             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
+@@ -550,6 +559,36 @@ impl WindowsWindowInner {
+         Some(0)
+     }
+ 
++    /// Arke: `WM_APPCOMMAND` with `APPCOMMAND_BROWSER_BACKWARD` / `APPCOMMAND_BROWSER_FORWARD`,
++    /// which gesture and mouse software send instead of a key or a side button, is delivered as
++    /// the `back` / `forward` key (what `VK_BROWSER_BACK` / `VK_BROWSER_FORWARD` already are).
++    /// A command that came from the keyboard is left alone: its `WM_KEYDOWN` was delivered
++    /// already, and handling both would step twice.
++    fn handle_appcommand_msg(&self, lparam: LPARAM) -> Option<isize> {
++        let hi = u32::from(lparam.hiword());
++        if hi & APPCOMMAND_DEVICE_MASK == APPCOMMAND_DEVICE_KEY {
++            return None;
++        }
++        let key = match hi & !APPCOMMAND_DEVICE_MASK {
++            APPCOMMAND_BACK => "back",
++            APPCOMMAND_FORWARD => "forward",
++            _ => return None,
++        };
++        let mut func = self.state.callbacks.input.take()?;
++        func(PlatformInput::KeyDown(KeyDownEvent {
++            keystroke: Keystroke {
++                modifiers: Modifiers::default(),
++                key: key.to_string(),
++                key_char: None,
++            },
++            is_held: false,
++            prefer_character_input: false,
++        }));
++        self.state.callbacks.input.set(Some(func));
++        // TRUE: the command was handled.
++        Some(1)
++    }
++
+     fn handle_mouse_activate_msg(&self, lparam: LPARAM) -> isize {
+         if self.popup {
+             // Arke: clicking a menu leaves focus in the window it belongs to.

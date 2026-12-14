@@ -11,6 +11,7 @@ mod cache;
 mod changes;
 mod checkpoint;
 mod folders;
+mod hot;
 mod journal;
 mod search;
 
@@ -25,6 +26,7 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
 fn opts(cache: Option<PathBuf>) -> IndexOptions {
     IndexOptions {
         roots: vec![PathBuf::from(r"C:\")],
+        drives: Vec::new(),
         cache,
         threads: 2,
         thread_init: Arc::new(|| {}),

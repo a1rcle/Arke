@@ -38,14 +38,17 @@ use std::time::{Duration, Instant};
 
 use crate::dirsize::Usage;
 use crate::fs::Fs;
-use crate::index::{BuildProgress, BuildRules, Index, Overlay, SKIPPED_CLUSTER};
+use crate::index::{BuildProgress, BuildRules, Index, Overlay, RootDrive, SKIPPED_CLUSTER};
 use crate::journal::{Cursor, Journal};
+use hot::HotFolders;
+pub use hot::RootStatus;
 use search::Narrows;
 
 mod cache;
 mod changes;
 mod checkpoint;
 mod folders;
+mod hot;
 mod journal;
 mod rebuild;
 mod search;
@@ -115,6 +118,10 @@ const REFRESH_CHECK: Duration = Duration::from_mins(10);
 const ROOT_RETRY: Duration = Duration::from_mins(10);
 #[cfg(test)]
 const ROOT_RETRY: Duration = Duration::from_millis(50);
+/// A build stopped at its memory budget (#1242) is tried again after this, with the current index
+/// serving meanwhile: memory may be freer then, and a build that keeps reaching it costs a few
+/// seconds an hour, not the system.
+const OVER_BUDGET_RETRY: Duration = Duration::from_hours(1);
 /// With [`IndexOptions::incremental`], a full walk at least this often: a refresh doesn't see
 /// files changed in place, or attribute changes, in folders it takes over.
 const FULL_WALK_EVERY: Duration = Duration::from_hours(24 * 7);
@@ -151,6 +158,33 @@ const SETTLE: Duration = Duration::from_millis(300);
 #[cfg(test)]
 const SETTLE: Duration = Duration::from_millis(10);
 
+/// A changed folder is listed again (to find what left it) at most once per this many times what
+/// listing it took last: a folder of a few files at once, one that takes a second to list (a
+/// million entries a program keeps adding to, #884) about once a minute.
+const RELIST_COST_FACTOR: u32 = 50;
+/// The longest a changed folder waits to be listed again.
+#[cfg(not(test))]
+const RELIST_WAIT_MAX: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RELIST_WAIT_MAX: Duration = Duration::from_millis(300);
+
+/// Folders whose next listing time is kept before the ones already due are dropped.
+const RELIST_KEPT: usize = 10_000;
+
+/// How long a folder's changes are counted for the index status (#884).
+const HOT_WINDOW: Duration = Duration::from_secs(3600);
+
+/// Items under each root, with the index they were counted for (its address and length).
+type RootCounts = ((usize, usize), Vec<usize>);
+/// Slices the window is counted in (so a count is of the last 55 to 60 minutes).
+const HOT_BUCKETS: usize = 12;
+/// Folders the change counts are kept for; past that the quiet ones go.
+const HOT_FOLDERS_KEPT: usize = 4096;
+/// Changes in the last hour above which the index status lists a folder as updated often.
+pub const HOT_FOLDER_THRESHOLD: u32 = 200;
+/// Most folders the index status lists as updated often.
+pub const HOT_FOLDERS_MAX: usize = 5;
+
 /// Hook run at the start of each background thread.
 pub type ThreadInit = Arc<dyn Fn() + Send + Sync>;
 
@@ -158,9 +192,13 @@ pub type ThreadInit = Arc<dyn Fn() + Send + Sync>;
 pub struct IndexOptions {
     /// Roots to index (e.g. `C:\`, `D:\`).
     pub roots: Vec<PathBuf>,
+    /// The drive each root is on (same order as `roots`; empty or shorter: the rest are
+    /// [`RootDrive::Parallel`]). A root walked on a hard disk gets one thread of its own instead
+    /// of `threads` (#1329).
+    pub drives: Vec<RootDrive>,
     /// Where to save the index; `None` to not save.
     pub cache: Option<PathBuf>,
-    /// Number of threads listing directories in parallel.
+    /// Number of threads listing directories in parallel (on drives without a seek penalty).
     pub threads: usize,
     /// Called at the start of every background thread (the app lowers I/O priority there).
     pub thread_init: ThreadInit,
@@ -209,6 +247,10 @@ pub struct IndexStatus {
     pub live: bool,
     /// A rebuild is due but deferred because resources are tight (queries use the previous index).
     pub waiting: bool,
+    /// Changes are seen as they happen in only part of the folders: the system's limit on
+    /// watched folders ran out (Linux without the background service). The rest catches up at
+    /// the next walk.
+    pub partial: bool,
 }
 
 /// Why a whole root is walked (or listed from the MFT) again; logged with every rebuild so a
@@ -270,8 +312,11 @@ pub struct IndexService {
 struct Shared {
     fs: Arc<dyn Fs>,
     opts: IndexOptions,
-    /// Build rules (from `opts`).
-    rules: BuildRules,
+    /// Build rules: from `opts`, then as [`IndexService::set_excluded`] changed them.
+    rules: RwLock<Arc<BuildRules>>,
+    /// Rules the next rebuild starts with: until then changes are recorded by the rules the
+    /// current index was built with, so it stays right.
+    next_rules: Mutex<Option<Arc<BuildRules>>>,
     index: RwLock<Option<Arc<Index>>>,
     overlay: Mutex<Overlay>,
     progress: BuildProgress,
@@ -281,8 +326,13 @@ struct Shared {
     deferred: AtomicBool,
     /// Saved file currently mapped (only the other one may be written).
     cache_file: Mutex<Option<PathBuf>>,
-    /// Journal position per root (after the last processed batch; same order as `opts.roots`).
+    /// Journal position per root (after the last batch received; same order as `opts.roots`).
+    /// Its changes may still be waiting to be stat'ed.
     latest: Mutex<Vec<Option<Cursor>>>,
+    /// Journal positions whose changes are all in the overlay (same order as `opts.roots`), and
+    /// the [`Shared::follow_all`] call they belong to (a count). What a checkpoint saves while
+    /// changes keep coming: on a busy system drive the queue is hardly ever empty (#1389).
+    applied: Mutex<(u64, Vec<Option<Cursor>>)>,
     /// Positions last written to the checkpoint (skip saving if unchanged).
     checkpointed: Mutex<Vec<Option<Cursor>>>,
     /// Positions read from the checkpoint at startup (newer than the ones saved at build time).
@@ -311,6 +361,12 @@ struct Shared {
     merges: std::sync::atomic::AtomicU64,
     /// Removal records left after [`Shared::drop_needless_removals`] last looked them over.
     removals_looked_at: AtomicUsize,
+    /// When each folder listed to find what left it may be listed again ([`RELIST_COST_FACTOR`]).
+    relist_after: Mutex<std::collections::HashMap<PathBuf, Instant>>,
+    /// Folders waiting for that, with when they are due.
+    relist_waiting: Mutex<std::collections::HashMap<PathBuf, Instant>>,
+    /// A thread hands the waiting folders back in when due (one for all of them).
+    relist_timer: AtomicBool,
     /// Rebuilds (walks or MFT listings) started so far.
     rebuilds: std::sync::atomic::AtomicU64,
     /// Cache of which folders are Rust projects (their `target` is build output).
@@ -333,6 +389,11 @@ struct Shared {
     skipped: Mutex<SkippedChanges>,
     /// The folder watcher works: attached to every watched root, and no events lost since.
     watch_alive: AtomicBool,
+    /// The watcher covers only part of some root ([`WatchEvent::Partial`]): changes elsewhere wait
+    /// for a walk. The next walk tries to watch everything again.
+    ///
+    /// [`WatchEvent::Partial`]: crate::fs::WatchEvent::Partial
+    watch_partial: AtomicBool,
     /// Bumped each time the watcher is attached to every watched root.
     watch_epoch: std::sync::atomic::AtomicU64,
     /// `watch_epoch` when the current index's walk started with the watcher working (0: the
@@ -340,6 +401,15 @@ struct Shared {
     fresh_epoch: std::sync::atomic::AtomicU64,
     /// When the last full walk (not a refresh) of these roots ended, Unix seconds.
     last_full_walk: Mutex<Option<u64>>,
+    /// Changes per folder over the last hour ([`IndexService::hot_folders`]).
+    hot: Mutex<HotFolders>,
+    /// When the last change under each root was recorded (same order as `opts.roots`; short
+    /// until the first change).
+    root_changed: Mutex<Vec<Option<std::time::SystemTime>>>,
+    /// Items under each root of the index it was counted for (address and length of the index).
+    root_counts: Mutex<Option<RootCounts>>,
+    /// A thread is counting items per root.
+    root_counting: AtomicBool,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -363,15 +433,14 @@ impl SkippedChanges {
     /// Something changed inside `folder`.
     fn mark(&mut self, folder: &Path) {
         self.seq += 1;
-        self.changed
-            .insert(crate::index::path_key(folder), self.seq);
+        self.changed.insert(crate::path::key(folder), self.seq);
     }
 
     /// What to count for the skipped folder `path`, whose totals in the index are `recorded`:
     /// those when nothing changed in it since (and `cluster` is the size they are for, or
     /// `None` for sizes alone), else a walk's from after its last change; `None`: walk it.
     fn usage(&self, path: &Path, recorded: &Usage, cluster: Option<u64>) -> Option<Usage> {
-        let key = crate::index::path_key(path);
+        let key = crate::path::key(path);
         let changed = self.changed.get(&key).copied();
         if changed.is_none() && cluster.is_none_or(|c| c == SKIPPED_CLUSTER) {
             return Some(*recorded);
@@ -384,7 +453,7 @@ impl SkippedChanges {
     /// Keeps the totals of a walk of `path` that started when `since` changes were numbered,
     /// unless it changed during the walk.
     fn walked(&mut self, path: &Path, since: u64, cluster: u64, usage: Usage) {
-        let key = crate::index::path_key(path);
+        let key = crate::path::key(path);
         if self.changed.get(&key).is_none_or(|&c| c <= since) {
             self.walked.insert(key, (since, cluster, usage));
         }
@@ -411,7 +480,8 @@ impl IndexService {
     ) -> Self {
         let shared = Arc::new(Shared {
             fs,
-            rules: opts.rules(),
+            rules: RwLock::new(Arc::new(opts.rules())),
+            next_rules: Mutex::new(None),
             opts,
             index: RwLock::new(None),
             overlay: Mutex::new(Overlay::default()),
@@ -421,6 +491,7 @@ impl IndexService {
             deferred: AtomicBool::new(false),
             cache_file: Mutex::new(None),
             latest: Mutex::new(Vec::new()),
+            applied: Mutex::new((0, Vec::new())),
             checkpointed: Mutex::new(Vec::new()),
             resumed_from: Mutex::new(Vec::new()),
             last_checkpoint: Mutex::new(None),
@@ -435,6 +506,9 @@ impl IndexService {
             merging: AtomicBool::new(false),
             merges: std::sync::atomic::AtomicU64::new(0),
             removals_looked_at: AtomicUsize::new(0),
+            relist_after: Mutex::new(std::collections::HashMap::new()),
+            relist_waiting: Mutex::new(std::collections::HashMap::new()),
+            relist_timer: AtomicBool::new(false),
             rebuilds: std::sync::atomic::AtomicU64::new(0),
             cargo_targets: Mutex::new(std::collections::HashMap::new()),
             pending: Mutex::new(Vec::new()),
@@ -447,9 +521,14 @@ impl IndexService {
             narrow: Mutex::new(Narrows::default()),
             skipped: Mutex::new(SkippedChanges::default()),
             watch_alive: AtomicBool::new(false),
+            watch_partial: AtomicBool::new(false),
             watch_epoch: std::sync::atomic::AtomicU64::new(0),
             fresh_epoch: std::sync::atomic::AtomicU64::new(0),
             last_full_walk: Mutex::new(None),
+            hot: Mutex::new(HotFolders::new(HOT_WINDOW, Instant::now())),
+            root_changed: Mutex::new(Vec::new()),
+            root_counts: Mutex::new(None),
+            root_counting: AtomicBool::new(false),
             on_change: Box::new(on_change),
         });
         let weak = Arc::downgrade(&shared);
@@ -542,12 +621,31 @@ impl IndexService {
             scanning,
             live,
             waiting: self.shared.deferred.load(Ordering::Relaxed),
+            partial: self.shared.watch_partial.load(Ordering::Relaxed),
         }
     }
 
     /// Rewalks (no-op if a build is already running).
     pub fn rebuild(&self) {
         self.shared.request_build(Rebuild::Requested);
+    }
+
+    /// Changes the folders left out of the index. It is rebuilt for that in the background while
+    /// the current one keeps answering; a change while one is being built follows it.
+    pub fn set_excluded(&self, excluded: Vec<PathBuf>) {
+        let shared = &self.shared;
+        let mut next = shared.next_rules.lock();
+        let latest = next.clone().unwrap_or_else(|| shared.rules());
+        let rules = BuildRules {
+            excluded,
+            ..(*latest).clone()
+        };
+        if rules.fingerprint() == latest.fingerprint() {
+            return;
+        }
+        *next = Some(Arc::new(rules));
+        drop(next);
+        shared.request_build(Rebuild::SettingsChanged);
     }
 
     /// Times the recorded changes were folded into the index instead of a rebuild.
@@ -587,6 +685,12 @@ impl IndexService {
         let seq = shared.overlay.lock().seq();
         shared.last_checkpoint.lock().is_some_and(|(_, s)| s == seq)
             && *shared.checkpointed.lock() == *shared.latest.lock()
+    }
+
+    /// Journal position of root `i` in the last checkpoint written (or read at startup).
+    #[cfg(test)]
+    fn checkpointed(&self, i: usize) -> Option<Cursor> {
+        self.shared.checkpointed.lock().get(i).copied().flatten()
     }
 }
 

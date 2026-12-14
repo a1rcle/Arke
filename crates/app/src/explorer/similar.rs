@@ -71,6 +71,17 @@ pub(crate) const fn row_of_hit(ix: usize, at: Option<usize>) -> usize {
     }
 }
 
+/// What a cursor key does with the selection when it lands on a hit.
+#[derive(Clone, Copy)]
+enum Landing {
+    /// Selects only the hit.
+    Select,
+    /// Shift: extends the selection to the hit.
+    Extend,
+    /// Ctrl: leaves the selection as it is.
+    Cursor,
+}
+
 /// "Similar results"' own state: the query text it was opened for, the text nothing matched as
 /// typed and whether the keyboard cursor is on its row. Only this module reads it; the scope
 /// strip closes it and the search results' keys move off its row.
@@ -200,7 +211,7 @@ impl Explorer {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.search_move_by(step, false, window, cx)
+        self.search_move_by(step, Landing::Select, window, cx)
     }
 
     /// [`Self::search_move`] with Shift: landing on a hit extends the selection to it (#413).
@@ -210,13 +221,23 @@ impl Explorer {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.search_move_by(step, true, window, cx)
+        self.search_move_by(step, Landing::Extend, window, cx)
+    }
+
+    /// [`Self::search_move`] with Ctrl: landing on a hit leaves the selection as it is (D#1160).
+    pub(super) fn search_cursor_move(
+        &mut self,
+        step: Step,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.search_move_by(step, Landing::Cursor, window, cx)
     }
 
     fn search_move_by(
         &mut self,
         step: Step,
-        extend: bool,
+        landing: Landing,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -243,8 +264,11 @@ impl Explorer {
         };
         match hit_at_row(to, Some(at)) {
             None => self.focus_similar_row(at, cx),
-            Some(ix) if extend => self.extend_index(ix, cx),
-            Some(ix) => self.select_index(ix, cx),
+            Some(ix) => match landing {
+                Landing::Extend => self.extend_index(ix, cx),
+                Landing::Select => self.select_index(ix, cx),
+                Landing::Cursor => self.move_cursor_to(ix, cx),
+            },
         }
         true
     }

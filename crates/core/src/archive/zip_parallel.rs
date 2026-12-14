@@ -13,13 +13,13 @@
 //!   stops the others the same way. Of several errors, the first entry's is reported.
 //! - Progress is counted in one place, so it only grows.
 
+use super::split::{Reopen, Source};
 use super::{
     ArchiveError, ExtractOptions, ExtractProgress, ExtractSummary, Written, ZipEntryInfo,
     ZipOutcome, cancelled, extract_zip_entry,
 };
 use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
@@ -165,8 +165,8 @@ impl Shared {
 /// on `workers` threads, this one included; the others open `archive` again. `progress`: the
 /// totals reported so far.
 pub(super) fn extract(
-    mut zip: zip::ZipArchive<BufReader<File>>,
-    archive: &Path,
+    mut zip: zip::ZipArchive<BufReader<Source>>,
+    reopen: &Reopen<'_>,
     entries: &[ZipEntryInfo],
     dest: &Path,
     opts: &ExtractOptions<'_>,
@@ -189,14 +189,14 @@ pub(super) fn extract(
     let (state, inner, metadata) = (&shared, &inner, &metadata);
     std::thread::scope(|scope| {
         for _ in 1..workers {
-            let helper = move || match File::open(archive) {
-                Ok(file) => {
+            let helper = move || match reopen.open() {
+                Ok(source) => {
                     // SAFETY: the metadata was read from this same file a moment ago. Were it
                     // replaced in between, its entries would read as a damaged zip: the call only
                     // asks the caller to pair them, nothing in memory depends on it.
                     let mut zip = unsafe {
                         zip::ZipArchive::unsafe_new_with_metadata(
-                            BufReader::new(file),
+                            BufReader::new(source),
                             Arc::clone(metadata),
                         )
                     };

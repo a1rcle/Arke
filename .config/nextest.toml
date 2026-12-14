@@ -23,6 +23,12 @@ filter = 'package(arke-core) & test(overflowing_watch_asks_for_a_rescan_and_keep
 test-group = 'heavy'
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# Opens every Settings page and searches each of its words: ~12 s alone, near 30 s under the full
+# suite, where it isn't stuck but waiting for a CPU.
+[[profile.default.overrides]]
+filter = 'test(=tests::settings_search::every_page_is_searched)'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
 
 # The UI tests (`tests::`) run real threads beside GPUI's test clock; on a slow, busy CI runner one
 # now and then misses a step. Retry them more before calling the run red.
@@ -35,3 +41,15 @@ retries = 3
 [[profile.default.overrides]]
 filter = 'test(purge_bin_empties_a_very_deep_folder_on_a_small_stack)'
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# Each keyboard reach test opens its surface again in a fresh window for every button it presses,
+# and reads the whole accessibility tree at every step; over Settings that adds up.
+[[profile.default.overrides]]
+filter = 'test(/^tests::keyboard_reach::/)'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+# Types the title of every row of every page into the search box, a key at a time, and searches
+# again at each key: some 80 searches of a few dozen keys each.
+[[profile.default.overrides]]
+filter = 'test(=tests::settings_search::every_page_is_searched)'
+slow-timeout = { period = "30s", terminate-after = 3 }

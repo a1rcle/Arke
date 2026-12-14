@@ -17,6 +17,7 @@ fn open_drive(cx: &mut VisualTestContext, view: &Entity<Explorer>, root: &str) {
 /// A blank disc is found without listing it: the list says so, and the button hands the drive to
 /// File Explorer. A drive that isn't a blank disc shows no note.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn a_blank_disc_shows_a_note_and_burns_in_file_explorer(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     shell.blank_discs.lock().push(PathBuf::from(DISC));
@@ -42,6 +43,11 @@ fn a_blank_disc_shows_a_note_and_burns_in_file_explorer(cx: &mut TestAppContext)
         *shell.revealed.lock(),
         [(PathBuf::from(DISC), false)],
         "the drive is opened, nothing selected"
+    );
+    assert_eq!(
+        *shell.handed_drives.lock(),
+        [PathBuf::from(DISC)],
+        "the drive stays with File Explorer while it burns (#470)"
     );
 
     // Going to another drive clears the note, and that one never shows it.

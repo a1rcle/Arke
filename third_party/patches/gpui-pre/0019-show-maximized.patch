@@ -1,0 +1,29 @@
+diff --git a/src/platform.rs b/src/platform.rs
+index 02508190a4bcbdad910f6f13995a2cb198f4c233..12ae29e6123de1e4b166763e568785ac9cb77b31 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -2847,6 +2847,12 @@ pub struct WindowParams {
+     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
+     pub show: bool,
+ 
++    /// Arke: the window opens maximized (`WindowBounds::Maximized`; `bounds` are then its
++    /// restore bounds). The Windows backend shows it maximized at once instead of showing it
++    /// at `bounds` and maximizing a moment later (#244).
++    #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
++    pub maximized: bool,
++
+     /// An image to set as the window icon (x11 only)
+     #[cfg_attr(feature = "wayland", allow(dead_code))]
+     pub icon: Option<Arc<image::RgbaImage>>,
+diff --git a/src/window.rs b/src/window.rs
+index fd15daeb00586c7a622f79abd50a145e7852c55d..b98801d4be014eacabfc9f97cbee6de0861531cb 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1711,6 +1711,7 @@ impl Window {
+                 is_minimizable,
+                 focus,
+                 show,
++                maximized: matches!(window_bounds, WindowBounds::Maximized(_)),
+                 display_id,
+                 window_min_size,
+                 app_id: app_id.clone(),

@@ -22,6 +22,8 @@
 //! every value back exactly as it was and deletes only the keys Arke created. All operations are
 //! idempotent and safe to repeat after a partial run.
 
+pub mod machine;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -67,6 +69,9 @@ pub enum Error {
     /// A key outside `HKCU\Software\Classes` was about to be touched.
     #[error("refusing to touch a key outside Software\\Classes: {0}")]
     Outside(String),
+    /// Not a path COM can start: not an absolute `.exe` path, or one with a quote in it.
+    #[error("not an exe path COM can start: {0}")]
+    NotAnExe(String),
 }
 
 /// A registry value as stored: its type and raw bytes.
@@ -467,6 +472,68 @@ pub fn register_com_class(
     exe: &Path,
 ) -> Result<Applied, Error> {
     apply_specs(reg, store, &[com_class_spec(exe)])
+}
+
+/// What the per-user registration of Arke's COM class starts, as [`com_server`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComServer {
+    /// This exe.
+    This,
+    /// Another copy of Arke that is still there (the copy that registered last).
+    Other(PathBuf),
+    /// Nothing is registered.
+    Missing,
+    /// An exe that is gone: moved, renamed or deleted.
+    Gone(PathBuf),
+    /// A value Arke doesn't write (another form or type), which COM may not start.
+    Broken,
+}
+
+/// What the per-user registration of Arke's COM class starts, compared with `exe` (#750, #793).
+/// One registry read; `exists` is only asked about an exe other than `exe`.
+///
+/// # Errors
+/// The registry call failed.
+pub fn com_server(
+    reg: &dyn Registry,
+    exe: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<ComServer, Error> {
+    let Some(value) = reg.read(&com_class_key(), "")? else {
+        return Ok(ComServer::Missing);
+    };
+    let pattern = com_class_spec(exe).pattern;
+    let server = value
+        .as_sz()
+        .filter(|_| pattern.matches(&value))
+        .and_then(|text| command_exe(&text, ""));
+    Ok(match server {
+        None => ComServer::Broken,
+        Some(path) if same_exe(&path, exe) => ComServer::This,
+        Some(path) if exists(&path) => ComServer::Other(path),
+        Some(path) => ComServer::Gone(path),
+    })
+}
+
+/// Deletes the per-user registration of Arke's COM class and writes it again for `exe`, with
+/// its backup entry. Deleting the key, not only writing the value, is what makes COM read it
+/// again: once COM failed to start an exe that was gone, it keeps answering "Class not
+/// registered" for the class, even after the value names an exe that is there, until the key
+/// is created anew (ARM 12-04, #750, #793). Deleting first also drops a value of another type;
+/// the backup never takes the old value for one to put back.
+///
+/// # Errors
+/// As [`apply`].
+pub fn repair_com_class(
+    reg: &dyn Registry,
+    store: &dyn BackupStore,
+    exe: &Path,
+) -> Result<Applied, Error> {
+    let key = com_class_key();
+    check_allowed(&key)?;
+    reg.delete_value(&key, "")?;
+    reg.delete_key_if_empty(&key)?;
+    register_com_class(reg, store, exe)
 }
 
 /// Saves what is there before each of `specs` to the backup (before the first write), then writes
@@ -951,7 +1018,8 @@ impl BackupStore for FileBackup {
     }
 }
 
-#[cfg(test)]
+// Registry keys, `C:\` commands and junctions: only Windows has what these tests describe.
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -1000,6 +1068,80 @@ mod tests {
                 "- COM class: this Arke",
             ]
         );
+    }
+
+    /// What the COM class starts is told with one read (for the startup log): this exe, another
+    /// copy that is still there, nothing, an exe that is gone, or a value Arke doesn't write
+    /// (#750, #793). Whether a file exists is only asked about another exe.
+    #[test]
+    fn tells_what_the_com_registration_starts() {
+        let reg = MemoryRegistry::default();
+        let asked = Mutex::new(Vec::new());
+        let exists = |present: bool| {
+            let asked = &asked;
+            move |path: &Path| {
+                asked.lock().push(path.to_path_buf());
+                present
+            }
+        };
+        let check = |present: bool| com_server(&reg, exe(), &exists(present)).unwrap();
+
+        assert_eq!(check(true), ComServer::Missing);
+        reg.put(COM_SERVER, "", &format!(r#""{}""#, EXE.to_uppercase()));
+        assert_eq!(check(false), ComServer::This);
+        assert!(asked.lock().is_empty(), "this exe needs no file check");
+
+        let other = r"D:\Tools\arke-0.11.0.exe";
+        reg.put(COM_SERVER, "", &format!(r#""{other}""#));
+        assert_eq!(check(true), ComServer::Other(PathBuf::from(other)));
+        assert_eq!(check(false), ComServer::Gone(PathBuf::from(other)));
+
+        for broken in [
+            RegValue::sz(EXE),
+            RegValue::sz(r#""C:\Apps\Other\other.exe""#),
+            RegValue {
+                kind: 2,
+                ..RegValue::sz(&format!(r#""{EXE}""#))
+            },
+        ] {
+            reg.put_raw(COM_SERVER, "", broken);
+            assert_eq!(check(true), ComServer::Broken);
+        }
+    }
+
+    /// The repair deletes the broken value and writes the class again for this exe; the backup
+    /// doesn't keep the broken value as the one to put back, so turning off still leaves nothing.
+    #[test]
+    fn repairs_a_broken_com_registration_without_backing_it_up() {
+        let reg = MemoryRegistry::default();
+        let backup = MemoryBackup::default();
+        apply(&reg, &backup, Path::new(r"D:\Gone\arke.exe")).unwrap();
+        reg.put_raw(
+            COM_SERVER,
+            "",
+            RegValue {
+                kind: 2,
+                ..RegValue::sz(r"%LOCALAPPDATA%\Gone\arke.exe")
+            },
+        );
+        reg.put(COM_SERVER, "Leftover", "x");
+
+        let done = repair_com_class(&reg, &backup, exe()).unwrap();
+        assert_eq!(done.written, 1);
+        assert_eq!(reg.text(COM_SERVER, "").unwrap(), format!(r#""{EXE}""#));
+        let entry = backup
+            .load()
+            .unwrap()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.key == COM_SERVER)
+            .unwrap();
+        assert_eq!(entry.prior, None, "the broken value is not one to put back");
+
+        reg.delete_value(COM_SERVER, "Leftover").unwrap();
+        restore(&reg, &backup).unwrap();
+        assert!(reg.snapshot().is_empty(), "{:?}", reg.snapshot());
     }
 
     #[test]

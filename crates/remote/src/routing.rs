@@ -59,6 +59,12 @@ impl Fs for RoutingFs {
         self.local.listed_name(path)
     }
 
+    /// A server may tell `Docs` from `docs` (as `arke_core::path::key` has it), so remote names
+    /// match as written.
+    fn folds_case(&self, folder: &Path) -> bool {
+        RemoteUrl::from_path(folder).is_none() && self.local.folds_case(folder)
+    }
+
     fn watch(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>> {
         if RemoteUrl::from_path(path).is_some() {
             return Err(unsupported());

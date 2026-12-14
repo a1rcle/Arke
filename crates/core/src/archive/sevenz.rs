@@ -6,10 +6,10 @@
 
 use super::{
     ArchiveError, ArchiveItem, ArchiveListing, ExtractOptions, ExtractProgress, ExtractSummary,
-    Written, cancelled, display_name, safe_relative_path, write_new_file,
+    Places, Written, cancelled, display_name, write_new_file,
 };
 use sevenz_rust2::{Archive, ArchiveEntry, ArchiveReader, EntryDecision, Password};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
@@ -70,13 +70,13 @@ pub(super) fn list(
 
 /// Extracts a 7z with the shared rules (safe paths, never overwrite, links skipped).
 pub(super) fn extract(
-    file: File,
+    source: impl Read + Seek,
     dest: &Path,
     opts: &ExtractOptions<'_>,
 ) -> Result<ExtractSummary, ArchiveError> {
     let given = opts.password.is_some();
     let password = opts.password.map_or_else(Password::empty, Password::from);
-    let mut file = BufReader::new(file);
+    let mut file = BufReader::new(source);
     let header = Archive::read(&mut file, &password).map_err(|e| map_error(e, false, given))?;
     // Ask for the password, or check it, before writing anything rather than halfway through.
     let encrypted = (0..header.files.len()).any(|i| header.is_file_encrypted(i));
@@ -98,6 +98,7 @@ pub(super) fn extract(
         ..ExtractProgress::default()
     };
     (opts.progress)(progress);
+    let places = Places::new(dest);
     let mut summary = ExtractSummary::default();
     // The callback must return the crate's error type; ours is kept here and wins.
     let mut failure = None;
@@ -108,7 +109,7 @@ pub(super) fn extract(
         if entry.is_anti_item {
             return Ok(EntryDecision::Continue);
         }
-        let rel = safe_relative_path(entry.name.as_bytes(), opts.decode_legacy);
+        let rel = places.relative(entry.name.as_bytes(), opts.decode_legacy);
         let Some(rel) = rel.filter(|_| !is_link(entry)) else {
             summary.skipped_unsafe += 1;
             // Skipped data is still decoded (and the bar must reach the end).

@@ -1,0 +1,97 @@
+Arke: a drag of files out to other programs from a window: `FileDragActions`, `FileDragOutcome`, `PlatformWindow::start_file_drag_out` (default: no drag, so Windows and macOS are unchanged) and `Window::start_file_drag_out`, which starts it and keeps the app's own drag aside (`hand_active_drag_to_platform`) so it comes back when the system's drag returns over the window.
+
+diff --git a/src/interactive.rs b/src/interactive.rs
+index cfb1410c78830fde3f501c303c72d3251a2ec0e9..738f61ec82968b6773aa009e54fedcf4bff13f0e 100644
+--- a/src/interactive.rs
++++ b/src/interactive.rs
+@@ -746,6 +746,31 @@ impl FileDragPaths {
+     }
+ }
+ 
++/// Arke: what the program a drag of files out of the window ends in may do with them
++/// ([`Window::start_file_drag_out`](crate::Window::start_file_drag_out)).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct FileDragActions {
++    /// Copy them.
++    pub copy: bool,
++    /// Move them.
++    pub moves: bool,
++    /// Link to them (not every system has this; Wayland doesn't).
++    pub link: bool,
++}
++
++/// Arke: how a drag of files out of the window ended, as the program it ended in reported it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FileDragOutcome {
++    /// Dropped, and the program copied them (or took them in some other way that leaves them).
++    Copied,
++    /// Dropped, and the program moved them: the program did the move itself.
++    Moved,
++    /// Dropped, and the program linked to them.
++    Linked,
++    /// Cancelled, or let go where nothing took them.
++    Cancelled,
++}
++
+ impl Render for ExternalPaths {
+     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+         // the platform will render icons for the dragged files
+diff --git a/src/platform.rs b/src/platform.rs
+index 7db1e37c34a8ca98d6a7ad47ca2c2e77ec291843..a9c60a2ddc070dca41264aa7d85606e3bde782b5 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1510,6 +1510,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
+         false
+     }
++    /// Arke: starts the system's drag and drop of `paths` from this window, while the button
++    /// that pressed in it is still down (the drag left the window). `done` is called once, from
++    /// the window's event loop, with how the drag ended. `false`: no drag started (the system
++    /// has none here, or turned it down), and `done` is dropped without being called.
++    fn start_file_drag_out(
++        &self,
++        _paths: &[PathBuf],
++        _actions: crate::FileDragActions,
++        _done: Box<dyn FnOnce(crate::FileDragOutcome)>,
++    ) -> bool {
++        false
++    }
+     fn start_window_resize(&self, _edge: ResizeEdge) {}
+     fn set_exclusive_zone(&self, _zone: Pixels) {}
+     #[cfg(all(target_os = "linux", feature = "wayland"))]
+diff --git a/src/window.rs b/src/window.rs
+index 7ef045a6124b7641db0964e13c58aca4b8eaf9b5..204a28f0db1c90339281133bc7cbb33cbcb6c261 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -3464,6 +3464,31 @@ impl Window {
+         self.platform_window.start_window_move()
+     }
+ 
++    /// Arke: hands the active drag over to the system's drag and drop as a drag of `paths` into
++    /// other programs, offering them `actions`. Call while the button that started the drag is
++    /// still down, once it has left the window. The active drag is kept aside meanwhile: it comes
++    /// back if the system's drag returns over this window (so a drop there is the app's own), and
++    /// ends with the system's drag. `done` is called once, with how it ended. `false`: the system
++    /// has no such drag here or turned it down; the active drag is left as it was and `done`
++    /// is never called.
++    pub fn start_file_drag_out(
++        &mut self,
++        paths: &[std::path::PathBuf],
++        actions: crate::FileDragActions,
++        done: impl FnOnce(crate::FileDragOutcome) + 'static,
++        cx: &mut App,
++    ) -> bool {
++        if !self
++            .platform_window
++            .start_file_drag_out(paths, actions, Box::new(done))
++        {
++            return false;
++        }
++        cx.hand_active_drag_to_platform(self.handle.window_id());
++        self.refresh();
++        true
++    }
++
+     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
+     pub fn set_client_inset(&mut self, inset: Pixels) {
+         self.client_inset = Some(inset);

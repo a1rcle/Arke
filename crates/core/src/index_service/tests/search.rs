@@ -6,6 +6,7 @@ use crate::index_service::search::{can_narrow, can_store, refines};
 
 /// A cancelled query returns nothing instead of partial results.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn cancelled_searches_return_nothing() {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -33,6 +34,7 @@ fn cancelled_searches_return_nothing() {
 /// matches (that would miss names with the letters spread out), while an exact search can
 /// search within a similar one's (it keeps every fuzzy match, exact names included).
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn similar_searches_dont_narrow_from_exact_ones() {
     let fs = FakeFs::new();
     fs.insert_dir(

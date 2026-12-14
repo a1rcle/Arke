@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    AnimationExt, AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Focusable as _,
-    MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window, div, prelude::*, svg,
+    AnimationExt, AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, FocusHandle,
+    Focusable as _, MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window, div,
+    prelude::*, svg,
 };
 use rust_i18n::t;
 
 use super::pin_drag::start_pin_drag;
 use super::sections::{section_id, section_rule};
 use super::tiles::tile_icon_size;
+use super::tree::TreeIcon;
 use super::{DraggedPin, FileDropTarget as _, Sidebar, SidebarAction, display_name, place_icon};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
@@ -28,12 +30,14 @@ use crate::workspace::{DraggedTab, Workspace};
 
 impl Sidebar {
     /// Pinned list row: draggable, flashes when just added. A folder or tab dragged over its top or
-    /// bottom edge goes in above or below it (`workspace/pindrop.rs`).
+    /// bottom edge goes in above or below it (`workspace/pindrop.rs`). `file`: the favorite is a
+    /// file (#348), which takes no files dropped into it, only folders joining the favorites
+    /// beside it.
     fn pin_list_row(
         &self,
         ix: usize,
         path: &Path,
-        label: String,
+        (label, file): (String, bool),
         row: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -41,9 +45,18 @@ impl Sidebar {
         let dragged = DraggedPin {
             path: path.to_path_buf(),
             label: label.into(),
-            icon: Icon::Folder,
+            icon: if file { Icon::PageLine } else { Icon::Folder },
             from_tile: false,
             look: None,
+        };
+        let drops = if file {
+            Workspace::favorites_gap_place(
+                PinSlot::List(ix),
+                &format!("fav-file-{ix}:{}", path.display()),
+                self.workspace.clone(),
+            )
+        } else {
+            Workspace::favorite_drop_place(path, false, ix, self.workspace.clone())
         };
         // Over this row, or over the "Pinned" heading (first in the list).
         let mark = match (self.pin_target.slot(), self.pin_target.mark()) {
@@ -81,7 +94,7 @@ impl Sidebar {
                 row
             })
             .children(mark)
-            .with_file_drop(Workspace::favorite_drop_place(path, false, ix, self.workspace.clone()), cx)
+            .with_file_drop(drops, cx)
             .on_drag_move(
                 self.on_window(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
                     this.pin_hover(PinArea::List, ix, e, cx);
@@ -152,7 +165,7 @@ impl Sidebar {
     }
 
     /// The places of the window's active pane, which the favorites are named and drawn from.
-    fn places<'a>(&self, cx: &'a App) -> &'a [Place] {
+    pub(in crate::workspace) fn places<'a>(&self, cx: &'a App) -> &'a [Place] {
         self.props
             .view
             .as_ref()
@@ -170,7 +183,8 @@ impl Sidebar {
 
     /// Pins section: the "Favorites" heading, then what it owns (#648): the draggable tiles, and
     /// the list below them: favorites whose name doesn't fit on a tile (#174), then the pinned
-    /// folders.
+    /// folders. `rule`: something is drawn above the heading, so a rule sets it apart; `offset`:
+    /// where its rows start in the list they are drawn in.
     #[expect(
         clippy::too_many_lines,
         reason = "the heading, the tiles and the list, each with its drops, read top to bottom"
@@ -178,16 +192,18 @@ impl Sidebar {
     pub(super) fn render_pins(
         &self,
         current: Option<&Path>,
+        rule: bool,
+        offset: usize,
         cx: &mut Context<Self>,
     ) -> (Vec<AnyElement>, Option<usize>) {
+        let renaming = self.favorite_rename.is_some();
         let settings = &SettingsStore::global(cx).read(cx).settings;
         let pinned = settings.pinned.clone();
-        let recycle_pinned = settings.recycle_pinned;
-        let home_hidden = settings.is_hidden(SidebarSection::Home);
-        // Collapsed, Favorites keeps only its heading: the tiles go with the list (#648).
-        let collapsed = settings.is_collapsed(SidebarSection::Favorites);
-        // Hidden (#323, #463): Favorites takes its tiles and its list (with the Recycle Bin) with
-        // it; hiding Home only removes the Home row. The Shelf has its own switch.
+        // Collapsed, Favorites keeps only its heading: the tiles go with the list (#648). While a
+        // favorite is renamed it is drawn open, so the box shows (Rename from Home, #795).
+        let collapsed = settings.is_collapsed(SidebarSection::Favorites) && !renaming;
+        // Hidden (#323, #463): Favorites takes its tiles and its list with it; hiding Home only
+        // removes the Home row. The Recycle Bin and the Shelf are sections of their own (#1026).
         let list_hidden = settings.is_hidden(SidebarSection::Favorites);
         let favorites = if list_hidden {
             Vec::new()
@@ -205,9 +221,8 @@ impl Sidebar {
             && self.favorite_drag.started_on_tile();
         // Nothing to head (no tile, no row, nothing dragged to the list): no heading, and no
         // placeholder text. "Add to favorites" makes it appear.
-        let heading = !list_hidden
-            && (!favorites.is_empty() || !pinned.is_empty() || recycle_pinned || tile_dragged);
-        // Collapsed to its heading: the tiles, the list and the Shelf under it are not drawn.
+        let heading = !list_hidden && (!favorites.is_empty() || !pinned.is_empty() || tile_dragged);
+        // Collapsed to its heading: the tiles and the list under it are not drawn.
         let folded = heading && collapsed;
         // The current folder is a favorite on show: its own row or tile is the selected one (#424).
         let at_favorite = !list_hidden
@@ -223,7 +238,11 @@ impl Sidebar {
         let mut tiles: Vec<AnyElement> = Vec::new();
         // Folded away, the tiles aren't drawn, nor their custom icons asked for.
         if !folded {
-            let custom = self.favorite_icons(&favorites, tile_icon_size(layout.large()), cx);
+            let custom = self.favorite_icons(
+                favorites.iter().map(|(path, ..)| path.as_path()),
+                tile_icon_size(layout.large()),
+                cx,
+            );
             for (ix, ((path, label, icon), custom)) in favorites.into_iter().zip(custom).enumerate()
             {
                 let here = current == Some(path.as_path());
@@ -257,78 +276,73 @@ impl Sidebar {
                 })
                 .collect()
         };
-        for (ix, (path, (label, icon))) in listed.iter().zip(looks).enumerate() {
+        let files: Vec<bool> = {
+            let settings = &SettingsStore::global(cx).read(cx).settings;
+            listed
+                .iter()
+                .map(|p| settings.is_favorite_file(p))
+                .collect()
+        };
+        // A folder's own icon (#274) on its row too, as on its tile (#1162). Files have none.
+        let customs: Vec<Option<Arc<gpui::RenderImage>>> = {
+            let folders = listed
+                .iter()
+                .zip(&files)
+                .filter(|&(_, &file)| !file)
+                .map(|(path, _)| path.as_path());
+            let mut found = self.favorite_icons(folders, theme::icon(), cx).into_iter();
+            files
+                .iter()
+                .map(|&file| if file { None } else { found.next().flatten() })
+                .collect()
+        };
+        for (ix, (((path, (label, icon)), file), custom)) in
+            listed.iter().zip(looks).zip(files).zip(customs).enumerate()
+        {
             let row_at = pinned_rows.len();
-            self.render_tree(
+            if file {
+                // A file (#348): a row of its own, which opens it.
+                pinned_rows.push(self.render_favorite_file(path, label.clone(), cx));
+            } else {
+                self.render_tree(
+                    path,
+                    label.clone(),
+                    None,
+                    custom.map_or_else(|| icon.into(), TreeIcon::Custom),
+                    0,
+                    None,
+                    current,
+                    true,
+                    &mut pinned_rows,
+                    cx,
+                );
+            }
+            // Shift+Alt with the arrows moves it in the list, as a drag does (#836).
+            self.keys.set_pin(
+                &super::tree::tree_key(true, 0, path),
                 path,
-                label.clone(),
-                None,
-                icon,
-                0,
-                None,
-                current,
-                true,
-                &mut pinned_rows,
-                cx,
+                PinSlot::List(ix),
             );
             // The list row itself (not its expanded children) is draggable: reorder or drop onto tiles.
             let row = pinned_rows.remove(row_at);
-            pinned_rows.insert(row_at, self.pin_list_row(ix, path, label, row, cx));
+            pinned_rows.insert(row_at, self.pin_list_row(ix, path, (label, file), row, cx));
             pinned_keys
                 .extend((0..pinned_rows.len() - row_at).map(|n| PlaceRow::Pinned(path.clone(), n)));
         }
         let mut out = Vec::new();
-        // The Recycle Bin is pinned by default and always sits last; it cannot be dragged. A
-        // favorite or folder dragged over it goes in last in the list, just above it.
-        if recycle_pinned && !list_hidden && !folded {
-            let end = pinned.len();
-            // Its own mark, or none: a pinned row's bottom edge marks that row instead.
-            let marked = self.pin_target.slot() == Some(PinSlot::List(end))
-                && self
-                    .pin_target
-                    .mark()
-                    .is_none_or(|m| m.area == PinArea::List && m.ix == end);
-            pinned_rows.push(
-                div()
-                    .id("recycle-drop")
-                    .debug_selector(|| "recycle-drop".to_owned())
-                    .relative()
-                    .child(self.render_recycle_row(cx))
-                    .when(marked, |d| d.child(pindrop::insertion_mark(false, true)))
-                    // Files let go on it are recycled (Shift: deleted); folders at its edges join
-                    // the favorites above it.
-                    .with_file_drop(Workspace::recycle_drop_place(end, self.workspace.clone()), cx)
-                    .on_drag_move(
-                        self.on_window(move |this, e: &DragMoveEvent<DraggedPin>, _, cx| {
-                            this.pin_over_list(end, e, cx);
-                        }),
-                    )
-                    .on_drag_move(
-                        self.on_window(move |this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                            this.pin_hover_at(PinSlot::List(end), e, cx);
-                        }),
-                    )
-                    .with_pin_drops(&self.workspace)
-                    .on_drop(self.on_window(move |this, dragged: &DraggedPin, window, cx| {
-                        this.drop_pin_in_list(dragged, end, window, cx);
-                    }))
-                    .into_any_element(),
-            );
-            pinned_keys.push(PlaceRow::Recycle);
-        }
         if heading {
             // Under the Home row a rule sets Favorites apart from it, as above the other sections;
-            // with Home hidden nothing is above the heading, so no rule.
-            if !home_hidden {
+            // with nothing above the heading (Home hidden, or the first in its list), no rule.
+            if rule {
                 out.push(section_rule(section_id(SidebarSection::Favorites).0));
             }
             out.push(
                 self.section_header(SidebarSection::Favorites, collapsed, Vec::new(), cx)
                     // A folder or tab goes first in the list; with the list collapsed, or no
-                    // folder pinned and no Recycle Bin row to show the spot above, the heading
-                    // itself shows it (one mark, where it lands).
+                    // folder pinned to show the spot above, the heading itself shows it (one
+                    // mark, where it lands).
                     .when(
-                        (collapsed || (pinned.is_empty() && !recycle_pinned))
+                        (collapsed || pinned.is_empty())
                             && self.pin_target.slot() == Some(PinSlot::List(0)),
                         |d| d.child(pindrop::insertion_mark(false, false)),
                     )
@@ -368,7 +382,7 @@ impl Sidebar {
             self.grid_height.set(None);
         } else {
             // Set before drawing the grid, which keeps the rows under it still by its index.
-            self.tiles_item.set(start);
+            self.tiles_item.set(offset + start);
             out.push(self.render_tile_grid(tiles, tile_count, layout, cx));
         }
         // Where a tile dropped into the list lands (first of the pinned folders), so the block
@@ -399,27 +413,37 @@ impl Sidebar {
         (out, Some(start))
     }
 
-    /// The custom icons of the favorite folders that have one (#274), drawn `size` wide: asked of
-    /// the media cache each frame the tiles draw (so it keeps them), and `None` for the rest,
-    /// which keep their own icon. Only on local disks, where the list asks for folder icons too.
-    fn favorite_icons(
+    /// Physical size a favorite's custom icon, drawn `size` wide, is asked for at: by the
+    /// window's scale, not the active view's, which a Home or Settings page leaves at 1 and so
+    /// had the icons asked for too small and stretched (#761).
+    pub(crate) fn favorite_icon_px(&self, size: Pixels) -> u32 {
+        crate::media::icon_source_px(f32::from(size), self.window_scale.get())
+    }
+
+    /// The custom icons of the favorite folders at `paths` that have one (#274), drawn `size`
+    /// wide: asked of the media cache each frame the tiles draw (so it keeps them), and `None` for
+    /// the rest, which keep their own icon. Only on local disks, where the list asks for folder
+    /// icons too. The collapsed sidebar's column (#808) and the favorites' list (#1162) ask for
+    /// them too.
+    pub(in crate::workspace) fn favorite_icons<'a>(
         &self,
-        favorites: &[(PathBuf, String, Icon)],
+        paths: impl IntoIterator<Item = &'a Path>,
         size: Pixels,
         cx: &mut Context<Self>,
     ) -> Vec<Option<Arc<gpui::RenderImage>>> {
+        let paths: Vec<&Path> = paths.into_iter().collect();
         let Some(view) = self.props.view.clone() else {
-            return vec![None; favorites.len()];
+            return vec![None; paths.len()];
         };
         let media = view.read(cx).media.clone();
-        let px = view.read(cx).icon_px_for(size);
+        let px = self.favorite_icon_px(size);
         let keys: Vec<Option<crate::media::MediaKey>> = media.update(cx, |m, _| {
-            favorites
+            paths
                 .iter()
-                .map(|(path, ..)| {
+                .map(|path| {
                     // Drive roots have no desktop.ini of their own to show.
                     (path.parent().is_some() && m.media_allowed(path))
-                        .then(|| crate::media::MediaKey::favorite_icon(path.clone(), px))
+                        .then(|| crate::media::MediaKey::favorite_icon(path.to_path_buf(), px))
                 })
                 .collect()
         });
@@ -432,23 +456,55 @@ impl Sidebar {
             .collect()
     }
 
-    /// Pinned-list row for the Recycle Bin. Click opens it here (Ctrl: new tab; middle click: a new tab behind).
-    fn render_recycle_row(&self, _cx: &mut Context<Self>) -> AnyElement {
+    /// The Recycle Bin, a section of its own (#1026): its row, which takes files dropped on it
+    /// (recycled; Shift: deleted).
+    pub(super) fn render_recycle_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("recycle-drop")
+            .debug_selector(|| "recycle-drop".to_owned())
+            .relative()
+            .child(self.render_recycle_row(cx))
+            .with_file_drop(Workspace::recycle_drop_place(&self.workspace), cx)
+            .into_any_element()
+    }
+
+    /// The Recycle Bin's row. Click opens it here (Ctrl: new tab; middle click: a new tab
+    /// behind). Its menu has its own commands, then the section's: hide it, move it among the
+    /// sections (#1026).
+    fn render_recycle_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.props.recycle_open;
-        let menu = vec![
+        let mut menu = vec![
             (
                 t!("sidebar.open_in_new_tab").to_string().into(),
                 SidebarAction::OpenRecycleInNewTab,
             ),
+            // Asked first, exactly as the page's own buttons do (#679).
             (
-                t!("sidebar.remove_favorite").to_string().into(),
-                SidebarAction::SetRecyclePinned(false),
+                t!("recycle.restore_all").to_string().into(),
+                SidebarAction::RestoreAllRecycled,
+            ),
+            (
+                t!("recycle.empty_bin").to_string().into(),
+                SidebarAction::EmptyRecycleBin,
             ),
         ];
+        menu.extend(super::sections::section_menu(
+            SidebarSection::RecycleBin,
+            cx,
+        ));
+        let row_menu = menu.clone();
         let row = div()
             .id("open-recycle")
+            .debug_selector(|| "open-recycle".to_owned())
             .a11y(gpui::Role::TreeItem, t!("recycle.title"))
             .aria_selected(open)
+            // Where the layout editor finds the section (`layout/marks.rs`).
+            .map(|d| {
+                crate::layout::marks::mark(
+                    d,
+                    crate::layout::marks::Mark::Item(crate::layout::Item::RecycleBin),
+                )
+            })
             .h(theme::h_row_side())
             .flex()
             .flex_none()
@@ -480,12 +536,15 @@ impl Sidebar {
                     .child(t!("recycle.title").into_owned()),
             )
             .on_click(self.on_window(move |this, e: &ClickEvent, window, cx| {
-                this.open_recycle(e.modifiers().control, window, cx);
+                let kind = super::super::pages::PageKind::Recycle;
+                if !this.ctrl_clicked_page(kind, e.modifiers(), window, cx) {
+                    this.open_recycle(false, window, cx);
+                }
             }))
             .on_mouse_down(
                 MouseButton::Middle,
-                self.on_window(|this, _: &MouseDownEvent, window, cx| {
-                    this.open_page_in_background(super::super::pages::PageKind::Recycle, window, cx);
+                self.on_window(|this, e: &MouseDownEvent, window, cx| {
+                    this.open_page_in_background(super::super::pages::PageKind::Recycle, e.modifiers.control, window, cx);
                 }),
             )
             .on_mouse_down(
@@ -498,11 +557,15 @@ impl Sidebar {
             row,
             gpui::SharedString::from("recycle"),
             open,
-            || super::super::sidebar_keys::NavRow {
-                depth: 1,
+            move || super::super::sidebar_keys::NavRow {
+                depth: 0,
                 expanded: None,
                 open: std::rc::Rc::new(|this, window, cx| this.open_recycle(false, window, cx)),
                 expand: None,
+                menu: Some(std::rc::Rc::new(move |_, _| row_menu.clone())),
+                pin: None,
+                // A section of its own: Shift+Alt with the arrows moves it among the others.
+                section: Some(crate::layout::Item::RecycleBin),
             },
             self.workspace.clone(),
         )
@@ -533,6 +596,9 @@ pub(in crate::workspace) struct FavoriteRename {
     /// Its name without one of its own; typing it (or nothing) brings it back.
     default: String,
     input: Entity<TextInput>,
+    /// Started with F2 in the sidebar: the keyboard goes back there after (`rename_returns_to`).
+    /// Otherwise to the folder or page shown.
+    back: Option<FocusHandle>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -623,18 +689,10 @@ impl Workspace {
             })
     }
 
-    /// The Recycle Bin row as a place that takes file drags: recycled; at its edges, dragged
-    /// folders join the favorites above it (`end`, the last slot of the list).
-    pub(super) fn recycle_drop_place(end: usize, ws: gpui::WeakEntity<Self>) -> DropPlace {
-        DropPlace::new(DropTarget::RecycleBin, Self::tab_target(&ws))
-            .edges(Edges::TopBottom)
-            .item(pindrop::LIST, end)
-            .key("recycle-row")
-            .on_add(move |added, _, cx| {
-                if let Added::Favorites { folders, .. } = added {
-                    let _ = ws.update(cx, |ws, cx| ws.pin_paths(&folders, PinSlot::List(end), cx));
-                }
-            })
+    /// The Recycle Bin row as a place that takes file drags: they are recycled (Shift: deleted).
+    /// A section of its own since 0.13 (#1026), it no longer adds folders to the favorites.
+    pub(super) fn recycle_drop_place(ws: &gpui::WeakEntity<Self>) -> DropPlace {
+        DropPlace::new(DropTarget::RecycleBin, Self::tab_target(ws)).key("recycle-row")
     }
 
     /// Favorite tiles: the user's list, or six common folders by default.
@@ -670,10 +728,9 @@ impl Workspace {
     ) {
         let places = Arc::clone(&self.active_view().read(cx).places);
         let settings = &SettingsStore::global(cx).read(cx).settings;
-        // The box is drawn in the full sidebar, so it has to show.
-        if settings.sidebar_collapsed && !self.sidebar.read(cx).peek.is_open() {
-            return;
-        }
+        // The box is drawn in the full sidebar, so it has to show: collapsed, it opens over the
+        // content for the rename (Rename in Home's menu, #795).
+        let peek = settings.sidebar_collapsed && !self.sidebar.read(cx).peek.is_open();
         let on_tiles = settings.tiles(&places).iter().any(|p| p == path);
         let default = if on_tiles {
             favorite_default(&settings.place_names, &places, path)
@@ -711,9 +768,13 @@ impl Workspace {
                 path: path.to_path_buf(),
                 default,
                 input,
+                back: None,
                 _subscriptions: subscriptions,
             });
         });
+        if peek {
+            self.rename_peek(cx);
+        }
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -722,6 +783,7 @@ impl Workspace {
         let Some(rename) = self.sidebar.update(cx, |s, _| s.favorite_rename.take()) else {
             return;
         };
+        self.end_rename_peek(cx);
         let typed = rename.input.read(cx).committed_text();
         SettingsStore::global(cx).update(cx, |s, cx| {
             s.update(
@@ -729,17 +791,38 @@ impl Workspace {
                 cx,
             );
         });
-        self.focus_active(window, cx);
+        self.focus_back(rename.back.as_ref(), window, cx);
         cx.notify();
     }
 
     fn cancel_favorite_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .sidebar
-            .update(cx, |s, _| s.favorite_rename.take().is_some())
-        {
-            self.focus_active(window, cx);
+        if let Some(rename) = self.sidebar.update(cx, |s, _| s.favorite_rename.take()) {
+            self.end_rename_peek(cx);
+            self.focus_back(rename.back.as_ref(), window, cx);
             cx.notify();
+        }
+    }
+
+    /// The favorite being renamed gives the keyboard back to `back` once done (F2 in the sidebar).
+    pub(in crate::workspace) fn rename_returns_to(&self, back: FocusHandle, cx: &mut App) {
+        self.sidebar.update(cx, |s, _| {
+            if let Some(rename) = s.favorite_rename.as_mut() {
+                rename.back = Some(back);
+            }
+        });
+    }
+
+    /// After a rename: the keyboard goes back to the sidebar when F2 there started it, otherwise
+    /// to the folder or page shown.
+    fn focus_back(
+        &mut self,
+        back: Option<&FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match back {
+            Some(back) => window.focus(back, cx),
+            None => self.focus_active(window, cx),
         }
     }
 }

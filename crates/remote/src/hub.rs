@@ -77,6 +77,9 @@ pub struct Remotes {
     key_files: Mutex<HashMap<String, PathBuf>>,
     /// Origins the user allowed to sign in over plain http (Basic auth, password unencrypted).
     insecure: Mutex<HashSet<String>>,
+    /// By origin, the other servers the user allowed that location's requests to be redirected
+    /// to ([`crate::redirect::server_of`] form, #381).
+    redirects: Mutex<HashMap<String, HashSet<String>>>,
     conns: Mutex<HashMap<String, Slot>>,
 }
 
@@ -127,6 +130,7 @@ impl Remotes {
             session: Mutex::default(),
             key_files: Mutex::default(),
             insecure: Mutex::default(),
+            redirects: Mutex::default(),
             conns: Mutex::default(),
         })
     }
@@ -167,6 +171,32 @@ impl Remotes {
     /// Whether the user allowed plain-http sign-in to this location.
     pub fn insecure_allowed(&self, url: &RemoteUrl) -> bool {
         self.insecure.lock().contains(&url.origin())
+    }
+
+    /// Allows (or takes back) this location's requests being redirected to `server` (as
+    /// [`RemoteError::Elsewhere`] names it), followed without the sign-in (#381).
+    pub fn set_redirect_allowed(&self, url: &RemoteUrl, server: &str, allowed: bool) {
+        let origin = url.origin();
+        if allowed {
+            self.redirects
+                .lock()
+                .entry(origin)
+                .or_default()
+                .insert(server.to_owned());
+        } else if let Some(servers) = self.redirects.lock().get_mut(&origin) {
+            servers.remove(server);
+        }
+    }
+
+    /// The other servers the user allowed this location's requests to be redirected to.
+    pub fn redirects_allowed(&self, url: &RemoteUrl) -> Vec<String> {
+        let mut servers: Vec<String> = self
+            .redirects
+            .lock()
+            .get(&url.origin())
+            .map_or_default(|s| s.iter().cloned().collect());
+        servers.sort();
+        servers
     }
 
     fn auth(&self, url: &RemoteUrl) -> SshAuth {
@@ -277,6 +307,7 @@ impl Remotes {
             Arc::clone(&self.transport),
             self.insecure_allowed(url),
         )
+        .following(self.redirects_allowed(url))
     }
 
     /// The phones and other portable devices connected now.
@@ -284,8 +315,32 @@ impl Remotes {
         self.portable.devices()
     }
 
-    /// Lists a folder.
+    /// The small picture a phone has of one of its photos or videos (#1009), without downloading
+    /// the file; `None` when it has none, and for servers.
+    pub fn thumbnail(&self, url: &RemoteUrl) -> RemoteResult<Option<Vec<u8>>> {
+        if url.scheme.is_mtp() {
+            self.portable.thumbnail(&url.host, &url.path)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Lists a folder: the items whose names are [`plain_name`]s, the others skipped (and
+    /// logged).
     pub fn list(&self, url: &RemoteUrl) -> RemoteResult<Vec<Entry>> {
+        let mut entries = self.list_as_given(url)?;
+        entries.retain(|entry| {
+            let plain = plain_name(&entry.name);
+            if !plain {
+                log::warn!("{}: skipped an item listed as {:?}", url.host, &*entry.name);
+            }
+            plain
+        });
+        Ok(entries)
+    }
+
+    /// The folder's items as the server or device gives them.
+    fn list_as_given(&self, url: &RemoteUrl) -> RemoteResult<Vec<Entry>> {
         if url.scheme.is_mtp() {
             let objects = self.portable.list(&url.host, &url.path)?;
             return Ok(objects.iter().map(crate::mtp::Object::entry).collect());
@@ -403,7 +458,13 @@ impl Remotes {
         // A link is removed itself, never followed into.
         if entry.kind == EntryKind::Dir {
             for child in self.list(url)? {
-                self.delete_sftp(&url.join(&child.name), &child, sink)?;
+                let Some(inside) = child_url(url, &child.name) else {
+                    return Err(RemoteError::Server(format!(
+                        "unexpected item name {:?}",
+                        &*child.name
+                    )));
+                };
+                self.delete_sftp(&inside, &child, sink)?;
             }
             return self.with_sftp(url, |c| {
                 let path = path.clone();
@@ -416,19 +477,40 @@ impl Remotes {
         })
     }
 
-    /// Downloads one file to `dest` (created or replaced). On failure or cancel the partial
-    /// file is removed.
+    /// Downloads one file to `dest`. On failure or cancel the partial file is removed. A file
+    /// already there is replaced only once the new one is complete: it is written beside it
+    /// first.
     pub fn download_file(
         &self,
         url: &RemoteUrl,
         dest: &Path,
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
-        let mut out = std::fs::File::create(dest)?;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let new = |path: &Path| {
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(path)
+        };
+        let (mut out, part) = match new(dest) {
+            Ok(out) => (out, None),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !dest.is_dir() => {
+                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let part = dest.with_file_name(format!("arke-new-{}-{n}.tmp", std::process::id()));
+                (new(&part)?, Some(part))
+            }
+            Err(e) => return Err(e.into()),
+        };
         let result = self.download_to(url, &mut out, sink);
         drop(out);
+        let written = part.as_deref().unwrap_or(dest);
+        let result = result.and_then(|()| match &part {
+            Some(part) => Ok(std::fs::rename(part, dest)?),
+            None => Ok(()),
+        });
         if result.is_err() {
-            let _ = std::fs::remove_file(dest);
+            let _ = std::fs::remove_file(written);
         }
         result
     }
@@ -589,6 +671,23 @@ fn mark_used(path: &Path) {
     }
 }
 
+/// Whether `name`, as a server or device listed it, names one item in its folder: not empty, not
+/// `.` or `..`, with no `/`, `\` or NUL that would make it a path.
+#[must_use]
+pub fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// The item `name` directly inside the folder `parent`; `None` when it would be anywhere else.
+fn child_url(parent: &RemoteUrl, name: &str) -> Option<RemoteUrl> {
+    let child = parent.join(name);
+    let inside = plain_name(name)
+        && child
+            .parent()
+            .is_some_and(|p| p.path == parent.path && child.path != parent.path);
+    inside.then_some(child)
+}
+
 /// File times match (servers and FAT keep whole seconds).
 fn same_time(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
     match (a, b) {
@@ -619,6 +718,23 @@ mod tests {
         }
     }
 
+    /// What a folder holds is one level down from it, whatever names a server sends: one that
+    /// would be a path, or no name at all, is no item of the folder.
+    #[test]
+    fn a_folders_items_are_inside_it() {
+        let dir = RemoteUrl::from_path(Path::new("sftp://u@h/home/u/docs")).unwrap();
+        let child = |name: &str| child_url(&dir, name).map(|u| u.path);
+        assert_eq!(child("a.txt").as_deref(), Some("/home/u/docs/a.txt"));
+        assert_eq!(child("..").as_deref(), None);
+        assert_eq!(child(".").as_deref(), None);
+        assert_eq!(child("").as_deref(), None);
+        assert_eq!(child("../../etc").as_deref(), None);
+        assert_eq!(child("sub/x").as_deref(), None);
+        assert_eq!(child(r"sub\x").as_deref(), None);
+        let root = RemoteUrl::from_path(Path::new("sftp://u@h/")).unwrap();
+        assert_eq!(child_url(&root, "a").map(|u| u.path).as_deref(), Some("/a"));
+    }
+
     #[test]
     fn remote_names_become_valid_windows_names() {
         assert_eq!(local_name("report.txt"), "report.txt");
@@ -626,6 +742,79 @@ mod tests {
         assert_eq!(local_name("trailing. "), "trailing");
         assert_eq!(local_name("CON"), "_CON");
         assert_eq!(local_name(""), "_");
+    }
+
+    /// A WebDAV front end that hands its files' downloads to a CDN (#1404): PROPFIND answers on
+    /// the location's own server, a GET goes on to the CDN only once the user allowed it for the
+    /// location ([`Request::elsewhere`]); what it is sent along is recorded.
+    struct CdnFront {
+        gets: parking_lot::Mutex<Vec<Vec<String>>>,
+    }
+
+    const CDN: &str = "https://cdn.example.net:443";
+
+    impl Transport for CdnFront {
+        fn send(
+            &self,
+            request: crate::dav::Request<'_>,
+            out: &mut dyn std::io::Write,
+            _: crate::dav::Progress<'_>,
+        ) -> RemoteResult<u16> {
+            if request.method == "PROPFIND" {
+                out.write_all(
+                    br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/files/a.txt</d:href>
+                    <d:propstat><d:prop><d:resourcetype/><d:getcontentlength>4</d:getcontentlength>
+                    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+                    </d:multistatus>"#,
+                )?;
+                return Ok(207);
+            }
+            self.gets.lock().push(request.elsewhere.clone());
+            if !request.elsewhere.iter().any(|s| s == CDN) {
+                return Err(RemoteError::Elsewhere(CDN.into()));
+            }
+            out.write_all(b"data")?;
+            Ok(200)
+        }
+    }
+
+    /// A download a location's server sends on to another server waits for the user (#381); once
+    /// allowed for that location it is followed (the transport gets the allowance), and other
+    /// locations still ask.
+    #[test]
+    fn a_redirect_elsewhere_is_followed_once_allowed_for_the_location() {
+        let front = Arc::new(CdnFront {
+            gets: parking_lot::Mutex::default(),
+        });
+        let cache = std::env::temp_dir().join(format!("arke-hub-redirect-{}", std::process::id()));
+        let hub = Remotes::new(RemotesConfig {
+            known_hosts: None,
+            cache_dir: cache.clone(),
+            secrets: Arc::new(crate::creds::NoSecrets),
+            transport: Arc::clone(&front) as Arc<dyn Transport>,
+            portable: Arc::new(crate::mtp::NoDevices),
+        });
+        let file =
+            RemoteUrl::from_path(Path::new("https://u@nas.example.com/files/a.txt")).unwrap();
+        let other =
+            RemoteUrl::from_path(Path::new("https://v@nas.example.com/files/a.txt")).unwrap();
+        assert!(matches!(
+            hub.fetch(&file, 1024),
+            Err(RemoteError::Elsewhere(server)) if server == CDN
+        ));
+        hub.set_redirect_allowed(&file, CDN, true);
+        assert_eq!(hub.redirects_allowed(&file.with_path("/")), [CDN]);
+        // Followed once allowed.
+        let local = hub.fetch(&file, 1024).unwrap();
+        assert_eq!(std::fs::read(&local).unwrap(), b"data");
+        assert_eq!(front.gets.lock().last().unwrap(), &[CDN.to_owned()]);
+        assert!(
+            matches!(hub.fetch(&other, 1024), Err(RemoteError::Elsewhere(_))),
+            "another location (user) still asks"
+        );
+        hub.set_redirect_allowed(&file, CDN, false);
+        assert!(hub.redirects_allowed(&file).is_empty());
+        let _ = std::fs::remove_dir_all(cache);
     }
 
     #[test]

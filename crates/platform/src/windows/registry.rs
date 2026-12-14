@@ -1,21 +1,35 @@
-//! The real per-user registry behind `arke_core::folder_handler::Registry`.
+//! The real registry behind `arke_core::folder_handler::Registry`: the per-user one
+//! ([`UserRegistry`]) and the machine-wide one ([`MachineRegistry`]).
 //!
-//! Only `HKEY_CURRENT_USER` is ever opened, and every call is refused for keys outside
-//! `Software\Classes` (the registration logic checks too; this is the second lock). Nothing here
-//! runs unless the user turned on "Open folders in Arke" or ran `arke --restore-explorer`.
+//! Every call is refused for keys outside `Software\Classes` (the registration logic checks too;
+//! this is the second lock). Nothing here writes unless the user turned on "Open folders in Arke"
+//! or ran `arke --restore-explorer`; the machine-wide registry is only written by the short
+//! elevated run of Arke that registers its COM class for programs running as administrator
+//! (`arke_core::folder_handler::machine`), and only read otherwise.
 
 use arke_core::folder_handler::{CLASSES, Error, RegValue, Registry};
 use arke_core::wide;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_VALUE_TYPE,
-    RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPEN_CREATE_OPTIONS,
+    REG_VALUE_TYPE, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::{Owned, PCWSTR};
 
 /// `HKEY_CURRENT_USER`, through the Win32 API.
 pub struct UserRegistry;
+
+/// `HKEY_LOCAL_MACHINE`, through the Win32 API. Reading needs no rights; writing needs an
+/// administrator.
+pub struct MachineRegistry;
+
+/// One of the two roots.
+#[derive(Clone, Copy)]
+struct Hive(HKEY);
+
+const USER: Hive = Hive(HKEY_CURRENT_USER);
+const MACHINE: Hive = Hive(HKEY_LOCAL_MACHINE);
 
 fn allowed(key: &str) -> Result<(), Error> {
     let prefix = format!(r"{CLASSES}\");
@@ -37,8 +51,9 @@ fn failed(what: &str, key: &str, code: windows::Win32::Foundation::WIN32_ERROR) 
 /// An open key, closed on drop.
 struct Key(Owned<HKEY>);
 
-/// Opens `key` under HKCU; `None` when it does not exist.
+/// Opens `key` under `root`; `None` when it does not exist.
 fn open(
+    root: Hive,
     key: &str,
     access: windows::Win32::System::Registry::REG_SAM_FLAGS,
 ) -> Result<Option<Key>, Error> {
@@ -46,15 +61,8 @@ fn open(
     let name = wide(key);
     let mut handle = HKEY::default();
     // SAFETY: name is NUL-terminated and valid for the call; handle is a valid out pointer.
-    let code = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(name.as_ptr()),
-            None,
-            access,
-            &raw mut handle,
-        )
-    };
+    let code =
+        unsafe { RegOpenKeyExW(root.0, PCWSTR(name.as_ptr()), None, access, &raw mut handle) };
     if code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND {
         Ok(None)
     } else if code == ERROR_SUCCESS {
@@ -67,7 +75,51 @@ fn open(
 
 impl Registry for UserRegistry {
     fn read(&self, key: &str, value: &str) -> Result<Option<RegValue>, Error> {
-        let Some(open) = open(key, KEY_READ)? else {
+        USER.read(key, value)
+    }
+
+    fn key_exists(&self, key: &str) -> Result<bool, Error> {
+        USER.key_exists(key)
+    }
+
+    fn write(&self, key: &str, value: &str, data: &RegValue) -> Result<(), Error> {
+        USER.write(key, value, data)
+    }
+
+    fn delete_value(&self, key: &str, value: &str) -> Result<(), Error> {
+        USER.delete_value(key, value)
+    }
+
+    fn delete_key_if_empty(&self, key: &str) -> Result<bool, Error> {
+        USER.delete_key_if_empty(key)
+    }
+}
+
+impl Registry for MachineRegistry {
+    fn read(&self, key: &str, value: &str) -> Result<Option<RegValue>, Error> {
+        MACHINE.read(key, value)
+    }
+
+    fn key_exists(&self, key: &str) -> Result<bool, Error> {
+        MACHINE.key_exists(key)
+    }
+
+    fn write(&self, key: &str, value: &str, data: &RegValue) -> Result<(), Error> {
+        MACHINE.write(key, value, data)
+    }
+
+    fn delete_value(&self, key: &str, value: &str) -> Result<(), Error> {
+        MACHINE.delete_value(key, value)
+    }
+
+    fn delete_key_if_empty(&self, key: &str) -> Result<bool, Error> {
+        MACHINE.delete_key_if_empty(key)
+    }
+}
+
+impl Hive {
+    fn read(self, key: &str, value: &str) -> Result<Option<RegValue>, Error> {
+        let Some(open) = open(self, key, KEY_READ)? else {
             return Ok(None);
         };
         let name = wide(value);
@@ -109,18 +161,18 @@ impl Registry for UserRegistry {
         Ok(Some(RegValue { kind: kind.0, data }))
     }
 
-    fn key_exists(&self, key: &str) -> Result<bool, Error> {
-        Ok(open(key, KEY_READ)?.is_some())
+    fn key_exists(self, key: &str) -> Result<bool, Error> {
+        Ok(open(self, key, KEY_READ)?.is_some())
     }
 
-    fn write(&self, key: &str, value: &str, data: &RegValue) -> Result<(), Error> {
+    fn write(self, key: &str, value: &str, data: &RegValue) -> Result<(), Error> {
         allowed(key)?;
         let name = wide(key);
         let mut handle = HKEY::default();
         // SAFETY: name is NUL-terminated and valid for the call; handle is a valid out pointer.
         let code = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                self.0,
                 PCWSTR(name.as_ptr()),
                 None,
                 PCWSTR::null(),
@@ -154,8 +206,8 @@ impl Registry for UserRegistry {
         }
     }
 
-    fn delete_value(&self, key: &str, value: &str) -> Result<(), Error> {
-        let Some(open) = open(key, KEY_WRITE)? else {
+    fn delete_value(self, key: &str, value: &str) -> Result<(), Error> {
+        let Some(open) = open(self, key, KEY_WRITE)? else {
             return Ok(());
         };
         let name = wide(value);
@@ -168,8 +220,8 @@ impl Registry for UserRegistry {
         }
     }
 
-    fn delete_key_if_empty(&self, key: &str) -> Result<bool, Error> {
-        let Some(open) = open(key, KEY_READ)? else {
+    fn delete_key_if_empty(self, key: &str) -> Result<bool, Error> {
+        let Some(open) = open(self, key, KEY_READ)? else {
             return Ok(true);
         };
         let (mut subkeys, mut values) = (0u32, 0u32);
@@ -199,7 +251,7 @@ impl Registry for UserRegistry {
         drop(open);
         let name = wide(key);
         // SAFETY: the key name is NUL-terminated; RegDeleteKeyW fails on keys with subkeys.
-        let code = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(name.as_ptr())) };
+        let code = unsafe { RegDeleteKeyW(self.0, PCWSTR(name.as_ptr())) };
         if code == ERROR_SUCCESS || code == ERROR_FILE_NOT_FOUND {
             Ok(true)
         } else {

@@ -1,0 +1,289 @@
+//! Camera raw files' own previews (#333): the JPEG a camera keeps inside its raw file, found from
+//! the file's structure alone, without a raw decoder.
+//!
+//! - TIFF-structured files (Canon CR2, Nikon NEF, Sony ARW, Adobe DNG, Olympus ORF, Panasonic
+//!   RW2, Pentax PEF and the others below): the JPEGs the directories point to
+//!   ([`crate::exif::jpeg_candidates`]); the largest one an ordinary decoder can show is taken
+//!   (not the raw data some cameras keep in a lossless JPEG). IFD0's orientation says how to turn
+//!   it, its EXIF what the camera was.
+//! - Fujifilm RAF: a whole JPEG, with its own EXIF, at an offset the header gives.
+//! - Canon CR3: the JPEG in its `PRVW` box; orientation and EXIF from its `CMT1`/`CMT2` boxes.
+//!
+//! Every read is bounded: the file's first [`HEAD`] bytes for its structure, the start of each
+//! candidate for its frame header, and the chosen JPEG itself only if it is at most
+//! [`MAX_PREVIEW`]. Damaged files give `None`, never a panic.
+
+use std::io::{Read, Seek, SeekFrom};
+
+use crate::exif::{self, PhotoInfo};
+use crate::photo_header::{box_body, jpeg_info, read_at};
+
+/// Lowercase extensions of the raw files whose previews are read.
+pub const RAW_EXTENSIONS: [&str; 20] = [
+    "3fr", "arw", "cr2", "cr3", "dcr", "dng", "erf", "iiq", "kdc", "mef", "mos", "nef", "nrw",
+    "orf", "pef", "raf", "raw", "rw2", "rwl", "srw",
+];
+
+/// How much of a raw file's start is read for its structure.
+pub const HEAD: u64 = 1024 * 1024;
+/// The largest preview read: a camera's full-size preview is 1 to 8 MB.
+pub const MAX_PREVIEW: u64 = 32 * 1024 * 1024;
+/// A JPEG shorter than this is no preview worth showing.
+const MIN_PREVIEW: u64 = 512;
+/// How far after a CR3's `PRVW` name its JPEG starts at most.
+const PRVW_SEARCH: usize = 64;
+
+/// Whether `ext` (lowercase, without the dot) is a camera raw file's.
+pub fn is_raw_extension(ext: &str) -> bool {
+    RAW_EXTENSIONS.contains(&ext)
+}
+
+/// A raw file's preview, and what the raw file says about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawPreview {
+    /// The JPEG, as stored.
+    pub jpeg: Vec<u8>,
+    /// How to turn it (EXIF orientation, 1 to 8), when the raw file says and the JPEG may not.
+    pub orientation: Option<u16>,
+    /// The raw picture's size as stored (before the orientation), when the file gives it.
+    pub size: Option<(u32, u32)>,
+    /// The camera, lens and exposure from the raw file's EXIF.
+    pub info: Option<PhotoInfo>,
+}
+
+/// The preview `r` (a camera's raw file) holds; `None` when there is none this can find or show.
+pub fn embedded_preview<R: Read + Seek + ?Sized>(r: &mut R) -> Option<RawPreview> {
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    let head = read_at(r, 0, HEAD, len)?;
+    if head.starts_with(b"FUJIFILMCCD-RAW") {
+        return raf(r, &head, len);
+    }
+    if head.get(4..8) == Some(&b"ftyp"[..]) {
+        return cr3(r, &head, len);
+    }
+    tiff(r, &head, len)
+}
+
+fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// The largest viewable JPEG the directories point to.
+fn tiff<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<RawPreview> {
+    let summary = exif::summary(head)?;
+    let (offset, length) = exif::jpeg_candidates(head)
+        .into_iter()
+        .filter(|&(offset, length)| {
+            (MIN_PREVIEW..=MAX_PREVIEW).contains(&length)
+                && offset.checked_add(length).is_some_and(|end| end <= len)
+        })
+        .filter_map(|(offset, length)| {
+            let info = jpeg_info(r, offset, offset + length)?;
+            info.viewable().then(|| {
+                (
+                    u64::from(info.width) * u64::from(info.height),
+                    offset,
+                    length,
+                )
+            })
+        })
+        .max_by_key(|&(area, _, length)| (area, length))
+        .map(|(_, offset, length)| (offset, length))?;
+    Some(RawPreview {
+        jpeg: read_at(r, offset, length, len)?,
+        orientation: summary.orientation,
+        size: summary.size,
+        info: exif::parse(head),
+    })
+}
+
+/// Fujifilm: the JPEG's offset and length are at 84 and 88 of the header, big-endian.
+fn raf<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<RawPreview> {
+    let offset = u64::from(u32_be(head, 84)?);
+    let length = u64::from(u32_be(head, 88)?);
+    if !(MIN_PREVIEW..=MAX_PREVIEW).contains(&length) || offset.checked_add(length)? > len {
+        return None;
+    }
+    jpeg_info(r, offset, offset + length).filter(super::photo_header::JpegInfo::viewable)?;
+    Some(RawPreview {
+        jpeg: read_at(r, offset, length, len)?,
+        // The JPEG carries its own EXIF, orientation included.
+        orientation: None,
+        size: None,
+        info: None,
+    })
+}
+
+/// Canon CR3: the `PRVW` box's JPEG, its length in the four bytes before it.
+fn cr3<R: Read + Seek + ?Sized>(r: &mut R, head: &[u8], len: u64) -> Option<RawPreview> {
+    let name = head.windows(4).position(|w| w == b"PRVW")?;
+    let search = head.get(name + 4..(name + 4 + PRVW_SEARCH).min(head.len()))?;
+    let soi = name + 4 + search.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    let length = u64::from(u32_be(head, soi.checked_sub(4)?)?);
+    let offset = soi as u64;
+    if !(MIN_PREVIEW..=MAX_PREVIEW).contains(&length) || offset.checked_add(length)? > len {
+        return None;
+    }
+    jpeg_info(r, offset, offset + length).filter(super::photo_header::JpegInfo::viewable)?;
+    let main = box_body(head, *b"CMT1");
+    let exif_fields = box_body(head, *b"CMT2");
+    let summary = main.and_then(exif::summary).unwrap_or_default();
+    let camera = main.and_then(exif::parse);
+    let shot = exif_fields.and_then(exif::parse);
+    let info = match (camera, shot) {
+        (Some(camera), Some(shot)) => Some(PhotoInfo {
+            camera: camera.camera,
+            ..shot
+        }),
+        (camera, shot) => shot.or(camera),
+    };
+    Some(RawPreview {
+        jpeg: read_at(r, offset, length, len)?,
+        orientation: summary.orientation,
+        size: summary.size,
+        info,
+    })
+}
+
+/// Test fixtures: raw files' structure around a JPEG, built in code.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
+    /// A little-endian TIFF-structured raw file: IFD0 with an orientation and a small preview
+    /// (`thumb`) through its JPEG fields, and a SubIFD with the bigger one (`preview`) as a
+    /// single JPEG strip; the raw data's lossless JPEG (`sensor`) in a third directory chained
+    /// after IFD0.
+    pub fn tiff_raw(orientation: u16, thumb: &[u8], preview: &[u8], sensor: &[u8]) -> Vec<u8> {
+        fn entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: u32) {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        let len = |b: &[u8]| u32::try_from(b.len()).unwrap_or(0);
+        // header 8 | IFD0 (4 entries) | SubIFD (3 entries) | IFD1 (3 entries) | data
+        let ifd0_at = 8u32;
+        let sub_at = ifd0_at + 2 + 4 * 12 + 4;
+        let ifd1_at = sub_at + 2 + 3 * 12 + 4;
+        let thumb_at = ifd1_at + 2 + 3 * 12 + 4;
+        let preview_at = thumb_at + len(thumb);
+        let sensor_at = preview_at + len(preview);
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&ifd0_at.to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        entry(&mut out, 0x0112, 3, 1, u32::from(orientation));
+        entry(&mut out, 0x014A, 4, 1, sub_at);
+        entry(&mut out, 0x0201, 4, 1, thumb_at);
+        entry(&mut out, 0x0202, 4, 1, len(thumb));
+        out.extend_from_slice(&ifd1_at.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        entry(&mut out, 0x0103, 3, 1, 7);
+        entry(&mut out, 0x0111, 4, 1, preview_at);
+        entry(&mut out, 0x0117, 4, 1, len(preview));
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        entry(&mut out, 0x0103, 3, 1, 7);
+        entry(&mut out, 0x0111, 4, 1, sensor_at);
+        entry(&mut out, 0x0117, 4, 1, len(sensor));
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(thumb);
+        out.extend_from_slice(preview);
+        out.extend_from_slice(sensor);
+        out
+    }
+
+    /// A Fujifilm RAF: the header, then `jpeg` at the offset it names.
+    pub fn raf(jpeg: &[u8]) -> Vec<u8> {
+        let mut out = b"FUJIFILMCCD-RAW 0201FF383501".to_vec();
+        out.resize(100, 0);
+        let offset = 100u32;
+        out[84..88].copy_from_slice(&offset.to_be_bytes());
+        out[88..92].copy_from_slice(&u32::try_from(jpeg.len()).unwrap_or(0).to_be_bytes());
+        out.extend_from_slice(jpeg);
+        out
+    }
+
+    /// A Canon CR3's start: `ftyp`, a `CMT1` box with `cmt1` (a TIFF block), then the `PRVW` box
+    /// with `jpeg`.
+    pub fn cr3(cmt1: &[u8], jpeg: &[u8]) -> Vec<u8> {
+        let size = |n: usize| u32::try_from(n).unwrap_or(0).to_be_bytes();
+        let mut out = Vec::new();
+        out.extend_from_slice(&size(16));
+        out.extend_from_slice(b"ftypcrx \0\0\0\x01");
+        out.extend_from_slice(&size(8 + cmt1.len()));
+        out.extend_from_slice(b"CMT1");
+        out.extend_from_slice(cmt1);
+        out.extend_from_slice(&size(8 + 16 + jpeg.len()));
+        out.extend_from_slice(b"PRVW");
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        out.extend_from_slice(&[0x06, 0x54, 0x04, 0x38, 0, 1]);
+        out.extend_from_slice(&size(jpeg.len()));
+        out.extend_from_slice(jpeg);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{cr3, raf, tiff_raw};
+    use super::*;
+    use crate::photo_header::fixtures::{jpeg_head, tiff_block};
+    use std::io::Cursor;
+
+    /// A JPEG of `w`×`h` padded to at least the smallest preview.
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = jpeg_head(w, h, None);
+        let end = out.split_off(out.len() - 2);
+        out.resize(usize::try_from(MIN_PREVIEW).unwrap() + 100, 0);
+        out.extend(end);
+        out
+    }
+
+    fn lossless(w: u16, h: u16) -> Vec<u8> {
+        let mut out = jpeg(w, h);
+        let sof = out.windows(2).position(|x| x == [0xFF, 0xC0]).unwrap();
+        out[sof + 1] = 0xC3;
+        out
+    }
+
+    #[test]
+    fn a_tiff_raw_gives_its_largest_viewable_preview_and_orientation() {
+        let preview = jpeg(1620, 1080);
+        let file = tiff_raw(8, &jpeg(160, 120), &preview, &lossless(6000, 4000));
+        let got = embedded_preview(&mut Cursor::new(file)).unwrap();
+        assert_eq!(got.jpeg, preview, "the bigger preview, not the sensor data");
+        assert_eq!(got.orientation, Some(8));
+    }
+
+    #[test]
+    fn a_raf_gives_the_jpeg_its_header_names() {
+        let preview = jpeg(1920, 1280);
+        let got = embedded_preview(&mut Cursor::new(raf(&preview))).unwrap();
+        assert_eq!(got.jpeg, preview);
+        assert_eq!(got.orientation, None);
+    }
+
+    #[test]
+    fn a_cr3_gives_its_prvw_jpeg_and_cmt1_orientation() {
+        let preview = jpeg(1620, 1080);
+        let cmt1 = tiff_block(6000, 4000, 6, "2026:03:04 05:06:07");
+        let got = embedded_preview(&mut Cursor::new(cr3(&cmt1, &preview))).unwrap();
+        assert_eq!(got.jpeg, preview);
+        assert_eq!(got.orientation, Some(6));
+        assert_eq!(got.size, Some((6000, 4000)));
+    }
+
+    #[test]
+    fn files_without_a_preview_give_nothing() {
+        assert_eq!(embedded_preview(&mut Cursor::new(b"II*\0".to_vec())), None);
+        assert_eq!(embedded_preview(&mut Cursor::new(Vec::<u8>::new())), None);
+        // Only the sensor's lossless JPEG.
+        let file = tiff_raw(1, &[], &[], &lossless(100, 100));
+        assert_eq!(embedded_preview(&mut Cursor::new(file)), None);
+        // A preview pointing past the end of the file.
+        let mut cut = tiff_raw(1, &[], &jpeg(100, 100), &[]);
+        cut.truncate(cut.len() - 10);
+        assert_eq!(embedded_preview(&mut Cursor::new(cut)), None);
+        assert!(is_raw_extension("cr3") && is_raw_extension("nef"));
+        assert!(!is_raw_extension("jpg") && !is_raw_extension("NEF"));
+    }
+}

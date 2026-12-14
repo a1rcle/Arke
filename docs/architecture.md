@@ -14,14 +14,18 @@ it that way. [CONTRIBUTING.md](../CONTRIBUTING.md) has the ground rules for the 
 | `arke-remote` | SFTP, WebDAV and phones behind the `Fs` trait | core |
 | `arke-ui` | The design system and GPUI widgets: theme, icons, motion, text input, popups | core |
 | `arke-platform` | What the app asks of the operating system, behind neutral types | core, remote |
-| `arke-indexd` | The optional search service (NTFS MFT and USN journal) | core |
+| `arke-indexd` | The optional search service (Windows: the NTFS MFT and USN journal; Linux: fanotify and a journal of its own) | core |
+| `arke-video` | What Arke and its video host share: the protocol, the host's loop, and on Linux the frames' shared memory and the socket that hands it over | nothing of Arke |
 | `arke-app` | The app: windows, tabs, panes, settings, and the glue to the platform layer | all of the above |
+| `arke-video-host` | `arke-video-host`, Linux's video host: plays Quick Look's videos with GStreamer, and reads videos' details and thumbnails where the desktop has no tool for them | video |
 
 `arke-app` is a library (`arke_app`); `arke.exe` is a `main.rs` that calls `arke_app::run`, so
 tests and benchmarks use the same code.
 
 Dependencies only point down the table. Nothing depends on `arke-app`, and only `arke-app` and
 `arke-ui` depend on GPUI. Cargo enforces both: a crate can't name what it doesn't depend on.
+`arke-video-host` is a program of its own, installed beside `arke` on Linux: the only one that
+links GStreamer, so `arke` starts where GStreamer isn't installed (`crates/app/src/video_host.rs`).
 
 GPUI and its Windows platform are patched copies of the crates.io packages in `third_party/`;
 the changes are kept as patch files there, and `cargo xtask gpui-patches check` compares the
@@ -47,9 +51,20 @@ When the platform needs something of the app (a setting, translated words, the v
 passes it in. The text users see for a platform error is the app's: `PlatformError` converts to
 `ShellError`, whose messages are in the app's locales.
 
-Code that only exists on Windows by nature (the uninstaller, the legacy tools) is declared under
+Code that only exists on Windows by nature (the uninstaller, the legacy tools, the menu and
+thumbnail host processes that keep shell extensions and decoders out of Arke) is declared under
 `#[cfg(windows)]` and may call `arke_platform::windows` directly. Everything else goes through the
 facades, so a port adds modules instead of editing shared code.
+
+On systems Arke isn't ported to, the facades take stand-ins by the same names from
+`crates/app/src/platform/unported.rs`: they find nothing, do nothing, or fail as unsupported, so
+the app builds there and shared code can't come to depend on Windows unnoticed. A port replaces
+them with a module of its own.
+
+The title bar and frame Arke draws go through `arke_ui::chrome`: an element marks itself as a drag
+area or a caption button with `caption_area`, which on Windows answers the system's hit test and
+elsewhere moves, maximizes and closes the window from the mouse events; `resize_frame` gives a
+window with client-side decorations edges to resize it by.
 
 ## Shared helpers
 
@@ -57,7 +72,8 @@ Use these instead of writing another copy:
 
 - `arke_core::wide(s)`: a NUL-terminated UTF-16 string for the Windows API.
 - `arke_platform::spawn_thread(name, f)`: a named background thread whose spawn failure is logged.
-- `arke_platform::paths`: Arke's folders under `%APPDATA%` and `%LOCALAPPDATA%`.
+- `arke_platform::paths`: Arke's folders under `%APPDATA%` and `%LOCALAPPDATA%` (the XDG config,
+  state and cache folders elsewhere).
 
 ## Components
 
@@ -102,4 +118,7 @@ it can't be used; the others take `wash` under the pointer and `wash_strong` whi
   is on the list of those that stay local, with its reason); no source names one particular
   third-party program.
 - **CI:** the portable crates (`arke-core`, `arke-formats`, `arke-notes`, `arke-remote`,
-  `arke-platform`) are also checked on Linux, so Windows-only code can't slip into them unnoticed.
+  `arke-platform`, and `arke-ui` with GPUI's Linux platform) and the app are also checked on
+  Linux, so Windows-only code can't slip into shared code unnoticed. The app builds there on the
+  platform layer's stand-ins (`platform/unported.rs`), which answer "unsupported"; its build
+  script stops on other systems unless `ARKE_UNPORTED=1` is set.

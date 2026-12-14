@@ -12,6 +12,14 @@
 //! - Every empty part of the row (between controls, above and below them) drags the window; a
 //!   double click there maximizes it.
 //!
+//! With the tab strip in the title bar ([`tabs_in_title_bar`], tabs on top), the window draws the
+//! title row itself (`workspace/title_bar.rs`) and this one isn't drawn: the search moves into
+//! each pane's path box, as Files' Omnibar. The box shows the path with a magnifier at its end;
+//! the magnifier or Ctrl+F turns the same box, at the same width, into the search box, with the
+//! scope chip at its start and a × at its end that clears the search and brings the path back.
+//! While it holds a query it stays the search; Esc in the empty box or Ctrl+L goes back to the
+//! path. Each pane of a split has its own.
+//!
 //! Pane row (the first row of each pane's paper): Up, the path bar, the folder's or the
 //! selection's buttons, and the view buttons. What the pane is filtered or searched for shows in
 //! the search box (its tokens and scope, `explorer/search_tokens.rs`), not here. The item count and
@@ -33,10 +41,158 @@ use rust_i18n::t;
 
 use super::layout::{self, SearchBox};
 use super::scope::Scope;
-use super::{Explorer, ExplorerEvent, GoUp};
+use super::{Explorer, ExplorerEvent, FocusFilter, GoUp};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::chrome::ChromeExt as _;
 use crate::theme;
+use crate::workspace::TooltipBelowExt as _;
+
+/// Set while this Arke runs as administrator beside a desktop that doesn't (#955). It never
+/// becomes the resident Arke, so every folder another program opens as administrator gets a window
+/// of its own: [`admin_mark`] says so.
+pub(crate) struct AdminAlone;
+
+impl gpui::Global for AdminAlone {}
+
+/// Windows' shield in the title row, which says on hover that Arke runs as administrator and what
+/// that means.
+fn admin_mark() -> AnyElement {
+    let text = t!("title.admin");
+    div()
+        .id("admin-mark")
+        .debug_selector(|| "admin-mark".to_owned())
+        .a11y(gpui::Role::Image, text.to_string())
+        .relative()
+        .flex_none()
+        .size(theme::h_ctl())
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(crate::components::uac_shield(theme::icon()))
+        .tooltip_below(text.into_owned())
+        .into_any_element()
+}
+
+/// The tab strip is drawn in the title bar (tabs on top, placed there): the window draws the
+/// title row, and the search is in each pane's path box.
+pub(crate) fn tabs_in_title_bar(cx: &gpui::App) -> bool {
+    cx.try_global::<crate::settings::GlobalSettings>()
+        .is_some_and(|g| tabs_in_title_bar_of(&g.0.read(cx).settings))
+}
+
+/// [`tabs_in_title_bar`] for `settings`.
+pub(crate) fn tabs_in_title_bar_of(settings: &crate::settings::Settings) -> bool {
+    settings.tab_layout == crate::settings::TabLayout::Horizontal
+        && settings.tab_strip_place == crate::settings::TabStripPlace::TitleBar
+}
+
+/// Where the active pane's path box was drawn last, and its pane bar. The pages with a search box
+/// of their own (Settings, Home, the Recycle Bin) draw it as far into their first row as the path
+/// box is into the pane bar, with the tabs in the title bar ([`page_search_row`]): where a folder
+/// tab's path box is, however far the sidebar reaches now.
+/// And, with the tabs not in the title bar, where the active pane's search box was drawn last in
+/// the title row (`title`: its distance from the row's start and its width), where the pages put
+/// theirs in their own title row ([`title_search_place`]).
+#[derive(Clone, Default)]
+struct PathBoxSlot {
+    path: Rc<Cell<Bounds<Pixels>>>,
+    bar: Rc<Cell<Bounds<Pixels>>>,
+    title: Rc<Cell<Option<TitlePlace>>>,
+}
+
+impl gpui::Global for PathBoxSlot {}
+
+/// Where a folder tab drew its search box in the title row, and how wide the row and the window
+/// were then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TitlePlace {
+    /// From the row's start.
+    inset: Pixels,
+    width: Pixels,
+    row: Pixels,
+    window: Pixels,
+}
+
+/// Where a page's own title row puts its search box: as far into the row (from where the page's
+/// name starts) and as wide as a folder tab's search box was drawn last, so switching between
+/// them leaves it in place. `None` before a folder's title row was drawn.
+///
+/// A window resized on a page since (maximized there) has a wider or narrower row than the
+/// folder's was: the box keeps to its middle as the folder's would, at the width the folder's
+/// would have at rest, rather than stay where the old row had it.
+pub(crate) fn title_search_place(window: &Window, cx: &gpui::App) -> Option<(Pixels, Pixels)> {
+    let place = cx.try_global::<PathBoxSlot>()?.title.get()?;
+    Some(place.resized(window.viewport_size().width))
+}
+
+impl TitlePlace {
+    /// The place in a window `window` wide, the row wider or narrower by as much.
+    fn resized(self, window: Pixels) -> (Pixels, Pixels) {
+        let grown = window - self.window;
+        if grown == px(0.) {
+            return (self.inset, self.width);
+        }
+        let rest = |row: Pixels| (row * SEARCH_SHARE).clamp(search_rest_min(), search_rest_max());
+        let row = (self.row + grown).max(px(0.));
+        let at_rest = (self.width - rest(self.row)).abs() < px(0.5);
+        let width = if at_rest { rest(row) } else { self.width };
+        let inset = self.inset + (grown - (width - self.width)) / 2.;
+        (inset.max(px(0.)), width)
+    }
+}
+
+/// How wide a page's name is drawn in its title row (strong, at the row's text size).
+pub(crate) fn title_name_width(name: &str, window: &Window) -> Pixels {
+    text_width(name, theme::fs_14(), theme::FW_STRONG, window)
+}
+
+/// Where a page's search box goes with the tabs in the title bar: its distance from the page's
+/// left edge and its width, those of the folder tab's path box in its pane bar as last drawn.
+/// Before any folder was drawn, the pane row's usual start (padding, Up, gap) and a usual width.
+fn page_search_slot(cx: &gpui::App) -> (Pixels, Pixels) {
+    let bounds = cx
+        .try_global::<PathBoxSlot>()
+        .map(|slot| (slot.path.get(), slot.bar.get()))
+        .filter(|(path, _)| path.size.width > px(0.));
+    match bounds {
+        Some((path, bar)) => ((path.left() - bar.left()).max(px(0.)), path.size.width),
+        None => (
+            theme::s_8() + theme::h_ctl() + theme::s_4(),
+            theme::scaled_px(280.),
+        ),
+    }
+}
+
+/// A page's first row with the tabs in the title bar (the page draws it as the first row of its
+/// paper): its `search` box where a folder tab's path box is, at the same left edge, height and
+/// width, and `end` after it. Without the tabs in the title bar the page keeps its search box in
+/// its own title row.
+pub(crate) fn page_search_row(
+    search: AnyElement,
+    end: impl IntoIterator<Item = AnyElement>,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let (inset, width) = page_search_slot(cx);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(theme::s_4())
+        .h(theme::h_ctx())
+        .pl(inset)
+        .pr(theme::s_12())
+        .child(
+            div()
+                .w(width)
+                .min_w(theme::h_ctl() * 3.)
+                .flex_shrink(1.)
+                .child(search),
+        )
+        // What follows is pushed to the row's end.
+        .child(div().flex_1().min_w_0())
+        .children(end)
+}
 
 /// Share of the title row the search box takes at rest.
 const SEARCH_SHARE: f32 = 0.45;
@@ -87,13 +243,29 @@ pub(crate) struct TopRow {
     /// Where a press on the search box began while it wasn't being typed in: dragging away from
     /// it moves the window, like the rest of the title bar.
     search_press: Option<Point<Pixels>>,
+    /// The search box was being typed in when the last press on it began.
+    search_typing_on_press: bool,
     /// What the search box's placeholder was made for: the scope, the folder it names, and
     /// whether it is the short one.
     placeholder_for: Option<(Scope, Option<String>, bool)>,
+    /// What the path box showed at the last frame (`true`: the search), to tell a screen reader
+    /// when it switches.
+    path_shown: Option<bool>,
+    /// What a screen reader was told at the last switch.
+    path_said: Option<String>,
 }
 
 /// Records `bounds` of the element it's drawn in; draws once more when they change (they don't
 /// depend on what's drawn with them, so this settles at once).
+impl Explorer {
+    /// Notes where the pane bar is drawn, for the pages' search box ([`PathBoxSlot`]): the
+    /// active pane's, with the search in the path box. Its parent must be `relative`.
+    pub(super) fn measure_pane_bar(&self, cx: &mut gpui::App) -> Option<AnyElement> {
+        (self.display.search_in_path && self.pane.active)
+            .then(|| measure(&cx.default_global::<PathBoxSlot>().bar))
+    }
+}
+
 fn measure(cell: &Rc<Cell<Bounds<Pixels>>>) -> AnyElement {
     let cell = Rc::clone(cell);
     canvas(
@@ -104,7 +276,10 @@ fn measure(cell: &Rc<Cell<Bounds<Pixels>>>) -> AnyElement {
         },
         |_, (), _, _| {},
     )
+    // From the element's corner, not where its padding starts its content.
     .absolute()
+    .top_0()
+    .left_0()
     .size_full()
     .into_any_element()
 }
@@ -122,7 +297,7 @@ impl Explorer {
             return SearchBox::Typing;
         }
         SearchBox::Idle {
-            text: !self.query.is_empty() || self.search.mode,
+            text: !self.query.is_empty() || self.search.mode || self.search.waiting.is_some(),
         }
     }
 
@@ -205,7 +380,12 @@ impl Explorer {
 
     /// The search box's placeholder for the scope in use (see [`Self::filter_placeholder`]); a
     /// box too narrow for the full one shows the short one.
-    fn sync_search_placeholder(&mut self, width: Pixels, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_search_placeholder(
+        &mut self,
+        width: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         let locale = rust_i18n::locale();
         let full = self.filter_placeholder(&locale, false);
         let normal = gpui::FontWeight::NORMAL;
@@ -260,6 +440,16 @@ impl Explorer {
             let last = (middle.right() - width).max(middle.left());
             centered.clamp(middle.left(), last) - middle.left()
         });
+        // Where the pages put their search box in their own title row (`title_search_place`).
+        if let Some(lead) = lead {
+            let place = TitlePlace {
+                inset: middle.left() - row.left() + lead,
+                width,
+                row: row.size.width,
+                window: window.viewport_size().width,
+            };
+            cx.default_global::<PathBoxSlot>().title.set(Some(place));
+        }
         let mut controls: Vec<AnyElement> = Vec::new();
         controls.push(
             div()
@@ -283,6 +473,7 @@ impl Explorer {
             self.render_op_center(window, cx)
                 .map(IntoElement::into_any_element),
         );
+        controls.extend(cx.has_global::<AdminAlone>().then(admin_mark));
         // The window buttons and the space after them, which the bands above and below the
         // controls leave alone (maximized, the buttons reach up to the screen edge).
         let caption_w = theme::h_ctl() * 3. + theme::s_2() * 2. + theme::s_8();
@@ -312,6 +503,22 @@ impl Explorer {
         .into_any_element()
     }
 
+    /// The operations button (the progress ring and its list) for the window's own title row,
+    /// with the tab strip in the title bar (`workspace/title_bar.rs`), and [`admin_mark`]; none
+    /// without jobs or the mark.
+    pub(crate) fn render_title_ops(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ops = self.render_op_center(window, cx);
+        if !cx.has_global::<AdminAlone>() {
+            return ops;
+        }
+        let both = div().flex().flex_none().items_center().gap(theme::s_2());
+        Some(both.children(ops).child(admin_mark()).into_any_element())
+    }
+
     /// The search box with the pane's commands (it's drawn in the title row, outside the pane).
     fn render_search(
         &mut self,
@@ -325,12 +532,12 @@ impl Explorer {
             .key_context("Explorer")
             .map(|d| Self::root_actions(d, cx))
             .flex_none()
-            .child(self.render_filter_box(state, width, window, cx))
+            .child(self.render_filter_box(state, width, false, window, cx))
             .into_any_element()
     }
 
-    /// Empty title bar between controls: drags the window and maximizes on double click (the
-    /// system handles both through the caption hit test); right click opens the window menu.
+    /// Empty title bar between controls: drags the window and maximizes on double click
+    /// (`chrome::ChromeExt::caption_area`); right click opens the window menu.
     ///
     /// Only ever a sibling of controls: the system asks GPUI about the topmost window control
     /// area under the pointer, so a drag area around a control would take its clicks.
@@ -342,7 +549,7 @@ impl Explorer {
             .id(id)
             .flex_none()
             .h_full()
-            .window_control_area(gpui::WindowControlArea::Drag)
+            .caption_area(gpui::WindowControlArea::Drag)
             // Click on empty title bar space ends path editing (not consumed, so the window still
             // drags).
             .on_mouse_down(
@@ -393,10 +600,8 @@ impl Explorer {
     ) -> AnyElement {
         // The bar is the pane's own again, not Home's.
         self.path_bar.home = None;
-        let can_up = self
-            .display_path()
-            .and_then(arke_core::path::parent)
-            .is_some();
+        // From a drive's root Up goes to Home (#878).
+        let can_up = self.can_go_up();
         // How the row fits (#388, #474, #528), from the pane's width alone: the path bar keeps
         // its share whatever folder it shows, and collapses levels to fit its box.
         let selecting = !self.search.mode && !self.selection.is_empty();
@@ -406,8 +611,22 @@ impl Explorer {
         // folder.
         let slot = self.path_bar.slot.get();
         let compact = fold.squeezed && slot > px(0.) && slot < path_compact_below();
+        // Tabs in the title bar: the path box doubles as the search box, in the same slot.
+        let search = self.path_shows_search(window, cx);
+        self.note_path_mode(self.display.search_in_path.then_some(search));
+        // What screen readers are told: a button of the row moved or was hidden (R-2), else the
+        // path box switched between the path and the search.
+        let said = self
+            .toolbar
+            .said
+            .clone()
+            .or_else(|| self.top_row.path_said.clone());
         // The path bar is a stop of its own: built before the row's buttons are recorded.
-        let path = self.render_path_slot(compact, window, cx);
+        let path = self.render_path_slot(compact, search, window, cx);
+        // The active pane's path box is where the pages put their search box (tabs in the title
+        // bar).
+        let path_box = (self.display.search_in_path && self.pane.active)
+            .then(|| cx.default_global::<PathBoxSlot>().clone());
         // The row's buttons are recorded as they are built (see `explorer/toolbar.rs`).
         let held = self.toolbar.focus.is_focused(window);
         self.toolbar
@@ -432,10 +651,13 @@ impl Explorer {
             window.request_animation_frame();
         }
         let this = cx.entity().downgrade();
-        div()
+        // A right click no button of the row takes (Up, the room around it) opens the bar's menu
+        // too, so "Edit layout…" is within reach of the whole bar.
+        Self::bar_space(div(), cx)
             .id("pane-row")
             .debug_selector(|| "pane-row".to_owned())
             .a11y(gpui::Role::Toolbar, t!("a11y.toolbar"))
+            .a11y_announce(|| said)
             // Only while F6 put the keyboard here, so a click leaves it where it was.
             .when(held, |d| {
                 d.key_context("Toolbar")
@@ -455,6 +677,7 @@ impl Explorer {
             .child(up)
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_w(if self.pane.split {
@@ -463,6 +686,9 @@ impl Explorer {
                         path_min()
                     })
                     .h_full()
+                    // The path box keeps its own menus: what it doesn't take stays its own.
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .children(path_box.as_ref().map(|slot| measure(&slot.path)))
                     .child(path),
             )
             .child(info)
@@ -476,18 +702,27 @@ impl Explorer {
     /// height. Typing a path there and pressing Enter opens it in this tab, as a folder picked
     /// on Home does; leaving the bar gives the keyboard back to the page (its focus is `home`).
     /// With the bar's menus and suggestions, which the pane draws with its list otherwise.
+    /// `search`: Home's own search box, at the end of the row as File Explorer has it after its
+    /// address bar (with the tabs in the title bar, where Home has no title row of its own).
     pub(crate) fn render_home_path_row(
         &mut self,
         home: FocusHandle,
+        search: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.path_bar.home = Some(home);
-        let path = self.render_path_slot(false, window, cx);
+        let path = self.render_path_slot(false, false, window, cx);
         let overlays = self.render_path_overlays(window, cx);
         let up = super::ghost_button("up", Icon::ArrowUp, false, t!("nav.up"), |_, _, _| {})
             .into_any_element();
-        div()
+        // The navigation group where a folder's pane bar has it (moved there, or there because
+        // the sidebar isn't drawn): Back steps through the pane's history, Home included, as
+        // Alt+Left does here. Not while the layout editor is open, which arranges the pane bar.
+        let nav = (self.display.bar.nav_in_pane(false) && !crate::layout::marks::on())
+            .then(|| self.render_pane_nav(cx))
+            .flatten();
+        let row = div()
             .id("home-path-row")
             .debug_selector(|| "home-path-row".to_owned())
             .a11y(gpui::Role::Toolbar, t!("a11y.toolbar"))
@@ -500,8 +735,113 @@ impl Explorer {
             .pr(theme::s_12())
             .child(up)
             .child(div().flex().flex_1().min_w(path_min()).h_full().child(path))
-            .children(overlays)
+            .children(search.map(crate::page_filter::title_slot))
+            .children(overlays);
+        match nav {
+            // Laid out as the pane bar lays out the group and its row, so the path box is where
+            // a folder's is.
+            Some(nav) => div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .pl(theme::s_8())
+                .child(nav)
+                .child(div().flex_1().min_w_0().flex().flex_col().child(row))
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
+    }
+
+    // ───────────────────────── The search in the path box ─────────────────────────
+
+    /// The search holds something: text, conditions, results, or a scope waiting for the first
+    /// character.
+    pub(super) const fn search_held(&self) -> bool {
+        !self.query.is_empty()
+            || !self.filter_terms.is_empty()
+            || self.search.mode
+            || self.search.waiting.is_some()
+    }
+
+    /// Tabs in the title bar: whether this pane's path box shows the search box now (see the
+    /// module docs). It does while the search has the keyboard (its magnifier, Ctrl+F and the
+    /// other keys that search put it there) or holds a query; not while the path is being typed.
+    /// Left with nothing in it, it goes back to the path.
+    fn path_shows_search(&self, window: &Window, cx: &gpui::App) -> bool {
+        if !self.display.search_in_path || self.path_bar.editing {
+            return false;
+        }
+        let in_use = self.search_box_state(window, cx) == SearchBox::Typing
+            || self.filter_input.read(cx).menu_open();
+        in_use || self.search_held()
+    }
+
+    /// Records what the path box shows this frame (`search`, or the path) and, when that just
+    /// switched, what a screen reader is told: "Search in Downloads", or the address bar's name.
+    /// Without the search in the path box there is nothing to switch.
+    fn note_path_mode(&mut self, search: Option<bool>) {
+        let Some(search) = search else {
+            self.top_row.path_shown = None;
+            self.top_row.path_said = None;
+            return;
+        };
+        let was = self.top_row.path_shown.replace(search);
+        if was.is_some_and(|was| was != search) {
+            self.top_row.path_said = Some(if search {
+                self.search_in_label()
+            } else {
+                t!("a11y.address").into_owned()
+            });
+        }
+    }
+
+    /// What the search box in the path box is read as: where it searches ("Search in
+    /// Downloads").
+    pub(super) fn search_in_label(&self) -> String {
+        t!("search.in_place", place = self.scope_chip_label()).into_owned()
+    }
+
+    /// The magnifier at the end of the path box (tabs in the title bar): opens the search in the
+    /// same box, as Ctrl+F does.
+    pub(super) fn path_search_magnifier(cx: &mut Context<Self>) -> AnyElement {
+        crate::components::IconButton::new("path-search", Icon::Search, t!("filter.placeholder"))
+            .size(crate::components::IconButtonSize::Compact)
+            .into_div()
+            .aria_keyshortcuts("Ctrl+F")
+            .tooltip_below(t!("filter.placeholder").into_owned())
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                // Not a click on the bar, which would start editing the path.
+                cx.stop_propagation();
+                this.focus_filter(&FocusFilter, window, cx);
+            }))
             .into_any_element()
+    }
+
+    /// The × at the end of the search box in the path box: clears the search and brings the path
+    /// back, the keyboard going to the list.
+    pub(super) fn path_search_close(cx: &mut Context<Self>) -> AnyElement {
+        crate::components::IconButton::new(
+            "path-search-close",
+            Icon::Close,
+            t!("search.close_to_path"),
+        )
+        .size(crate::components::IconButtonSize::Compact)
+        .into_div()
+        .tooltip_below(t!("search.close_to_path").into_owned())
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            // Not a click on the box, which would focus it again.
+            cx.stop_propagation();
+            this.close_path_search(window, cx);
+        }))
+        .into_any_element()
+    }
+
+    /// Clears the search in the path box and shows the path again; the keyboard goes to the
+    /// list.
+    pub(super) fn close_path_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_filter(cx);
+        window.focus(&self.list_focus, cx);
+        cx.notify();
     }
 
     // ───────────────────────── The search box holding a query ─────────────────────────
@@ -509,23 +849,26 @@ impl Explorer {
     /// Presses on the search box while it isn't being typed in. Just the magnifier (`collapsed`):
     /// focus on the press, so typing right away goes into the box. Holding a query (`summary`):
     /// the caret goes where it was pressed, as in the box being typed in, and a right-click gives
-    /// its edit menu.
+    /// its edit menu. `moves_window`: the box is in the title row, where dragging it moves the
+    /// window, as the rest of the title bar does; in a pane's path box a drag is a click.
     pub(super) fn search_box_presses(
         el: gpui::Stateful<gpui::Div>,
         collapsed: bool,
         summary: bool,
+        moves_window: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         // Whether the box was being typed in is read before the press reaches the text box,
         // which takes the focus on it.
-        el.capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+        el.capture_any_mouse_down(cx.listener(move |this, e: &MouseDownEvent, window, cx| {
             if e.button == MouseButton::Left {
                 let typing = this
                     .filter_input
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
-                this.top_row.search_press = (!typing).then_some(e.position);
+                this.top_row.search_press = (!typing && moves_window).then_some(e.position);
+                this.top_row.search_typing_on_press = typing;
             }
         }))
         .on_mouse_down(
@@ -533,10 +876,10 @@ impl Explorer {
             cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                 // A press in the box already being typed in only moves the caret; the click
                 // must not select everything over it.
-                let typing = this.top_row.search_press.is_none();
+                let typing = this.top_row.search_typing_on_press;
                 this.top_row.search_focused_on_press = collapsed || summary || typing;
                 if collapsed {
-                    this.focus_filter_input(window, cx);
+                    this.enter_search_box(typing, window, cx);
                 } else if summary {
                     this.search_summary_pressed(e.position, false, window, cx);
                 }
@@ -563,8 +906,10 @@ impl Explorer {
             )
         })
         .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+            // The press already took the focus into the text box, so "was it in the box" is
+            // what the press recorded: not typing, or this wouldn't be the entering click.
             if !std::mem::take(&mut this.top_row.search_focused_on_press) {
-                this.focus_filter_input(window, cx);
+                this.enter_search_box(false, window, cx);
             }
         }))
     }
@@ -659,7 +1004,9 @@ fn text_offset(text: &str, x: Pixels, size: Pixels, window: &Window) -> usize {
         &[run],
         None,
     );
-    text.floor_char_boundary(line.closest_index_for_x(x.max(px(0.))))
+    // Right-to-left text is drawn out of text order (#868).
+    let (offset, _) = crate::text_input::offset_for_x(&line, x.max(px(0.)));
+    text.floor_char_boundary(offset)
 }
 
 /// Width of `text` in the UI font.

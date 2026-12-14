@@ -10,6 +10,7 @@ use std::sync::Arc;
 use arke_core::folder_handler::{self, BackupStore, FileBackup, Registry, VerbMode};
 use gpui::{App, Entity};
 
+use super::machine_class;
 use crate::settings::SettingsStore;
 
 /// Whether the shell reaches Arke's folder-open COM class (`folder_com::works`).
@@ -24,6 +25,9 @@ pub(crate) struct Handler {
     /// Decides whether the folder verbs call Arke over COM (#340); without it (an Arke that is not
     /// resident, which doesn't answer COM) the verbs keep the way they are registered.
     com_check: Option<ComCheck>,
+    /// Where the machine-wide class's jobs go when the setting changes (#451, #629); only the
+    /// resident Arke has them.
+    machine_jobs: Option<flume::Sender<machine_class::Job>>,
 }
 
 impl Handler {
@@ -54,12 +58,20 @@ impl Handler {
             backup,
             exe,
             com_check: None,
+            machine_jobs: None,
         }
     }
 
     /// Lets `check` decide whether the folder verbs use COM each time the handler is registered.
     pub(crate) fn with_com_check(mut self, check: ComCheck) -> Self {
         self.com_check = Some(check);
+        self
+    }
+
+    /// Sends the machine-wide class's jobs to `jobs` as the setting changes
+    /// (`machine_class::job_after`).
+    pub(crate) fn with_machine_jobs(mut self, jobs: flume::Sender<machine_class::Job>) -> Self {
+        self.machine_jobs = Some(jobs);
         self
     }
 
@@ -105,6 +117,32 @@ impl Handler {
             repaired: class.repaired + verbs.repaired,
             dropped: verbs.dropped,
         })
+    }
+
+    /// At startup with the setting on: deletes the per-user COM class and writes it again for
+    /// this exe, before [`Self::sync`] (#750, #793). Every time, not only when it looks wrong:
+    /// once COM failed to start an exe that was gone (a copy run from Downloads and deleted), it
+    /// keeps answering "Class not registered" even after the value names an exe that is there,
+    /// until the key is created anew, and no read tells that apart. One read for the log, a
+    /// delete and a write, on this thread. Arke's class object is registered by then, so a
+    /// request in between still reaches this Arke. Another copy of Arke that registered last
+    /// gives way to the copy that runs, as `sync` always did: the setting is the same for every
+    /// copy of this account (a portable copy never gets here).
+    pub(crate) fn repair_com_server(&self) {
+        let exists = |path: &Path| path.exists();
+        let server = match folder_handler::com_server(&*self.registry, &self.exe, &exists) {
+            Ok(server) => format!("{server:?}"),
+            Err(err) => format!("unreadable: {err}"),
+        };
+        match folder_handler::repair_com_class(&*self.registry, &*self.backup, &self.exe) {
+            Ok(_) => log::info!(
+                "folder handler: COM class written anew (was {server}) for {}",
+                self.exe.display()
+            ),
+            Err(err) => {
+                log::warn!("folder handler: cannot write the COM class anew ({server}): {err}");
+            }
+        }
     }
 
     /// Makes the registry match `wanted`: on registers (or repairs) the handler, Win+E included
@@ -186,16 +224,30 @@ fn allowed_here(is_set: impl Fn(&str) -> bool) -> bool {
 
 /// Follows the setting for the rest of the run. The registry work happens on its own thread; only
 /// the latest wish counts. At startup with the setting on, the registration is verified and
-/// repaired (an exe that moved), with it off a leftover registration is undone.
+/// repaired (an exe that moved, a COM class that starts no Arke), with it off a leftover
+/// registration is undone.
 pub(crate) fn follow_setting(store: &Entity<SettingsStore>, handler: Handler, cx: &mut App) {
     let (tx, rx) = flume::unbounded::<(bool, bool)>();
     let handler = Arc::new(handler);
     crate::platform::spawn_thread("folder-handler", move || {
+        // What the last sync made of the setting; `None` before the first, at startup.
+        let mut last: Option<bool> = None;
         while let Ok(mut wanted) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 wanted = newer;
             }
+            if last.is_none() && wanted.0 {
+                handler.repair_com_server();
+            }
             handler.sync(wanted.0, wanted.1);
+            // The per-user registration first; then, on a thread of its own as it may wait for
+            // an approval prompt, the machine-wide class.
+            if let Some(job) = machine_class::job_after(last, wanted.0)
+                && let Some(jobs) = &handler.machine_jobs
+            {
+                let _ = jobs.send(job);
+            }
+            last = Some(wanted.0);
         }
     });
     let mut applied: Option<(bool, bool)> = None;
@@ -228,8 +280,14 @@ pub(crate) fn follow_registration(store: &Entity<SettingsStore>, resident: bool,
     let Some(handler) = Handler::real() else {
         return;
     };
+    // Only the resident Arke asks for approval to register the class machine-wide: one prompt
+    // for one change, whichever window it was made in.
     let handler = if resident {
-        handler.with_com_check(Arc::new(super::folder_com::works))
+        let machine = Arc::new(machine_class::SystemMachine::new(handler.exe.clone()));
+        let jobs = machine_class::start(machine, cx);
+        handler
+            .with_com_check(Arc::new(super::folder_com::works))
+            .with_machine_jobs(jobs)
     } else {
         handler
     };
@@ -243,24 +301,42 @@ pub(crate) fn describe() -> Vec<String> {
         return Vec::new();
     };
     let mut lines = folder_handler::describe(&super::registry::UserRegistry, &exe);
-    // Where this is on, Win+E skips the registration and Arke takes it with a hook (#34).
+    // Where this is on, Win+E skips the registration and Arke takes it with a hook (#34); what
+    // the check read, for a PC where Win+E skips it without the sign (#1384).
     lines.push(format!(
-        "- Windows sends Win+E straight to File Explorer: {}",
-        super::e_hook::direct_launch_active()
+        "- Windows sends Win+E straight to File Explorer: {} ({})",
+        super::e_hook::direct_launch_active(),
+        super::e_hook::direct_launch_details()
     ));
     lines
 }
 
 /// `arke --restore-explorer`: undoes the registration and turns the setting off so it is not
 /// registered again at the next start. Returns whether everything worked.
+///
+/// The one time a portable copy changes the registry (#345): it may be the only Arke left when
+/// the one that opened folders was deleted, and then no folder opens. What it undoes is the other
+/// copy's, so it goes by that one's backup and settings in `%APPDATA%\Arke`, not its own.
 pub(crate) fn restore_cli() -> bool {
-    let restored = match Handler::real() {
-        Some(handler) => handler.restore(),
-        None => false,
+    if !allowed_here(|name| std::env::var_os(name).is_some()) {
+        return false;
+    }
+    let (Ok(exe), Some(roaming)) = (std::env::current_exe(), crate::paths::roaming_root()) else {
+        return false;
     };
-    let setting = crate::settings::default_path()
-        .is_none_or(|path| crate::settings::turn_off_takeover(&path));
-    restored && setting
+    restore_from(
+        Arc::new(super::registry::UserRegistry),
+        &roaming.join(crate::paths::APP_DIR),
+        exe,
+    )
+}
+
+/// Undoes the registration by the backup in the settings folder `dir`, and turns the setting
+/// there off.
+fn restore_from(registry: Arc<dyn Registry>, dir: &Path, exe: PathBuf) -> bool {
+    let backup = Arc::new(FileBackup(dir.join(folder_handler::BACKUP_FILE)));
+    let restored = Handler::new(registry, backup, exe).restore();
+    crate::settings::turn_off_takeover(&dir.join("settings.json")) && restored
 }
 
 /// Why File Explorer could not be made the folder handler again.
@@ -278,6 +354,9 @@ pub(crate) fn restore_folder_handler() -> Result<(), RestoreError> {
     let Some(handler) = Handler::real() else {
         return Ok(());
     };
+    // What Arke registered machine-wide for this exe goes too (#451, #629): one approval prompt
+    // when there is something; declined, it stays, harmless on its own.
+    machine_class::remove_for_uninstall(&handler.exe);
     if handler.restore() {
         Ok(())
     } else {
@@ -317,6 +396,36 @@ mod tests {
         assert!(allowed_here(|_| false));
         assert!(!allowed_here(|n| n == "ARKE_TAKEOVER_TEST_ROOT"));
         assert!(!allowed_here(|n| n == "ARKE_NO_FOLDER_HANDLER"));
+    }
+
+    /// `--restore-explorer` from another copy of Arke (a portable one) undoes what a deleted copy
+    /// registered, by that copy's backup, and turns its setting off so it doesn't come back.
+    #[test]
+    fn another_copy_restores_by_the_backup_and_settings_it_finds() {
+        let reg = Arc::new(MemoryRegistry::default());
+        reg.put(DIR_CMD, "", r#""D:\Other\fm.exe" "%1""#);
+        let before = reg.snapshot();
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = tmp.path().join("settings.json");
+        std::fs::write(&settings, r#"{"open_folders_in_arke":true}"#).unwrap();
+        let backup = FileBackup(tmp.path().join(folder_handler::BACKUP_FILE));
+        let gone = Path::new(r"C:\Gone\arke.exe");
+        folder_handler::apply_mode(&*reg, &backup, gone, true, VerbMode::Command).unwrap();
+        assert!(reg.text(DIR_CMD, "").is_some_and(|t| t.contains("Gone")));
+
+        assert!(restore_from(
+            Arc::clone(&reg) as Arc<dyn Registry>,
+            tmp.path(),
+            PathBuf::from(r"E:\usb\arke.exe"),
+        ));
+        assert_eq!(reg.snapshot(), before);
+        assert!(backup.load().unwrap().is_none());
+        let saved = std::fs::read_to_string(&settings).unwrap();
+        assert!(
+            !saved.contains(r#""open_folders_in_arke": true"#),
+            "{saved}"
+        );
+        assert!(!saved.contains(r#""open_folders_in_arke":true"#), "{saved}");
     }
 
     #[gpui::test]
@@ -691,6 +800,104 @@ mod tests {
             reg.text(DIR_CMD, "")
                 .is_some_and(|t| t.contains(r"E:\New\arke.exe"))
         });
+    }
+
+    /// The machine-wide class follows the setting after the per-user registration: startup with
+    /// it on only looks, turning it off asks to remove, turning it on asks to register (#451,
+    /// #629). Changing only Win+E asks nothing.
+    #[gpui::test]
+    fn the_machine_wide_class_follows_changes_made_while_running(cx: &mut TestAppContext) {
+        use machine_class::Job;
+        let reg = Arc::new(MemoryRegistry::default());
+        let backup = Arc::new(MemoryBackup::default());
+        let (jobs, received) = flume::unbounded::<Job>();
+        let store = cx.update(|cx| {
+            let store = SettingsStore::global(cx);
+            store.update(cx, |s, cx| {
+                s.update(|st| st.open_folders_in_arke = true, cx);
+                s.mark_loaded(cx);
+            });
+            follow_setting(
+                &store,
+                Handler::new(
+                    Arc::clone(&reg) as Arc<dyn Registry>,
+                    Arc::clone(&backup) as Arc<dyn BackupStore>,
+                    PathBuf::from(r"C:\Apps\Arke\arke.exe"),
+                )
+                .with_machine_jobs(jobs),
+                cx,
+            );
+            store
+        });
+        let next = |cx: &mut TestAppContext| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if let Ok(job) = received.try_recv() {
+                    return job;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for a job");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let set = |cx: &mut TestAppContext, change: fn(&mut crate::settings::Settings)| {
+            cx.update(|cx| store.update(cx, |s, cx| s.update(change, cx)));
+        };
+        assert_eq!(next(cx), Job::Check);
+        assert!(
+            reg.text(DIR_CMD, "").is_some(),
+            "the per-user registration comes first"
+        );
+        set(cx, |st| st.win_e_opens_arke = true);
+        set(cx, |st| st.open_folders_in_arke = false);
+        assert_eq!(next(cx), Job::Unregister, "Win+E alone asks nothing");
+        set(cx, |st| st.open_folders_in_arke = true);
+        assert_eq!(next(cx), Job::Register);
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(received.try_recv().is_err());
+    }
+
+    /// At startup the COM class is written anew for this exe whatever it held: this exe (COM may
+    /// still remember an exe that was gone), an exe that is gone, a value Arke doesn't write, or
+    /// another copy that is still there (#750, #793).
+    #[test]
+    fn the_com_class_is_written_anew_at_startup() {
+        let reg = Arc::new(MemoryRegistry::default());
+        let backup = Arc::new(MemoryBackup::default());
+        let exe = PathBuf::from(r"C:\Apps\Arke\arke.exe");
+        folder_handler::apply(&*reg, &*backup, &exe).unwrap();
+        let handler = Handler::new(
+            Arc::clone(&reg) as Arc<dyn Registry>,
+            Arc::clone(&backup) as Arc<dyn BackupStore>,
+            exe,
+        );
+        let ours = r#""C:\Apps\Arke\arke.exe""#;
+        let writes = reg.writes();
+        handler.repair_com_server();
+        assert_eq!(reg.writes(), writes + 1, "this exe: written anew");
+        assert_eq!(reg.text(COM_SERVER, "").as_deref(), Some(ours), "this exe");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("moved").join("arke.exe");
+        reg.put(COM_SERVER, "", &format!(r#""{}""#, gone.display()));
+        handler.repair_com_server();
+        assert_eq!(reg.text(COM_SERVER, "").as_deref(), Some(ours), "gone exe");
+
+        reg.put(COM_SERVER, "", r"C:\Apps\Arke\arke.exe");
+        handler.repair_com_server();
+        assert_eq!(reg.text(COM_SERVER, "").as_deref(), Some(ours), "unquoted");
+
+        let other = tmp.path().join("arke.exe");
+        std::fs::write(&other, b"x").unwrap();
+        let theirs = format!(r#""{}""#, other.display());
+        reg.put(COM_SERVER, "", &theirs);
+        handler.repair_com_server();
+        assert_eq!(
+            reg.text(COM_SERVER, "").as_deref(),
+            Some(ours),
+            "another copy that is there gives way to the one that runs"
+        );
     }
 
     #[gpui::test]

@@ -1,0 +1,39 @@
+Arke: a window that closes itself while drawing (a popup once it has faded out) ends that frame there, instead of logging an error for the follow-up frame it can no longer schedule.
+
+diff --git a/src/window.rs b/src/window.rs
+index aefc0c825301febb81a82c8291acecca52bf6f73..7ef045a6124b7641db0964e13c58aca4b8eaf9b5 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2072,7 +2072,7 @@ impl Window {
+                     || scene_animation_interval.get().is_some()
+                     || high_rate_input;
+                 if should_draw {
+-                    measure("frame duration", || {
++                    let removed = measure("frame duration", || {
+                         handle
+                             .update(&mut cx, |_, window, cx| {
+                                 #[cfg(feature = "profiler")]
+@@ -2088,6 +2088,7 @@ impl Window {
+                                 window.advance_scene_animations(cx);
+                                 window.present();
+                                 arena_clear_needed.clear(cx);
++                                window.removed
+                             })
+                             .with_context(|| {
+                                 format!(
+@@ -2095,8 +2096,13 @@ impl Window {
+                                     handle.window_id()
+                                 )
+                             })
+-                            .log_err();
+-                    })
++                            .log_err()
++                    });
++                    // The window closed itself while drawing, as a popup does once it has faded
++                    // out: it is gone, with nothing left to schedule.
++                    if removed == Some(true) {
++                        return;
++                    }
+                 } else if needs_present {
+                     handle
+                         .update(&mut cx, |_, window, cx| {

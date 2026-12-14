@@ -1,0 +1,26 @@
+Changes not in any patch yet: move each into the patch it belongs to (third_party/README.md).
+
+diff --git a/src/events.rs b/src/events.rs
+index f9f1723282bb6607e9074fe56f50bef7477283d2..2b658162f660742ec66f89478b2ddb805a8c829e 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -1653,12 +1653,14 @@ impl WindowsWindowInner {
+                     .context("unable to get system appearance when handling ImmersiveColorSet")
+                     .log_err()?;
+ 
+-                if new_appearance != self.state.appearance.get() {
+-                    self.state.appearance.set(new_appearance);
+-                    let mut callback = self.state.callbacks.appearance_changed.take()?;
++                let changed = new_appearance != self.state.appearance.get();
++                self.state.appearance.set(new_appearance);
++                // Arke: also when only the accent color changed, which this message reports too.
++                let mut callback = self.state.callbacks.appearance_changed.take()?;
+ 
+-                    callback();
+-                    self.state.callbacks.appearance_changed.set(Some(callback));
++                callback();
++                self.state.callbacks.appearance_changed.set(Some(callback));
++                if changed {
+                     // zed#63821: keeps the dark frame the Windows 10 top border needs.
+                     configure_dwm_dark_mode(handle, new_appearance, self.needs_win10_top_border());
+                 }

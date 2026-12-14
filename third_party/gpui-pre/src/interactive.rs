@@ -746,6 +746,31 @@ impl FileDragPaths {
     }
 }
 
+/// Arke: what the program a drag of files out of the window ends in may do with them
+/// ([`Window::start_file_drag_out`](crate::Window::start_file_drag_out)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileDragActions {
+    /// Copy them.
+    pub copy: bool,
+    /// Move them.
+    pub moves: bool,
+    /// Link to them (not every system has this; Wayland doesn't).
+    pub link: bool,
+}
+
+/// Arke: how a drag of files out of the window ended, as the program it ended in reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDragOutcome {
+    /// Dropped, and the program copied them (or took them in some other way that leaves them).
+    Copied,
+    /// Dropped, and the program moved them: the program did the move itself.
+    Moved,
+    /// Dropped, and the program linked to them.
+    Linked,
+    /// Cancelled, or let go where nothing took them.
+    Cancelled,
+}
+
 impl Render for ExternalPaths {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // the platform will render icons for the dragged files

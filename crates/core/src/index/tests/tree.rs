@@ -8,6 +8,7 @@ use crate::fake::FakeFs;
 /// The items below a folder come with the changes seen since the build, and without hidden
 /// ones (or what's inside hidden folders) unless asked for.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn items_under_a_folder_include_changes_and_leave_out_hidden_ones() {
     let fs = FakeFs::new();
     let hidden = |e: Entry| Entry {
@@ -87,6 +88,7 @@ fn items_under_a_folder_include_changes_and_leave_out_hidden_ones() {
 /// Items come one at a time: the consumer can stop the pass, and a cancelled pass hands over
 /// nothing more. A small folder in a large index only gets its own items.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn items_under_stream_and_stop_when_asked() {
     let mut index = Index {
         roots: vec![PathBuf::from(r"C:\")],
@@ -323,6 +325,7 @@ fn items_under_through_the_table_equals_the_full_pass() {
 /// index's roots, and only its subtree is visited: the full pass would stop at its first
 /// check of a cancel set before it starts, the table never gets that far for a small folder.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_folder_is_found_through_the_table() {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![dir("deep"), file("top.txt")]);
@@ -389,6 +392,7 @@ fn a_folder_is_found_through_the_table() {
 /// Folders the index doesn't enter (build folders here) are handed back to be walked;
 /// snapshots aren't.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn items_under_follow_changes_and_name_what_is_not_indexed() {
     let fs = FakeFs::new();
     let hidden = Entry {
@@ -456,6 +460,7 @@ fn items_under_follow_changes_and_name_what_is_not_indexed() {
 /// nested folders and the root work, and folders the index lacks (or holds only as a file or
 /// a link) are left out.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn children_of_finds_each_folder_once() {
     let mut index = Index {
         roots: vec![PathBuf::from(r"C:\")],

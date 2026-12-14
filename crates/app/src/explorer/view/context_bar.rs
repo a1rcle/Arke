@@ -26,6 +26,7 @@ use super::buttons::vertical_divider;
 use super::cells::lists_shares;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::layout::Item;
 use crate::theme;
 use crate::workspace::TooltipBelowExt as _;
 
@@ -42,16 +43,25 @@ impl Explorer {
     /// The search box at `width` (see [`super::super::top_bar`]). At the width of a button it
     /// shows only its magnifier until clicked (or Ctrl+F). Its conditions are tokens before the
     /// text, counted in one when the box is too narrow for them (`search_tokens.rs`).
+    ///
+    /// `in_path`: drawn in the pane's path box (tabs in the title bar), which it fills: the scope
+    /// chip ("Downloads ▾") starts it and a × ends it that clears the search and brings the path
+    /// back; it has no magnifier and doesn't move the window when dragged.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one box in two places, the title row and the path box"
+    )]
     pub(in crate::explorer) fn render_filter_box(
         &mut self,
         state: layout::SearchBox,
         width: Pixels,
+        in_path: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let focused = state == layout::SearchBox::Typing;
-        let active = !self.query.is_empty() || self.search.mode;
-        let collapsed = width <= theme::h_ctl();
+        let active = !self.query.is_empty() || self.search.mode || self.search.waiting.is_some();
+        let collapsed = !in_path && width <= theme::h_ctl();
         // Not in use but holding text: it shows from its start and ends in "…"; the tooltip has
         // all of it.
         let summary = !focused && !collapsed && !self.query.is_empty();
@@ -64,9 +74,25 @@ impl Explorer {
         } else {
             self.render_tokens(counted, cx)
         };
+        // In the path box the scope chip leads, always shown, and opens the search panel.
+        let lead_chip = if in_path {
+            self.render_scope_chip(focused, true, cx)
+        } else {
+            None
+        };
         let filter_box = div()
             .id("filter-box")
-            .debug_selector(|| "filter-box".to_owned())
+            .debug_selector(move || {
+                if in_path {
+                    "path-search-box".to_owned()
+                } else {
+                    "filter-box".to_owned()
+                }
+            })
+            // In the path box: read as where it searches ("Search in Downloads").
+            .when(in_path, |d| {
+                d.a11y_lazy(gpui::Role::Group, || self.search_in_label())
+            })
             .key_context("FilterBar")
             .on_action(cx.listener(Self::filter_to_list))
             // Backspace at the start of the text takes the last token.
@@ -78,7 +104,7 @@ impl Explorer {
                 }),
             )
             .w_full()
-            .map(|d| Self::search_box_presses(d, collapsed, summary, cx))
+            .map(|d| Self::search_box_presses(d, collapsed, summary, !in_path, cx))
             .overflow_hidden()
             .when(collapsed, |d| {
                 d.tooltip_below(if self.query.is_empty() {
@@ -93,24 +119,29 @@ impl Explorer {
             .items_center()
             .gap(theme::s_6())
             .when(collapsed, gpui::Styled::justify_center)
-            .when(!collapsed, |d| d.pl(theme::s_12()).pr(theme::s_4()))
+            .when(!collapsed && !in_path, |d| d.pl(theme::s_12()).pr(theme::s_4()))
+            // The path bar's padding, so the chip sits where the breadcrumbs start.
+            .when(in_path, |d| d.px(theme::s_4()))
             .rounded(theme::r_8())
             .border_1()
             .map(|d| {
                 let (fill, line) = crate::components::search_field(focused, active);
                 d.bg(fill).border_color(line)
             })
-            .child(
-                svg()
-                    .path(Icon::Search.path())
-                    .size(theme::icon())
-                    .flex_none()
-                    .text_color(if active {
-                        theme::text_muted()
-                    } else {
-                        theme::text_subtle()
-                    }),
-            )
+            .children(lead_chip)
+            .when(!in_path, |d| {
+                d.child(
+                    svg()
+                        .path(Icon::Search.path())
+                        .size(theme::icon())
+                        .flex_none()
+                        .text_color(if active {
+                            theme::text_muted()
+                        } else {
+                            theme::text_subtle()
+                        }),
+                )
+            })
             .children(tokens)
             // Clip overflowing text so it doesn't draw under the scope chip.
             .when(!collapsed, |d| {
@@ -129,21 +160,24 @@ impl Explorer {
                         .when(!summary, |d| d.child(self.filter_input.clone())),
                 )
             })
-            .when(!self.query.is_empty() && !collapsed, |d| {
+            .when(!self.query.is_empty() && !collapsed && !in_path, |d| {
                 d.child(Self::filter_clear(cx))
             })
             // Scope other than "this folder": show it on the right.
-            .when(!collapsed, |d| d.children(self.render_scope_chip(focused, cx)));
+            .when(!collapsed && !in_path, |d| {
+                d.children(self.render_scope_chip(focused, false, cx))
+            })
+            // In the path box: the × that clears the search and brings the path back.
+            .when(in_path, |d| d.child(Self::path_search_close(cx)));
         let filter_box = Self::bind_scope_actions(filter_box, cx);
         div()
             .relative()
-            .flex_none()
-            .w(width)
-            .min_w(theme::h_ctl())
+            .when(in_path, |d| d.flex_1().min_w_0())
+            .when(!in_path, |d| d.flex_none().w(width).min_w(theme::h_ctl()))
             .child(filter_box)
             // While the box has focus, the scope strip shows below (this folder / subfolders / this
-            // PC). It collapses once typing starts so it doesn't cover the list (Tab or the scope
-            // chip reopens it).
+            // PC). It collapses once typing starts so it doesn't cover the list (Alt+Down or the
+            // scope chip reopens it).
             // Not while the box's edit menu is open (right-click on the empty box): the menu is
             // what was asked for.
             .when(
@@ -181,7 +215,7 @@ impl Explorer {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        let row = div()
             .relative()
             .child(self.info_probe())
             .flex()
@@ -191,16 +225,91 @@ impl Explorer {
             .overflow_hidden()
             .items_center()
             .gap(theme::s_4())
-            .child(self.render_folder_buttons(compact, cx))
-            .into_any_element()
+            .child(self.render_folder_buttons(compact, cx));
+        Self::bar_space(row, cx).into_any_element()
     }
 
-    /// The folder's info that never folds: the comparison's chip, paste and new folder, measured
-    /// for the row (#474).
+    /// Whether paste (the clipboard holds files) and new folder are drawn with nothing selected:
+    /// a folder is loaded, not a server's share list (it takes no new items), and not searched.
+    fn folder_buttons(&self) -> (bool, bool) {
+        let loaded =
+            self.model.is_some() && !lists_shares(self.current_path()) && !self.search.mode;
+        (loaded && self.can_paste_here(), loaded)
+    }
+
+    /// Whether Paste has something for this folder: files, or a picture or text to make a file of
+    /// (#675), which a remote folder can't take.
+    pub(in crate::explorer) fn can_paste_here(&self) -> bool {
+        let shell = &self.services.shell;
+        if self.on_remote() {
+            shell.clipboard_has_files()
+        } else {
+            shell.clipboard_can_paste()
+        }
+    }
+
+    /// The pane bar's actions drawn now, before the user's arrangement leaves any out: the
+    /// selection's, or paste and new folder.
+    pub(in crate::explorer) fn actions_present(&self) -> Vec<Item> {
+        if !self.search.mode && !self.selection.is_empty() {
+            let peer = self.peer_target().is_some();
+            let mut items: Vec<Item> = hide_order(peer, self.selection.len())
+                .iter()
+                .map(|act| act.item())
+                .collect();
+            items.dedup();
+            return items;
+        }
+        let (paste, new_folder) = self.folder_buttons();
+        [(paste, Item::Paste), (new_folder, Item::NewFolder)]
+            .into_iter()
+            .filter_map(|(drawn, item)| drawn.then_some(item))
+            .collect()
+    }
+
+    /// The folder's info that never folds: the comparison's chip, paste and new folder (in the
+    /// order arranged, unless hidden), measured for the row (#474).
     fn render_folder_buttons(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        // A server's share list takes no new items.
-        let loaded = self.model.is_some() && !lists_shares(self.current_path());
-        let can_paste = loaded && !self.search.mode && self.services.shell.clipboard_has_files();
+        let (can_paste, can_new) = self.folder_buttons();
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        for item in &self.display.bar.actions {
+            if !self.display.bar.shows(*item) {
+                continue;
+            }
+            match item {
+                Item::Paste if can_paste => buttons.push(self.bar_item(
+                    Item::Paste,
+                    action_button(
+                        "paste",
+                        Icon::Paste,
+                        t!("ctx.paste"),
+                        Tone::Normal,
+                        compact,
+                        cx.listener(|this, _: &ClickEvent, w, cx| {
+                            this.paste_files(&PasteFiles, w, cx);
+                        }),
+                    ),
+                    cx,
+                )),
+                // Regular button, not accent: new folder isn't common enough to be the loudest
+                // thing on screen.
+                Item::NewFolder if can_new => buttons.push(self.bar_item(
+                    Item::NewFolder,
+                    action_button(
+                        "new-folder",
+                        Icon::FolderPlus,
+                        t!("ctx.new_folder"),
+                        Tone::Normal,
+                        compact,
+                        cx.listener(|this, _: &ClickEvent, w, cx| {
+                            this.new_folder(&NewFolder, w, cx);
+                        }),
+                    ),
+                    cx,
+                )),
+                _ => {}
+            }
+        }
         div()
             .relative()
             .child(slot_probe(&self.row_slots.rest))
@@ -209,42 +318,74 @@ impl Explorer {
             .items_center()
             .gap(theme::s_4())
             .children(self.render_compare_chip(cx))
-            .when(can_paste, |d| {
-                d.child(action_button(
-                    "paste",
-                    Icon::Paste,
-                    t!("ctx.paste"),
-                    Tone::Normal,
-                    compact,
-                    cx.listener(|this, _: &ClickEvent, w, cx| this.paste_files(&PasteFiles, w, cx)),
-                ))
-            })
-            // Regular button, not accent: new folder isn't common enough to be the loudest thing on
-            // screen.
-            .when(loaded && !self.search.mode, |d| {
-                d.child(action_button(
-                    "new-folder",
-                    Icon::FolderPlus,
-                    t!("ctx.new_folder"),
-                    Tone::Normal,
-                    compact,
-                    cx.listener(|this, _: &ClickEvent, w, cx| this.new_folder(&NewFolder, w, cx)),
-                ))
-            })
+            .children(buttons)
     }
 
-    /// View tools: sort, details/icons/columns with the view options flyout, preview pane, split.
-    /// The first ones fold as `fold` says (#474): the switcher gives way to the view options
-    /// button alone, Sort moves into "⋯" (the selection's, or one here with nothing selected).
+    /// View tools: sort, details/icons/columns with the view options flyout, synchronized
+    /// browsing and compare (split view), preview pane, split, in the order arranged and without
+    /// the hidden ones (`layout.rs`). Sort, the switcher and the dual pane toggles fold as `fold`
+    /// says (#474): the switcher gives way to the view options button alone, Sort and the toggles
+    /// move into "⋯" (the selection's, or one here with nothing selected), which stays first. The
+    /// preview and split toggles never fold; they are measured with the rest
+    /// ([`Self::row_layout`] counts them in).
     pub(in crate::explorer) fn render_view_controls(
         &self,
         fold: &RowLayout,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let bar = &self.display.bar;
         // Split panes are half width: the switcher is always folded into the view options button
-        // there (the flyout has the same choices), leaving room for Copy to/Move to.
-        let switcher = fold.switcher() && !self.pane.split;
+        // there (the flyout has the same choices), leaving room for Copy to/Move to. Hidden, View
+        // options stands in for it too.
+        let switcher = fold.switcher() && !self.pane.split && bar.shows(Item::View);
+        let mut tools: Vec<AnyElement> = Vec::new();
+        if fold.tools_more() {
+            tools.push(more_button("row-more", cx).into_any_element());
+        }
+        for item in &bar.tools {
+            let shown = bar.shows(*item);
+            match item {
+                // Search results keep their own order (relevance, or their headers).
+                Item::Sort if shown && !self.search.mode && !fold.sort_folded() => {
+                    let sort = self.render_sort_options(window, cx);
+                    tools.push(self.bar_item(Item::Sort, sort, cx));
+                }
+                Item::View if switcher => {
+                    let views = self.render_view_switcher(window, cx).into_any_element();
+                    tools.push(self.bar_item(Item::View, views, cx));
+                }
+                // View options, which is never hidden: its right click is the bar's own menu.
+                Item::View => tools.push(self.render_view_options(false, window, cx)),
+                Item::Sync
+                    if shown
+                        && self.pane.pair_toggles
+                        && !self.locked
+                        && !fold.toggles_folded() =>
+                {
+                    let sync = self.render_sync_toggle(cx);
+                    tools.push(self.bar_item(Item::Sync, sync, cx));
+                }
+                Item::Compare if shown && self.pane.pair_toggles && !fold.toggles_folded() => {
+                    let compare = self.render_compare_toggle(cx);
+                    tools.push(self.bar_item(Item::Compare, compare, cx));
+                }
+                Item::Preview if shown => {
+                    let preview = preview_button(self.display.preview_pane, cx);
+                    tools.push(self.bar_item(Item::Preview, preview, cx));
+                }
+                Item::Split if shown => {
+                    let split = split_button(
+                        self.pane.split,
+                        cx.listener(|_, _: &ClickEvent, _, cx| {
+                            cx.emit(ExplorerEvent::ToggleSplit);
+                        }),
+                    );
+                    tools.push(self.bar_item(Item::Split, split, cx));
+                }
+                _ => {}
+            }
+        }
         let tools = div()
             .relative()
             .child(self.tools_probe())
@@ -252,32 +393,21 @@ impl Explorer {
             .flex_none()
             .items_center()
             .gap(theme::s_4())
-            .when(fold.tools_more(), |d| d.child(more_button("row-more", cx)))
-            // Search results keep their own order (relevance, or their headers).
-            .when(!self.search.mode && !fold.sort_folded(), |d| {
-                d.child(self.render_sort_options(window, cx))
-            })
-            .when(switcher, |d| d.child(self.render_view_switcher(window, cx)))
-            .when(!switcher, |d| {
-                d.child(self.render_view_options(false, window, cx))
-            })
-            .when(self.pane.pair_toggles && !fold.toggles_folded(), |d| {
-                d.child(self.render_dual_toggles(cx))
-            });
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(theme::s_4())
-            .child(tools)
-            .child(preview_button(self.display.preview_pane, cx))
-            .child(split_button(
-                self.pane.split,
-                cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(ExplorerEvent::ToggleSplit)),
-            ))
+            .children(tools);
+        Self::bar_space(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme::s_4())
+                .child(tools),
+            cx,
+        )
+        .id("view-tools")
     }
 
-    /// Details, Icons and Columns, with the view options flyout's chevron at the end.
+    /// Details, List, Icons, Columns and the photo wall, with the view options flyout's chevron at
+    /// the end.
     fn render_view_switcher(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The shared segmented control, as the search scope strip: a recessed track with the
         // current view raised in it.
@@ -296,6 +426,15 @@ impl Explorer {
                 }),
             ))
             .child(segment(
+                "view-list",
+                Icon::ViewFlow,
+                self.view_mode == ViewMode::List,
+                t!("ctx.view_list"),
+                cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.view_list(&super::super::ViewList, w, cx);
+                }),
+            ))
+            .child(segment(
                 "view-icons",
                 Icon::ViewGrid,
                 self.view_mode == ViewMode::Icons,
@@ -309,6 +448,15 @@ impl Explorer {
                 t!("ctx.view_columns"),
                 cx.listener(|this, _: &ClickEvent, w, cx| {
                     this.view_columns(&ViewColumns, w, cx);
+                }),
+            ))
+            .child(segment(
+                "view-photos",
+                Icon::ViewPhotos,
+                self.view_mode == ViewMode::Photos,
+                t!("ctx.view_photos"),
+                cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.view_photos(&super::super::ViewPhotos, w, cx);
                 }),
             ))
             .child(self.render_view_options(true, window, cx))
@@ -330,11 +478,10 @@ impl Explorer {
         layout: SelectionLayout,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let count = self.selection.len();
         // Split view with both sides on different folders: Copy to/Move to take the room of the
         // regular buttons. Same folder: they'd copy items onto themselves, so they're left out and
-        // the regular buttons come back.
-        let order = hide_order(self.peer_target().is_some(), count);
+        // the regular buttons come back. The ones the user hid aren't drawn at all.
+        let order = self.selection_order();
         if layout.folded() {
             return self.render_folded_selection(cx);
         }
@@ -344,13 +491,16 @@ impl Explorer {
                 .position(|a| *a == act)
                 .is_some_and(|ix| layout.shows(ix))
         };
-        let peer_actions = self.render_peer_actions(
-            layout.labels,
-            shows(Act::CopyToPeer),
-            shows(Act::MoveToPeer),
-            cx,
-        );
-        let row = div()
+        let actions = &self.display.bar.actions;
+        // The divider that ends Copy to/Move to goes only between them and what follows.
+        let after_peer = actions
+            .iter()
+            .skip_while(|item| **item != Item::Peer)
+            .skip(1)
+            .filter_map(|item| Act::of(*item))
+            .any(&shows)
+            || layout.more();
+        let mut row = div()
             .debug_selector(|| "selection-actions".to_owned())
             .relative()
             .child(self.info_probe())
@@ -358,80 +508,106 @@ impl Explorer {
             .min_w_0()
             .items_center()
             .gap(theme::s_4())
-            .overflow_hidden()
-            .children(peer_actions);
-        Self::add_selection_buttons(row, shows, cx)
-            // The buttons that didn't fit, in the selection's menu.
-            .when(layout.more(), |d| d.child(more_button("sel-more", cx)))
-            .into_any_element()
+            .overflow_hidden();
+        for item in actions {
+            if *item == Item::Peer {
+                if let Some(peer) = self.render_peer_actions(
+                    layout.labels,
+                    (shows(Act::CopyToPeer), shows(Act::MoveToPeer)),
+                    after_peer,
+                    cx,
+                ) {
+                    row = row.child(self.bar_item(Item::Peer, peer, cx));
+                }
+            } else if let Some(button) = Act::of(*item)
+                .filter(|act| shows(*act))
+                .and_then(|act| self.selection_button(act, cx))
+            {
+                row = row.child(self.bar_item(*item, button, cx));
+            }
+        }
+        Self::bar_space(
+            row
+                // The buttons that didn't fit, in the selection's menu.
+                .when(layout.more(), |d| d.child(more_button("sel-more", cx))),
+            cx,
+        )
+        .into_any_element()
     }
 
-    /// Adds to the selection's `row` the regular buttons that `shows` keeps there, in drawing
-    /// order: Open, Cut, Copy, Rename and Delete.
-    fn add_selection_buttons(
-        row: gpui::Div,
-        shows: impl Fn(Act) -> bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    /// The selection's buttons in the order they move into "⋯" ([`hide_order`]), without the
+    /// ones the user hid.
+    fn selection_order(&self) -> Vec<Act> {
+        hide_order(self.peer_target().is_some(), self.selection.len())
+            .iter()
+            .copied()
+            .filter(|act| self.display.bar.shows(act.item()))
+            .collect()
+    }
+
+    /// One of the selection's regular buttons: Open, Cut, Copy, Rename or Delete. Next to Copy
+    /// to/Move to there are no Open, Cut, Copy and Rename buttons: Enter, Ctrl+X, Ctrl+C, F2 and
+    /// the context menu still work.
+    #[expect(
+        clippy::unused_self,
+        reason = "called like the pane bar's other parts, on the pane"
+    )]
+    fn selection_button(&self, act: Act, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Action buttons are always icon-only to keep the bar uncluttered.
         let compact = true;
-        row
-            // Next to Copy to/Move to there are no Open, Cut, Copy and Rename buttons: Enter,
-            // Ctrl+X, Ctrl+C, F2 and the context menu still work.
-            .when(shows(Act::Open), |d| {
-                d.child(action_button(
-                    "sel-open",
-                    Icon::ArrowRight,
-                    t!("sel.open"),
-                    Tone::Normal,
-                    compact,
-                    cx.listener(|this, _: &ClickEvent, w, cx| {
-                        this.open_selected(&OpenSelected, w, cx);
-                    }),
-                ))
-            })
-            .when(shows(Act::Cut), |d| {
-                d.child(action_button(
-                    "sel-cut",
-                    Icon::Cut,
-                    t!("sel.cut"),
-                    Tone::Normal,
-                    compact,
-                    cx.listener(|this, _: &ClickEvent, w, cx| this.cut_files(&CutFiles, w, cx)),
-                ))
-            })
-            .when(shows(Act::Copy), |d| {
-                d.child(action_button(
-                    "sel-copy",
-                    Icon::Copy,
-                    t!("sel.copy"),
-                    Tone::Normal,
-                    compact,
-                    cx.listener(|this, _: &ClickEvent, w, cx| this.copy_files(&CopyFiles, w, cx)),
-                ))
-            })
-            .when(shows(Act::Rename), |d| {
-                d.child(action_button(
-                    "sel-rename",
-                    Icon::Rename,
-                    t!("sel.rename"),
-                    Tone::Normal,
-                    compact,
-                    cx.listener(|this, _: &ClickEvent, w, cx| {
-                        this.rename_file(&RenameFile, w, cx);
-                    }),
-                ))
-            })
-            .when(shows(Act::Delete), |d| {
-                d.child(action_button(
-                    "sel-delete",
-                    Icon::Trash,
-                    t!("sel.delete"),
-                    Tone::Danger,
-                    compact,
-                    cx.listener(Self::delete_clicked),
-                ))
-            })
+        Some(match act {
+            Act::Open => action_button(
+                "sel-open",
+                Icon::ArrowRight,
+                t!("sel.open"),
+                Tone::Normal,
+                compact,
+                cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.open_selected(&OpenSelected, w, cx);
+                }),
+            )
+            .into_any_element(),
+            Act::Cut => action_button(
+                "sel-cut",
+                Icon::Cut,
+                t!("sel.cut"),
+                Tone::Normal,
+                compact,
+                cx.listener(|this, _: &ClickEvent, w, cx| this.cut_files(&CutFiles, w, cx)),
+            )
+            .into_any_element(),
+            Act::Copy => action_button(
+                "sel-copy",
+                Icon::Copy,
+                t!("sel.copy"),
+                Tone::Normal,
+                compact,
+                cx.listener(|this, _: &ClickEvent, w, cx| this.copy_files(&CopyFiles, w, cx)),
+            )
+            .into_any_element(),
+            Act::Rename => action_button(
+                "sel-rename",
+                Icon::Rename,
+                t!("sel.rename"),
+                Tone::Normal,
+                compact,
+                cx.listener(|this, _: &ClickEvent, w, cx| {
+                    this.rename_file(&RenameFile, w, cx);
+                }),
+            )
+            .into_any_element(),
+            Act::Delete => action_button(
+                "sel-delete",
+                Icon::Trash,
+                t!("sel.delete"),
+                Tone::Danger,
+                compact,
+                cx.listener(Self::delete_clicked),
+            )
+            .into_any_element(),
+            // Drawn together, with their divider (`render_peer_actions`).
+            Act::MoveToPeer | Act::CopyToPeer => return None,
+        })
     }
 
     /// The widths the selection's layouts are made of (see [`fold`]), from the tokens they are
@@ -500,35 +676,47 @@ impl Explorer {
     /// laid out, the pane's width decides between everything and everything folded.
     pub(in crate::explorer) fn row_layout(&self, selecting: bool, window: &Window) -> RowLayout {
         let info = if selecting {
-            let count = self.selection.len();
             let peer = self.peer_target();
-            let order = hide_order(peer.is_some(), count);
-            Info::Selection(self.selection_parts(order, peer, window))
+            let order = self.selection_order();
+            Info::Selection(self.selection_parts(&order, peer, window))
         } else {
             Info::Folder {
                 rest: f32::from(self.row_slots.rest.get()),
             }
         };
-        // Synchronized browsing and compare (the last pane of a split tab): 28 px each, 4 apart,
-        // and the gap before them. A pinned tab has no synchronized browsing.
+        let bar = &self.display.bar;
+        // A toggle (synchronized browsing, compare, preview, split): 28 px, and the gap before it.
+        let toggle = theme::s_6() * 2. + theme::icon() + theme::s_4();
+        // Synchronized browsing and compare (the last pane of a split tab), unless hidden. A
+        // pinned tab has no synchronized browsing.
         let toggles = if self.pane.pair_toggles {
-            let n = if self.locked { 1. } else { 2. };
-            (theme::s_6() * 2. + theme::icon()) * n + theme::s_4() * n
+            let sync = !self.locked && bar.shows(Item::Sync);
+            let n = u8::from(sync) + u8::from(bar.shows(Item::Compare));
+            toggle * f32::from(n)
         } else {
             px(0.)
         };
+        // The preview and split toggles, which never fold, unless hidden.
+        let fixed = toggle
+            * f32::from(u8::from(bar.shows(Item::Preview)) + u8::from(bar.shows(Item::Split)));
         // The view options button: padding, the view's icon, a gap and the chevron.
         let view = theme::s_6() * 2. + theme::icon() + theme::s_2() + theme::icon_sm();
         let parts = RowParts {
-            // Padding, Details, Icons and Columns, the chevron, 2 px apart.
-            switcher: f32::from(if self.pane.split {
-                view
-            } else {
-                theme::s_2() * 2. + theme::scaled_px(28.) * 3. + theme::s_20() + theme::s_2() * 3.
-            }),
-            view: f32::from(view),
+            // Padding, Details, List, Icons, Columns and Photos, the chevron, 2 px apart; View
+            // options alone in a split pane or with the switcher hidden.
+            switcher: f32::from(
+                (if self.pane.split || !bar.shows(Item::View) {
+                    view
+                } else {
+                    theme::s_2() * 2.
+                        + theme::scaled_px(28.) * 5.
+                        + theme::s_20()
+                        + theme::s_2() * 5.
+                }) + fixed,
+            ),
+            view: f32::from(view + fixed),
             // As wide as the view options button, and a gap.
-            sort: if self.search.mode {
+            sort: if self.search.mode || !bar.shows(Item::Sort) {
                 0.
             } else {
                 f32::from(view + theme::s_4())
@@ -580,13 +768,6 @@ impl Explorer {
     #[cfg(test)]
     pub(crate) fn path_bar_share_for_test(&self) -> Pixels {
         px(self.path_bar_share())
-    }
-
-    /// Tests: "⋯" pressed, wherever it is.
-    #[cfg(test)]
-    pub(crate) fn open_more_menu_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let size = window.viewport_size();
-        self.open_more_menu(gpui::point(size.width / 2., size.height / 3.), window, cx);
     }
 
     /// Tests: the pane row's slots and what its layout was decided from, to say why a row came
@@ -652,13 +833,14 @@ impl Explorer {
     }
 
     /// Split view: "Copy to/Move to the other side", naming the destination, as far as they are
-    /// drawn (`copy`, `moves`; the rest is in "⋯"). In a narrow pane they show only their icons
-    /// (the tooltip still names the destination), since a label cut down to "…" says nothing.
+    /// drawn (`copy`, `moves`; the rest is in "⋯"), and the divider that ends them while
+    /// something follows (`divider`). In a narrow pane they show only their icons (the tooltip
+    /// still names the destination), since a label cut down to "…" says nothing.
     fn render_peer_actions(
         &self,
         labels: bool,
-        copy: bool,
-        moves: bool,
+        (copy, moves): (bool, bool),
+        divider: bool,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let name = peer_name(self.peer_target().filter(|_| copy || moves)?);
@@ -692,7 +874,7 @@ impl Explorer {
                         }),
                     ))
                 })
-                .child(vertical_divider()),
+                .when(divider, |d| d.child(vertical_divider())),
         )
     }
 
@@ -700,9 +882,10 @@ impl Explorer {
     /// one). A folder takes drops itself. A file inside a folder expanded in the list passes them
     /// to that folder, which is where it sits (#260): dropped on the folder's own file, a file
     /// stays put instead of moving up a level. Other files take none (the list's folder does).
+    /// Among search results only a folder found takes them; nothing else there does.
     pub(in crate::explorer) fn drop_dir(&self, ix: usize) -> Option<(PathBuf, bool)> {
         if self.search.mode {
-            return None;
+            return self.path_at(ix).filter(|(_, is_dir)| *is_dir);
         }
         let model = self.model.as_ref()?;
         let entry = self.view()?.get(ix)?.clone();
@@ -818,6 +1001,33 @@ enum Act {
     MoveToPeer,
     CopyToPeer,
     Delete,
+}
+
+impl Act {
+    /// The item it is in the user's arrangement (`layout.rs`): Copy to and Move to are one.
+    const fn item(self) -> Item {
+        match self {
+            Self::Open => Item::Open,
+            Self::Rename => Item::Rename,
+            Self::Cut => Item::Cut,
+            Self::Copy => Item::Copy,
+            Self::MoveToPeer | Self::CopyToPeer => Item::Peer,
+            Self::Delete => Item::Delete,
+        }
+    }
+
+    /// The regular button an item of the arrangement is; `None` for Copy to/Move to (drawn
+    /// together) and the folder's buttons.
+    const fn of(item: Item) -> Option<Self> {
+        Some(match item {
+            Item::Open => Self::Open,
+            Item::Rename => Self::Rename,
+            Item::Cut => Self::Cut,
+            Item::Copy => Self::Copy,
+            Item::Delete => Self::Delete,
+            _ => return None,
+        })
+    }
 }
 
 /// The selection's buttons in the order they move into "⋯" as the pane row narrows (#528), the

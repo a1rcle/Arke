@@ -47,6 +47,7 @@ fn settle(
 /// renderer as the preview. Online-only, empty and non-PDF files are never rendered (a render
 /// would download the cloud file).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn grid_view_shows_the_first_page_of_pdfs(cx: &mut TestAppContext) {
     const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
     let fs = FakeFs::new();
@@ -69,9 +70,16 @@ fn grid_view_shows_the_first_page_of_pdfs(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\docs");
     wait_until(cx, &view, "load", loaded(r"C:\docs"));
     cx.simulate_keystrokes("ctrl-shift-2");
-    let expected = vec![(PathBuf::from(r"C:\docs\a.pdf"), MediaKind::Pdf)];
+    // The online-only one is never rendered (that would download it): its picture is the cloud
+    // thumbnail, which reads nothing (#1317).
+    let expected = vec![
+        (PathBuf::from(r"C:\docs\a.pdf"), MediaKind::Pdf),
+        (PathBuf::from(r"C:\docs\cloud.pdf"), MediaKind::Cloud),
+    ];
     settle(cx, "the PDF's first page never loaded", |cx| {
-        loaded_media(&view, cx) == expected
+        let mut loaded = loaded_media(&view, cx);
+        loaded.sort_by(|a, b| a.0.cmp(&b.0));
+        loaded == expected
     });
     // Let anything wrongly queued behind it run too.
     for _ in 0..20 {
@@ -99,6 +107,7 @@ fn image_size(v: &Explorer, cx: &App) -> Option<(u32, u32)> {
 /// An SVG is drawn like an image, 1600 px on its long side whatever its own size, in its
 /// proportions, and lists no pixel size (a drawing has none).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn svg_files_are_rendered_in_the_preview(cx: &mut TestAppContext) {
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
     let tall = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"><rect width="10" height="20" fill="blue"/></svg>"#;
@@ -132,7 +141,7 @@ fn svg_files_are_rendered_in_the_preview(cx: &mut TestAppContext) {
     wait_until_app(cx, &view, "wide svg", |v, cx| {
         image_size(v, cx) == Some((1600, 800))
     });
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    let rows = super::preview_info::info_rows(cx);
     assert!(
         rows.iter()
             .all(|(label, _)| *label != t!("preview.dimensions")),
@@ -149,6 +158,7 @@ fn svg_files_are_rendered_in_the_preview(cx: &mut TestAppContext) {
 /// not in a taller one with the picture centered; the boundary handle sits at its bottom. A
 /// tall picture keeps the full frame.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_preview_frame_hugs_a_wide_picture(cx: &mut TestAppContext) {
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
     let tall = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"><rect width="10" height="20" fill="blue"/></svg>"#;
@@ -276,6 +286,7 @@ fn gzip(name: Option<&str>, content: &[u8]) -> Vec<u8> {
 /// A `.gz` lists the name inside it and its uncompressed size; small text shows as text, anything
 /// else keeps the icon; a name-less one is named after the file.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
     let text = b"id,name\n1,Ann";
     let binary = [0u8, 1, 2, 3, 0, 255];
@@ -297,12 +308,8 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\logs");
     wait_until(cx, &view, "load", loaded(r"C:\logs"));
     open_pane(&view, cx, (1200., 900.));
-    let row = |view: &Entity<Explorer>, cx: &mut VisualTestContext, label: String| {
-        view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test())
-            .into_iter()
-            .find(|(l, _)| *l == label)
-            .map(|(_, value)| value)
-    };
+    let row =
+        |cx: &mut VisualTestContext, label: String| super::preview_info::info_value(cx, &label);
 
     cx.simulate_keystrokes("down");
     wait_until_app(cx, &view, "gz text", |v, cx| {
@@ -320,11 +327,11 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
         Some("id,name\n1,Ann".to_string())
     );
     assert_eq!(
-        row(&view, cx, t!("preview.gzip_name").to_string()).as_deref(),
+        row(cx, t!("preview.gzip_name").to_string()).as_deref(),
         Some("inner.csv")
     );
     assert_eq!(
-        row(&view, cx, t!("preview.gzip_size").to_string()),
+        row(cx, t!("preview.gzip_size").to_string()),
         Some(arke_core::format::format_size(text.len() as u64))
     );
 
@@ -337,11 +344,11 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
         )
     });
     assert_eq!(
-        row(&view, cx, t!("preview.gzip_name").to_string()).as_deref(),
+        row(cx, t!("preview.gzip_name").to_string()).as_deref(),
         Some("b.bin")
     );
     assert_eq!(
-        row(&view, cx, t!("preview.gzip_size").to_string()),
+        row(cx, t!("preview.gzip_size").to_string()),
         Some(arke_core::format::format_size(binary.len() as u64))
     );
 
@@ -354,7 +361,7 @@ fn gz_files_show_what_they_hold(cx: &mut TestAppContext) {
                 Some(PreviewBody::Nothing)
             )
     });
-    assert_eq!(row(&view, cx, t!("preview.gzip_name").to_string()), None);
+    assert_eq!(row(cx, t!("preview.gzip_name").to_string()), None);
 }
 
 fn saved_split(cx: &mut VisualTestContext) -> Option<u16> {
@@ -370,7 +377,8 @@ fn the_preview_boundary_can_be_dragged(cx: &mut TestAppContext) {
     fs.insert_dir(r"C:\p", vec![file("a.bin", 5)]);
     let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\p");
     wait_until(cx, &view, "load", loaded(r"C:\p"));
-    open_pane(&view, cx, (1200., 900.));
+    // Wide enough that the list's columns leave the preview its own width (#1006).
+    open_pane(&view, cx, (1800., 900.));
     cx.simulate_keystrokes("down");
     wait_until_app(cx, &view, "previewed", previewed);
     // The preview arrived after the last frame: draw until the boundary is on screen.
@@ -453,6 +461,7 @@ fn the_preview_boundary_can_be_dragged(cx: &mut TestAppContext) {
 /// Moving on from a previewed picture frees its copy in the window's GPU atlas. Dropped while the
 /// window was being updated, it stayed there: the pane kept every picture shown, about 7 MB each.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_previous_picture_leaves_the_gpu_atlas(cx: &mut TestAppContext) {
     let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
     let tall = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"><rect width="10" height="20" fill="blue"/></svg>"#;
@@ -491,8 +500,8 @@ fn the_previous_picture_leaves_the_gpu_atlas(cx: &mut TestAppContext) {
     );
 }
 
-/// A video lists its frame size, length and bitrate (#574) under its frame, read off the UI
-/// thread and once per file. A song's cover art is its picture, but the cover's size is not the
+/// A video lists its frame size, length, bitrate (#574) and frame rate under its frame, read off
+/// the UI thread and once per file. A song's cover art is its picture, but the cover's size is not the
 /// song's: no dimensions for it, and none of the details a song the system knows nothing about
 /// lacks.
 #[gpui::test]
@@ -512,24 +521,24 @@ fn videos_and_songs_list_their_media_details(cx: &mut TestAppContext) {
     wait_until_app(cx, &view, "the song's cover", |v, cx| {
         image_size(v, cx).is_some()
     });
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    let rows = super::preview_info::info_rows(cx);
     assert!(
         rows.iter().all(|(l, _)| *l != label("preview.dimensions")
             && *l != label("preview.duration")
-            && *l != label("preview.bitrate")),
+            && *l != label("preview.bitrate")
+            && *l != label("preview.frame_rate")),
         "{rows:?}"
     );
 
     cx.simulate_keystrokes("down");
     let duration = label("preview.duration");
-    wait_until_app(cx, &view, "the video's details", |v, cx| {
-        v.preview
-            .read(cx)
-            .preview_info_for_test()
+    let has_duration = |cx: &mut VisualTestContext| {
+        super::preview_info::info_rows(cx)
             .iter()
             .any(|(l, _)| *l == duration)
-    });
-    let rows = view.update(cx, |v, cx| v.preview.read(cx).preview_info_for_test());
+    };
+    wait_screen(cx, "the video's details", has_duration);
+    let rows = super::preview_info::info_rows(cx);
     let value = |key: &str| {
         rows.iter()
             .find(|(l, _)| *l == label(key))
@@ -538,24 +547,20 @@ fn videos_and_songs_list_their_media_details(cx: &mut TestAppContext) {
     assert_eq!(value("preview.dimensions").as_deref(), Some("1920 × 1080"));
     assert_eq!(value("preview.duration").as_deref(), Some("3:07"));
     assert_eq!(value("preview.bitrate").as_deref(), Some("4,500 kbps"));
+    assert_eq!(value("preview.frame_rate").as_deref(), Some("29.97 fps"));
+    // The frame rate comes right after the bitrate, with the video's other details.
+    let at = |key: &str| rows.iter().position(|(l, _)| *l == label(key));
+    assert_eq!(
+        at("preview.frame_rate"),
+        at("preview.bitrate").map(|ix| ix + 1),
+        "{rows:?}"
+    );
 
     // Back to the song and to the video again: its details come from the cache.
     cx.simulate_keystrokes("up");
-    wait_until_app(cx, &view, "the song again", |v, cx| {
-        v.preview
-            .read(cx)
-            .preview_info_for_test()
-            .iter()
-            .all(|(l, _)| *l != duration)
-    });
+    wait_screen(cx, "the song again", |cx| !has_duration(cx));
     cx.simulate_keystrokes("down");
-    wait_until_app(cx, &view, "the video's details again", |v, cx| {
-        v.preview
-            .read(cx)
-            .preview_info_for_test()
-            .iter()
-            .any(|(l, _)| *l == duration)
-    });
+    wait_screen(cx, "the video's details again", has_duration);
     let reads = shell.detail_reads.lock().clone();
     assert_eq!(
         reads.iter().filter(|p| p.ends_with("trip.mp4")).count(),

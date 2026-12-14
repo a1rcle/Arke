@@ -65,7 +65,7 @@ Text takes its role, not a size (`theme::type_*`):
 | Dense body (Properties' labels, corner cards) | `type_dense` | 13 |
 | Caption or hint | `type_caption` | 12, subtle |
 | Detail beside something | `type_detail` | 12, muted |
-| Monospace (a fingerprint, a log) | `type_mono` | `MONO_FONT`, 12 |
+| Monospace (a fingerprint, a log) | `type_mono` | `mono_font()` (the system's; Cascadia Mono on Windows), 12 |
 
 Body text is 14 (`fs_14`): list names, menu items, settings rows' titles, dialog text. `fs_11`
 is only for tiny marks beside other text (counts, sort numbers, an access key). Emphasis is
@@ -119,9 +119,10 @@ The buttons (`DialogButtons`) sit at the bottom right, 8 px further down than th
 deletes or removes) and named with its verb ("Move to Recycle Bin", "Connect"), never "OK" when
 a verb says more. Something else for the user to do goes at the left (a link to another way of
 signing in). Both buttons are Tab stops with the focus ring; Tab and Shift+Tab go round the
-dialog's controls and never leave it. Enter presses the dialog's action, or the button the
-keyboard is on; Esc cancels, and so does a press on the veil unless the choices made in the
-dialog are worth keeping (the conflict dialog).
+dialog's controls and never leave it. A confirmation opens with the keyboard on its action, and
+Left and Right move like Tab, as in File Explorer. Enter presses the dialog's action, or the
+button the keyboard is on; Esc cancels, and so does a press on the veil unless the choices made
+in the dialog are worth keeping (the conflict dialog).
 
 An error in a dialog is an `error_line`: 12 px danger text after an icon.
 

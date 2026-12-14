@@ -68,6 +68,18 @@ impl Target {
         }
     }
 
+    /// The list in front where this target is: its own when it is a list's, else its window's
+    /// active tab, which a tab not yet brought forward is behind. A drop menu opens there, where
+    /// it is seen (#667).
+    pub(crate) fn shown(&self, cx: &App) -> Option<Entity<Explorer>> {
+        match self {
+            Self::Explorer(e) => e.upgrade(),
+            Self::Workspace(w) | Self::Tab { workspace: w, .. } => {
+                w.upgrade().map(|w| w.read(cx).active_view().clone())
+            }
+        }
+    }
+
     fn workspace(&self) -> Option<Entity<Workspace>> {
         match self {
             Self::Explorer(_) => None,

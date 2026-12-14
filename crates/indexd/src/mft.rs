@@ -399,6 +399,24 @@ impl Table {
         &self.pool[start..start + usize::from(n.len)]
     }
 
+    /// Whether record `dir` has items of its own. Only once `names` is sorted by parent, as
+    /// [`listing`] sorts it.
+    fn has_children(&self, dir: u32) -> bool {
+        let first = self.names.partition_point(|n| n.parent < dir);
+        self.names[first..]
+            .iter()
+            .take_while(|n| n.parent == dir)
+            .any(|n| n.file != dir)
+    }
+
+    /// Whether `info` (record `file`) is a link as [`listing`] sends it. A folder whose tag
+    /// couldn't be read (its `$REPARSE_POINT` isn't resident, as a cloud placeholder's can be)
+    /// isn't one when it holds items: a junction, symlink or mount point can only be set on an
+    /// empty folder, and what is "inside" it is the target's, never its own (#827).
+    fn listed_as_link(&self, file: u32, info: &FileInfo) -> bool {
+        info.is_link() && !(info.reparse_tag == 0 && info.is_dir() && self.has_children(file))
+    }
+
     fn slot(&mut self, recno: u32) -> &mut FileInfo {
         let ix = recno as usize;
         if self.files.len() <= ix {
@@ -769,8 +787,9 @@ pub(crate) fn read_mft(
 
 /// Lists breadth-first from the root: parents always come before children, and siblings are
 /// contiguous (Arke's build folder detection looks at siblings). Nothing is sent from inside
-/// folders Arke doesn't descend into ([`arke_core::index::descends_into`]), such as other users'
-/// profiles or the recycle bin. Stops and returns false once `emit` returns false.
+/// folders the listing doesn't go into ([`arke_core::index::lists_into`]), such as other users'
+/// profiles or the recycle bin; cloud placeholder folders (OneDrive, Dropbox) are gone into, since
+/// only the MFT is read. Stops and returns false once `emit` returns false.
 pub(crate) fn listing(
     table: &mut Table,
     root: &Path,
@@ -798,14 +817,14 @@ pub(crate) fn listing(
                 continue;
             }
             let text = table.name(name);
-            let link = info.is_link();
+            let link = table.listed_as_link(name.file, info);
             let ix = next;
             next += 1;
             if info.is_dir() && !link {
                 let entry = Entry::new(text, EntryKind::Dir, 0, None, info.attributes);
                 let path = dir_path.join(text);
                 // Another user's profile: the folder itself is listed, its contents aren't.
-                if arke_core::index::descends_into(&entry) && privacy.allows(&path.join("x")) {
+                if arke_core::index::lists_into(&entry) && privacy.allows(&path.join("x")) {
                     queue.push_back((name.file, ix, path));
                 }
             }
@@ -1322,6 +1341,7 @@ pub(crate) mod tests {
         Privacy {
             profiles: Some(PathBuf::from(r"C:\Users")),
             mine: Some(PathBuf::from(r"C:\Users\Me")),
+            everything: false,
         }
     }
 
@@ -1396,6 +1416,97 @@ pub(crate) mod tests {
             n += 1;
             n < 2
         }));
+    }
+
+    /// OneDrive and Dropbox folders are cloud placeholders: reparse points with a cloud tag (not a
+    /// name surrogate), often with recall attributes, and a tag that may not be readable from the
+    /// record. The listing still goes into them: it only reads the MFT (#827).
+    #[test]
+    fn lists_inside_cloud_placeholder_folders_but_not_links() {
+        const RECALL_ON_OPEN: u32 = 0x4_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        const UNPINNED: u32 = 0x10_0000;
+        const CLOUD_TAG: u32 = 0x9000_601A;
+        let reparse = FILE_ATTRIBUTE_REPARSE_POINT;
+        let tagged = |tag: u32| resident(ATTR_REPARSE_POINT, &tag.to_le_bytes());
+        // A `$REPARSE_POINT` moved out of the record: its tag can't be read from the MFT.
+        let unreadable = || non_resident(ATTR_REPARSE_POINT, 0, 300, &[0x11, 0x01, 0x30, 0]);
+        let reparse_dir = |parent: u64, name: &str, attrs: u32, point: Vec<u8>| {
+            record(
+                DIR,
+                0,
+                &[
+                    standard_info(1_700_000_000, 0x10 | reparse | attrs),
+                    file_name(parent, name, 1),
+                    point,
+                ],
+            )
+        };
+        let online_only = |parent: u64, name: &str| {
+            let attrs = 0x20 | reparse | RECALL_ON_DATA_ACCESS | UNPINNED;
+            record(
+                IN_USE,
+                0,
+                &[
+                    standard_info(1_700_000_100, attrs),
+                    file_name(parent, name, 1),
+                    non_resident(ATTR_DATA, 0, 5000, &[0x01, 0x02, 0]),
+                    tagged(CLOUD_TAG),
+                ],
+            )
+        };
+        let records = vec![
+            (5, dir(5, ".", 0x16)),
+            (24, dir(5, "Users", 0x11)),
+            (25, dir(24, "Me", 0x10)),
+            (
+                26,
+                reparse_dir(25, "OneDrive", RECALL_ON_DATA_ACCESS, tagged(CLOUD_TAG)),
+            ),
+            (27, online_only(26, "online-only.docx")),
+            (28, reparse_dir(25, "Dropbox", RECALL_ON_OPEN, unreadable())),
+            (29, dir(28, "Photos", 0x10 | RECALL_ON_DATA_ACCESS)),
+            (30, online_only(29, "beach.jpg")),
+            // An empty folder with an unreadable tag is still taken for a link.
+            (31, reparse_dir(25, "Junction", 0, unreadable())),
+            (32, reparse_dir(25, "Symlink", 0, tagged(0xA000_000C))),
+        ];
+        let (mut disk, geo) = fake_volume(records);
+        let mut table = read_mft(&mut disk, &geo, CHUNK_FAST, &|| false).unwrap();
+        let mut out = Vec::new();
+        assert!(listing(&mut table, Path::new(r"C:\"), &privacy(), |l| {
+            out.push(l);
+            true
+        }));
+        let path_of = |ix: usize| {
+            let mut parts = vec![out[ix].name.clone()];
+            let mut p = out[ix].parent;
+            while p != LISTED_ROOT {
+                parts.push(out[p as usize].name.clone());
+                p = out[p as usize].parent;
+            }
+            parts.reverse();
+            parts.join("\\")
+        };
+        let mut paths: Vec<(String, bool)> = (0..out.len())
+            .map(|ix| (path_of(ix), out[ix].link))
+            .collect();
+        paths.sort();
+        let expected = [
+            ("Users", false),
+            ("Users\\Me", false),
+            ("Users\\Me\\Dropbox", false),
+            ("Users\\Me\\Dropbox\\Photos", false),
+            ("Users\\Me\\Dropbox\\Photos\\beach.jpg", false),
+            ("Users\\Me\\Junction", true),
+            ("Users\\Me\\OneDrive", false),
+            ("Users\\Me\\OneDrive\\online-only.docx", false),
+            ("Users\\Me\\Symlink", true),
+        ];
+        assert_eq!(paths, expected.map(|(p, link)| (p.to_string(), link)));
+        let doc = out.iter().find(|l| l.name == "online-only.docx").unwrap();
+        assert_eq!(doc.size, 5000);
+        assert_ne!(doc.attributes & RECALL_ON_DATA_ACCESS, 0);
     }
 
     #[test]

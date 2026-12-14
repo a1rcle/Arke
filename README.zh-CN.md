@@ -6,152 +6,99 @@
 GPU 渲染，用 Rust 写成，只有一个小小的 exe。</p>
 
 <p align="center">
-  <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=download" alt="最新版本"></a>
-  <a href="https://github.com/Koimsurai/Arke/actions/workflows/ci.yml"><img src="https://github.com/Koimsurai/Arke/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4" alt="Windows 10 和 11">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="AGPL-3.0"></a>
+  <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=version&color=c2410c" alt="最新版本"></a>
+  <a href="https://github.com/Koimsurai/Arke/stargazers"><img src="https://img.shields.io/github/stars/Koimsurai/Arke?style=flat&label=stars&color=c2410c" alt="GitHub 星标数"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-c2410c" alt="Windows 10 和 11">
+  <a href="#linux-预览版"><img src="https://img.shields.io/badge/Linux-beta-c2410c" alt="Linux 测试版"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-c2410c" alt="AGPL-3.0"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português (Brasil)</a></p>
+<p align="center">
+  <a href="https://trendshift.io/repositories/358399"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/358399/daily?language=Rust&theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/358399/daily?language=Rust" width="250" height="55" alt="Trendshift：Rust 项目日榜第 1"></picture></a>
+  <a href="https://upstar.dev/r/Koimsurai/Arke"><picture><source media="(prefers-color-scheme: dark)" srcset="https://upstar.dev/badge/Koimsurai/Arke/award/windows-dark.svg"><img src="https://upstar.dev/badge/Koimsurai/Arke/award/windows.svg" width="250" height="55" alt="Upstar：Windows 类别上升最快周榜第 1"></picture></a>
+</p>
 
-<p align="center"><img src=".github/assets/preview.png" alt="Arke 打开预览窗格的文件夹"></p>
+<p align="center"><a href="README.md">English</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.ru.md">Русский</a> · <a href="README.fr.md">Français</a> · <a href="README.ko.md">한국어</a></p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.webp">
+  <img src=".github/assets/hero.webp" alt="Arke 显示一个文件夹，带预览窗格和右键菜单">
+</picture>
+
+<div align="center">
+
+### 下载
+
+| | x64 | ARM64 |
+| --- | --- | --- |
+| **安装版** | [arke-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-setup.exe) | [arke-arm64-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64-setup.exe) |
+| **便携版** | [arke.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke.exe) | [arke-arm64.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64.exe) |
+
+不确定选哪个？大多数电脑是 x64。
+
+[所有版本](https://github.com/Koimsurai/Arke/releases) · [Scoop](#安装) · [Linux 预览版](#linux-预览版)
+
+</div>
+
+> [!IMPORTANT]
+> Arke 只在 [GitHub Releases](https://github.com/Koimsurai/Arke/releases) 和 [Scoop bucket](https://github.com/Koimsurai/scoop-bucket) 发布，[SourceForge](https://sourceforge.net/projects/arke/) 上有镜像。其他下载站都不是我经营的，上面的文件也和官方版本不一致；`arke-explorer.com` 和 `github.com/arke-file-explorer` [提供的文件带有木马](https://github.com/Koimsurai/Arke/issues/1034)。每个版本都附有 SHA-256 校验值可以核对；官方的 Arke 第一次启动时也不会要求管理员权限。
+
+<table align="center">
+  <tr>
+    <td align="center" width="25%"><h3>0.2 秒</h3>两万个文件进回收站<br><sub>文件资源管理器：47 秒</sub></td>
+    <td align="center" width="25%"><h3>0.7 秒</h3>打开十万个文件的文件夹<br><sub>文件资源管理器：2–3 秒</sub></td>
+    <td align="center" width="25%"><h3>10 秒</h3>建好 400 万个文件的索引<br><sub>Everything：21 秒</sub></td>
+    <td align="center" width="25%"><h3>0</h3>没有遥测、账号<br>和广告<br><sub>免费、开源</sub></td>
+  </tr>
+</table>
 
 ## 为什么用 Arke
 
-**不会卡。** 列目录、排序、缩略图、文件夹大小、搜索、文件操作全都在后台进行。连不上的网络位置、
-十万个文件的文件夹，都不会让你滚动、打字或切换标签页时停住。
-
-**什么都找得到，而且马上。** Arke 通过运行时动态加载的 Everything SDK（`Everything64.dll`）直连本机
-[Everything](https://www.voidtools.com/) 引擎，实现「整台电脑」与本地「含子文件夹」毫秒级文件名检索，并在
-Everything 未运行时自动静默拉起后台服务；检索结果继续结合 Arke 的访问频率（Frecency）与路径权重排序，
-同时保留当前目录实时模糊筛选与 `content:` 文件正文搜索（详见 [docs/search-everything.md](docs/search-everything.md)）。
-
-**文件操作不用等。** 两万个文件的文件夹删到回收站只要 0.2 秒，文件资源管理器要 47 秒，还原也照常。
-复制、移动会显示进度，同一块磁盘上的任务会排队，可以暂停，也能撤销。
-
-**同时开很多文件夹也顺手。** 标签页放在竖排侧边栏里，可以固定，也能整组存成工作区。任何标签页都能
-分成左右两个窗格，同步浏览或比较两边的内容；把文件拖到标签页、收藏的文件夹或路径栏的某一层，就直接放进那里。
-
-**不乱动你的系统。** Arke 没有遥测。除了安装可选的搜索服务时由 Windows 注册这个服务，只有在你开启
-“用 Arke 打开文件夹”时才会写注册表：它会把自己注册为你这个 Windows 账户的文件夹打开程序（只改 `HKEY_CURRENT_USER\Software\Classes`），关掉设置就全部还原。
-其他程序加进右键菜单的扩展在独立进程里运行，出问题的扩展不会让 Arke 崩溃。
+- **不会卡住。** 列目录、排序、缩略图、搜索和文件操作全都不在界面线程上运行。离线的网络共享、十万个文件的文件夹，都不会让你滚动、打字或切换标签页时停住。
+- **什么都找得到，而且马上。** 整台电脑与本地子文件夹文件名搜索通过 `Everything64.dll` 直连 [Everything](https://www.voidtools.com/) 引擎，结合 Arke 的访问频率（Frecency）排序，并保留当前目录模糊筛选与 `content:` 内容检索（[详情](docs/search-everything.md)）。
+- **同时开很多文件夹也顺手。** 标签页放在竖排侧边栏里，可以存成工作区；两个窗格能同步浏览，或比较两边的内容。
+- **不乱动你的系统。** 你没要求就不会更改 Windows（[会改动什么、怎么还原](docs/system-changes.md)，英文）。其他程序的 Shell 扩展在独立进程里运行，出问题的扩展不会让 Arke 崩溃。
 
 如果 Arke 对你有帮助，在 GitHub 点个 ⭐，能让更多人找到它。
-
-Arke 登上了[阮一峰《科技爱好者周刊》第 420 期](https://www.ruanyifeng.com/blog/2026/11/weekly-issue-420.html)，也收录在 [awesome-rust](https://github.com/rust-unofficial/awesome-rust)、[awesome-gpui](https://github.com/zed-industries/awesome-gpui) 和 AlternativeTo。
-
-<p><a href="https://alternativeto.net/software/arke/about/?utm_source=badge&utm_medium=referral"><img src="https://alternativeto.net/static/badges/badge-compact-color.svg" alt="Arke 在 AlternativeTo" height="40"></a></p>
 
 ## 功能
 
 <table>
   <tr>
-    <td width="50%"><img src=".github/assets/split-view.png" alt="分成左右两个窗格的标签页，左边详细信息、右边图标"></td>
-    <td width="50%"><img src=".github/assets/context-menu.png" alt="Arke 的右键菜单"></td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/layout-editor-dark.webp"><img src=".github/assets/layout-editor.webp" alt="把工具栏的删除按钮拖进布局编辑器的垃圾桶"></picture><br><b>布局编辑器</b><br>直接在窗口上拖动工具栏的按钮和侧边栏的区块，用不到的可以隐藏。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/photos-dark.webp"><img src=".github/assets/photos.webp" alt="滚动浏览照片视图，旁边标出月份和年份"></picture><br><b>照片视图</b><br>照片按原本的长宽比排列，不裁切，旁边标出月份和年份。</td>
   </tr>
   <tr>
-    <td>任何标签页都能分成左右两个窗格，同步浏览或比较两边的内容。</td>
-    <td>Arke 自己的右键菜单，弹出很快；完整的 Windows 菜单也只差一步。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="分成左右两个窗格的标签页，左边详细信息、右边图标"></picture><br><b>拆分视图</b><br>一个标签页里放两个窗格，同步浏览或比较两边的内容。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/quick-look-dark.webp"><img src=".github/assets/quick-look.webp" alt="快速预览 Markdown 文件"></picture><br><b>快速预览</b><br>按空格键就能查看图片、相机 RAW 文件、PDF、Office、Markdown、代码、压缩包、视频和音频。</td>
   </tr>
   <tr>
-    <td width="50%"><img src=".github/assets/quick-look.png" alt="快速预览 Markdown 文件"></td>
-    <td width="50%"><img src=".github/assets/properties.png" alt="Arke 的文件夹属性窗口"></td>
-  </tr>
-  <tr>
-    <td>快速预览（空格键）像 GitHub 一样显示 Markdown，也能看图片、PDF、Office 文件和代码。</td>
-    <td>Arke 自己的属性窗口（Alt+Enter），看得到文件夹的空间都用在哪里。</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src=".github/assets/icons-light.png" alt="浅色主题的图标视图"></td>
-    <td width="50%"><img src=".github/assets/themes.png" alt="主题和强调色设置"></td>
-  </tr>
-  <tr>
-    <td>详细信息、图标、分栏三种视图，大部分文件都能在预览窗格里直接查看。</td>
-    <td>浅色、深色、深灰三种主题，可以换强调色、背景色调或背景图片。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Arke 的右键菜单"></picture><br><b>快速的右键菜单</b><br>Arke 自己的菜单；完整的 Windows 菜单也只差一次点击。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="浅色与深色的主题和强调色设置"></picture><br><b>自己的配色</b><br>浅色、深色、深灰三种主题，可以换强调色、背景色调或背景图片。</td>
   </tr>
 </table>
 
-**浏览**
-- 详细信息、图标（大小可以自由调整到 256 px，Ctrl+滚轮）、分栏三种视图。详细信息里可以就地展开文件夹、
-  按多列排序、调整列的顺序、显示链接目标。项目可以分组，点分组标题就能折叠。
-- 每个文件夹记得自己的视图和排序。
-- 标签页可以固定、存成工作区。标签页分成左右两个窗格时共用一个预览，可以同步浏览、比较文件夹。在侧边栏、
-  主页或地址栏上用鼠标中键或 Ctrl+点击文件夹，会在新标签页打开（文件列表里是 Ctrl+双击）。
-- 搜索框在标题栏正中间，搜索当前的窗格；每个窗格有自己的一栏，放上一级、路径和视图按钮，所以拆分视图时
-  两侧各自筛选。
-- 把标签页拖出去就成为独立窗口；把文件拖到标签页上，就复制或移动到那个标签页的文件夹。
-- 侧边栏上方和主页的“收藏夹”以磁贴和列表呈现：从文件夹或标签页的菜单添加，或直接拖过去。拖动可以调整顺序
-  （其他项目会让位，像手机上的 App 图标），拖出去就移除；可以另起名称而不改文件夹本身的名称。在文件资源
-  管理器固定到“快速访问”的文件夹也会出现。
-- 拖动时自动打开文件夹，用“暂存架”收集不同文件夹里的文件；主页有收藏夹、最近的文件、磁盘和网络位置，
-  各有自己的右键菜单（磁盘有弹出、格式化、磁盘清理和属性）。
-- 在触控板上用两指左右滑动来后退、前进，和浏览器一样。
-- 侧边栏可以拖动边缘调宽，也能收成一列图标（Ctrl+B），可设置成鼠标停在上面时展开盖在内容上（默认关闭）。
-  “收藏夹”、“此电脑”、“网络”点标题就能各自折叠，“主页”、“收藏夹”、“此电脑”也可以隐藏，文件夹树会跟着你所在的
-  文件夹展开。分栏视图的列宽可以调整。地址栏盘符前面的 › 可以直接跳到主页、文档、任何一个磁盘或打开过的网络共享文件夹。
-- 界面缩放 80% 到 150%，叠加在 Windows 本身的缩放之上。
-- 命令面板（Ctrl+Shift+P）可以找到所有命令，快捷键都能自定义。
+- **搜索**：边打边找，范围可以是文件夹或整台电脑，能按类型、大小、日期筛选，也能搜索文件内容（[搜索语法](docs/search.md)，英文）。
+- **视图**：详细信息、列表、图标、分栏和照片；每个文件夹会记住自己的视图、排序、分组和列。
+- **文件操作**：每个任务都能单独暂停，能撤销和重做；批量重命名；用暂存架收集文件。
+- **位置**：网络共享离线时马上告诉你，大量小文件会同时传输；也支持 OneDrive 状态、手机、SFTP 和 WebDAV（实验性），以及 zip、7z、tar、RAR 压缩包。
+- **Windows 集成**：可以选择让文件夹改用 Arke 打开；启动器和脚本也能跟它交互（[集成说明](docs/integration.md)，英文）。
+- **键盘与屏幕阅读器**：所有操作都能用键盘完成，快捷键都能更改（[键盘指南](docs/keyboard.md)，英文）；支持屏幕阅读器，已用 NVDA 检查过。
 
-**预览**
-- 可调宽度的预览窗格和快速预览（空格键）：图片（含 SVG）、PDF、Word、Excel、PowerPoint、带语法高亮的
-  文本和代码、Markdown、压缩包、`.gz` 文件、文件夹。
-- 视频用其中一帧、PDF 用第一页作为缩略图。快速预览可以放大缩小文本、文档和 PDF 页面（Ctrl+滚轮）；空格键
-  也可以改成交给其他预览程序（例如 QuickLook）。
+- **文件对话框自动跳转**：在 **设置 › 系统集成** 开启后，从 Arke 切回其他程序的打开／保存对话框会自动跳转到 Arke 当前活动目录（或在对话框内按 `Ctrl+G` 手动跳转，详见 [docs/dialog-jump.md](docs/dialog-jump.md)）。
 
-**搜索**
-- 边打边搜索，范围可以是当前文件夹（纯内存模糊筛选）、包含子文件夹（本地磁盘无 `content:` 时走 Everything，
-  其余自动回退目录遍历）或整台电脑（Everything 引擎），支持类型、大小、日期筛选（见[搜索语法](#搜索语法)与
-  [docs/search-everything.md](docs/search-everything.md)）。
-- 搜索文件内容，连 PDF 和 Office 文档里的文字都能找到（当前文件夹和子文件夹）。
-- 整台电脑与本地子文件夹的结果会把你常打开的文件和文件夹排在前面（沿用 Arke 的 `SearchHistory` 排序）。
-
-**文件操作**
-- 交给 Windows 的引擎，有进度、撤销和重做。同一块磁盘上的任务会排队、可以暂停，也可以选择复制后校验，
-  或交给其他复制程序（例如 TeraCopy，实验性）。本机 SSD 之间的大量小文件一次复制好几个，比逐个复制快很多。
-- 一次重命名多个文件、“移到新文件夹”；用右键拖动或按住 Alt 放下时，可以选择移动、复制或创建快捷方式。
-- 自己的属性窗口（Alt+Enter）：大小、文件夹的空间用在哪里、属性、打开文件的程序、SHA-256，以及解除
-  下载文件的锁定；Windows 原来的属性窗口点一下就能打开。整个磁盘几秒就算完：从搜索索引，或在装了搜索服务时
-  像 WizTree 一样直接读取磁盘的文件表。
-
-**位置**
-- 网络位置：服务器离线时马上告诉你、显示上次看到的内容；`\\服务器` 会列出它的共享文件夹。
-  也能连接 SFTP 和 WebDAV（实验性；纯 http 要先对那个位置允许）。映射的网络驱动器和网络位置可以另起名称，只保存在 Arke 里。
-- OneDrive 和其他云文件夹显示同步状态，预览不会下载只在云端的文件。
-- 用 USB 连接的手机等设备会出现在“此电脑”下：可以浏览、打开文件、复制到电脑（目前只读取，不会改动设备上的内容）。
-- 压缩包：预览和解压 zip 和 7z（包括有密码的）、tar（.gz、.xz、.bz2、.zst）和 RAR，压缩成 zip。RAR 和
-  xz／bzip2／zstd 的 tar 使用 Windows 内置的 libarchive（Windows 11 23H2 及以上最完整）。
-
-**Windows 集成**
-- 在本机磁盘上，大文件夹直接进回收站：两万个文件约 0.25 秒，不必等 Windows 先逐一检查每个文件（原来约
-  40 秒）。还原方式不变；没把握的情况（网络磁盘、OneDrive、被占用的文件、组策略）照样交给 Windows。
-  可以在设置关闭。零散文件每个要几毫秒，仍比 Windows 快二到六倍。回收站满了会像资源管理器一样清出最旧的项目，删除不会因此变慢。
-- 更新在后台悄悄下载，下次 Arke 重新启动时安装；复制文件时不会安装，按流量计费的网络也不会下载。
-- 菜单打开在自己的窗口里，和 Windows 的菜单一样，靠近边缘时可以超出 Arke 的窗口，不会被挤扁。从“更多选项”
-  固定的 Windows 命令（Git Bash、Windows Terminal、VS Code、7-Zip、NanaZip…）菜单一打开就出现；按住 Shift
-  右键会多出扩展命令，和文件资源管理器一样。
-- 启动器和脚本（Listary、ALTRun、AutoHotkey、PowerShell）可以通过一个 JSON 接口读取 Arke 的窗口、标签页和
-  选中的项目，也能打开文件夹（[docs/integration.md](docs/integration.md)）。
-- 内置文件对话框自动跳转：在 **设置 › 启动** 开启“文件对话框自动跳转到 Arke 目录”后，从 Arke 切回其他程序的打开／保存对话框会自动跳转到 Arke 当前活动目录（或在对话框内按 `Ctrl+G` 手动跳转），保留原有文件名，无需第三方工具（[docs/dialog-jump.md](docs/dialog-jump.md)）。
-- 闲置时很安静：画面没变就不重绘，最小化时也一样。文件夹大小、索引和搜索服务以低优先级、Windows 的效率
-  模式运行；只剩系统托盘图标时，Arke 会释放缓存。
-- 可以选择（实验性）让文件夹改用 Arke 打开，代替文件资源管理器（其他程序打开的文件夹也算），连浏览器的
-  “在文件夹中显示”、其他程序的“打开文件所在的位置”都会接过来。它会把 Arke 注册为你账户的文件夹打开
-  程序，关掉设置就还原。自己打开的文件资源管理器（Win+E、任务栏、开始菜单）仍是文件资源管理器，除非另外
-  打开“Win+E 和文件资源管理器图标也打开 Arke”。
-- 支持屏幕阅读器，提供 x64 和 ARM64 版本（都在真机上测试过）；任务栏的跳转列表、
-  安全弹出 U 盘、通知区域图标、设置备份。界面有英文、简体中文、繁体中文、日语、德语、西班牙语和巴西葡萄牙语（翻译用词
-  欢迎在 issue 里指正）。
-
-标为“实验性”的功能已有自动化测试和本地测试服务器验证，但还没有很多人实际使用，详见
-[更新日志](CHANGELOG.md)。欢迎在 issue 里反馈。
+[完整功能](docs/features.md)（英文）· [更新日志](CHANGELOG.zh-CN.md)
 
 ## 性能
 
-<p align="center"><img src=".github/assets/responsive.gif" alt="Arke 打开十万个文件的文件夹，立刻滚动、重新排序、筛选；接着打开离线的服务器，一秒内就提示，同时照常浏览（真实速度）"></p>
+<p align="center"><img src=".github/assets/responsive.gif" alt="Arke 打开十万个文件的文件夹，同时滚动、重新排序、筛选；接着连接离线的服务器，一秒内就给出提示，浏览则照常进行（真实速度）"></p>
 
-<p align="center"><img src=".github/assets/search-compare.gif" alt="在文件资源管理器、Files、Arke 中搜索整个 C 盘里的一个文件（3 倍速，计时器是真实秒数）"></p>
-
-<p align="center"><img src=".github/assets/delete-compare.gif" alt="把同一个 2 万个文件（2.48 GB）的文件夹删除到回收站：Arke 0.2 秒，文件资源管理器 47.3 秒，最后再从回收站还原（5 倍速，计时器是真实秒数）"></p>
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src=".github/assets/search-compare.gif" alt="在文件资源管理器、Files、Arke 中搜索整个 C 盘里的一个文件（3 倍速，计时器是真实秒数）"><br>在文件资源管理器、Files 和 Arke 中查找 C 盘里的一个文件</td>
+    <td width="50%" valign="top"><img src=".github/assets/delete-compare.gif" alt="把同一个 2 万个文件（2.48 GB）的文件夹删除到回收站：Arke 0.2 秒，文件资源管理器 47.3 秒，最后再从回收站还原（5 倍速，计时器是真实秒数）"><br>用 Arke 和文件资源管理器把两万个文件删除到回收站</td>
+  </tr>
+</table>
 
 | | Arke | 对照 |
 | --- | --- | --- |
@@ -160,265 +107,129 @@ Arke 登上了[阮一峰《科技爱好者周刊》第 420 期](https://www.ruan
 | 打开一个有 10 万个文件的文件夹 | 约 0.7 秒，128 MB | File Pilot 0.8.5：1.0–1.4 秒，563 MB · 文件资源管理器：2–3 秒 |
 | 把 2 万个文件（2.48 GB）删除到回收站 | 0.2 秒 | 文件资源管理器：47.3 秒 |
 
-\* 那个文件放在 Windows Search 没有建立索引的位置。如果在有索引的文件夹里，文件资源管理器会快很多。
-
-<details>
-<summary>测量方式</summary>
-
-同一台电脑：Intel i9-13900、64 GB 内存、Samsung 990 PRO NVMe、Windows 11（build 26200），
-开着实时扫描的杀毒软件，所有程序都会被拖慢。文件系统缓存是热的。
-
-- **索引**：Arke 的搜索服务读取 NTFS 主文件表，使用全新的配置；Everything 1.4.1 Lite 搭配它的服务，
-  索引文件大小和修改日期（默认值），先删掉它的数据库再重建。Arke 的数字来自 `arke --bench index`，
-  Everything 的来自它的调试日志；内存是建完索引后的工作集。
-- **搜索**：每个程序都从 `C:\` 开始搜索同一个文件名，计时从开始打字算起。文件资源管理器和 Files
-  在有索引的文件夹里用 Windows Search，其他地方则要扫描磁盘。
-- **文件夹**：用 `cargo run -p genfiles -- 100000` 生成 10 万个文件，每个程序都从冷启动打开；预热一次
-  后测三次取中位数，计到窗口画面不再变化为止。File Pilot（免费测试版）只参加这一项，因为它还没有全盘搜索。
-- **回收站**：同一个文件夹（20 个文件夹共 2 万个文件，2.48 GB）分别从两个程序删除到回收站，一次拍完，
-  从按下删除计到文件夹从列表消失。Arke 用的是它的快速回收站（本地磁盘默认开启）；两者都能照常从
-  Windows 回收站还原。
-
-你的数字会不一样。Arke 会把自己的计时写在 `%LOCALAPPDATA%\Arke\arke.log`。
-
-运行 `arke --bench index` 可以在你的电脑上测索引。
-
-</details>
+\* 文件放在 Windows Search 没有建立索引的位置；在有索引的文件夹里，文件资源管理器会快很多。
+[测量方式](docs/benchmarks.md)（英文）
 
 ## 安装
 
-到 [Releases](https://github.com/Koimsurai/Arke/releases) 下载。两种下载是同一个 Arke，功能和更新方式都一样，设置也都保存在 `%APPDATA%\Arke`：
+两种下载是同一个 Arke，功能和更新方式都一样：
 
-- **免安装版** `arke-<版本>.exe`：只有一个 exe，不需要装运行库，放在哪个文件夹都能运行。
-  它不会安装任何东西，所以不在开始菜单，也不在“设置 › 应用”中；要删除就用 设置 › 关于 ›
-  **从这台电脑卸载 Arke**。
-- **安装版** `arke-<版本>-setup.exe`：为你的账户安装，不需要管理员权限；也可以选择为所有用户
-  安装（Program Files）。它会加到开始菜单和“设置 › 应用”中，可以从那里卸载。
+- **安装版**：添加到开始菜单和“设置 › 应用”。装给自己的账户不需要管理员批准，也可以装给所有用户。
+- **便携版**：只有一个 exe，放在哪个文件夹都能运行。要删除就用 设置 › 关于与更新 › **从这台电脑卸载 Arke**。
 
-ARM64 电脑请用文件名带 `-arm64` 的版本（`arke-<版本>-arm64.exe`、`arke-<版本>-arm64-setup.exe`）。
-
-用 [Scoop](https://scoop.sh) 安装：
+用 [Scoop](https://scoop.sh) 安装，之后也由它负责更新：
 
 ```bash
 scoop bucket add arke https://github.com/Koimsurai/scoop-bucket
 scoop install arke/arke
 ```
 
-之后由 Scoop 负责更新（`scoop update arke`），Arke 不会自己更新。
+Arke 大约每小时向 GitHub 检查一次新版本，而且只安装用自己密钥签名过的文件。exe 没有 Windows 的代码签名，第一次运行时 SmartScreen 可能会让你确认。
 
-目前还没有代码签名，第一次运行时 SmartScreen 可能会让你确认。通过 SignPath Foundation 的签名
-正在申请中，见[代码签名政策](#代码签名政策)。
+### Linux 预览版
 
-Arke 一天最多向 GitHub 检查一次新版本，你同意后才会安装（设置 › 关于）。
+Arke 也能在 Linux 上运行，目前是随候选版（RC）发布的预览版，支持 X11 和 Wayland、x86_64 和 ARM64。下面的命令会装到你的主目录，不需要 root：
 
-<details>
-<summary><b>Everything 搜索引擎说明</b></summary>
+```bash
+curl -fsSL https://github.com/Koimsurai/Arke/releases/latest/download/install.sh | sh
+```
 
-「整台电脑」与本地「含子文件夹」检索由本机 [Everything](https://www.voidtools.com/) 提供（不再需要安装 UAC 后台索引服务 `arke-indexd`）。
-Arke 在运行时动态加载同级目录下的 `Everything64.dll`（缺失时不崩溃），检测到 Everything 未运行时会自动探测并静默拉起 `Everything.exe -startup`；
-在 设置 › 搜索 中可以查看连接状态、重新连接或触发重建数据库。
-
-</details>
-
-## 搜索语法
-
-在搜索框（Ctrl+F）里输入。下方的面板可以选范围（当前文件夹、包含子文件夹、整台电脑）和筛选，按 Tab
-就能进入面板。当前文件夹是模糊匹配，`rprt` 也能找到 `report`；包含子文件夹和整台电脑只列出名称包含所输入文字的项目，
-只有字母顺序相同的名称收在“相近结果”里，展开才会列出，没有完全匹配的项目时则直接显示。以 `'` 开头（`'report`）
-只找完全匹配的项目。筛选也可以直接输入，并且可以组合使用：
-
-| 筛选 | 例子 | 含义 |
-| --- | --- | --- |
-| `type:` | `type:image;video`、`type:folder` | 种类：文件夹、文档、图片、音频、视频、压缩包、代码、应用程序 |
-| `ext:` 或 `*.` | `ext:pdf;docx`、`*.png` | 扩展名 |
-| `size:` | `size:>10mb`、`size:1mb..10mb`、`size:large` | 文件大小（`empty`、`tiny`、`small`、`medium`、`large`、`huge`、`gigantic` 和 Everything 一样） |
-| `dm:` | `dm:今天`、`dm:7d`、`dm:2026-11`、`dm:>2026-01-01` | 修改日期：关键词、最近几小时／天／周，或日期范围 |
-| `file:` / `folder:` | `folder: 照片` | 只找文件或只找文件夹 |
-| `文件夹\名称` | `docs\report` | 在名称匹配 `docs` 的文件夹里找 |
-| `content:` | `content:"截止日期"` | 文件里的文字，包括 PDF 和 Office 文档（当前文件夹和子文件夹） |
-
-只有筛选、没有名称时（`ext:pdf dm:7d`），结果按时间从新到旧排列。日期关键词英文和界面语言都能用
-（`today`、`今天`、`本周`…）。搜索整台电脑时，常打开的项目会排得更靠前；可以在 设置 › 搜索 关闭或清除记录。
-
-## 键盘
-
-<details>
-<summary>快捷键</summary>
-
-| 按键 | 功能 |
-| --- | --- |
-| Ctrl+T | 转到文件夹（最近去过的位置、打开的标签页和路径） |
-| Ctrl+Shift+P | 命令面板：搜索任何命令并运行；所有快捷键都能在设置 › 键盘快捷键更改 |
-| Ctrl+N | 在当前文件夹打开新窗口 |
-| Ctrl+W · Ctrl+Shift+T | 关闭标签页（拆分视图时只关当前这一侧）· 重新打开关闭的标签页 |
-| Ctrl+Tab · Ctrl+Shift+Tab · Ctrl+1…9 | 切换标签页 |
-| Ctrl+Shift+S · Ctrl+Shift+D | 双窗格：同步浏览 · 比较文件夹 |
-| Tab · Alt+C · Alt+M | 拆分视图：切换窗格 · 把选中的项目复制 · 移动到另一侧 |
-| Ctrl+F · Ctrl+Shift+F · Ctrl+K | 搜索当前文件夹 · 当前文件夹和子文件夹 · 整台电脑；Tab 进入范围和筛选面板 |
-| Ctrl+L · Alt+D | 编辑路径 |
-| F6 · Shift+F6 | 下一个 · 上一个区域：文件列表、侧边栏、地址栏、工具栏、搜索框 |
-| Alt+← · Alt+→ · Alt+↑ | 后退 · 前进 · 上一级 |
-| F5 · Ctrl+R | 刷新 |
-| 空格 | 快速预览 |
-| F2 | 重命名（多选时一起改） |
-| Shift+F10 | 右键菜单 |
-| Ctrl+Shift+N | 新建文件夹 |
-| Ctrl+C · Ctrl+X · Ctrl+V | 复制 · 剪切 · 粘贴（和文件资源管理器共用） |
-| Ctrl+Shift+C | 复制路径 |
-| Ctrl+Z · Ctrl+Y 或 Ctrl+Shift+Z | 撤销 · 重做上一个文件操作 |
-| Ctrl+Shift+A | 添加到暂存架 |
-| Delete · Shift+Delete | 移到回收站 · 永久删除 |
-| Ctrl+H | 显示隐藏的项目 |
-| Ctrl+Shift+1…4 · Ctrl+Shift+6 | 图标，从超大到小 · 详细信息视图 |
-| Ctrl+, | 设置 |
-
-</details>
-
-## 无障碍
-
-Arke 通过 UI Automation 支持 Windows 的屏幕阅读器（Narrator 和 NVDA 使用的接口），JAWS 应该也能用。
-已经用 NVDA 和 UI Automation 工具检查过。非常欢迎每天使用屏幕阅读器的人反馈，其他屏幕阅读器也是。
-
-用键盘和屏幕阅读器都能操作的部分：文件列表、侧边栏、标签页、路径栏、工具栏、搜索、设置、菜单和属性窗口；
-F6 和 Shift+F6 在各区域之间切换。部分对话框还没检查。
-
-[键盘指南](docs/keyboard.md)（英文）按区域列出所有快捷键。如果有地方无法操作或没有被读出来，
-请[提交 issue](https://github.com/Koimsurai/Arke/issues)，并注明使用的屏幕阅读器及其版本。
+[安装包、支持的发行版和目前可用的功能](https://github.com/Koimsurai/Arke/issues/65)（英文）
 
 ## 常见问题
 
 <details>
 <summary><b>AGPL 对我有影响吗？我只是在家里或公司里用。</b></summary>
 
-没有。许可证只在你分发修改过的 Arke（或通过网络提供它）时才有义务；单纯使用，包括在公司内部使用，
-都没有任何义务。
+没有。许可证只在你分发修改过的 Arke（或通过网络提供它）时才有义务；单纯使用，包括在公司内部使用，都没有任何义务。
 
 </details>
 
 <details>
-<summary><b>它会改动我的系统吗？</b></summary>
+<summary><b>它会改动我的系统吗？怎么移除？</b></summary>
 
-你不要求就不会。安装可选的搜索服务时（需要你同意），Windows 会把它注册在
-`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\ArkeIndex`。除此之外，唯一会改注册表的是可选的
-“用 Arke 打开文件夹”：它把 Arke 注册为你这个 Windows 账户的文件夹打开程序，只写 `HKEY_CURRENT_USER\Software\Classes` 下面：`Folder` 的 `open` 和 `explore` 操作
-（shell 打开任何文件夹都会启动 Arke，包括浏览器、编辑器的“在文件夹中显示”；Arke 不能显示的，例如控制面板，
-会直接交给文件资源管理器），以及打开“Win+E 和文件资源管理器图标也打开 Arke”时的 Win+E 处理程序。原来的内容会备份到
-`%APPDATA%\Arke\folder-handler-backup.json`，你关掉设置或运行 `arke --restore-explorer` 时原样放回去。
-对注册表覆盖不到的情况（例如 `explorer.exe /select,...`），Arke 仍会在运行时留意新打开的资源管理器窗口。
-有些电脑的 Windows 会把 Win+E 直接交给文件资源管理器、不经过注册表（Windows 从 2026 年底开始陆续推送这项改动），
-在这些电脑上，Arke 在后台运行时会用键盘 hook 接管 Win+E：只在按住 Windows 键时看 E 这一个键，不记录任何内容。
-设置保存在 `%APPDATA%\Arke`，搜索索引、日志和下载的
-更新在 `%LOCALAPPDATA%\Arke`。“登录 Windows 时启动”是在“启动”文件夹里放一个快捷方式，“在开始菜单显示 Arke”则是在开始菜单文件夹里放一个快捷方式。SFTP 和 WebDAV 位置的密码只有
-在你勾选“记住”时才会存进 Windows 凭据管理器。只有可选的搜索服务需要管理员同意。
-如果你用安装程序安装，它会添加 Windows 在“设置 › 应用”中列出的卸载条目（写在你的账户下，
-为所有用户安装时则写在全机），只有为所有用户安装时才需要管理员同意。
-
-</details>
-
-<details>
-<summary><b>怎么完整卸载？</b></summary>
-
-到 设置 › 关于 › **从这台电脑卸载 Arke**。装过搜索服务的话会一并卸载（这部分 Windows 会请求管理员批准），
-还会删除开始菜单和“登录 Windows 时启动”的快捷方式、记住的 SFTP 和 WebDAV 密码、任务栏的跳转列表、`%LOCALAPPDATA%\Arke`、
-`%APPDATA%\Arke`（勾选“保留我的设置”则保留），最后删除 exe 本身，并列出删除了哪些内容。
-
-在终端或脚本里：`arke --uninstall`，可加 `--keep-settings`、`--quiet`（不弹对话框，只剩搜索服务的管理员
-提示）或 `--dry-run`（只列出会删除什么）。用 Scoop 或 winget 安装的话（winget 等 Arke 上架之后），`arke --uninstall` 会把 exe 留给包
-管理器，再用 `scoop uninstall arke` 或 `winget uninstall Koimsurai.Arke` 卸载。
-
-它也会关闭“用 Arke 打开文件夹”，把原来的文件夹打开程序还原。要自己手动卸载的话，删除可执行文件**之前**先关闭这个设置（或运行 `arke --restore-explorer`），文件夹才会继续用文件资源管理器打开。
+你不要求就不会。安装程序、可选的搜索服务和可选的“用 Arke 打开文件夹”设置会写注册表，移除或关掉时都会还原。每个注册表项和文件都列在 [What Arke changes on your system](docs/system-changes.md)（英文）。用 设置 › 关于与更新 › **从这台电脑卸载 Arke** 就能全部移除。
 
 </details>
 
 <details>
 <summary><b>为什么 SmartScreen 或杀毒软件会警告？</b></summary>
 
-目前还没有代码签名，新的未签名 exe 在 SmartScreen 那里没有信誉。每个版本都附 SHA-256 校验值，
-发布说明里也有 exe 的 VirusTotal 扫描结果，你也随时可以从源代码自己编译。0.1.0 之后的版本可以用
-`gh attestation verify arke-<版本>.exe -R Koimsurai/Arke` 确认 exe 是由这个仓库的发布流程构建的。
+exe 没有代码签名，新的未签名 exe 在 SmartScreen 那里没有信誉。每个版本都附 SHA-256 校验值和 VirusTotal 扫描结果；`gh attestation verify arke-<版本>.exe -R Koimsurai/Arke` 可以确认 exe 是由这个仓库的发布流程构建的，你也可以从源代码自己编译。
 
-有些杀毒软件会拦截每个新版本，直到你允许为止。如果更新后重新启动时新版本被拦截，Arke 会换回你原来的版本
-并告诉你；在杀毒软件中允许 `arke.exe` 后再更新一次即可。
+有些杀毒软件会拦截每个新版本，直到你允许为止。如果更新后新版本被拦截，Arke 会换回你原来的版本并告诉你；允许 `arke.exe` 后再更新一次即可。
 
 </details>
 
 <details>
 <summary><b>会有 Linux 或 macOS 版吗？</b></summary>
 
-暂时没有。`crates/core` 大部分和平台无关，但让 Arke 在 Windows 上这么快的部分（主文件表索引、
-Shell 集成）都是 Windows 专用的。有需要的话欢迎开 issue 说说你想要什么。
+Linux 已经有[预览版](#linux-预览版)。macOS 版会晚一些：第一轮研究确认 Arke 能在 Mac 上运行，但还没有时间表（[目前进展](https://github.com/Koimsurai/Arke/discussions/1314)）。
 
 </details>
 
-## 反馈问题
+## Arke 不会做的事
 
-最方便的是从 Arke 里反馈：**设置 › 关于 › 反馈问题 › 在 GitHub 上反馈**。它会填好 Arke 和 Windows
-版本、主要设置和最近的日志，账户、计算机、服务器和文件名都会先遮掉。也可以复制反馈内容或保存为文本文件，用其他
-方式发送；「显示日志文件」会直接打开日志文件。
+这些需求经常被提出，答案也已经确定；[原因和替代做法](docs/what-arke-wont-do.md)（英文）。
 
-如果 Arke 打不开，日志文件在 `%LOCALAPPDATA%\Arke\arke.log`。
+- **在 Arke 里运行的插件。** 其他程序通过[集成 API](docs/integration.md)（英文）与它配合。
+- **默认把代码放进其他程序。** 替换它们的“打开”和“保存”对话框就得这么做，[目前的情况看这里](https://github.com/Koimsurai/Arke/discussions/1288)。
+- **自己以管理员身份运行。** 只有需要权限的那项操作才会询问。
+- **为单个程序做专门支持。**
+- **你没要求的网络连接**，或遥测。
+- **网页浏览器**。
+- **每个偏好都有设置**，或**任何让 Arke 变慢的东西**。
+- **Pull request**，大约到 1.0 才会开放。
+
+## 反馈
+
+**设置 › 关于与更新 › 反馈问题** 会填好版本信息、主要设置和最近的日志，账户、计算机、服务器和文件名都会先去掉。另外也会附上 Arke 的安装方式（文件夹名称去掉）和内存用量、Windows 安全中心列出的杀毒软件及是否开启、杀毒的文件系统筛选器，以及每个磁盘的类型、文件系统、是否为 Dev Drive、BitLocker 是否锁定和剩余空间（卷标去掉）。发送前会先看到完整内容。如果 Arke 打不开，日志文件在 `%LOCALAPPDATA%\Arke\arke.log`。想法和翻译用词的指正也欢迎提交 [issue](https://github.com/Koimsurai/Arke/issues)。
+
+## 支持 Arke
+
+Arke 免费、开源，没有付费版，所有功能每个人都能用。如果想表达感谢，可以通过[爱发电](https://afdian.com/a/koimsurai)（微信支付、支付宝）或 [Ko-fi](https://ko-fi.com/koimsurai) 支持。收到的钱只会花在开发用的 AI 工具和测试用的机器上。赞助不会解锁任何东西，不赞助也完全没关系。
 
 ## 从源代码编译
 
-需要 Windows 10 或 11、MSVC 生成工具和 rustup；Rust 版本写在 `rust-toolchain.toml` 里，会自动安装。
+需要 Windows 10 或 11、MSVC 生成工具和 rustup。
 
 ```bash
-cargo arke                     # 运行
-cargo arke -- "C:\Windows"     # 打开指定文件夹
-cargo nextest run --workspace  # 测试
-cargo lint                     # clippy，和 CI 一样严格
+cargo arke                     # run
+cargo nextest run --workspace  # tests
 ```
 
-| 路径 | |
-| --- | --- |
-| `crates/core` | 和平台无关的部分：列目录、排序、筛选、搜索、索引、Everything 查询语法转译（`everything_query`） |
-| `crates/formats` | 预览和内容搜索用到的文件格式：Office、Markdown、EXIF、文本编码、语法高亮 |
-| `crates/app` | GPUI 界面，以及依赖它的 Windows 代码（含文件对话框自动跳转） |
-| `crates/platform` | 不依赖应用的操作系统层：文件操作、外壳菜单、驱动器、回收站、Everything 运行时驱动（`windows::everything`）（目前只有 Windows） |
-| `crates/ui` | 设计系统和 GPUI 控件：主题、图标、动画、文本框、弹出窗口 |
-| `crates/indexd` | 原可选后台服务（生产模式已停用，由 Everything 引擎替代） |
-| `crates/notes` | 版本说明：changeset 格式和 changelog（“新功能”页面和 xtask 共用） |
-| `third_party/everything` | 内置 `Everything64.dll`，构建时由 `build.rs` 自动复制到输出目录 |
-| `tools/xtask` | 发版工具：changeset、升版、打包、发布 |
-
-Arke 暂时不接受 PR，但非常欢迎用 [issue](https://github.com/Koimsurai/Arke/issues) 报告问题或提建议。
-开发约定和发版流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-## 致谢
-
-Arke 基于 Zed 编辑器的界面框架 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)
-和 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 列出的开源软件包。搜索语法参考了
-[Everything](https://www.voidtools.com/)，外观深受 [Files](https://files.community/) 影响，
-侧边栏标签页则致敬了 Arc 浏览器。
-
-感谢 [LINUX DO](https://linux.do) 社区。
-
-名字来自希腊神话：Arke 是 Iris 的双胞胎姐妹，两人都是长着翅膀的信使。
+开发约定和发版流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，代码结构见 [docs/architecture.md](docs/architecture.md)（均为英文）。本 Fork 定制功能说明见 [docs/search-everything.md](docs/search-everything.md) 与 [docs/dialog-jump.md](docs/dialog-jump.md)。
 
 ## 代码签名政策
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/)（由 SignPath.io 免费提供代码签名，证书由
-SignPath Foundation 颁发）。
-
-- 提交与审查：[Koimsurai](https://github.com/Koimsurai)
-- 批准：[Koimsurai](https://github.com/Koimsurai)
-
-只有本仓库的 GitHub Actions 发版流程从 tag 构建出的 exe 会被签名，并且每个版本签名前都经过人工批准。
+[SignPath Foundation](https://signpath.org/)（由 SignPath.io 免费提供代码签名，证书由 SignPath Foundation 颁发）。提交、审查与批准：[Koimsurai](https://github.com/Koimsurai)。只有本仓库的 GitHub Actions 发版流程从 tag 构建出的 exe 会被签名，并且每个版本签名前都经过人工批准。
 
 ## 隐私
 
-Arke 不会收集或发送任何关于你或你的文件的数据。它只会在这些时候联网：到 GitHub 检查新版本
-（一天最多一次，可在 设置 › 关于 关闭）、在你选择安装时下载新版，以及连接到你自己打开的网络共享、
-SFTP 和 WebDAV 位置。
+Arke 不会收集或发送任何关于你或你的文件的数据。它只会在这些时候联网：到 GitHub 检查新版本（可以关闭）、下载新版，以及连接到你自己打开的网络位置（[详细说明](docs/system-changes.md#network-access)，英文）。
 
-如果你所在的地方 GitHub 很慢或连不上，可以在 设置 › 关于 › 更新 › 下载线路 填入你自己选择的镜像
-（加在 GitHub 网址前面的 `https://` 网址）或 HTTP 代理（`主机:端口`），检查和下载更新就会经由它。
-Arke 不内置任何线路，只有你填了才会使用。线路的运营者会看到你的 IP 地址，以及你检查或下载的是哪个
-Arke 版本，其他内容都不会经过它。线路失败时 Arke 会改为直接连接 GitHub，并在设置下方写明。Arke 只安装
-用自己密钥签名过的文件，所以镜像或代理无法换成被改过或更旧的版本。
+## 致谢
+
+Arke 基于 Zed 编辑器的界面框架 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui)。搜索语法参考了 [Everything](https://www.voidtools.com/)，外观深受 [Files](https://files.community/) 影响，标签页侧边栏则致敬了 Arc 浏览器。感谢 [LINUX DO](https://linux.do) 社区。
+
+Arke 是播客 [Windows Weekly 第 1013 期](https://twit.tv/shows/windows-weekly/episodes/1013)的推荐应用，登上了[阮一峰《科技爱好者周刊》第 420 期](https://www.ruanyifeng.com/blog/2026/11/weekly-issue-420.html)，[Thurrott](https://www.thurrott.com/windows/windows-11/344630/tip-get-this-free-rust-based-file-explorer-replacement)、[Neowin](https://www.neowin.net/news/all-new-windows-11-file-explorer-shows-insane-speed-feats-vs-official-microsoft-app/)、[Wccftech](https://wccftech.com/this-free-rust-based-windows-11-file-explorer-alternative-sends-20000-files-to-the-recycle-bin-in-just-0-2-seconds-over-200x-faster-than-microsofts-own/)、日本的[窗之杜](https://forest.watch.impress.co.jp/docs/review/2163895.html)、德国的 [WinFuture](https://winfuture.de/news,163197.html) 和法国的 [IT-Connect](https://www.it-connect.fr/arke-alternative-explorateur-fichiers-windows/) 也介绍过它。Arke 还收录在 [awesome-rust](https://github.com/rust-unofficial/awesome-rust)、[awesome-gpui](https://github.com/zed-industries/awesome-gpui) 和 [AlternativeTo](https://alternativeto.net/software/arke/about/)。
+
+## 名字的由来
+
+在希腊神话里，Arke（读作 AR-kee）是彩虹女神、众神信使 Iris 的双胞胎姐妹。我一开始想叫它 Iris：快、漂亮，总是把东西从一个地方带到另一个地方。但 Iris 大家都认识了。Arke 原本也有闪着虹光的翅膀，后来她站到了泰坦那一边，翅膀被宙斯收走。也有人说，她就是姐妹身旁那道比较淡的第二道彩虹，下次看到双彩虹，不妨找找她。这个名字也是在向 Arc 浏览器致敬。
+
+## Star 趋势
+
+<a href="https://www.star-history.com/#Koimsurai/Arke&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Koimsurai/Arke&type=Date&theme=dark">
+    <img src="https://api.star-history.com/svg?repos=Koimsurai/Arke&type=Date" alt="Arke 的 GitHub star 数变化">
+  </picture>
+</a>
 
 ## 许可证
 
-[AGPL-3.0](LICENSE)。第三方许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，exe 里所有依赖的
-完整许可证文本见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（也可以在 设置 › 关于 › 许可证 查看）。
+[AGPL-3.0](LICENSE)。第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，依赖项的许可证文本见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
+Copyright © 2026 Koimsurai ([NOTICE](NOTICE))

@@ -115,6 +115,18 @@ impl History {
         self.forward.iter().rev()
     }
 
+    /// Rewrites the folders of both stacks: `moved` gives a folder's new path, or `None` to keep
+    /// it. For a folder that was renamed, so Back and Forward still lead to it.
+    pub fn rebase(&mut self, mut moved: impl FnMut(&Path) -> Option<PathBuf>) {
+        for location in self.back.iter_mut().chain(self.forward.iter_mut()) {
+            if let Location::Folder(path) = location
+                && let Some(new) = moved(path)
+            {
+                *path = new;
+            }
+        }
+    }
+
     /// Called after a navigation succeeds. `from` is the previous location (`None` on the first
     /// navigation at startup).
     pub fn commit(&mut self, kind: NavKind, from: Option<Location>, to: &Location) {

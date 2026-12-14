@@ -20,13 +20,14 @@ use arke_core::office::{
 use arke_core::{Entry, Fs};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, FontStyle, FontWeight, HighlightStyle, ObjectFit,
-    Pixels, Point, RenderImage, SharedString, StyledText, div, img, point, prelude::*, px,
+    Pixels, Point, RenderImage, SharedString, div, img, point, prelude::*, px,
 };
 use rust_i18n::t;
 
 use super::super::{AppEvent, kind_icon, spawn_thread};
 use super::pane::{PANE_IMAGE_RATIO, PreviewPane};
 use super::quick_look::{pdf_pad, pdf_pad_bottom};
+use super::select::{TextSelect, text_piece};
 use super::zoom::fit_rect;
 use super::{IMAGE_SIDE, PageTurn, PreviewBody, PreviewData};
 use crate::a11y::A11yExt as _;
@@ -39,12 +40,22 @@ fn row_cell_h() -> gpui::Pixels {
 /// Narrowest and widest sheet column (logical pixels at 12 px text)
 const COL_MIN: f32 = 44.;
 const COL_MAX: f32 = 240.;
+/// Narrowest and widest a column the sheet sets the width of gets (logical pixels at 12 px text):
+/// a hairline column stays a hairline, but not past the pane.
+const SET_COL_MIN: f32 = 8.;
+const SET_COL_MAX: f32 = 600.;
+/// Shortest and tallest a row the sheet sets the height of gets.
+const SET_ROW_MIN: f32 = 12.;
+const SET_ROW_MAX: f32 = 200.;
 
-/// A workbook on screen: one sheet's cells, its column widths, and a sheet being loaded.
+/// A workbook on screen: one sheet's cells, its column widths and row heights, and a sheet being
+/// loaded.
 pub(crate) struct WorkbookView {
     pub(crate) book: Arc<Workbook>,
     /// Column widths at 12 px text
     widths: Arc<Vec<f32>>,
+    /// Row heights at 12 px text; `None` when the sheet sets none (every row is one height)
+    heights: Option<Arc<Vec<f32>>>,
     /// Sheet being read to replace this one
     pub(crate) pending: Option<usize>,
 }
@@ -52,12 +63,37 @@ pub(crate) struct WorkbookView {
 impl WorkbookView {
     pub(super) fn new(book: Workbook) -> Self {
         let widths = column_widths(&book);
+        let heights = row_heights(&book).map(Arc::new);
         Self {
             book: Arc::new(book),
             widths: Arc::new(widths),
+            heights,
             pending: None,
         }
     }
+}
+
+/// Logical pixels of a column width the sheet sets (hundredths of a character; a character is
+/// 7 px at 12 px text, as in Excel's own measure).
+fn set_width_px(hundredths: u32) -> f32 {
+    (hundredths as f32 / 100. * 7.).clamp(SET_COL_MIN, SET_COL_MAX)
+}
+
+/// Logical pixels of a row height the sheet sets (hundredths of a point, 96 dpi).
+fn set_height_px(hundredths: u32) -> f32 {
+    (hundredths as f32 / 100. * 96. / 72.).clamp(SET_ROW_MIN, SET_ROW_MAX)
+}
+
+/// Row heights the sheet sets (the default for rows it sets none for); `None` when it sets
+/// none at all.
+fn row_heights(book: &Workbook) -> Option<Vec<f32>> {
+    let sheet = &book.sheet;
+    sheet.row_height(0)?;
+    Some(
+        (0..sheet.rows.len())
+            .map(|r| set_height_px(sheet.row_height(r).unwrap_or(0)))
+            .collect(),
+    )
 }
 
 /// A presentation on screen: the slides, the thumbnail for the pane, and the slide Quick Look
@@ -77,8 +113,8 @@ impl SlidesView {
         }
     }
 
-    /// Whether the embedded thumbnail decoded (tests).
-    #[cfg(test)]
+    /// Whether the embedded thumbnail decoded: the pane shows it for a single slide instead of
+    /// the slide's text.
     pub(crate) const fn has_thumb(&self) -> bool {
         self.thumb.is_some()
     }
@@ -99,11 +135,14 @@ fn text_width(text: &str) -> f32 {
         .sum()
 }
 
-/// Column widths from the widest cell of each column.
+/// Column widths: the sheet's own, or from the widest cell of each column when it sets none.
 fn column_widths(book: &Workbook) -> Vec<f32> {
     let sheet = &book.sheet;
     (0..sheet.columns())
         .map(|c| {
+            if let Some(set) = sheet.col_width(c) {
+                return set_width_px(set);
+            }
             let widest = sheet
                 .rows
                 .iter()
@@ -317,6 +356,7 @@ impl PreviewPane {
             true,
             self.doc_zoom(),
             &self.previewer.look_scroll,
+            &self.previewer.look_select,
         );
         // Zoomed text can outgrow the card, which then scrolls.
         let card = div()
@@ -360,13 +400,15 @@ impl PreviewPane {
 
 // ───────────────────────── Documents ─────────────────────────
 
-/// A document's blocks, scrollable like the Markdown preview (a reading column in Quick Look).
+/// A document's blocks, scrollable like the Markdown preview (a reading column in Quick Look),
+/// their text selectable on `select`'s surface.
 pub(super) fn document_body(
     doc: &Document,
     large: bool,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
-    document_at(doc, large.then_some(1.), scroll)
+    document_at(doc, large.then_some(1.), scroll, select)
 }
 
 /// [`document_body`]; `zoom` is Quick Look's text scale (`None` in the pane).
@@ -374,6 +416,7 @@ pub(super) fn document_at(
     doc: &Document,
     zoom: Option<f32>,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let large = zoom.is_some();
     let zoom = zoom.unwrap_or(1.);
@@ -397,13 +440,13 @@ pub(super) fn document_at(
                             .map(theme::preview_sheet)
                             .rounded(theme::r_12())
                     })
-                    .child(document_view(doc, large, zoom)),
+                    .child(document_view(doc, large, zoom, select)),
             ),
         )
         .into_any_element()
 }
 
-fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
+fn document_view(doc: &Document, large: bool, zoom: f32, select: &TextSelect) -> AnyElement {
     let body = if large {
         theme::fs_15()
     } else {
@@ -419,10 +462,10 @@ fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
                 _ => body,
             })
             .font_weight(theme::FW_STRONG)
-            .child(rich(spans))
+            .child(rich(spans, select))
             .into_any_element(),
         Block::Paragraph(spans) if spans.is_empty() => div().h(theme::s_4()).into_any_element(),
-        Block::Paragraph(spans) => div().child(rich(spans)).into_any_element(),
+        Block::Paragraph(spans) => div().child(rich(spans, select)).into_any_element(),
         Block::ListItem { depth, spans } => div()
             .flex()
             .gap(theme::s_6())
@@ -433,9 +476,9 @@ fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
                     .text_color(theme::text_subtle())
                     .child("•"),
             )
-            .child(div().flex_1().min_w_0().child(rich(spans)))
+            .child(div().flex_1().min_w_0().child(rich(spans, select)))
             .into_any_element(),
-        Block::Table(rows) => table_view(rows, small),
+        Block::Table(rows) => table_view(rows, small, select),
         Block::PageBreak => div()
             .my(theme::s_8())
             .h(px(1.))
@@ -474,8 +517,8 @@ fn document_view(doc: &Document, large: bool, zoom: f32) -> AnyElement {
         .into_any_element()
 }
 
-/// Text runs with their bold and italic ranges.
-fn rich(spans: &[Span]) -> StyledText {
+/// Text runs with their bold and italic ranges, a piece of the selectable text.
+fn rich(spans: &[Span], select: &TextSelect) -> gpui::Div {
     let mut text = String::new();
     let mut marks = Vec::new();
     for span in spans {
@@ -492,11 +535,11 @@ fn rich(spans: &[Span]) -> StyledText {
             ));
         }
     }
-    StyledText::new(SharedString::from(text)).with_highlights(marks)
+    text_piece(select, SharedString::from(text), marks)
 }
 
-/// A table as an even grid with hairlines.
-fn table_view(rows: &[Vec<String>], text: Pixels) -> AnyElement {
+/// A table as an even grid with hairlines; each cell's text is a piece of the selectable text.
+fn table_view(rows: &[Vec<String>], text: Pixels, select: &TextSelect) -> AnyElement {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
     div()
         .my(theme::s_4())
@@ -517,7 +560,11 @@ fn table_view(rows: &[Vec<String>], text: Pixels) -> AnyElement {
                         .px(theme::s_6())
                         .py(theme::s_4())
                         .when(c > 0, |d| d.border_l_1().border_color(theme::line()))
-                        .child(row.get(c).cloned().unwrap_or_default())
+                        .child(text_piece(
+                            select,
+                            SharedString::from(row.get(c).cloned().unwrap_or_default()),
+                            Vec::new(),
+                        ))
                 }))
         }))
         .into_any_element()
@@ -585,21 +632,35 @@ fn sheet_grid_at(
     let widths: Vec<Pixels> = view.widths.iter().map(|w| px(w * scale)).collect();
     let total_w = widths.iter().fold(px(0.), |a, w| a + *w);
     let rows = sheet.rows.len();
+    // Each row's height: the sheet's own, or one height for all when it sets none.
+    let heights: Vec<Pixels> = view.heights.as_ref().map_or_else(
+        || vec![cell_h; rows],
+        |h| h.iter().map(|h| px(h * scale)).collect(),
+    );
+    // Where each row starts (and, last, where the sheet ends).
+    let tops: Vec<Pixels> = std::iter::once(px(0.))
+        .chain(heights.iter().scan(px(0.), |top, h| {
+            *top += *h;
+            Some(*top)
+        }))
+        .collect();
     let digits = rows.to_string().len();
     let num_w = px((8. * digits as f32 + 16.) * zoom);
     let offset = scroll.offset();
     let (off_x, off_y) = ((-offset.x).max(px(0.)), (-offset.y).max(px(0.)));
     let viewport = scroll.bounds().size.height;
-    let (first, visible) = (
-        ((off_y / cell_h).floor().max(0.) as usize).min(rows),
-        if viewport > px(0.) {
-            (viewport / cell_h).ceil() as usize + 2
-        } else {
-            40
-        },
-    );
-    let last = (first + visible).min(rows);
-    let row_y = |r: usize| cell_h * r as f32;
+    let first = tops
+        .partition_point(|top| *top <= off_y)
+        .saturating_sub(1)
+        .min(rows);
+    let visible_end = if viewport > px(0.) {
+        // The rows starting above the viewport's bottom edge, and one more.
+        tops.partition_point(|top| *top < off_y + viewport) + 1
+    } else {
+        first + 40
+    };
+    let last = visible_end.min(rows);
+    let row_y = |r: usize| tops[r.min(rows)];
     let hairline = |d: gpui::Div| d.border_color(theme::line());
 
     let letters = div()
@@ -649,7 +710,7 @@ fn sheet_grid_at(
         .children((first..last).map(|r| {
             hairline(
                 div()
-                    .h(cell_h)
+                    .h(heights[r])
                     .flex_none()
                     .flex()
                     .items_center()
@@ -671,39 +732,41 @@ fn sheet_grid_at(
             .text_color(theme::text_subtle()),
     )
     .child(numbers);
-    let cells = div()
-        .absolute()
-        .left_0()
-        .top(row_y(first))
-        .flex()
-        .flex_col()
-        .children(sheet.rows[first..last].iter().map(|row| {
-            div()
-                .h(cell_h)
-                .flex()
-                .flex_none()
-                .children(widths.iter().enumerate().map(|(c, w)| {
-                    let cell = row.get(c);
-                    hairline(
-                        div()
-                            .w(*w)
-                            .h_full()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .px(theme::s_6())
-                            .border_r_1()
-                            .border_b_1(),
-                    )
-                    .when(cell.is_some_and(|c| c.numeric), Styled::justify_end)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(cell.map_or_default(|c| c.text.clone()))),
-                    )
-                }))
-        }));
+    let cells =
+        div()
+            .absolute()
+            .left_0()
+            .top(row_y(first))
+            .flex()
+            .flex_col()
+            .children(sheet.rows[first..last].iter().enumerate().map(|(i, row)| {
+                div().h(heights[first + i]).flex().flex_none().children(
+                    widths.iter().enumerate().map(|(c, w)| {
+                        let cell = row.get(c);
+                        hairline(
+                            div()
+                                .w(*w)
+                                .h_full()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .px(theme::s_6())
+                                .border_r_1()
+                                .border_b_1(),
+                        )
+                        .when(cell.is_some_and(|c| c.numeric), Styled::justify_end)
+                        .when(cell.is_some_and(|c| c.bold), |d| {
+                            d.font_weight(theme::FW_STRONG)
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(cell.map_or_default(|c| c.text.clone()))),
+                        )
+                    }),
+                )
+            }));
     // Both axes scroll, so the plain wheel goes up and down and Shift+wheel (or a sideways swipe)
     // goes along the columns. The bars sit over the cells, not over the header or the note.
     let body = div()
@@ -778,8 +841,9 @@ fn sheet_grid_at(
 
 // ───────────────────────── Slides ─────────────────────────
 
-/// The pane: the embedded thumbnail, or the first slide's text without one.
-pub(super) fn slides_pane(view: &SlidesView) -> AnyElement {
+/// The pane: the embedded thumbnail, or the first slide's text without one (selectable on
+/// `select`'s surface).
+pub(super) fn slides_pane(view: &SlidesView, select: &TextSelect) -> AnyElement {
     match &view.thumb {
         Some(image) => img(Arc::clone(image))
             .size_full()
@@ -792,6 +856,7 @@ pub(super) fn slides_pane(view: &SlidesView) -> AnyElement {
             None,
             false,
             &gpui::ScrollHandle::new(),
+            select,
         ),
     }
 }
@@ -803,8 +868,9 @@ fn slide_card(
     size: Option<gpui::Size<Pixels>>,
     large: bool,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
-    slide_card_at(slide, size, large, 1., scroll)
+    slide_card_at(slide, size, large, 1., scroll, select)
 }
 
 /// [`slide_card`] with its text scaled by `zoom` (Quick Look's Ctrl+wheel); the card keeps its
@@ -815,6 +881,7 @@ fn slide_card_at(
     large: bool,
     zoom: f32,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let (title_size, line_size) = if large {
         (theme::fs_24() * zoom, theme::fs_15() * zoom)
@@ -857,20 +924,25 @@ fn slide_card_at(
                 .flex_none()
                 .text_size(title_size)
                 .font_weight(theme::FW_STRONG)
-                .child(slide.title.clone()),
+                .child(slide_text_piece(select, &slide.title)),
         )
     })
     .children(
         slide
             .lines
             .iter()
-            .map(|(depth, text)| bullet(*depth, text, indent, line_size)),
+            .map(|(depth, text)| bullet(*depth, text, indent, line_size, select)),
     )
     .into_any_element()
 }
 
+/// A slide's title or line, a piece of the selectable text.
+fn slide_text_piece(select: &TextSelect, text: &str) -> gpui::Div {
+    text_piece(select, SharedString::from(text.to_owned()), Vec::new())
+}
+
 /// One of a slide's text lines, indented by its level.
-fn bullet(depth: u8, text: &str, indent: Pixels, size: Pixels) -> gpui::Div {
+fn bullet(depth: u8, text: &str, indent: Pixels, size: Pixels, select: &TextSelect) -> gpui::Div {
     div()
         .flex()
         .flex_none()
@@ -884,16 +956,23 @@ fn bullet(depth: u8, text: &str, indent: Pixels, size: Pixels) -> gpui::Div {
                 .text_color(theme::text_subtle())
                 .child("•"),
         )
-        .child(div().flex_1().min_w_0().child(text.to_owned()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(slide_text_piece(select, text)),
+        )
 }
 
 /// The pane on a presentation with several slides: each slide under its number, the embedded
 /// thumbnail as the first (it is a picture of it) and the others as text cards, `width` wide.
-/// Text is all there is to show of the rest without a slide renderer.
+/// Text is all there is to show of the rest without a slide renderer; it can be selected on
+/// `select`'s surface.
 pub(super) fn slides_list(
     view: &SlidesView,
     width: Pixels,
     scroll: &gpui::ScrollHandle,
+    select: &TextSelect,
 ) -> AnyElement {
     let slides = &view.deck.slides;
     let items = slides.iter().enumerate().map(|(ix, slide)| {
@@ -911,7 +990,7 @@ pub(super) fn slides_list(
                     .child(img(Arc::clone(image)).size_full())
                     .into_any_element()
             }
-            _ => slide_text(slide),
+            _ => slide_text(slide, select),
         };
         div()
             .flex()
@@ -949,7 +1028,7 @@ pub(super) fn slides_list(
 }
 
 /// A slide's text as a card in the pane's list, as tall as its text.
-fn slide_text(slide: &Slide) -> AnyElement {
+fn slide_text(slide: &Slide, select: &TextSelect) -> AnyElement {
     let card = div()
         .flex()
         .flex_none()
@@ -974,14 +1053,14 @@ fn slide_text(slide: &Slide) -> AnyElement {
             div()
                 .text_size(theme::fs_13())
                 .font_weight(theme::FW_STRONG)
-                .child(slide.title.clone()),
+                .child(slide_text_piece(select, &slide.title)),
         )
     })
     .children(
         slide
             .lines
             .iter()
-            .map(|(depth, text)| bullet(*depth, text, theme::s_12(), theme::fs_11())),
+            .map(|(depth, text)| bullet(*depth, text, theme::s_12(), theme::fs_11(), select)),
     )
     .into_any_element()
 }
@@ -995,6 +1074,7 @@ mod tests {
         let cell = |text: &str| office::Cell {
             text: text.to_owned(),
             numeric: false,
+            bold: false,
         };
         let book = Workbook {
             names: vec!["S".into()],
@@ -1013,5 +1093,44 @@ mod tests {
         assert!((widths[1] - COL_MAX).abs() < f32::EPSILON);
         // Six wide characters measure like twelve narrow ones.
         assert!(widths[2] > text_width("abcdefghijkl"));
+    }
+
+    /// #1402: a sheet's own widths and heights win over the text, with its defaults for the rest.
+    #[test]
+    fn the_sheets_own_sizes_are_used() {
+        let cell = |text: &str| office::Cell {
+            text: text.to_owned(),
+            numeric: false,
+            bold: false,
+        };
+        let mut book = Workbook {
+            names: vec!["S".into()],
+            index: 0,
+            sheet: office::Sheet {
+                rows: vec![
+                    vec![cell(&"x".repeat(200)), cell("b")],
+                    vec![cell("a"), cell("b")],
+                ],
+                ..office::Sheet::default()
+            },
+        };
+        // Sets nothing: columns follow their text and rows share one height.
+        assert!(row_heights(&book).is_none());
+        assert!(column_widths(&book)[0] > COL_MIN);
+        // The default column (9.14 characters) and a 30 pt first row.
+        book.sheet.col_widths = vec![450];
+        book.sheet.row_heights = vec![3000, 0];
+        book.sheet.default_row_height = 1500;
+        let widths = column_widths(&book);
+        assert!((widths[0] - 4.5 * 7.).abs() < 0.01, "{widths:?}");
+        assert!((widths[1] - 9.14 * 7.).abs() < 0.1, "{widths:?}");
+        let heights = row_heights(&book).unwrap();
+        assert!((heights[0] - 40.).abs() < 0.01, "{heights:?}");
+        assert!((heights[1] - 20.).abs() < 0.01, "{heights:?}");
+        // Extremes stay drawable.
+        assert!((set_width_px(1) - SET_COL_MIN).abs() < f32::EPSILON);
+        assert!((set_width_px(25_500) - SET_COL_MAX).abs() < f32::EPSILON);
+        assert!((set_height_px(100) - SET_ROW_MIN).abs() < f32::EPSILON);
+        assert!((set_height_px(40_900) - SET_ROW_MAX).abs() < f32::EPSILON);
     }
 }

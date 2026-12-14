@@ -10,13 +10,22 @@
 //! answering, and tells the UI to move tabs on that drive to the home folder like Arke's own
 //! eject does. If the removal or lock is cancelled, everything is reopened and rescanned.
 //!
+//! The same window is registered for the shell's folder rename notices (`SHCNE_RENAMEFOLDER`), so
+//! a tab can follow its folder, or one above it, to the new name (#690). Only renames are asked
+//! for: nothing is delivered for ordinary file changes, and nothing is polled.
+//!
+//! The shell's media notice (`SHCNE_MEDIAINSERTED`) comes the same way: a BitLocker stick that is
+//! plugged in arrives locked, and unlocking it (by itself, with auto-unlock on) sends no device
+//! message at all, only this one (#1450).
+//!
 //! The same window hears when a phone or other portable device is plugged in or pulled out
 //! (`GUID_DEVINTERFACE_WPD`), so This PC lists it (#292).
 
 use crate::DriveEvent;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use arke_core::wide;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -25,6 +34,12 @@ use windows::Win32::Storage::FileSystem::{
     GetDriveTypeW, GetLogicalDrives, OPEN_EXISTING,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    SHCNE_MEDIAINSERTED, SHCNE_RENAMEFOLDER, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+    SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyEntry,
+    SHChangeNotifyRegister, SHGetPathFromIDListW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DBT_CUSTOMEVENT, DBT_DEVICEARRIVAL, DBT_DEVICEQUERYREMOVE,
     DBT_DEVICEQUERYREMOVEFAILED, DBT_DEVICEREMOVECOMPLETE, DBT_DEVICEREMOVEPENDING,
@@ -33,9 +48,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, GUID_IO_VOLUME_DISMOUNT,
     GUID_IO_VOLUME_DISMOUNT_FAILED, GUID_IO_VOLUME_LOCK, GUID_IO_VOLUME_LOCK_FAILED,
     GUID_IO_VOLUME_MOUNT, GUID_IO_VOLUME_UNLOCK, GetMessageW, HDEVNOTIFY, MSG, RegisterClassW,
-    RegisterDeviceNotificationW, WM_DEVICECHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterDeviceNotificationW, WM_APP, WM_DEVICECHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Owned, PCWSTR, w};
+
+/// The shell's notices asked for (folders renamed, media inserted), delivered to the hidden window.
+const WM_SHELL_NOTICE: u32 = WM_APP + 1;
+
+/// A drive that takes longer than this to be looked at and opened is logged.
+const SLOW_OPEN: Duration = Duration::from_millis(500);
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
@@ -222,10 +243,26 @@ impl Watcher {
     }
 
     fn watch(&mut self, letter: char) {
-        if self.volumes.contains_key(&letter) || !Self::wanted(letter) {
+        if self.volumes.contains_key(&letter) {
             return;
         }
-        if let Some((handle, notify)) = self.open(letter) {
+        let started = Instant::now();
+        let opened = if Self::wanted(letter) {
+            self.open(letter)
+        } else {
+            None
+        };
+        // A drive that shows as a local disk but answers like a network one (a cloud drive
+        // mounted as a disk) is read directly by the drive list too, so its slowness is worth a
+        // line (#1409). Timed at start and when a drive arrives, never on a timer.
+        let took = started.elapsed();
+        if took >= SLOW_OPEN {
+            log::info!(
+                "{letter}: answered in {} ms (removal notices)",
+                took.as_millis()
+            );
+        }
+        if let Some((handle, notify)) = opened {
             self.volumes.insert(
                 letter,
                 Volume {
@@ -351,11 +388,97 @@ fn on_device_change(wparam: WPARAM, lparam: LPARAM) {
     });
 }
 
+/// The path a shell item id list names, if it is a file system folder (not longer than
+/// `MAX_PATH`: longer ones are left to the next refresh).
+fn path_of(pidl: *const ITEMIDLIST) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    // SAFETY: `pidl` is one of the two lists of a notice that is locked while this runs; `buf`
+    // is the MAX_PATH buffer the call writes to.
+    if !unsafe { SHGetPathFromIDListW(pidl, &mut buf) }.as_bool() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+}
+
+/// A drive can be read now that its media came or was unlocked: its removal notices are asked for,
+/// which a locked drive refused when it arrived, and the drive list is read again.
+fn on_media_inserted(drive: &Path) {
+    WATCHER.with(|cell| {
+        let Ok(mut watcher) = cell.try_borrow_mut() else {
+            return;
+        };
+        let (Some(watcher), Some(letter)) =
+            (watcher.as_mut(), crate::windows::eject::letter(drive))
+        else {
+            return;
+        };
+        log::info!("{letter}: media inserted");
+        watcher.watch(letter);
+        let _ = watcher.events.send(DriveEvent::Changed);
+    });
+}
+
+/// `SHCNE_RENAMEFOLDER` and `SHCNE_MEDIAINSERTED` with new delivery: `wparam` is the notice's
+/// handle, `lparam` the id of the process that sent it.
+fn on_shell_notice(wparam: WPARAM, lparam: LPARAM) {
+    let mut pidls: *mut *mut ITEMIDLIST = std::ptr::null_mut();
+    let mut event = 0i32;
+    // SAFETY: the handle and process id come from the shell with this message; `pidls` and
+    // `event` are written by the call, and the lists stay valid until the unlock below.
+    let lock = unsafe {
+        SHChangeNotification_Lock(
+            HANDLE(wparam.0 as *mut core::ffi::c_void),
+            lparam.0 as u32,
+            Some(&raw mut pidls),
+            Some(&raw mut event),
+        )
+    };
+    if lock.is_invalid() {
+        return;
+    }
+    if !pidls.is_null() && event.cast_unsigned() == SHCNE_MEDIAINSERTED.0 {
+        // SAFETY: every notice carries two lists, valid while it is locked; for this one the
+        // first is the drive.
+        if let Some(drive) = path_of(unsafe { *pidls }) {
+            on_media_inserted(&drive);
+        }
+    } else if !pidls.is_null() {
+        // SAFETY: a rename notice carries two lists, the old item and the new one, valid while
+        // the notice is locked.
+        let old = unsafe { *pidls };
+        // SAFETY: as above, the second of the two.
+        let second = unsafe { pidls.add(1) };
+        // SAFETY: as above.
+        let new = unsafe { *second };
+        let (from, to) = (path_of(old), path_of(new));
+        if let (Some(from), Some(to)) = (from, to) {
+            WATCHER.with(|cell| {
+                if let Ok(watcher) = cell.try_borrow()
+                    && let Some(watcher) = watcher.as_ref()
+                {
+                    let _ = watcher.events.send(DriveEvent::Renamed { from, to });
+                }
+            });
+        }
+    }
+    // SAFETY: the lock taken above.
+    let _ = unsafe { SHChangeNotification_Unlock(lock) };
+}
+
 extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_DEVICECHANGE {
         on_device_change(wparam, lparam);
         // TRUE: never deny a removal (BROADCAST_QUERY_DENY); Arke only gets out of the way.
         return LRESULT(1);
+    }
+    if msg == WM_SHELL_NOTICE {
+        on_shell_notice(wparam, lparam);
+        return LRESULT(0);
     }
     // SAFETY: default handling for every other message of our own window.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -433,6 +556,26 @@ fn run(events: flume::Sender<DriveEvent>) -> windows::core::Result<()> {
         log::info!("portable devices: no plug-in notices: {err}");
     }
     WATCHER.set(Some(watcher));
+    // Folder renames and media anywhere (a null list is the desktop, so everything under it).
+    let everywhere = SHChangeNotifyEntry {
+        pidl: std::ptr::null_mut(),
+        fRecursive: true.into(),
+    };
+    // SAFETY: hwnd is this thread's window; the entry lives through the call. The registration
+    // lasts as long as the window (the process).
+    let id = unsafe {
+        SHChangeNotifyRegister(
+            hwnd,
+            SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+            (SHCNE_RENAMEFOLDER.0 | SHCNE_MEDIAINSERTED.0).cast_signed(),
+            WM_SHELL_NOTICE,
+            1,
+            &raw const everywhere,
+        )
+    };
+    if id == 0 {
+        log::info!("folder renames and media: no shell notices");
+    }
     let mut msg = MSG::default();
     // SAFETY: standard message loop for this thread's window.
     while unsafe { GetMessageW(&raw mut msg, None, 0, 0) }.as_bool() {

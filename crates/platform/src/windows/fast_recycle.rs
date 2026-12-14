@@ -8,10 +8,16 @@
 //!
 //! - A local fixed NTFS drive whose bin folder for this user already exists (Windows creates it
 //!   with the right permissions on first use; until then the engine does the work).
+//! - That folder is really this user's: not a link, at its own place, and owned by the user or
+//!   Windows ([`own_bin`]), which matters on a PC several people use.
 //! - The drive's bin is not set to delete right away, and this item fits in its maximum size on
 //!   its own (Windows would otherwise ask), as does everything this delete puts there.
 //! - No Group Policy turns the bin off or caps its size (the engine applies those).
 //! - The `$I` records already in the bin are all version 2, the layout written here.
+//! - The item is no link and nothing a sync client (OneDrive, Synology Drive, any Cloud Files
+//!   provider) manages, and a folder holds no item whose content is in the cloud ([`kept_back`]):
+//!   renaming such an item out of its sync root makes Windows download it first (#1213). The
+//!   engine deletes those as File Explorer does, without downloading anything.
 //! - The rename succeeds: a file in use inside the folder makes it fail, nothing has moved, and
 //!   the item goes through the engine instead. A folder holding read-only items can be refused
 //!   by the rename (seen on a CI runner: access denied moving it into the bin, while renaming it
@@ -46,7 +52,18 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::windows::bin_evict::{Evicted, Evictor, delete_for_good};
-use crate::windows::bin_usage::{Stamp, tracker};
+use crate::windows::bin_usage::{Stamp, Usage, tracker};
+
+/// How long a delete waits at most for its drive's bin to be counted the first time
+/// (`windows/bin_usage.rs`), and only while the count would be done by then; past that it goes
+/// through Windows (#1163). Waiting is only worth it when the fast path saves more than this,
+/// which it does for a folder of many files; a few files take Windows a fraction of a second.
+/// Tests wait as long as before, so the live ones still find the fast path on a big bin.
+const COUNT_PATIENCE: std::time::Duration = if cfg!(any(test, feature = "test-support")) {
+    std::time::Duration::from_secs(600)
+} else {
+    std::time::Duration::from_secs(5)
+};
 
 /// The setting, mirrored for the file operation threads.
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -61,7 +78,92 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
 
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// What a sync client sets on the items it manages: `OFFLINE`, `RECALL_ON_OPEN`, `PINNED`
+/// ("Always keep on this device"), `UNPINNED` (online-only) and `RECALL_ON_DATA_ACCESS` (reading
+/// it downloads it). Unlike the reparse point, which Windows hides from a process it disguises
+/// placeholders for (#319), these still show in a listing and in an item's own attributes: the
+/// listing of the folder in #1213 counted the online-only file by them while every placeholder in
+/// it listed as a plain file.
+const CLOUD_ATTRIBUTES: u32 = 0x1000 | 0x4_0000 | 0x8_0000 | 0x10_0000 | 0x40_0000;
+
+/// Why [`kept_back`] leaves an item to the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// A symlink, junction, or a placeholder whose reparse point shows.
+    Link,
+    /// Its attributes say a sync client manages it.
+    Cloud,
+    /// Its folder is in a sync root, where an item can be a placeholder that shows as a plain one.
+    SyncRoot,
+}
+
+/// Whether an item with these `attributes` stays with the engine rather than being renamed into
+/// the bin, and why. `in_sync_root` says whether its folder is in a sync root; it is asked only
+/// when the attributes (already read) don't decide, so items outside the cloud cost one lookup per
+/// folder at most.
+///
+/// Renaming a placeholder out of its sync root makes the cloud filter download it first: the
+/// online-only file of #1213 went that way, and the rename then failed with "the cloud operation
+/// was aborted" (error 393) before the engine deleted it. The engine knows the item is the sync
+/// client's and deletes it as File Explorer does, without downloading.
+fn kept_back(attributes: u32, in_sync_root: impl FnOnce() -> bool) -> Option<Kept> {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        Some(Kept::Link)
+    } else if attributes & CLOUD_ATTRIBUTES != 0 {
+        Some(Kept::Cloud)
+    } else if in_sync_root() {
+        Some(Kept::SyncRoot)
+    } else {
+        None
+    }
+}
+
+/// Whether the item at `path` (its `attributes`) stays with the engine ([`kept_back`]): logged,
+/// and counted in `cloud` when a sync client's. `sync_roots` remembers per folder whether it is
+/// in a sync root.
+fn keeps_back(
+    sync_roots: &mut std::collections::HashMap<PathBuf, bool>,
+    cloud: &mut usize,
+    path: &Path,
+    attributes: u32,
+) -> bool {
+    let in_sync_root = || {
+        path.parent().is_some_and(|dir| {
+            *sync_roots
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| crate::windows::cloud::in_sync_root(dir))
+        })
+    };
+    let Some(why) = kept_back(attributes, in_sync_root) else {
+        return false;
+    };
+    declined(|| format!("{}: {why:?}", path.display()));
+    if why != Kept::Link {
+        *cloud += 1;
+    }
+    true
+}
+
+/// The bytes an item takes in the bin: a folder's whole tree. `None` (logged) for a folder that
+/// can't be listed through, or that holds a cloud item (a sync root inside it).
+fn item_size(path: &Path, meta: &fs::Metadata) -> Option<u64> {
+    if !meta.is_dir() {
+        return Some(meta.len());
+    }
+    let size = tree_size(path);
+    if size.is_none() {
+        declined(|| {
+            format!(
+                "{}: a folder inside can't be listed, or a cloud item is inside",
+                path.display()
+            )
+        });
+    }
+    size
+}
 
 /// `$I` layout version written and accepted.
 pub(crate) const VERSION: i64 = 2;
@@ -100,10 +202,6 @@ impl Outcome {
     const MEASURED: Self = Self::Engine { measured: true };
 }
 
-/// Most items reported to Explorer one by one; past this a batch reports each folder they left
-/// once instead.
-const NOTIFY_EACH_MAX: usize = 64;
-
 /// One delete of any number of items. What doesn't change from item to item is checked once:
 /// Group Policy and the user for the batch; per drive the file system, the bin folder, its `$I`
 /// layout and its settings. What the bin holds comes from memory ([`crate::windows::bin_usage`]):
@@ -126,10 +224,19 @@ pub(crate) struct Batch {
     drives: std::collections::HashMap<PathBuf, Option<Drive>>,
     /// Items moved, and whether each was a folder, for Explorer's change notifications.
     moved: Vec<(PathBuf, bool)>,
+    /// The progress of the delete, whose Cancel ends a wait for a bin to be counted.
+    progress: Option<std::sync::Arc<crate::types::OpProgress>>,
+    /// Per folder items are deleted from, whether it is in a sync root ([`kept_back`]); looked
+    /// up once per folder per delete, when first needed.
+    sync_roots: std::collections::HashMap<PathBuf, bool>,
+    /// Items left to the engine as the sync client's, logged once at the end.
+    cloud: usize,
 }
 
 struct Drive {
     bin: PathBuf,
+    /// Keeps `bin` the folder that was checked until the batch is done ([`own_bin`]).
+    _hold: fs::File,
     /// The bin's maximum size, MB.
     max_mb: u32,
     /// Bytes in the bin: what its records held at the start, plus what this batch added, minus
@@ -144,11 +251,23 @@ struct Drive {
     mine_bytes: u64,
     /// Older items to delete for good when the bin is full; made when first needed.
     evictor: Option<Evictor>,
+    /// Whether `used` was checked against the bin's folder ([`Self::check_used`]): `None` not
+    /// yet, `Some(false)` it couldn't be, and no room is made.
+    used_checked: Option<bool>,
     /// What that deleted, logged once at the end.
     evicted: Evicted,
 }
 
 impl Batch {
+    /// A batch for a delete whose Cancel is `progress.cancel`; `None` with the fast Recycle Bin
+    /// off.
+    pub(crate) fn tracked(progress: &std::sync::Arc<crate::types::OpProgress>) -> Option<Self> {
+        enabled().then(|| Self {
+            progress: Some(std::sync::Arc::clone(progress)),
+            ..Self::default()
+        })
+    }
+
     /// One item of the batch: in the bin, too big for it, or for the engine.
     pub(crate) fn recycle(&mut self, path: &Path) -> Outcome {
         let Some(sid) = self
@@ -168,10 +287,12 @@ impl Batch {
             declined(|| format!("{}: no drive letter", path.display()));
             return Outcome::UNMEASURED;
         };
+        let progress = self.progress.as_deref();
+        let stop = || progress.is_some_and(|p| p.cancel.load(Ordering::Relaxed));
         let Some(drive) = self
             .drives
             .entry(root.clone())
-            .or_insert_with(|| Drive::check(&root, &sid))
+            .or_insert_with(|| Drive::check(&root, &sid, &stop))
             .as_mut()
         else {
             declined(|| format!("{}: the drive isn't taken (Drive::check)", path.display()));
@@ -181,22 +302,18 @@ impl Batch {
             declined(|| format!("{}: metadata unreadable", path.display()));
             return Outcome::UNMEASURED;
         };
-        // Links, junctions and cloud placeholders (OneDrive and the like keep a reparse point on
-        // every item they sync) stay with the engine, which knows what each of them needs.
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            declined(|| format!("{}: reparse point", path.display()));
+        if keeps_back(
+            &mut self.sync_roots,
+            &mut self.cloud,
+            path,
+            meta.file_attributes(),
+        ) {
             return Outcome::UNMEASURED;
         }
-        let size = if meta.is_dir() {
-            let Some(size) = tree_size(path) else {
-                declined(|| format!("{}: a folder inside can't be listed", path.display()));
-                return Outcome::MEASURED;
-            };
-            size
-        } else {
-            meta.len()
+        let Some(size) = item_size(path, &meta) else {
+            return Outcome::MEASURED;
         };
-        match room(drive.used, drive.mine_bytes, size, drive.max_mb) {
+        match drive.room_for(size) {
             Room::Fits => {}
             Room::Full { need } if drive.can_free(need) => {}
             // Deleting every older item wouldn't make room (some aren't version 2 records, or
@@ -269,6 +386,13 @@ impl Batch {
 
     /// Tells Explorer windows and the desktop icon what changed. Call once, after the last item.
     pub(crate) fn finish(self) {
+        if self.cloud > 0 {
+            log::info!(
+                "fast recycle: {} items of a sync client left to Windows, which deletes them \
+                 without downloading",
+                self.cloud
+            );
+        }
         let now = now_filetime();
         for drive in self.drives.values().flatten() {
             drive.evicted.log(&drive.bin, now);
@@ -289,19 +413,33 @@ impl Batch {
 
 impl Drive {
     /// The drive's bin, if it can take items directly; `None` leaves the drive to the engine.
-    fn check(root: &Path, sid: &str) -> Option<Self> {
+    /// `stop` says the delete was cancelled, which ends a wait for the bin to be counted.
+    fn check(root: &Path, sid: &str, stop: &dyn Fn() -> bool) -> Option<Self> {
         if !local_ntfs(root) {
             return None;
         }
-        let bin = root.join("$Recycle.Bin").join(sid);
-        if !bin.is_dir() || !layout_is_known(&bin) {
+        let (bin, hold) = own_bin(root, sid)?;
+        if !layout_is_known(&bin) {
             return None;
         }
         let (max_mb, nuke) = bin_settings(root)?;
         if nuke {
             return None;
         }
-        let used = tracker().bytes(&bin)?;
+        // A big bin on a slow disk can take many minutes to be counted the first time (#1163):
+        // only waited for while it would be counted soon, else this delete goes through Windows.
+        let deadline = std::time::Instant::now() + COUNT_PATIENCE;
+        let used = match tracker().usage(&bin, deadline, stop) {
+            Usage::Known(used) => used,
+            Usage::Counting => {
+                log::info!(
+                    "fast recycle: {} is still being counted; this delete goes through Windows",
+                    bin.display()
+                );
+                return None;
+            }
+            Usage::Unknown => return None,
+        };
         let unconfirmed = if counted().confirmed() {
             None
         } else {
@@ -309,18 +447,53 @@ impl Drive {
         };
         Some(Self {
             bin,
+            _hold: hold,
             max_mb,
             used,
             unconfirmed,
             mine: HashSet::new(),
             mine_bytes: 0,
             evictor: None,
+            used_checked: None,
             evicted: Evicted::default(),
         })
     }
 
-    /// Whether deleting older items (none of this batch's) could free `need` bytes.
+    /// Where an item of `size` bytes stands with the bin ([`room`]), from a total checked against
+    /// the bin's folder once it seems full ([`Self::check_used`]).
+    fn room_for(&mut self, size: u64) -> Room {
+        let fits = room(self.used, self.mine_bytes, size, self.max_mb);
+        if !matches!(fits, Room::Full { .. }) || self.used_checked.is_some() {
+            return fits;
+        }
+        self.check_used();
+        room(self.used, self.mine_bytes, size, self.max_mb)
+    }
+
+    /// The first time this batch finds the bin full, its total is checked against the bin's
+    /// folder before anything is deleted to make room ([`Tracker::reconcile`]): only room that is
+    /// really needed is made (#1163). Lists the folder once per batch, and only then.
+    ///
+    /// [`Tracker::reconcile`]: crate::windows::bin_usage::Tracker::reconcile
+    fn check_used(&mut self) {
+        if self.used_checked.is_some() {
+            return;
+        }
+        let checked = tracker().reconcile(&self.bin);
+        if let Some(total) = checked {
+            self.used = total;
+        }
+        // Made from what the tracker knew before; made again from what is there.
+        self.evictor = None;
+        self.used_checked = Some(checked.is_some());
+    }
+
+    /// Whether deleting older items (none of this batch's) could free `need` bytes. Never when
+    /// the bin's total couldn't be checked.
     fn can_free(&mut self, need: u64) -> bool {
+        if self.used_checked != Some(true) {
+            return false;
+        }
         let bin = &self.bin;
         self.evictor
             .get_or_insert_with(|| Evictor::new(tracker().candidates(bin)))
@@ -344,7 +517,8 @@ impl Drive {
         self.mine_bytes = self.mine_bytes.saturating_add(size);
         self.mine.insert(name);
         let need = self.used.saturating_sub(max_bytes(self.max_mb));
-        if need == 0 {
+        // Room is made only from a total checked against the bin's folder (#1163).
+        if need == 0 || self.used_checked != Some(true) {
             return;
         }
         let bin = &self.bin;
@@ -355,6 +529,110 @@ impl Drive {
         self.used = self.used.saturating_sub(evicted.bytes);
         self.evicted.absorb(evicted);
     }
+}
+
+/// This user's bin folder on the drive at `root`, if it is really theirs: a folder at that very
+/// place (neither it nor `$Recycle.Bin` is a link), owned by the user or by Windows
+/// ([`trusted_owner`]). On a PC several people use, another one could otherwise make that folder
+/// first, on a drive everyone can write to, and get at or redirect what is deleted here; the
+/// engine then deals with it.
+///
+/// The folder comes with an open handle that doesn't share deleting: while it is held the folder
+/// and `$Recycle.Bin` can't be renamed or replaced, so what was checked is what is written to.
+fn own_bin(root: &Path, sid: &str) -> Option<(PathBuf, fs::File)> {
+    let bin = root.join("$Recycle.Bin").join(sid);
+    let hold = hold_folder(&bin)?;
+    let owner = owner_of(&hold);
+    if !owner.as_deref().is_some_and(|o| trusted_owner(o, sid)) {
+        log::warn!(
+            "fast recycle: {} isn't this user's own folder (owner {owner:?}); left to Windows",
+            bin.display()
+        );
+        return None;
+    }
+    Some((bin, hold))
+}
+
+/// Opens folder `path`, keeping it from being renamed, deleted or replaced while the handle is
+/// open. `None` if it isn't a folder, or if it or a folder above it is a link.
+fn hold_folder(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    // Listing is asked for because Windows looks at sharing only for handles that read, write or
+    // delete.
+    let file = fs::OpenOptions::new()
+        .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL).0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .ok()?;
+    let attributes = file.metadata().ok()?.file_attributes();
+    let plain = attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+    // Asked of the handle, so a link above it at the time it was opened shows.
+    let there = path_on_drive(&file)?;
+    let asked = path.to_string_lossy();
+    let asked = asked.get(2..).filter(|_| asked.get(1..2) == Some(":"))?;
+    (plain && there.to_lowercase() == asked.to_lowercase()).then_some(file)
+}
+
+/// Where the open `file` is on its drive, every link followed (`\$Recycle.Bin\S-1-5-…`).
+fn path_on_drive(file: &fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NONE};
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: the handle is open for as long as `file` is borrowed; buf is writable for the
+    // length the wrapper passes.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, VOLUME_NAME_NONE)
+    } as usize;
+    (len > 0 && len < buf.len()).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+/// The SID, as text, of the account that owns the open `file`.
+fn owner_of(file: &fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the handle is open with READ_CONTROL for as long as `file` is borrowed; both out
+    // pointers are valid.
+    let status = unsafe {
+        GetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&raw mut owner),
+            None,
+            None,
+            None,
+            Some(&raw mut descriptor),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    // SAFETY: GetSecurityInfo allocated the descriptor for this function; LocalFree'd on drop,
+    // after the owner inside it is read below.
+    let _memory = unsafe { windows::core::Owned::new(HLOCAL(descriptor.0)) };
+    // SAFETY: on success owner points to a SID inside the descriptor, or is null.
+    (!owner.is_invalid())
+        .then(|| unsafe { sid_text(owner) })
+        .flatten()
+}
+
+/// Whether `owner` may own the bin folder of user `sid`: the user, Windows itself, or the
+/// administrators, who own what one of them makes while elevated.
+fn trusted_owner(owner: &str, sid: &str) -> bool {
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    [sid, SYSTEM, ADMINISTRATORS].contains(&owner)
 }
 
 /// An item [`place`] moved into the bin.
@@ -521,8 +799,7 @@ fn fixed_drive(root: &Path) -> bool {
 
 /// This user's SID as text, the name of their bin folder.
 pub(crate) fn user_sid() -> Option<String> {
-    use windows::Win32::Foundation::{HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::Owned;
@@ -552,9 +829,21 @@ pub(crate) fn user_sid() -> Option<String> {
     got.ok()?;
     // SAFETY: on success buf starts with a TOKEN_USER whose pointers point into buf.
     let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    // SAFETY: user.User.Sid is a valid SID in buf.
+    unsafe { sid_text(user.User.Sid) }
+}
+
+/// `sid` as text (`S-1-5-…`).
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_text(sid: windows::Win32::Security::PSID) -> Option<String> {
+    use windows::Win32::Foundation::HLOCAL;
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::core::Owned;
     let mut text = windows::core::PWSTR::null();
-    // SAFETY: user.User.Sid is a valid SID; text is a valid out pointer.
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &raw mut text) }.ok()?;
+    // SAFETY: sid is valid (the function contract); text is a valid out pointer.
+    unsafe { ConvertSidToStringSidW(sid, &raw mut text) }.ok()?;
     // SAFETY: ConvertSidToStringSidW allocated the string for this function; LocalFree'd on drop,
     // after it is copied below.
     let _text_memory = unsafe { Owned::new(HLOCAL(text.0.cast())) };
@@ -647,13 +936,14 @@ fn probe_bin(bin: &Path, read: impl Fn(&Path) -> Option<Vec<u8>>) -> Layout {
 }
 
 /// Total size of the files below `dir`, from directory listings (no file is opened). Links are
-/// not followed. `None` if part of the tree can't be listed.
+/// not followed. `None` if part of the tree can't be listed, or holds an item a sync client
+/// manages (the engine's then, see [`kept_back`]).
 fn tree_size(dir: &Path) -> Option<u64> {
     tree_size_upto(dir, u64::MAX)
 }
 
 /// Whether the files below `dir` add up to more than `limit` bytes; stops listing as soon as they
-/// do. `None` if part of the tree (listed before that) can't be listed.
+/// do. `None` if part of the tree (listed before that) can't be listed or holds a cloud item.
 fn tree_size_over(dir: &Path, limit: u64) -> Option<bool> {
     tree_size_upto(dir, limit).map(|total| total > limit)
 }
@@ -666,6 +956,10 @@ fn tree_size_upto(dir: &Path, limit: u64) -> Option<u64> {
         for entry in fs::read_dir(&dir).ok()? {
             let entry = entry.ok()?;
             let meta = entry.metadata().ok()?;
+            // From the listing, like the size: a sync root inside the folder (#1213).
+            if meta.file_attributes() & CLOUD_ATTRIBUTES != 0 {
+                return None;
+            }
             if meta.file_type().is_symlink() {
                 continue;
             }
@@ -712,8 +1006,10 @@ impl Limits {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
         };
-        // Links and cloud placeholders: what the engine does with them doesn't depend on this.
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // Links and cloud items (by the attributes that show when the reparse point is hidden,
+        // #1213): what the engine does with them doesn't depend on this, and an online-only
+        // file's size isn't on this drive.
+        if kept_back(meta.file_attributes(), || false).is_some() {
             return false;
         }
         if meta.is_dir() {
@@ -981,51 +1277,29 @@ fn now_filetime() -> i64 {
 }
 
 /// Lets Explorer windows and the desktop icon catch up: the items left their folders and the bins
-/// changed. Up to [`NOTIFY_EACH_MAX`] items are reported one by one; past that each folder they
-/// left is reported once, as changed.
+/// changed ([`shell_notify`](crate::windows::shell_notify): each item up to its limit, else each
+/// folder they left once).
 fn notify(moved: &[(PathBuf, bool)], bins: &[&Path]) {
-    use windows::Win32::UI::Shell::{SHCNE_DELETE, SHCNE_RMDIR, SHCNE_UPDATEDIR};
-    if moved.len() <= NOTIFY_EACH_MAX {
-        for (from, was_dir) in moved {
-            send(if *was_dir { SHCNE_RMDIR } else { SHCNE_DELETE }, from);
-        }
-    } else {
-        let mut folders: Vec<&Path> = moved.iter().filter_map(|(p, _)| p.parent()).collect();
-        folders.sort_unstable();
-        folders.dedup();
-        for folder in folders {
-            send(SHCNE_UPDATEDIR, folder);
-        }
-    }
+    use crate::windows::shell_notify::{Change, tell};
+    let changes: Vec<Change> = moved
+        .iter()
+        .map(|(path, is_dir)| Change::Removed {
+            path: path.clone(),
+            is_dir: *is_dir,
+        })
+        .collect();
+    tell(&changes);
     notify_bins(bins);
 }
 
 /// Tells Explorer windows that these bin folders (`X:\$Recycle.Bin\<SID>`) changed and has the
 /// desktop's Recycle Bin icon redrawn (full or empty).
 pub(crate) fn notify_bins(bins: &[&Path]) {
-    use windows::Win32::UI::Shell::SHCNE_UPDATEDIR;
     // shellapi.h; not in the windows crate.
     windows_core::link!("shell32.dll" "system" fn SHUpdateRecycleBinIcon());
-    for bin in bins {
-        send(SHCNE_UPDATEDIR, bin);
-    }
+    crate::windows::shell_notify::tell_folders(bins.iter().copied());
     // SAFETY: no arguments.
     unsafe { SHUpdateRecycleBinIcon() };
-}
-
-/// Tells the shell `event` happened at `path` (fast copy reports its new items with it too).
-pub(crate) fn send(event: windows::Win32::UI::Shell::SHCNE_ID, path: &Path) {
-    use windows::Win32::UI::Shell::{SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify};
-    let wide = arke_core::wide(path);
-    // SAFETY: a NUL-terminated path that outlives the call.
-    unsafe {
-        SHChangeNotify(
-            event,
-            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
-            Some(wide.as_ptr().cast()),
-            None,
-        );
-    }
 }
 
 /// A `$I` record.
@@ -1253,8 +1527,7 @@ pub fn warm_up() {
             if !local_ntfs(&root) {
                 return;
             }
-            let bin = root.join("$Recycle.Bin").join(sid);
-            if bin.is_dir() {
+            if let Some((bin, _hold)) = own_bin(&root, &sid) {
                 tracker().track(&bin);
             }
         });
@@ -1481,10 +1754,15 @@ pub mod test_support {
         );
         let _ = write!(out, "\n  declined: {:#?}", super::DECLINES.lock());
         let _ = write!(out, "\n  count checks: {:#?}", super::COUNT_CHECKS.lock());
+        let usage = super::tracker().usage(
+            &bin,
+            std::time::Instant::now() + super::COUNT_PATIENCE,
+            &|| false,
+        );
         let _ = write!(
             out,
-            "\n  tracker bytes: {:?}\n  bin_state (SHQueryRecycleBin bytes, items): {:?}\n  counted confirmed: {}",
-            super::tracker().bytes(&bin),
+            "\n  tracker usage: {:?}\n  bin_state (SHQueryRecycleBin bytes, items): {:?}\n  counted confirmed: {}",
+            usage,
             super::bin_state(&root),
             super::counted().confirmed()
         );
@@ -1587,6 +1865,57 @@ mod tests {
     use super::test_support::{Sandbox, purge, recycled_from};
     use super::*;
     use crate::types::{FileOp, OpOutcome, PutBack, Undo};
+
+    /// A bin folder is only used at its own place: not when it is a link, nor when the folder
+    /// above it is one. While it is held, neither can be renamed away, and files still go in.
+    #[test]
+    fn a_held_folder_is_no_link_and_stays_put() {
+        let tmp = crate::windows::long_tempdir("arke-test-hold-");
+        let root = tmp.path();
+        let bin = root.join(r"bin\me");
+        fs::create_dir_all(&bin).unwrap();
+        let junction = |link: &Path, target: &Path| {
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "junction");
+        };
+        junction(&root.join(r"bin\linked"), &bin);
+        junction(&root.join("other"), &root.join("bin"));
+        assert!(
+            hold_folder(&root.join(r"bin\linked")).is_none(),
+            "itself a link"
+        );
+        assert!(
+            hold_folder(&root.join(r"other\me")).is_none(),
+            "below a link"
+        );
+        assert!(hold_folder(&root.join(r"bin\none")).is_none());
+
+        let hold = hold_folder(&bin).expect("a plain folder");
+        let owner = owner_of(&hold).expect("an owner");
+        assert!(trusted_owner(&owner, &user_sid().unwrap()), "{owner}");
+        assert!(fs::rename(&bin, root.join(r"bin\gone")).is_err());
+        assert!(fs::rename(root.join("bin"), root.join("away")).is_err());
+        fs::write(bin.join("a.txt"), "a").unwrap();
+        fs::remove_file(bin.join("a.txt")).unwrap();
+        drop(hold);
+        fs::rename(&bin, root.join(r"bin\gone")).unwrap();
+    }
+
+    #[test]
+    fn a_bin_belongs_to_its_user_or_to_windows() {
+        let me = "S-1-5-21-1-2-3-1001";
+        assert!(trusted_owner(me, me));
+        assert!(trusted_owner("S-1-5-18", me));
+        assert!(trusted_owner("S-1-5-32-544", me));
+        for other in ["S-1-5-21-1-2-3-1002", "S-1-5-32-545", "S-1-1-0", ""] {
+            assert!(!trusted_owner(other, me), "{other}");
+        }
+    }
 
     #[test]
     fn bin_names_keep_the_name_from_the_last_dot() {
@@ -1899,6 +2228,138 @@ mod tests {
             "an unknown limit leaves it to the engine"
         );
         assert!(!limits_1000.exceeds_bin(&sb.0.join("missing")), "gone");
+    }
+
+    /// #1213: whatever a sync client manages stays with the engine, also when the reparse point is
+    /// hidden; the sync root is looked up only when the attributes don't tell, and plain items
+    /// outside it still take the fast path.
+    #[test]
+    fn cloud_items_are_left_to_the_engine_without_a_reparse_point() {
+        const ARCHIVE: u32 = 0x20;
+        const UNPINNED: u32 = 0x10_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        const RECALL_ON_OPEN: u32 = 0x4_0000;
+        const PINNED: u32 = 0x8_0000;
+        const OFFLINE: u32 = 0x1000;
+        let asked = std::cell::Cell::new(0);
+        let ask = |attributes: u32, in_root: bool| {
+            kept_back(attributes, || {
+                asked.set(asked.get() + 1);
+                in_root
+            })
+        };
+        let cloud = [
+            ("online-only", ARCHIVE | RECALL_ON_DATA_ACCESS | UNPINNED),
+            ("online-only, no pin state", ARCHIVE | RECALL_ON_DATA_ACCESS),
+            ("always kept", ARCHIVE | PINNED),
+            ("freed up", ARCHIVE | UNPINNED),
+            ("offline", ARCHIVE | OFFLINE),
+            (
+                "folder not filled in",
+                FILE_ATTRIBUTE_DIRECTORY | RECALL_ON_OPEN,
+            ),
+        ];
+        for (what, attributes) in cloud {
+            assert_eq!(ask(attributes, false), Some(Kept::Cloud), "{what}");
+        }
+        assert_eq!(
+            ask(
+                ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT | RECALL_ON_DATA_ACCESS,
+                false
+            ),
+            Some(Kept::Link),
+            "an online-only file whose reparse point shows"
+        );
+        assert_eq!(ask(FILE_ATTRIBUTE_REPARSE_POINT, false), Some(Kept::Link));
+        assert_eq!(asked.get(), 0, "the attributes decided");
+
+        assert_eq!(
+            ask(ARCHIVE, true),
+            Some(Kept::SyncRoot),
+            "a local placeholder"
+        );
+        assert_eq!(ask(FILE_ATTRIBUTE_DIRECTORY, true), Some(Kept::SyncRoot));
+        // Read-only, hidden, system, archive, compressed, not indexed: nothing of the cloud.
+        let plain = 0x1 | 0x2 | 0x4 | ARCHIVE | 0x800 | 0x2000;
+        assert_eq!(ask(plain, false), None);
+        assert_eq!(ask(FILE_ATTRIBUTE_DIRECTORY, false), None);
+        assert_eq!(asked.get(), 4);
+    }
+
+    /// Sets the attributes of `path` to `attributes`.
+    fn set_attributes(path: &Path, attributes: u32) {
+        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+        let wide = windows::core::HSTRING::from(path.as_os_str());
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        unsafe { SetFileAttributesW(&wide, FILE_FLAGS_AND_ATTRIBUTES(attributes)) }.unwrap();
+    }
+
+    /// #1213: a folder with a cloud item somewhere inside (here a file marked offline, as a sync
+    /// root inside it would hold) isn't measured for the fast path or the bin's limit: the engine
+    /// takes it. The same item on its own isn't held against the limit either.
+    #[test]
+    fn a_folder_holding_a_cloud_item_is_left_to_the_engine() {
+        const OFFLINE: u32 = 0x1000;
+        let sb = Scratch::new("cloud");
+        sized_tree(&sb.0);
+        let offline = sb.0.join(r"sub\deep.bin");
+        set_attributes(&offline, 0x20 | OFFLINE);
+        assert_eq!(tree_size(&sb.0), None);
+        assert_eq!(tree_size(&sb.0.join("sub")), None);
+        // The top folder's files make 1000 bytes, not past the limit yet, so `sub` is listed.
+        assert_eq!(tree_size_over(&sb.0, 1000), None);
+
+        let root = drive_root(&sb.0).expect("%TEMP% is on a drive letter");
+        let limits = |limit: u64| Limits {
+            policy: std::cell::OnceCell::from(None),
+            drives: std::iter::once((root.clone(), Some(limit))).collect(),
+        };
+        assert!(!limits(99).exceeds_bin(&offline), "the engine decides");
+        assert!(limits(99).exceeds_bin(&sb.0.join("f0.bin")), "a plain file");
+        assert!(!limits(1000).exceeds_bin(&sb.0), "the engine decides");
+
+        // Without the mark it is measured as before.
+        set_attributes(&offline, 0x20);
+        assert_eq!(tree_size(&sb.0), Some(1500));
+        assert!(limits(1000).exceeds_bin(&sb.0));
+    }
+
+    /// #1213: a file marked as a sync client's (offline here, with no reparse point, as an
+    /// online-only file looks to a process placeholders are disguised for) is never renamed into
+    /// the bin: it stays where it is, for the engine.
+    #[test]
+    #[ignore = "uses the real Recycle Bin (only this test's own temp items, purged at the end)"]
+    fn an_offline_file_is_left_to_the_engine() {
+        let sb = Sandbox::new("offline");
+        let file = sb.file("cloud.bin", "1234");
+        set_attributes(&file, 0x20 | 0x1000);
+        assert_eq!(recycle(&file), None);
+        assert!(file.exists());
+        assert!(recycled_from(&sb.0).is_empty());
+        let declines = test_support::declines();
+        assert!(
+            declines.iter().any(|d| d.contains("cloud.bin")),
+            "{declines:?}"
+        );
+    }
+
+    /// Against this PC's own OneDrive (`ARKE_LIVE_ONEDRIVE_FILE`, an online-only file in it):
+    /// fast recycle leaves it where it is, still online-only, for the engine (#1213).
+    #[test]
+    #[ignore = "needs a signed-in OneDrive and ARKE_LIVE_ONEDRIVE_FILE"]
+    fn a_real_online_only_file_is_left_to_the_engine() {
+        use std::os::windows::fs::MetadataExt as _;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        // CI runs this module's ignored tests too, with no OneDrive.
+        let Some(file) = std::env::var_os("ARKE_LIVE_ONEDRIVE_FILE").map(PathBuf::from) else {
+            return;
+        };
+        let online_only =
+            || std::fs::metadata(&file).unwrap().file_attributes() & RECALL_ON_DATA_ACCESS != 0;
+        assert!(online_only(), "not online-only to begin with");
+        assert_eq!(recycle(&file), None);
+        assert!(file.exists());
+        assert!(online_only(), "downloaded");
     }
 
     #[test]

@@ -51,7 +51,16 @@ pub(crate) use window::open;
 #[cfg(test)]
 pub(crate) use window::{Saved, place_window, start_bounds};
 
-actions!(properties, [CloseProperties]);
+actions!(
+    properties,
+    [
+        CloseProperties,
+        /// Tab: the window's next control.
+        NextControl,
+        /// Shift+Tab: the window's previous control.
+        PrevControl
+    ]
+);
 
 const CONTEXT: &str = "Properties";
 
@@ -73,6 +82,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CloseProperties, Some(CONTEXT)),
         KeyBinding::new("ctrl-w", CloseProperties, Some(CONTEXT)),
+        KeyBinding::new("tab", NextControl, Some(CONTEXT)),
+        KeyBinding::new("shift-tab", PrevControl, Some(CONTEXT)),
     ]);
 }
 
@@ -105,6 +116,8 @@ struct Loaded {
     unreadable: usize,
     details: FileDetails,
     target: Option<PathBuf>,
+    /// Where a symbolic link or junction points.
+    link_target: Option<PathBuf>,
     app: Option<String>,
     drive: Option<Drive>,
     cluster: u64,
@@ -186,6 +199,9 @@ pub(crate) struct Properties {
     cancel: Arc<AtomicBool>,
     hash: HashState,
     hash_cancel: Arc<AtomicBool>,
+    /// The checksum row's control (Calculate, Cancel, Copy): one handle, so the keyboard stays
+    /// on the row as they replace each other (#795).
+    hash_focus: FocusHandle,
     /// Attribute changes on a folder reach what is inside too.
     recursive: bool,
     tx: flume::Sender<Msg>,
@@ -203,6 +219,8 @@ pub(crate) struct Properties {
     estimate: Cell<f32>,
     /// How many columns the cards were last laid out in.
     columns: Cell<u8>,
+    /// The title last given to the window (`render`).
+    shown_title: String,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -257,7 +275,8 @@ impl Properties {
             _ => String::new(),
         };
         let name_input = cx.new(|cx| {
-            let mut input = TextInput::new("", cx);
+            // A Tab stop like the window's other controls (#795).
+            let mut input = TextInput::new("", cx).key_stop();
             input.set_text(name.clone(), cx);
             input
         });
@@ -291,6 +310,13 @@ impl Properties {
                 window.refresh();
             }),
             cx.observe_window_bounds(window, |this, window, cx| this.bounds_changed(window, cx)),
+            // A control that goes away with the keyboard on it (Unblock once done, Stop once the
+            // count ends) leaves nothing focused, and then Tab has nowhere to start: the window
+            // takes the keyboard back (#795).
+            cx.on_focus_lost(window, |this, window, cx| {
+                crate::workspace::focus_lost(window);
+                window.focus(&this.focus, cx);
+            }),
         ];
         // Whether the folder is a favorite (its action's label), and the size units.
         subscriptions.extend(crate::redraw::follow(crate::redraw::Stores::SETTINGS, cx));
@@ -312,6 +338,7 @@ impl Properties {
             cancel: Arc::new(AtomicBool::new(false)),
             hash: HashState::Idle,
             hash_cancel: Arc::new(AtomicBool::new(false)),
+            hash_focus: cx.focus_handle(),
             recursive: false,
             tx,
             name_error: None,
@@ -325,6 +352,7 @@ impl Properties {
             user_sized,
             estimate: Cell::new(0.),
             columns: Cell::new(0),
+            shown_title: String::new(),
             _subscriptions: subscriptions,
         };
         cx.spawn(async move |this, cx| {
@@ -427,7 +455,9 @@ impl Properties {
             Msg::Renamed { op, to, result } => match result {
                 Ok(undo) => {
                     self.name_error = None;
-                    if let FileOp::Rename { new_name, .. } = &op {
+                    if let FileOp::Rename { path, new_name } = &op {
+                        // Tabs showing the folder (or one under it) follow it (#690).
+                        crate::workspace::follow_rename_everywhere(path, &to, cx);
                         self.renamed(to, new_name);
                     }
                     if let Some(undo) = undo {
@@ -483,11 +513,6 @@ impl Properties {
     }
 
     #[cfg(test)]
-    pub(crate) const fn hash_for_test(&self) -> &HashState {
-        &self.hash
-    }
-
-    #[cfg(test)]
     pub(crate) const fn is_counting_for_test(&self) -> bool {
         matches!(self.counting, Counting::Running)
     }
@@ -503,48 +528,6 @@ impl Properties {
     }
 
     #[cfg(test)]
-    pub(crate) fn errors_for_test(&self) -> [Option<&str>; 6] {
-        [
-            self.name_error.as_deref(),
-            self.attr_error.as_deref(),
-            self.app_error.as_deref(),
-            self.native_error.as_deref(),
-            self.action_error.as_deref(),
-            self.unblock_error.as_deref(),
-        ]
-    }
-
-    #[cfg(test)]
-    pub(crate) fn app_for_test(&self) -> Option<String> {
-        self.loaded.as_ref().and_then(|l| l.app.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn target_for_test(&self) -> Option<PathBuf> {
-        self.loaded.as_ref().and_then(|l| l.target.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn blocked_for_test(&self) -> bool {
-        self.loaded.as_ref().is_some_and(|l| l.blocked)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn picture_for_test(&self) -> (bool, bool) {
-        self.loaded
-            .as_ref()
-            .map_or((false, false), |l| (l.icon.is_some(), l.picture))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn drive_for_test(&self) -> Option<(String, String, u64, u64)> {
-        self.loaded
-            .as_ref()
-            .and_then(|l| l.drive.clone())
-            .map(|d| (d.label, d.file_system, d.free, d.total))
-    }
-
-    #[cfg(test)]
     pub(crate) fn name_input_for_test(&self) -> Entity<TextInput> {
         self.name_input.clone()
     }
@@ -552,11 +535,6 @@ impl Properties {
     #[cfg(test)]
     pub(crate) fn cancel_for_test(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn path_for_test(&self) -> Option<PathBuf> {
-        self.targets.first().map(|t| t.0.clone())
     }
 
     #[cfg(test)]

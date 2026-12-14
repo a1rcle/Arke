@@ -158,6 +158,23 @@ impl Workspaces {
         true
     }
 
+    /// Puts back what a workspace held before it was updated (#445), in its place. Not when no
+    /// workspace has its name any more (deleted or renamed meanwhile): that change is newer.
+    /// Returns whether it went back.
+    pub(crate) fn put_back(&mut self, saved: SavedWorkspace) -> bool {
+        match self
+            .list
+            .iter_mut()
+            .find(|w| same_name(&w.name, &saved.name))
+        {
+            Some(old) => {
+                *old = saved;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// A name for a new workspace that isn't taken: `base`, then `base (2)`, `base (3)`, ...
     pub(crate) fn free_name(&self, base: &str) -> String {
         arke_core::path::unique_name(base, |n| self.get(n).is_some())
@@ -296,6 +313,11 @@ impl WorkspaceStore {
         }
     }
 
+    /// The app-wide list if it was set up, for what can't create it (drawing, building a menu).
+    pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<GlobalWorkspaces>().map(|g| g.0.clone())
+    }
+
     pub(crate) const fn workspaces(&self) -> &Workspaces {
         &self.workspaces
     }
@@ -362,9 +384,11 @@ mod tests {
             active_pane: 0,
             ratio: 0.5,
             pinned: false,
+            name: None,
             synced: false,
             home: false,
             page: None,
+            expanded: Vec::new(),
             other: serde_json::Map::new(),
         }
     }
@@ -439,6 +463,55 @@ mod tests {
         let (_, c) = w.take("C").unwrap();
         assert!(w.restore(10, c));
         assert_eq!(w.list().last().map(|s| s.name.as_str()), Some("C"));
+    }
+
+    /// Updating a workspace with the open tabs keeps its name and place, and Undo puts the old
+    /// tabs back unless the workspace was renamed or deleted meanwhile (#445).
+    #[test]
+    fn an_updated_workspace_can_be_put_back() {
+        let mut w = Workspaces::default();
+        w.save("A", vec![tab(&[r"C:\a"])], 0).unwrap();
+        w.save("Work", vec![tab(&[r"C:\old"])], 0).unwrap();
+        let before = w.get("work").cloned().unwrap();
+        w.save(&before.name, vec![tab(&[r"C:\new"]), tab(&[r"C:\more"])], 1)
+            .unwrap();
+        let names: Vec<&str> = w.list().iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["A", "Work"], "same name, same place");
+        assert_eq!(w.get("Work").unwrap().tabs.len(), 2);
+
+        assert!(w.put_back(before.clone()));
+        assert_eq!(w.get("Work").unwrap(), &before);
+
+        w.rename("Work", "Office").unwrap();
+        assert!(!w.put_back(before), "renamed meanwhile: left alone");
+        assert!(w.get("Work").is_none());
+    }
+
+    /// The folders expanded in a saved tab's panes are kept (#760); files written before they
+    /// were have none, and a list this version can't read is dropped, not the workspace.
+    #[test]
+    fn expanded_folders_are_kept_and_old_files_still_load() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let path = tmp_dir.path().join("workspaces.json");
+        let mut split = tab(&[r"C:\left", r"D:\right"]);
+        split.expanded = vec![vec!["src".into(), r"src\app".into()], Vec::new()];
+        let mut w = Workspaces::default();
+        w.save("Tree", vec![split.clone()], 0).unwrap();
+        save(&path, w.list()).unwrap();
+        assert_eq!(load(&path).unwrap().get("Tree").unwrap().tabs, [split]);
+
+        let parsed = parse(
+            br#"{"version": 1, "workspaces": [
+                {"name": "Old", "tabs": [{"panes": ["C:\\a"]}]},
+                {"name": "Odd", "tabs": [{"panes": ["C:\\b"], "expanded": 3}]}
+            ]}"#,
+            &path,
+        )
+        .unwrap();
+        assert!(parsed.get("Old").unwrap().tabs[0].expanded.is_empty());
+        let odd = parsed.get("Odd").expect("the workspace still loads");
+        assert!(odd.tabs[0].expanded.is_empty());
+        assert_eq!(odd.tabs[0].panes, [PathBuf::from(r"C:\b")]);
     }
 
     #[test]

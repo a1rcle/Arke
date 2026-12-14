@@ -4,7 +4,8 @@
 //! (`card`, `row`, `sub_row`, `expander`, group headings) notes its title and second line here as
 //! it is made, under the page being built ([`page`]), so the search always matches what the pages
 //! show. Rows are matched in the UI language and in English, so "search X in Settings" written in
-//! English works in every language.
+//! English works in every language, and by the extra words the settings' table gives a row
+//! (`registry.rs`: "dark mode" finds the theme).
 //!
 //! Picking a hit shows its page, scrolls the row into view and lights it for a moment.
 //! Ctrl+F (the "focus filter" key) puts the cursor in the box, Up and Down move through the hits,
@@ -40,6 +41,8 @@ pub(super) struct Row {
     pub(super) title: SharedString,
     /// The second line, when it is text.
     pub(super) desc: Option<SharedString>,
+    /// More words it is found by (`registry.rs`).
+    pub(super) keywords: &'static [&'static str],
     /// The page itself (its name in the category list): going there lights no row.
     pub(super) whole_page: bool,
 }
@@ -63,6 +66,8 @@ pub(super) struct Search {
     hits: Rc<RefCell<Vec<Row>>>,
     flash: Option<Flash>,
     jumps: usize,
+    /// Where a press began that may still turn into moving the window ([`press_moved`]).
+    press: Option<gpui::Point<gpui::Pixels>>,
 }
 
 impl Search {
@@ -78,6 +83,7 @@ impl Search {
             hits: Rc::default(),
             flash: None,
             jumps: 0,
+            press: None,
         }
     }
 
@@ -130,6 +136,7 @@ impl Search {
                 page,
                 title: title.clone(),
                 desc: None,
+                keywords: &[],
                 whole_page: true,
             })
             .collect();
@@ -150,6 +157,7 @@ thread_local! {
     static BUILD: RefCell<Build> = const {
         RefCell::new(Build {
             page: 0,
+            keywords: &[],
             rows: None,
             target: None,
         })
@@ -167,6 +175,8 @@ type EnglishOf = HashMap<String, Vec<String>>;
 struct Build {
     /// The page being built.
     page: usize,
+    /// The extra words of the row being built.
+    keywords: &'static [&'static str],
     /// Every row so far, while searching.
     rows: Option<Vec<Row>>,
     /// The row to light, until it is drawn.
@@ -178,16 +188,23 @@ pub(super) fn page(ix: usize) {
     BUILD.with_borrow_mut(|b| b.page = ix);
 }
 
+/// The row made next is found by `words` too (until the next call).
+pub(super) fn keywords(words: &'static [&'static str]) {
+    BUILD.with_borrow_mut(|b| b.keywords = words);
+}
+
 /// A row was made (title and second line). Returns the serial to light it with when it is the row
 /// a hit went to.
 pub(super) fn note(title: &str, desc: Option<&str>) -> Option<usize> {
     BUILD.with_borrow_mut(|b| {
         let page = b.page;
+        let keywords = b.keywords;
         if let Some(rows) = &mut b.rows {
             rows.push(Row {
                 page,
                 title: SharedString::from(title.to_owned()),
                 desc: desc.map(|d| SharedString::from(d.to_owned())),
+                keywords,
                 whole_page: false,
             });
         }
@@ -201,16 +218,6 @@ pub(super) fn note(title: &str, desc: Option<&str>) -> Option<usize> {
             None
         }
     })
-}
-
-/// A row made on the current page was dropped before it was shown.
-pub(super) fn forget(title: &str) {
-    BUILD.with_borrow_mut(|b| {
-        let page = b.page;
-        if let Some(rows) = &mut b.rows {
-            rows.retain(|r| r.page != page || r.title.as_ref() != title);
-        }
-    });
 }
 
 /// The rows noted since [`Search::begin`] (none unless searching).
@@ -270,9 +277,9 @@ fn flash_color(t: f32) -> gpui::Rgba {
     color
 }
 
-/// The rows matching `query`: every word of it is in the row's title or second line, in the UI
-/// language or in English (`english`). Rows whose title has every word come first; otherwise the
-/// order of `rows` is kept. A row shown twice on a page counts once.
+/// The rows matching `query`: every word of it is in the row's title, second line or extra words,
+/// in the UI language or in English (`english`). Rows whose title has every word come first;
+/// otherwise the order of `rows` is kept. A row shown twice on a page counts once.
 fn matches(rows: &[Row], query: &str, english: &dyn Fn(&str) -> Vec<String>) -> Vec<Row> {
     let query = query.to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -303,6 +310,17 @@ fn matches(rows: &[Row], query: &str, english: &dyn Fn(&str) -> Vec<String>) -> 
         if let Some(desc) = &row.desc {
             all.push('\n');
             all.push_str(&texts(desc));
+        }
+        for word in row.keywords {
+            all.push('\n');
+            // A locale key: its words in the UI language, and in English (#1118).
+            if word.starts_with("settings.") {
+                all.push_str(&rust_i18n::t!(*word).to_lowercase());
+                all.push('\n');
+                all.push_str(&rust_i18n::t!(*word, locale = "en").to_lowercase());
+            } else {
+                all.push_str(word);
+            }
         }
         if has_all(&all) {
             found.push((false, row.clone()));
@@ -439,7 +457,35 @@ fn hit_row(
         .into_any_element()
 }
 
-/// The box in the Settings title bar, drawn like the folder search box.
+/// The pointer moved with a press on the box that may move the window: past the system's drag
+/// threshold it does, and the keyboard leaves the box the press put it in.
+fn press_moved(
+    search: &mut Search,
+    e: &gpui::MouseMoveEvent,
+    window: &mut Window,
+    cx: &mut Context<SettingsPanel>,
+) {
+    let Some(start) = search.press else {
+        return;
+    };
+    if e.pressed_button != Some(gpui::MouseButton::Left) {
+        search.press = None;
+        return;
+    }
+    let moved = e.position - start;
+    let threshold = cx.drag_threshold();
+    if moved.x.abs() <= threshold.width && moved.y.abs() <= threshold.height {
+        return;
+    }
+    search.press = None;
+    window.blur(cx);
+    window.start_window_move();
+}
+
+/// The box in the Settings title bar, drawn like the folder search box. It fills the slot it is
+/// put in: as wide as a folder tab's path box with the tabs in the title bar
+/// (`explorer::page_search_row`), as the other pages' in their title row otherwise
+/// (`workspace::title_bar`, `page_title_middle`).
 pub(super) fn search_box(
     search: &Search,
     window: &Window,
@@ -449,9 +495,29 @@ pub(super) fn search_box(
     let typed = !search.input.read(cx).text().is_empty();
     crate::components::search_frame(focused, typed)
         .debug_selector(|| "settings-search".to_owned())
-        .flex_shrink(1.)
-        .w(theme::scaled_px(320.))
-        .min_w(theme::scaled_px(140.))
+        // In the window's title row (the tabs not in the title bar), dragging the box moves the
+        // window, as a folder's does there. Whether it was being typed in is read before the
+        // press reaches the text box, which takes the keyboard on it.
+        .capture_any_mouse_down(cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| {
+            if e.button == gpui::MouseButton::Left {
+                let in_title_row = !crate::explorer::tabs_in_title_bar(cx);
+                let typing = this.search.input.focus_handle(cx).is_focused(window);
+                this.search.press = (in_title_row && !typing).then_some(e.position);
+            }
+        }))
+        .on_mouse_move(cx.listener(|this, e: &gpui::MouseMoveEvent, window, cx| {
+            press_moved(&mut this.search, e, window, cx);
+        }))
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.search.press = None),
+        )
+        .on_mouse_up_out(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _: &gpui::MouseUpEvent, _, _| this.search.press = None),
+        )
+        // Its slot sizes it: the path box's, or the title row's as on the other pages.
+        .w_full()
         .child(
             svg()
                 .path(Icon::Search.path())
@@ -539,6 +605,10 @@ impl SettingsPanel {
         if self.uninstall.is_some() {
             return;
         }
+        // Nor from under the reset's confirmation.
+        if self.reset_ask.is_some() {
+            return;
+        }
         let input = self.search.input.clone();
         window.focus(&input.focus_handle(cx), cx);
         input.update(cx, TextInput::select_all_text);
@@ -600,22 +670,6 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn search_for_test(&self) -> Entity<TextInput> {
-        self.search.input.clone()
-    }
-
-    /// The hits as last drawn: each one's page and title.
-    #[cfg(test)]
-    pub(crate) fn search_hits_for_test(&self) -> Vec<(usize, String)> {
-        self.search
-            .hits
-            .borrow()
-            .iter()
-            .map(|r| (r.page, r.title.to_string()))
-            .collect()
-    }
-
     /// The page shown and the row a hit lit there, if any.
     #[cfg(test)]
     pub(crate) fn search_target_for_test(&self) -> (usize, Option<String>) {
@@ -635,6 +689,7 @@ mod tests {
             page,
             title: SharedString::from(title.to_owned()),
             desc: desc.map(|d| SharedString::from(d.to_owned())),
+            keywords: &[],
             whole_page: false,
         }
     }
@@ -704,6 +759,24 @@ mod tests {
             [1, 2],
             "once per page"
         );
+    }
+
+    /// A row's extra words find it, but not before a row with the words in its title.
+    #[test]
+    fn extra_words_find_a_row() {
+        let rows = [
+            Row {
+                keywords: &["dark mode"],
+                ..row(0, "Theme", Some("Light or dark"))
+            },
+            row(1, "Dark mode for code", None),
+        ];
+        let none = |_: &str| Vec::<String>::new();
+        assert_eq!(
+            titles(&matches(&rows, "mode", &none)),
+            ["Dark mode for code", "Theme"]
+        );
+        assert!(matches(&rows, "quicklook", &none).is_empty());
     }
 
     #[test]

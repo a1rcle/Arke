@@ -47,11 +47,6 @@ pub fn active() -> bool {
     ACTIVE.get()
 }
 
-#[cfg(test)]
-pub(crate) fn set_active_for_test(on: bool) {
-    ACTIVE.set(on);
-}
-
 /// Accessible name of a file list row: the name, then type, size and date when known, the way
 /// Explorer reads its Details view.
 pub fn item_label<S: AsRef<str>>(name: &str, details: &[S]) -> String {
@@ -291,6 +286,13 @@ pub trait A11yExt: StatefulInteractiveElement + Sized {
     /// highlight wouldn't be heard otherwise.
     #[must_use]
     fn a11y_announce(self, text: impl FnOnce() -> Option<String>) -> Self {
+        self.a11y_announce_each(0, text)
+    }
+
+    /// [`Self::a11y_announce`], read out again for every new `turn` even when the text is the same
+    /// (a button pressed twice): each turn is a line of its own, and a new line is always read.
+    #[must_use]
+    fn a11y_announce_each(self, turn: usize, text: impl FnOnce() -> Option<String>) -> Self {
         if !active() {
             return self;
         }
@@ -301,7 +303,7 @@ pub trait A11yExt: StatefulInteractiveElement + Sized {
             let mut node = Node::new(Role::Status);
             node.set_label(text);
             node.set_live(Live::Polite);
-            let id = builder.synthetic_node_id("announce");
+            let id = builder.synthetic_node_id(("announce", turn));
             builder.push_child(id, node);
         })
     }
@@ -446,11 +448,13 @@ mod tests {
         assert_eq!(item_label("Photos", &[" ", ""]), "Photos");
     }
 
-    #[test]
-    fn activity_follows_sync_state() {
-        set_active_for_test(true);
-        assert!(active());
-        set_active_for_test(false);
-        assert!(!active());
+    /// A window's frame builds names only once a screen reader is connected to it.
+    #[gpui::test]
+    fn activity_follows_sync_state(cx: &mut gpui::TestAppContext) {
+        let cx = crate::components::testing::open(cx, || gpui::div().into_any_element());
+        assert!(!active(), "no screen reader yet");
+        cx.simulate_a11y_activation();
+        crate::components::testing::redraw(cx);
+        assert!(active(), "the frame after one connects");
     }
 }

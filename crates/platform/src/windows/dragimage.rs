@@ -23,9 +23,10 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, IDragSourceHelper, IDragSourceHelper2,
-    SHDRAGIMAGE, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
-    SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
+    CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, IDO_SHGIOI_LINK, IDragSourceHelper,
+    IDragSourceHelper2, SHDRAGIMAGE, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_TYPENAME,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetIconOverlayIndexW, SHGetImageList,
+    SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 use windows::core::{Interface, Owned, PCWSTR, w};
@@ -190,11 +191,15 @@ pub fn registered_type_icon(ext: &str, px: u32) -> Option<Thumbnail> {
     if index == blank {
         return None;
     }
-    pick_icon(
+    let mut icon = pick_icon(
         list_sizes_for(px)
             .into_iter()
             .map(|side| list_icon(list_of_size(side), index)),
-    )
+    )?;
+    if crate::windows::icons::is_link_extension(std::ffi::OsStr::new(ext)) {
+        crate::windows::icons::add_link_arrow(&mut icon, px);
+    }
+    Some(icon)
 }
 
 /// Windows' type name for files with extension `ext` (no dot), as File Explorer's Type column
@@ -262,6 +267,48 @@ pub fn registered_default_icon(ext: &str) -> Option<String> {
         .or_else(|| registry::classes_default(&format!(".{ext}")))
         .filter(|id| !id.is_empty())?;
     registry::classes_default(&format!(r"{prog_id}\DefaultIcon"))
+}
+
+/// Whether a thumbnail provider is registered for files of type `ext` (no dot), by the type
+/// itself, its program or its perceived type: the lookup File Explorer does before it asks for a
+/// thumbnail. `IThumbnailProvider`, or the older `IExtractImage` that fonts (and Office without
+/// its newer provider) still use; the thumbnail host's `IShellItemImageFactory` asks either
+/// (#777). Only the registration is read: no provider is loaded and no file is touched.
+/// Background thread.
+pub fn has_thumbnail_handler(ext: &str) -> bool {
+    /// `IThumbnailProvider`'s and `IExtractImage`'s interface ids, the names of the `ShellEx`
+    /// keys they register under.
+    const PROVIDERS: [&str; 2] = [
+        "{E357FCCD-A995-4576-B01F-234630154E96}",
+        "{BB2E617C-0920-11D1-9A0B-00C04FC2D6C1}",
+    ];
+    PROVIDERS
+        .iter()
+        .any(|iid| shell_extension_registered(ext, iid))
+}
+
+/// Whether the shell extension `iid` (a `ShellEx` key name) is registered for type `ext`.
+fn shell_extension_registered(ext: &str, iid: &str) -> bool {
+    use windows::Win32::UI::Shell::{ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION, AssocQueryStringW};
+    use windows::core::PWSTR;
+    let assoc = wide(format!(".{ext}"));
+    let iid = wide(iid);
+    let mut buffer = [0u16; 80];
+    let mut len = 80u32;
+    // SAFETY: `assoc` and `iid` are NUL-terminated; the buffer holds `len` characters; nothing is
+    // written to the registry.
+    let asked = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_SHELLEXTENSION,
+            PCWSTR(assoc.as_ptr()),
+            PCWSTR(iid.as_ptr()),
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &raw mut len,
+        )
+    };
+    // `len` counts the terminating NUL: more than that is a class id.
+    asked.is_ok() && len > 1
 }
 
 /// Read-only registry access for the type lookups.
@@ -373,7 +420,7 @@ fn index_icon(index: i32) -> Option<Thumbnail> {
 const LIST_SIDES: [u32; 4] = [16, 32, 48, 256];
 
 /// The image list of nominal side `side` (one of [`LIST_SIDES`]).
-const fn list_of_size(side: u32) -> u32 {
+pub(crate) const fn list_of_size(side: u32) -> u32 {
     match side {
         16 => SHIL_SMALL,
         32 => SHIL_LARGE,
@@ -385,7 +432,7 @@ const fn list_of_size(side: u32) -> u32 {
 /// The lists to try, in order, for an icon drawn `px` pixels wide: the smallest list at least that
 /// big (an exact fit needs no resampling), then the bigger ones (to shrink from), and last the
 /// smaller ones, biggest first. 0 means as large as possible, the way Windows' drag image wants it.
-fn list_sizes_for(px: u32) -> Vec<u32> {
+pub(crate) fn list_sizes_for(px: u32) -> Vec<u32> {
     if px == 0 {
         return vec![256, 48, 32];
     }
@@ -456,7 +503,27 @@ fn crop(image: &Thumbnail, x: u32, y: u32, w: u32, h: u32) -> Thumbnail {
     }
 }
 
-fn list_icon(list: u32, index: i32) -> Option<Thumbnail> {
+/// The shell's shortcut arrow as a picture the size of an icon in the list nearest `px`: transparent
+/// except for the arrow in the bottom-left corner, the overlay File Explorer draws on `.lnk` and
+/// `.url` files. `None` when the shell has no such overlay.
+pub(crate) fn link_overlay(px: u32) -> Option<Thumbnail> {
+    let id = i32::try_from(IDO_SHGIOI_LINK).ok()?;
+    // SAFETY: no icon path is given; the shell answers with the index of its shortcut overlay.
+    let overlay = unsafe { SHGetIconOverlayIndexW(PCWSTR::null(), id) };
+    if overlay <= 0 {
+        return None;
+    }
+    list_sizes_for(px).into_iter().find_map(|side| {
+        let list = list_of_size(side);
+        // SAFETY: the system image list is a process-wide COM object.
+        let images: IImageList = unsafe { SHGetImageList(i32::try_from(list).ok()?) }.ok()?;
+        // SAFETY: a COM call on the image list.
+        let index = unsafe { images.GetOverlayImage(overlay) }.ok()?;
+        list_icon(list, index)
+    })
+}
+
+pub(crate) fn list_icon(list: u32, index: i32) -> Option<Thumbnail> {
     let list = i32::try_from(list).ok()?;
     // SAFETY: the system image list is a process-wide COM object.
     let images: IImageList = unsafe { SHGetImageList(list) }.ok()?;
@@ -714,6 +781,14 @@ fn pill(width: u32, height: u32, bgr: &[u8]) -> Thumbnail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fonts register only the older `IExtractImage` thumbnailer, which Windows has on every
+    /// edition; a type with no thumbnailer has neither (#777).
+    #[test]
+    fn fonts_have_a_thumbnail_handler_through_extract_image() {
+        assert!(has_thumbnail_handler("ttf"));
+        assert!(!has_thumbnail_handler("arke-no-such-type-777"));
+    }
 
     /// Windows' made-up "EXT File" name (in its own language) is never asked for an extension
     /// nothing registered.

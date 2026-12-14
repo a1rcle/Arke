@@ -79,6 +79,7 @@ fn rerun_of_tagged(is_move: bool) -> SettledOp {
 /// instead of an error toast Arke asks once. "Copy without them" runs just that item again,
 /// without them, and Ctrl+Z can undo it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn properties_lost_asks_then_copies_just_that_without_them(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = transfer_both(cx, &shell, false);
@@ -106,6 +107,7 @@ fn properties_lost_asks_then_copies_just_that_without_them(cx: &mut TestAppConte
 
 /// A move asks the same, and moves just that item again without them.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn properties_lost_in_a_move_moves_just_that_without_them(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = transfer_both(cx, &shell, true);
@@ -121,6 +123,7 @@ fn properties_lost_in_a_move_moves_just_that_without_them(cx: &mut TestAppContex
 /// Skip runs nothing more: the item stays out and is reported like any item the copy couldn't
 /// do.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn skipping_leaves_the_item_out_and_reports_it(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = transfer_both(cx, &shell, false);

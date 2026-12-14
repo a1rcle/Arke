@@ -160,6 +160,14 @@ impl<K: Clone + Eq + Hash, V> Decoded<K, V> {
         freed
     }
 
+    /// Takes `key` out, its bytes with it; returns its image, if it had one.
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let slot = self.slots.remove(key)?;
+        self.recency.remove(&slot.tick);
+        self.bytes = self.bytes.saturating_sub(slot.bytes);
+        slot.value
+    }
+
     /// Frees everything; returns the images.
     pub(crate) fn drain(&mut self) -> Vec<V> {
         let freed: Vec<V> = self.slots.drain().filter_map(|(_, s)| s.value).collect();
@@ -482,6 +490,23 @@ mod tests {
         c.insert(1, Some(1), KB);
         c.insert(3, Some(3), KB);
         assert_eq!(c.evict(|_| false), [2]);
+    }
+
+    #[test]
+    fn a_removed_entry_takes_its_bytes_and_place_with_it() {
+        let mut c = cache(2 * (KB + ENTRY_BYTES));
+        c.insert(1, Some(1), KB);
+        c.insert(2, None, 0);
+        c.insert(3, Some(3), KB);
+        assert_eq!(c.remove(&1), Some(1));
+        assert_eq!(c.remove(&2), None, "a failure has no image");
+        assert!(!c.contains(&1) && !c.contains(&2));
+        assert_eq!(c.remove(&1), None, "gone already");
+        assert_eq!(c.bytes(), KB + ENTRY_BYTES);
+        // No longer in the use order either: eviction never meets it.
+        c.insert(4, Some(4), 2 * KB);
+        assert_eq!(c.evict(|_| false), [3]);
+        assert_eq!(keys(&c), [4]);
     }
 
     #[test]

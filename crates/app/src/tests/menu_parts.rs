@@ -73,6 +73,26 @@ fn owners(cx: &mut VisualTestContext) -> std::collections::BTreeMap<String, Stri
     })
 }
 
+/// Opens "Show more options" with the keys, as a keyboard user does, and reads its rows as a
+/// screen reader is told them (from the main window, which keeps the menu's keys); then closes it
+/// again with Left, back on its row in the menu.
+fn more_options_rows(cx: &mut VisualTestContext) -> Vec<String> {
+    super::popup_menus::highlight_row(cx, &t!("menu.more_options"));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    let screen = screen::Screen::read(cx);
+    let rows = screen.with_role("Menu").next().map_or_default(|menu| {
+        menu.children()
+            .into_iter()
+            .filter(|n| n.role() == "MenuItem")
+            .map(|n| n.label().to_owned())
+            .collect()
+    });
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    rows
+}
+
 fn rows_above_more_options(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<String> {
     let more_options = format!("{} ›", t!("menu.more_options"));
     let labels = menu_labels(view, cx).unwrap_or_default();
@@ -156,16 +176,7 @@ fn a_pinned_command_shows_before_the_whole_windows_menu(cx: &mut TestAppContext)
     assert!(!rows.contains(&"Desktop".to_owned()), "{rows:?}");
 
     // Choosing it runs it in 7-Zip's own menu; the whole menu is released when it comes.
-    let at = rows
-        .iter()
-        .position(|r| r == "Compress with 7-Zip")
-        .unwrap();
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(at);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, "Compress with 7-Zip");
     cx.simulate_keystrokes("enter");
     wait_shell("ran in 7-Zip's menu", || {
         !shell.shell_invoked.lock().is_empty()
@@ -221,6 +232,25 @@ fn shift_right_click_reads_the_extended_windows_menu(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.simulate_modifiers_change(gpui::Modifiers::shift());
     right_click(&view, cx, None);
+    wait_shell("extended menu", || shell.menu_extended.lock().len() == 2);
+    assert_eq!(*shell.menu_extended.lock(), [false, true]);
+}
+
+/// From the keyboard the same: the menu key alone reads the plain menu, and with Shift held the
+/// extended one, as Shift+F10 does (#795).
+#[gpui::test]
+fn shift_and_the_menu_key_read_the_extended_windows_menu(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\t");
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+
+    cx.simulate_keystrokes("down menu");
+    wait_shell("plain menu", || shell.menu_extended.lock().len() == 1);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_modifiers_change(gpui::Modifiers::shift());
+    cx.simulate_keystrokes("shift-menu");
     wait_shell("extended menu", || shell.menu_extended.lock().len() == 2);
     assert_eq!(*shell.menu_extended.lock(), [false, true]);
 }
@@ -337,15 +367,9 @@ fn registry_and_packaged_commands_show_and_run_on_their_own(cx: &mut TestAppCont
         std::thread::sleep(Duration::from_millis(5));
     }
     let rows = rows_above_more_options(&view, cx);
-    let git = rows.iter().position(|r| r == "Open Git Bash here").unwrap();
     assert!(rows.contains(&"Open in Terminal".to_owned()), "{rows:?}");
     // Chosen before its source answered: nothing runs yet.
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(git);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, "Open Git Bash here");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(shell.shell_invoked.lock().is_empty());
@@ -433,14 +457,7 @@ fn a_command_in_a_packaged_submenu_shows_on_its_own(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
-    let rows = rows_above_more_options(&view, cx);
-    let at = rows.iter().position(|r| r == "Extract here").unwrap();
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(at);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, "Extract here");
     cx.simulate_keystrokes("enter");
     wait_shell("ran in NanaZip's menu", || {
         !shell.shell_invoked.lock().is_empty()
@@ -644,16 +661,7 @@ fn a_command_in_a_cascading_menu_shows_on_its_own(cx: &mut TestAppContext) {
     wait_for(cx, "row drawn ahead", |cx| {
         rows_above_more_options(&view, cx).contains(&"01_one".to_owned())
     });
-    let at = rows_above_more_options(&view, cx)
-        .iter()
-        .position(|r| r == "01_one")
-        .unwrap();
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(at);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, "01_one");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(
@@ -1027,6 +1035,55 @@ fn a_submenu_left_filling_with_nothing_goes(cx: &mut TestAppContext) {
     });
 }
 
+/// #941: a submenu left filling that comes back with only the rows beside it (Bandizip's, still
+/// filling in the first menu after Arke starts) goes, as it does when the whole menu brings it
+/// filled. The rows stay.
+#[gpui::test]
+fn a_submenu_left_filling_that_repeats_rows_goes(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\p", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let item = |id, label: &str| ShellMenuEntry::Item {
+        access: None,
+        id,
+        verb: None,
+        label: label.into(),
+        enabled: true,
+        checked: false,
+        default: false,
+        icon: None,
+    };
+    *shell.extra_menu.lock() = vec![item(60, "Extract here"), item(61, "Extract to folder")];
+    *shell.lazy_submenus.lock() = vec![(
+        "Bandizip".into(),
+        vec![item(70, "Extract here"), item(71, "Extract to folder")],
+    )];
+    *shell.filling_menu.lock() = vec![(0, "Bandizip".into())];
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\p");
+    wait_until(cx, &view, "load", loaded(r"C:\p"));
+    right_click(&view, cx, Some(0));
+    wait_until(cx, &view, "more options in", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.shell_state().0)
+    });
+    wait_for(cx, "filled", |_| !shell.submenus_filled.lock().is_empty());
+    wait_until(cx, &view, "gone", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.shell_submenu_for_test("Bandizip").is_none())
+    });
+    let rows = view.update(cx, |v, _| {
+        v.context_menu
+            .open
+            .as_ref()
+            .map(|m| m.more_options_command("Extract here").is_some())
+    });
+    assert_eq!(rows, Some(true), "the rows stay");
+}
+
 /// #325: "Run as administrator" has no label in the registry (Windows names it), so read on its
 /// own it comes back called by its verb. It is still the pinned command: its row stays when that
 /// answer comes, and it is noted to show for the kind of item, to be drawn as the menu opens.
@@ -1166,12 +1223,7 @@ fn pin_to_start_stays_out_of_more_options(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let items = view.update(cx, |v, _| {
-        let Some(menu) = v.context_menu.open.as_ref() else {
-            return Vec::new();
-        };
-        menu.shell_items_for_test()
-    });
+    let items = more_options_rows(cx);
     assert!(items.iter().any(|i| i == "Share"), "{items:?}");
     assert!(!items.iter().any(|i| i == "Pin to Start"), "{items:?}");
 }
@@ -1179,10 +1231,6 @@ fn pin_to_start_stays_out_of_more_options(cx: &mut TestAppContext) {
 /// "More options" says once what its pins do: the line is there until the submenu has been open,
 /// then it doesn't come back.
 #[gpui::test]
-#[expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "ContextMenu lives in a private explorer submodule, so its methods can't be named by path"
-)]
 fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\p", vec![file("a.txt", 1)]);
@@ -1196,14 +1244,6 @@ fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
             s.update(|st| st.pin_hint_seen = false, cx);
         });
     });
-    let items = |view: &Entity<Explorer>, cx: &mut VisualTestContext| {
-        view.update(cx, |v, _| {
-            v.context_menu
-                .open
-                .as_ref()
-                .map_or_default(|m| m.shell_items_for_test())
-        })
-    };
     let seen = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
             crate::settings::SettingsStore::global(cx)
@@ -1220,24 +1260,11 @@ fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    assert!(items(&view, cx).contains(&hint), "{:?}", items(&view, cx));
     assert!(!seen(cx), "not until More options opens");
-
-    let more = format!("{} ›", t!("menu.more_options"));
-    let at = menu_labels(&view, cx)
-        .unwrap_or_default()
-        .iter()
-        .position(|l| *l == more)
-        .expect("More options in the menu");
-    view.update(cx, |v, _| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(at);
-        }
-    });
-    cx.simulate_keystrokes("right");
-    cx.run_until_parked();
+    let items = more_options_rows(cx);
+    assert!(items.contains(&hint), "{items:?}");
     assert!(seen(cx), "shown once");
-    cx.simulate_keystrokes("escape escape");
+    cx.simulate_keystrokes("escape");
     cx.run_until_parked();
 
     right_click(&view, cx, Some(0));
@@ -1247,5 +1274,6 @@ fn more_options_explains_its_pins_once(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    assert!(!items(&view, cx).contains(&hint), "{:?}", items(&view, cx));
+    let items = more_options_rows(cx);
+    assert!(!items.contains(&hint), "{items:?}");
 }

@@ -1,0 +1,458 @@
+Arke: Wayland anchored popups. One opened hidden waits for activate_window before it gets the popup role, so it is placed at the size its content turns out to be; place_popup places it again (xdg_popup.reposition), as only part of the surface (the panel, not its shadow: set_window_geometry); bounds() carry where the compositor put it, in the parent's coordinates. A window going takes the popup role from the popups over it first, topmost first, since destroying a popup under a mapped one is a protocol error that ends the connection.
+
+diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+index 1f7d22d9a89fd1b8d13e85a485e7422ea36f10e2..a46ae6db422ad9ba1da0d89184002a65b8daeaac 100644
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -42,6 +42,7 @@ use gpui::{
+     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
+     WindowKind, WindowParams, WindowVisibility,
+     layer_shell::{Anchor, LayerShellNotSupportedError},
++    point,
+     popup::PopupOptions,
+     px, size,
+ };
+@@ -149,6 +150,16 @@ pub enum WaylandSurfaceState {
+     Xdg(WaylandXdgSurfaceState),
+     LayerShell(WaylandLayerSurfaceState),
+     Popup(WaylandPopupSurfaceState),
++    /// A popup opened hidden: a surface without a role yet, laid out but not shown, so it can be
++    /// placed at the size its content turns out to be (`place_popup`). It becomes a `Popup` when
++    /// it is activated.
++    PendingPopup(PendingPopupState),
++}
++
++pub struct PendingPopupState {
++    options: PopupOptions,
++    geometry: Option<Bounds<Pixels>>,
++    grab: Option<(u32, wl_seat::WlSeat)>,
+ }
+ 
+ impl WaylandSurfaceState {
+@@ -212,47 +223,26 @@ impl WaylandSurfaceState {
+                 return Err(anyhow::anyhow!("popup parent window not found"));
+             };
+ 
+-            let positioner = build_popup_positioner(
+-                globals,
+-                options,
+-                params.bounds.size,
+-                parent.window_geometry(),
+-            );
+-
+-            let xdg_surface = globals
+-                .wm_base
+-                .get_xdg_surface(&surface, &globals.qh, surface.id());
+-
+-            // A layer-shell parent takes a null xdg parent and is attached via the layer
+-            // surface. Every other surface kind has an xdg_surface to parent to directly.
+-            let xdg_popup = if let Some(parent_layer_surface) = parent.layer_surface() {
+-                let xdg_popup = xdg_surface.get_popup(None, &positioner, &globals.qh, surface.id());
+-                parent_layer_surface.get_popup(&xdg_popup);
+-                xdg_popup
+-            } else {
+-                xdg_surface.get_popup(
+-                    parent.xdg_surface().as_ref(),
+-                    &positioner,
+-                    &globals.qh,
+-                    surface.id(),
+-                )
+-            };
+-            positioner.destroy();
+-
+-            if let Some((serial, seat)) = popup_grab {
+-                xdg_popup.grab(&seat, serial);
+-            }
+-
+             // Non-blocking: the parent keeps its input so it can dismiss the popup on
+             // clicks in its own window.
+             parent.add_child(surface.id(), false);
+ 
+-            return Ok(WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
+-                xdg_surface,
+-                xdg_popup,
+-                options: options.clone(),
+-                next_reposition_token: Cell::new(0),
+-            }));
++            if !params.show {
++                return Ok(WaylandSurfaceState::PendingPopup(PendingPopupState {
++                    options: options.clone(),
++                    geometry: None,
++                    grab: popup_grab,
++                }));
++            }
++            return Ok(WaylandSurfaceState::Popup(WaylandPopupSurfaceState::new(
++                surface,
++                globals,
++                parent,
++                options.clone(),
++                params.bounds.size,
++                None,
++                popup_grab,
++            )));
+         }
+ 
+         // All other WindowKinds result in a regular xdg surface
+@@ -321,9 +311,76 @@ pub struct WaylandPopupSurfaceState {
+     xdg_popup: xdg_popup::XdgPopup,
+     // Kept so the popup can be re-anchored via `xdg_popup.reposition` when resized.
+     options: PopupOptions,
++    /// The part of the surface the positioner places and that is its window geometry, set by
++    /// `place_popup`; the whole surface without it.
++    geometry: Option<Bounds<Pixels>>,
+     next_reposition_token: Cell<u32>,
+ }
+ 
++impl WaylandPopupSurfaceState {
++    /// Gives `surface` the popup role, placed by `options` against `parent`. `size` is the
++    /// surface's; `geometry`, when set, is the part of it that is placed.
++    fn new(
++        surface: &wl_surface::WlSurface,
++        globals: &Globals,
++        parent: &WaylandWindowStatePtr,
++        options: PopupOptions,
++        size: Size<Pixels>,
++        geometry: Option<Bounds<Pixels>>,
++        grab: Option<(u32, wl_seat::WlSeat)>,
++    ) -> Self {
++        let positioner = build_popup_positioner(
++            globals,
++            &options,
++            geometry.map_or(size, |geometry| geometry.size),
++            parent.window_geometry(),
++        );
++
++        let xdg_surface = globals
++            .wm_base
++            .get_xdg_surface(surface, &globals.qh, surface.id());
++
++        // A layer-shell parent takes a null xdg parent and is attached via the layer
++        // surface. Every other surface kind has an xdg_surface to parent to directly.
++        let xdg_popup = if let Some(parent_layer_surface) = parent.layer_surface() {
++            let xdg_popup = xdg_surface.get_popup(None, &positioner, &globals.qh, surface.id());
++            parent_layer_surface.get_popup(&xdg_popup);
++            xdg_popup
++        } else {
++            xdg_surface.get_popup(
++                parent.xdg_surface().as_ref(),
++                &positioner,
++                &globals.qh,
++                surface.id(),
++            )
++        };
++        positioner.destroy();
++
++        // Once it has its role, which the geometry needs.
++        if let Some(geometry) = geometry {
++            let geometry = geometry.map(|v| f32::from(v) as i32);
++            xdg_surface.set_window_geometry(
++                geometry.origin.x,
++                geometry.origin.y,
++                geometry.size.width.max(1),
++                geometry.size.height.max(1),
++            );
++        }
++
++        if let Some((serial, seat)) = grab {
++            xdg_popup.grab(&seat, serial);
++        }
++
++        Self {
++            xdg_surface,
++            xdg_popup,
++            options,
++            geometry,
++            next_reposition_token: Cell::new(0),
++        }
++    }
++}
++
+ fn build_popup_positioner(
+     globals: &Globals,
+     options: &PopupOptions,
+@@ -387,6 +444,7 @@ impl WaylandSurfaceState {
+             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
+                 xdg_surface.ack_configure(serial);
+             }
++            WaylandSurfaceState::PendingPopup(_) => {}
+         }
+     }
+ 
+@@ -414,7 +472,7 @@ impl WaylandSurfaceState {
+             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
+                 Some(xdg_surface)
+             }
+-            WaylandSurfaceState::LayerShell(_) => None,
++            WaylandSurfaceState::LayerShell(_) | WaylandSurfaceState::PendingPopup(_) => None,
+         }
+     }
+ 
+@@ -437,9 +495,33 @@ impl WaylandSurfaceState {
+                 // cannot set window position of a layer surface
+                 layer_surface.set_size(width as u32, height as u32);
+             }
+-            WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
+-                xdg_surface.set_window_geometry(x, y, width, height);
+-            }
++            WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
++                xdg_surface,
++                geometry,
++                ..
++            }) => match geometry {
++                // The part `place_popup` gave, not the whole surface.
++                Some(geometry) => {
++                    let geometry = geometry.map(|v| f32::from(v) as i32);
++                    xdg_surface.set_window_geometry(
++                        geometry.origin.x,
++                        geometry.origin.y,
++                        geometry.size.width.max(1),
++                        geometry.size.height.max(1),
++                    );
++                }
++                None => xdg_surface.set_window_geometry(x, y, width, height),
++            },
++            WaylandSurfaceState::PendingPopup(_) => {}
++        }
++    }
++
++    /// The part of a popup's surface its positioner places (`place_popup`), if it was given one.
++    fn popup_geometry(&self) -> Option<Bounds<Pixels>> {
++        match self {
++            WaylandSurfaceState::Popup(WaylandPopupSurfaceState { geometry, .. })
++            | WaylandSurfaceState::PendingPopup(PendingPopupState { geometry, .. }) => *geometry,
++            _ => None,
+         }
+     }
+ 
+@@ -454,6 +536,7 @@ impl WaylandSurfaceState {
+         if let WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
+             xdg_popup,
+             options,
++            geometry,
+             next_reposition_token,
+             ..
+         }) = self
+@@ -462,6 +545,7 @@ impl WaylandSurfaceState {
+             let token = next_reposition_token.get();
+             next_reposition_token.set(token.wrapping_add(1));
+ 
++            let size = geometry.map_or(size, |geometry| geometry.size);
+             let positioner = build_popup_positioner(globals, options, size, parent_geometry);
+             xdg_popup.reposition(&positioner, token);
+             positioner.destroy();
+@@ -541,6 +625,8 @@ impl WaylandSurfaceState {
+                 xdg_popup.destroy();
+                 xdg_surface.destroy();
+             }
++            // No role yet: only the surface, which the window destroys.
++            WaylandSurfaceState::PendingPopup(_) => {}
+         }
+     }
+ }
+@@ -776,6 +862,9 @@ impl Drop for WaylandWindow {
+     fn drop(&mut self) {
+         self.0.frame_loop.set(FrameLoop::Parked);
+ 
++        // Popups over this one go first, before its own role below.
++        self.0.unmap_child_popups();
++
+         let mut state = self.0.state.borrow_mut();
+         let surface_id = state.surface.id();
+ 
+@@ -924,6 +1013,10 @@ impl WaylandWindowStatePtr {
+     /// rectangles are relative to it, while gpui coordinates are surface-local.
+     pub fn window_geometry(&self) -> Bounds<Pixels> {
+         let state = self.state.borrow();
++        // A popup placed with `place_popup`: the part of it that was placed.
++        if let Some(geometry) = state.surface_state.popup_geometry() {
++            return geometry;
++        }
+         inset_by_tiling(
+             state.bounds.map_origin(|_| px(0.0)),
+             state.inset(),
+@@ -1047,6 +1140,68 @@ impl WaylandWindowStatePtr {
+         self.frame_loop.get() != FrameLoop::Unconfigured
+     }
+ 
++    /// Takes the popup role from the popups open over this window (its children and theirs),
++    /// topmost first. A popup can't be destroyed while one over it is still mapped: that is a
++    /// protocol error, for which the compositor drops the connection, and a menu closing with
++    /// its submenu open drops its windows in no set order. Each stays a surface, without a role
++    /// and not drawn, until its own window goes.
++    fn unmap_child_popups(&self) {
++        let (client, children) = {
++            let state = self.state.borrow();
++            let children = state.children.keys().cloned().collect::<Vec<_>>();
++            (state.client.try_get_client(), children)
++        };
++        let Some(client) = client else {
++            return;
++        };
++        for child in children {
++            let Some(child) = client
++                .try_borrow_mut()
++                .ok()
++                .and_then(|mut client| get_window(&mut client, &child))
++            else {
++                continue;
++            };
++            child.unmap_child_popups();
++            let mut state = child.state.borrow_mut();
++            if let WaylandSurfaceState::Popup(popup) = &state.surface_state {
++                let unmapped = WaylandSurfaceState::PendingPopup(PendingPopupState {
++                    options: popup.options.clone(),
++                    geometry: popup.geometry,
++                    grab: None,
++                });
++                std::mem::replace(&mut state.surface_state, unmapped).destroy();
++                child.frame_loop.set(FrameLoop::Unconfigured);
++            }
++        }
++    }
++
++    /// Shows a popup opened hidden: gives its surface the popup role, placed as `place_popup`
++    /// last said, and commits it so the compositor configures it, after which it draws and
++    /// maps. Whether it was such a popup.
++    fn show_pending_popup(&self) -> bool {
++        let mut state = self.state.borrow_mut();
++        let state = &mut *state;
++        let WaylandSurfaceState::PendingPopup(pending) = &mut state.surface_state else {
++            return false;
++        };
++        let Some(parent) = state.parent.clone() else {
++            return true;
++        };
++        let popup = WaylandPopupSurfaceState::new(
++            &state.surface,
++            &state.globals,
++            &parent,
++            pending.options.clone(),
++            state.bounds.size,
++            pending.geometry,
++            pending.grab.take(),
++        );
++        state.surface_state = WaylandSurfaceState::Popup(popup);
++        state.surface.commit();
++        true
++    }
++
+     pub fn schedule_frame(&self) {
+         match self.frame_loop.get() {
+             FrameLoop::Parked => {
+@@ -1391,16 +1546,37 @@ impl WaylandWindowStatePtr {
+     // Returns `true` if the popup should be closed.
+     pub fn handle_popup_event(&self, event: xdg_popup::Event) -> bool {
+         match event {
+-            // Only the size is needed, the position is the compositor's. The following
+-            // xdg_surface.configure applies the change.
+-            xdg_popup::Event::Configure { width, height, .. } => {
+-                let size = if width <= 0 || height <= 0 {
++            // The following xdg_surface.configure applies the size. The position becomes the
++            // window's origin, in its parent's coordinates, for whoever placed it to see where it
++            // went (flipped or slid to stay on the screen).
++            xdg_popup::Event::Configure {
++                x,
++                y,
++                width,
++                height,
++            } => {
++                let mut state = self.state.borrow_mut();
++                // A popup placed with `place_popup` keeps the size it was given: the
++                // compositor's is that of the part it placed, its geometry.
++                let geometry = state.surface_state.popup_geometry();
++                let size = if geometry.is_some() || width <= 0 || height <= 0 {
+                     None
+                 } else {
+                     Some(size(px(width as f32), px(height as f32)))
+                 };
+ 
+-                self.state.borrow_mut().in_progress_configure = Some(InProgressConfigure {
++                // `x` and `y` are the geometry's, from the parent's geometry.
++                let parent_origin = state
++                    .parent
++                    .as_ref()
++                    .map(|parent| parent.window_geometry().origin)
++                    .unwrap_or_default();
++                let origin = point(px(x as f32), px(y as f32)) + parent_origin
++                    - geometry.map_or_else(Point::default, |geometry| geometry.origin);
++                let moved = origin != state.bounds.origin;
++                state.bounds.origin = origin;
++
++                state.in_progress_configure = Some(InProgressConfigure {
+                     size,
+                     fullscreen: false,
+                     maximized: false,
+@@ -1408,7 +1584,15 @@ impl WaylandWindowStatePtr {
+                     visibility: WindowVisibility::Visible,
+                     tiling: Tiling::default(),
+                 });
++                drop(state);
+ 
++                if moved {
++                    let callback = self.callbacks.borrow_mut().moved.take();
++                    if let Some(mut fun) = callback {
++                        fun();
++                        self.callbacks.borrow_mut().moved = Some(fun);
++                    }
++                }
+                 false
+             }
+             xdg_popup::Event::PopupDone => true,
+@@ -1891,6 +2075,10 @@ impl PlatformWindow for WaylandWindow {
+     }
+ 
+     fn activate(&self) {
++        // A hidden popup shows, and like any popup takes no focus.
++        if self.0.show_pending_popup() {
++            return;
++        }
+         let state = self.borrow();
+         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+         {
+@@ -2202,6 +2390,46 @@ impl PlatformWindow for WaylandWindow {
+         state.surface.commit();
+     }
+ 
++    fn place_popup(&self, options: &PopupOptions, size: Size<Pixels>, geometry: Bounds<Pixels>) {
++        let state = &mut *self.borrow_mut();
++        let (placed, placed_geometry) = match &mut state.surface_state {
++            WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
++                options, geometry, ..
++            })
++            | WaylandSurfaceState::PendingPopup(PendingPopupState {
++                options, geometry, ..
++            }) => (options, geometry),
++            _ => return,
++        };
++        // Its parent is the one it opened with.
++        *placed = PopupOptions {
++            parent: placed.parent,
++            ..options.clone()
++        };
++        *placed_geometry = Some(geometry);
++
++        // A shown popup moves when the compositor answers; a hidden one is placed when it shows.
++        if self.0.is_configured() {
++            let parent_geometry = state
++                .parent
++                .as_ref()
++                .map(|parent| parent.window_geometry())
++                .unwrap_or_default();
++            state
++                .surface_state
++                .reposition_popup(&state.globals, size, parent_geometry);
++        }
++        // Not now: the caller is updating this window, which the resize lays out again.
++        if size != state.bounds.size {
++            let state_ptr = self.0.clone();
++            state
++                .globals
++                .executor
++                .spawn(async move { state_ptr.resize(size) })
++                .detach();
++        }
++    }
++
+     fn window_decorations(&self) -> Decorations {
+         let state = self.borrow();
+         match state.decorations {

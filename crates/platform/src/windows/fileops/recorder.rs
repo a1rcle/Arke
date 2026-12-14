@@ -4,9 +4,12 @@
 
 use std::path::PathBuf;
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::PropertiesSystem::{PDOPS_CANCELLED, PDOPS_RUNNING, PDOPSTATUS};
 use windows::Win32::UI::Shell::{
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SIGDN,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IOperationsProgressDialog,
+    IOperationsProgressDialog_Impl, IShellItem, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
+    SIGDN_FILESYSPATH, SPACTION,
 };
 use windows::core::{HRESULT, PCWSTR};
 
@@ -25,6 +28,103 @@ pub(super) struct Recorder {
     /// an item gets: what may be written over. Before each item, the engine stops if its
     /// name is taken by anything else (see [`super::guard`]).
     pub(super) guard: Option<super::Guard>,
+}
+
+/// Stands in for Windows' progress window while Arke draws its own progress, for its Cancel: the
+/// engine asks it for the operation's status all through an item, while the sink is only asked
+/// between items, so a cancel waited for the whole of a big file (#1005). Pause holds the engine
+/// in the same call. It draws nothing.
+#[windows::core::implement(IOperationsProgressDialog)]
+pub(super) struct CancelWindow(std::sync::Arc<crate::types::OpProgress>);
+
+impl CancelWindow {
+    /// For the operation `sink` (a [`Recorder`]) follows, when Arke draws its progress.
+    ///
+    /// # Safety
+    /// `sink` must wrap a [`Recorder`] made in this process.
+    pub(super) unsafe fn of(
+        sink: &IFileOperationProgressSink,
+    ) -> Option<IOperationsProgressDialog> {
+        // SAFETY: guaranteed by the caller.
+        let recorder = unsafe { windows::core::AsImpl::<Recorder>::as_impl(sink) };
+        let progress = recorder.progress.as_ref()?;
+        Some(Self(std::sync::Arc::clone(progress)).into())
+    }
+
+    /// The progress `sink` (a [`Recorder`]) reports to, when Arke draws its progress.
+    ///
+    /// # Safety
+    /// `sink` must wrap a [`Recorder`] made in this process.
+    pub(super) unsafe fn progress_of(
+        sink: &IFileOperationProgressSink,
+    ) -> Option<std::sync::Arc<crate::types::OpProgress>> {
+        // SAFETY: guaranteed by the caller.
+        let recorder = unsafe { windows::core::AsImpl::<Recorder>::as_impl(sink) };
+        recorder.progress.clone()
+    }
+}
+
+impl IOperationsProgressDialog_Impl for CancelWindow_Impl {
+    fn StartProgressDialog(&self, _: HWND, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn StopProgressDialog(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn SetOperation(&self, _: SPACTION) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn SetMode(&self, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(
+        &self,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateLocations(
+        &self,
+        _: windows::core::Ref<IShellItem>,
+        _: windows::core::Ref<IShellItem>,
+        _: windows::core::Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn GetMilliseconds(&self, elapsed: *mut u64, remaining: *mut u64) -> windows::core::Result<()> {
+        for out in [elapsed, remaining] {
+            if !out.is_null() {
+                // SAFETY: not null; the engine passes valid out pointers.
+                unsafe { out.write(0) };
+            }
+        }
+        Ok(())
+    }
+    fn GetOperationStatus(&self) -> windows::core::Result<PDOPSTATUS> {
+        // Asked all through an item: paused, the engine waits here, between two of its reads or
+        // writes, rather than only before the next item.
+        self.0.wait_if_paused();
+        let cancelled = self.0.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(if cancelled {
+            PDOPS_CANCELLED
+        } else {
+            PDOPS_RUNNING
+        })
+    }
 }
 
 /// One completed item.
@@ -51,10 +151,13 @@ fn item_path(item: &IShellItem) -> Option<PathBuf> {
 }
 
 impl Recorder {
-    /// Called before each item. Returning an error after cancel makes Windows stop this
-    /// item and all remaining ones.
+    /// Called before each item. Paused, the engine waits here before the item starts. Returning
+    /// an error after cancel makes Windows stop this item and all remaining ones.
     fn gate(&self) -> windows::core::Result<()> {
         use std::sync::atomic::Ordering;
+        if let Some(p) = &self.progress {
+            p.wait_if_paused();
+        }
         match &self.progress {
             Some(p) if p.cancel.load(Ordering::Relaxed) => Err(windows::core::Error::from(
                 windows::Win32::Foundation::ERROR_CANCELLED.to_hresult(),
@@ -362,6 +465,9 @@ impl IFileOperationProgressSink_Impl for Recorder_Impl {
             p.work_in_bytes.store(false, Ordering::Relaxed);
             p.work_total.store(u64::from(total), Ordering::Relaxed);
             p.work_done.store(u64::from(so_far), Ordering::Relaxed);
+            // The engine reports on the thread doing the work: paused, it waits here, in the
+            // middle of an item too.
+            p.wait_if_paused();
         }
         Ok(())
     }

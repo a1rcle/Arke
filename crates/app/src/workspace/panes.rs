@@ -41,8 +41,9 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Unsplits, keeping `keep`. The other side becomes its own tab next to it, so nothing is
-    /// lost: the left side before the right one, the order they had on screen.
+    /// Unsplits, keeping `keep` and closing the other side, as closing a tab does: Ctrl+Shift+T
+    /// brings it back as a tab of its own. Splitting and unsplitting over and over doesn't pile
+    /// up tabs (#796).
     pub(super) fn unsplit(
         &mut self,
         tab_ix: usize,
@@ -50,38 +51,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get_mut(tab_ix) else {
-            return;
-        };
-        if !tab.is_split() {
+        if self.tabs.get(tab_ix).is_none_or(|t| !t.is_split()) {
             return;
         }
-        let keep = keep.min(1);
-        let other = tab.panes.remove(1 - keep);
-        tab.active_pane = 0;
-        tab.synced = false;
-        let pinned = tab.pinned;
-        if tab.compare.take().is_some() {
-            for pane in [&tab.panes[0], &other] {
-                pane.view.update(cx, |e, cx| e.set_compare(None, cx));
-            }
-        }
-        // The other side stays next to it, pinned too if this tab was.
-        let mut split_off = Tab::new(other);
-        split_off.pinned = pinned;
-        if keep == 1 {
-            self.tabs.insert(tab_ix, split_off);
-            self.active = tab_ix + 1;
-        } else {
-            self.tabs.insert(tab_ix + 1, split_off);
-            self.active = tab_ix;
-        }
-        self.focus_active(window, cx);
-        cx.notify();
+        self.close_pane(tab_ix, 1 - keep.min(1), window, cx);
     }
 
     /// Drops tab `from` on the right half of the content area: merges it with tab `into` as a split, `from` on the right.
-    fn merge_tabs(
+    /// A pinned `from` keeps its pin: the merged tab is pinned too, in the place `from` had, so
+    /// closing a side later doesn't leave the pinned folder behind as an ordinary tab (#1300).
+    pub(crate) fn merge_tabs(
         &mut self,
         from: usize,
         into: usize,
@@ -97,12 +76,26 @@ impl Workspace {
             return;
         }
         let moved = self.tabs.remove(from);
-        let into = if from < into { into - 1 } else { into };
+        let mut into = if from < into { into - 1 } else { into };
         self.tabs[into].synced = false;
+        let carries_pin = moved.pinned && !self.tabs[into].pinned;
         let tab = &mut self.tabs[into];
+        if carries_pin {
+            tab.pinned = true;
+            tab.name = moved.name;
+        }
         tab.panes.extend(moved.panes);
         tab.active_pane = 1;
         tab.ratio = 0.5;
+        if carries_pin {
+            // Back among the pinned tabs, where `from` was (they are always a prefix).
+            let pinned = self.tabs.iter().filter(|t| t.pinned).count();
+            let to = from.min(pinned - 1);
+            let merged = self.tabs.remove(into);
+            self.tabs.insert(to, merged);
+            into = to;
+            self.sync_locks(cx);
+        }
         self.active = into;
         self.focus_active(window, cx);
         cx.notify();
@@ -113,13 +106,18 @@ impl Workspace {
         let tab = &self.tabs[self.active];
         let split = tab.is_split();
         // Split view shows one preview for the tab, at its right end, following the active side.
-        let shared = if split && tab.view().read(cx).display.preview_pane {
+        // A side in the column view previews in its own last column instead, so none is drawn
+        // then: it would only say so, in a panel taking room from the columns (#806).
+        let active = tab.view().read(cx);
+        let shared = if split && active.display.preview_pane && !active.columns_active() {
             let mins = [0, 1].map(|i| tab.panes[i].view.read(cx).bare_list_width());
+            let wants = [0, 1].map(|i| tab.panes[i].view.read(cx).comfy_list_width());
             crate::explorer::shared_preview(
                 self.last_viewport_width,
                 self.panes_width_hint(),
                 tab.ratio,
                 mins,
+                wants,
                 crate::prefs::preview_width(),
             )
         } else {
@@ -173,17 +171,34 @@ impl Workspace {
 
     /// The title row (search box, window buttons) over the tab's panes. The active pane draws it,
     /// with its own search box; it spans both panes of a split, so splitting doesn't move it.
+    /// With the tabs in the title bar the window draws the title row (`title_bar.rs`), and the
+    /// search is in each pane's path box.
     pub(super) fn render_panes(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let view = self.active_view().clone();
-        let title = self.title_layout.clone();
-        let title_row = view.update(cx, |e, cx| e.render_title_row(&title, window, cx));
+        let title_row = (!Self::tabs_in_title(cx)).then(|| {
+            let view = self.active_view().clone();
+            let title = self.title_layout.clone();
+            let row = view.update(cx, |e, cx| e.render_title_row(&title, window, cx));
+            // Without the sidebar's column (`theme::sidebar_gone`), the row starts with what its
+            // top row had: the mark and Settings.
+            if theme::sidebar_gone() {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .child(Self::window_lead(cx))
+                    .child(div().flex_1().min_w_0().child(row))
+                    .into_any_element()
+            } else {
+                row
+            }
+        });
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(title_row)
+            .children(title_row)
             .children(self.tab_strip_under_bar(window, cx))
             .child(self.render_pane_area(window, cx))
             .into_any_element()
@@ -191,12 +206,14 @@ impl Workspace {
 
     fn render_pane_area(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[self.active];
+        // While the layout editor is open a split tab shows both panes, the other one faded
+        // (`edit_layout.rs`): one pane bar is arranged for both, and both draw it.
         if !tab.is_split() {
             return div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(tab.panes[0].view.clone())
+                .child(tab.view().clone())
                 .into_any_element();
         }
         // Zero-width divider; the hit area extends left into the gap between the two papers,
@@ -305,11 +322,7 @@ impl Workspace {
             div()
                 .id("split-drop-zone")
                 .absolute()
-                .top(if Self::horizontal_tabs(cx) {
-                    theme::h_bar() + theme::h_bar()
-                } else {
-                    theme::h_bar()
-                })
+                .top(Self::top_rows_height(cx))
                 .bottom(theme::paper_gap())
                 .right(theme::paper_gap())
                 .w((self.panes_width_hint() - theme::paper_gap()) / 2.)

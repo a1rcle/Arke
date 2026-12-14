@@ -1175,6 +1175,9 @@ pub struct PaintSurface {
     /// Arke: the shared texture ring and which of its frames to draw (Windows)
     #[cfg(target_os = "windows")]
     pub texture: crate::SharedTexture,
+    /// Arke: the shared frames, read when the scene is presented (Linux)
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub frames: crate::SharedFrames,
 }
 
 impl From<PaintSurface> for Primitive {

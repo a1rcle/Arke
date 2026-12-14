@@ -223,25 +223,15 @@ fn relists_on_notification(event: u32, target: Option<Target>) -> bool {
     notifies_items(event) || (event & SHCNE_UPDATEITEM.0 != 0 && target == Some(Target::Folder))
 }
 
-/// The file system path written the way it compares: no `\\?\`, no trailing separator,
-/// lowercase. A drive root (`C:\`) becomes `c:`.
-fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    text.trim_end_matches(['\\', '/']).to_lowercase()
-}
-
 /// Whether `item` (from a shell notification) is the visited `folder` itself, in it, or
-/// elsewhere. Compares paths: the shell's item id lists for one folder may differ (see
-/// `openinfolder::folder_locations`).
+/// elsewhere. Compares paths ([`arke_core::path::key`]): the shell's item id lists for one folder
+/// may differ (see `openinfolder::folder_locations`).
 fn target_of(item: &Path, folder: &Path) -> Target {
-    let folder = path_key(folder);
-    if path_key(item) == folder {
+    use arke_core::path::key;
+    let folder = key(folder);
+    if key(item) == folder {
         Target::Folder
-    } else if item
-        .parent()
-        .is_some_and(|parent| path_key(parent) == folder)
-    {
+    } else if item.parent().is_some_and(|parent| key(parent) == folder) {
         Target::Inside
     } else {
         Target::Elsewhere
@@ -273,7 +263,7 @@ fn event_name(event: u32, target: Option<Target>) -> &'static str {
 }
 
 /// The folder's name the way the parent's watcher records are compared with it ([`names_folder`]):
-/// lowercase, like [`path_key`].
+/// lowercase, like [`arke_core::path::key`].
 fn name_key(name: &std::ffi::OsStr) -> String {
     name.to_string_lossy().to_lowercase()
 }

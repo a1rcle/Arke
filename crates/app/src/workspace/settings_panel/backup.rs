@@ -1,4 +1,5 @@
-//! Settings > About > Backup: export settings to `.json` for another machine, or import a backup.
+//! Settings > General > Settings data > Backup: export settings to `.json` for another machine, or
+//! import a backup.
 //!
 //! - Exports go to Downloads under a unique name and can be revealed in Arke afterwards.
 //! - Import with Browse (the Windows "Open" dialog, run in its own process so its shell
@@ -20,6 +21,7 @@ use gpui::{
 use rust_i18n::t;
 
 use super::{Browse, SettingsEvent, SettingsPanel};
+use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::settings::{BackupError, Settings, SettingsStore};
 use crate::shell::{KnownFolder, PlaceKind};
@@ -107,7 +109,7 @@ impl Workspace {
         }
     }
 
-    /// Context menu "Import Arke settings" on a `.json`: opens Settings > About and imports it.
+    /// Context menu "Import Arke settings" on a `.json`: opens Settings > General and imports it.
     pub(in crate::workspace) fn import_settings_from_menu(
         &mut self,
         path: PathBuf,
@@ -117,7 +119,7 @@ impl Workspace {
         self.open_settings(&super::OpenSettings, window, cx);
         let panel = self.pages.settings.as_ref().map(|page| {
             page.panel.update(cx, |panel, cx| {
-                panel.category = super::ABOUT;
+                panel.category = super::GENERAL;
                 panel.expanded.insert("backup");
                 cx.notify();
             });
@@ -218,41 +220,6 @@ impl SettingsPanel {
             }
         }
         window.focus(&self.focus, cx);
-    }
-}
-
-#[cfg(test)]
-impl Workspace {
-    pub(crate) fn export_settings_for_test(&mut self, cx: &mut Context<Self>) {
-        self.export_settings(cx);
-    }
-}
-
-#[cfg(test)]
-impl SettingsPanel {
-    #[expect(
-        clippy::unused_self,
-        reason = "tests reach every settings hook through the panel entity"
-    )]
-    pub(crate) fn import_settings_for_test(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        import_settings(path, Some(cx.entity().downgrade()), cx);
-    }
-
-    pub(crate) fn undo_import_for_test(&mut self, cx: &mut Context<Self>) {
-        self.undo_import(cx);
-    }
-
-    /// Text of the result line in the card.
-    pub(crate) fn backup_note_for_test(&self) -> Option<String> {
-        let note = self.backup.as_ref()?;
-        Some(match note {
-            BackupNote::Exported(path) => {
-                t!("backup.exported", path = path.display().to_string()).into_owned()
-            }
-            BackupNote::Imported { name, .. } => t!("backup.imported", name = name).into_owned(),
-            BackupNote::Undone => t!("backup.undone").into_owned(),
-            BackupNote::Failed(why) => why.clone(),
-        })
     }
 }
 
@@ -363,6 +330,12 @@ fn button(
 
 /// Result line: what happened, plus follow-up actions (reveal, undo).
 fn note_line(note: &BackupNote, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    // A failure interrupts the screen reader; the rest wait their turn.
+    let role = if matches!(note, BackupNote::Failed(_)) {
+        gpui::Role::Alert
+    } else {
+        gpui::Role::Status
+    };
     let (icon, color, text, action): (Icon, gpui::Rgba, String, Option<AnyElement>) = match note {
         BackupNote::Exported(path) => {
             let path = path.clone();
@@ -399,7 +372,11 @@ fn note_line(note: &BackupNote, cx: &mut Context<SettingsPanel>) -> AnyElement {
         ),
         BackupNote::Failed(why) => (Icon::Close, theme::danger(), why.clone(), None),
     };
+    let text = SharedString::from(text);
     div()
+        .id("backup-note")
+        // Read out as it appears: a screen reader hears how the export or import went.
+        .a11y_live(role, text.clone())
         .px(theme::s_12())
         .py(theme::s_8())
         .flex()
@@ -419,7 +396,7 @@ fn note_line(note: &BackupNote, cx: &mut Context<SettingsPanel>) -> AnyElement {
                 .flex_1()
                 .min_w_0()
                 .text_size(theme::fs_12())
-                .child(SharedString::from(text)),
+                .child(text),
         )
         .children(action)
         .min_h(crate::theme::scaled_px(36.))

@@ -105,6 +105,77 @@ fn virtual_files_dropped_on_a_folder_land_there(cx: &mut TestAppContext) {
     view.update(cx, |v, _| assert_eq!(v.error, None));
 }
 
+/// Virtual files dropped on a folder's row (out of a zip folder onto a folder beside it) land
+/// in that folder, as files on disk do, not in the folder shown.
+#[gpui::test]
+fn virtual_files_dropped_on_a_folder_row_land_in_it(cx: &mut TestAppContext) {
+    let _com = crate::platform::windows::virtual_drop::ComThread::init();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![dir("sub")]);
+    fs.insert_dir(r"C:\a\sub", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\a");
+    wait_until(cx, &view, "load", loaded(r"C:\a"));
+    cx.run_until_parked();
+    let source = FakeSource::new(vec![FakeItem::memory("report.txt", b"hello")]);
+    inject(source.data());
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    // The first row, `sub`.
+    let at = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+    let marker = vec![PathBuf::from(gpui_windows::VIRTUAL_DROP_ROOT)];
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths: ExternalPaths(marker.into()),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position: at });
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    wait_until(cx, &view, "drop done", |v| {
+        v.running.count() == 0 && !shell.ops().is_empty()
+    });
+    let ops = shell.ops();
+    let [FileOp::Move { dest, .. }] = ops.as_slice() else {
+        panic!("one move expected: {ops:?}");
+    };
+    assert_eq!(dest, Path::new(r"C:\a\sub"));
+}
+
+/// The same drop right after a key was pressed (a folder just named with New folder and Enter):
+/// a drag from another program sends no mouse moves of the window's own, and the window took
+/// the last input to still be the keyboard, under which nothing counts as hovered, so the drop
+/// landed nowhere until the mouse was used in the window.
+#[gpui::test]
+fn virtual_files_dropped_right_after_typing_land_in_the_folder(cx: &mut TestAppContext) {
+    let _com = crate::platform::windows::virtual_drop::ComThread::init();
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![dir("sub")]);
+    fs.insert_dir(r"C:\a\sub", vec![]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\a");
+    wait_until(cx, &view, "load", loaded(r"C:\a"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    let source = FakeSource::new(vec![FakeItem::memory("report.txt", b"hello")]);
+    inject(source.data());
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let at = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+    let marker = vec![PathBuf::from(gpui_windows::VIRTUAL_DROP_ROOT)];
+    cx.simulate_event(FileDropEvent::Entered {
+        position: at,
+        paths: ExternalPaths(marker.into()),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position: at });
+    cx.simulate_event(FileDropEvent::Submit { position: at });
+    wait_until(cx, &view, "drop done", |v| {
+        v.running.count() == 0 && !shell.ops().is_empty()
+    });
+    let ops = shell.ops();
+    let [FileOp::Move { dest, .. }] = ops.as_slice() else {
+        panic!("one move expected: {ops:?}");
+    };
+    assert_eq!(dest, Path::new(r"C:\a\sub"));
+}
+
 /// One file dropped is one item done, though it is written to Arke's folder first and then
 /// moved, and the move counts it too (#456).
 #[gpui::test]
@@ -223,6 +294,10 @@ fn virtual_files_on_the_clipboard_are_pasted(cx: &mut TestAppContext) {
 fn files_on_disk_are_pasted_before_virtual_ones(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![]);
+    fs.insert_dir(
+        r"C:\other",
+        vec![Entry::new("x.txt", EntryKind::File, 1, None, 0)],
+    );
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\a");
     wait_until(cx, &view, "load", loaded(r"C:\a"));

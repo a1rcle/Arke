@@ -161,6 +161,10 @@ impl Workspace {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one short arm for each event a pane sends the window"
+    )]
     pub(super) fn on_explorer_event(
         &mut self,
         source: &Entity<Explorer>,
@@ -175,12 +179,18 @@ impl Workspace {
             ExplorerEvent::OpenInNewTab { path, activate } => {
                 self.open_child_tab(tab_ix, path.clone(), *activate, window, cx);
             }
+            ExplorerEvent::OpenInSplit { path } => {
+                self.open_in_split(tab_ix, pane_ix, path.clone(), window, cx);
+            }
             ExplorerEvent::LockedNav { path, select } => {
                 self.open_child_tab(tab_ix, path.clone(), true, window, cx);
                 if !select.is_empty() {
                     self.active_view()
                         .update(cx, |e, cx| e.select_in_folder(path, select.clone(), cx));
                 }
+            }
+            ExplorerEvent::OpenLocations { folders } => {
+                self.open_locations(source, tab_ix, folders, window, cx);
             }
             ExplorerEvent::LockedNewItem { dir, kind } => {
                 self.open_child_tab(tab_ix, dir.clone(), true, window, cx);
@@ -226,6 +236,7 @@ impl Workspace {
                 self.on_history_page(source, event, window, cx);
             }
             ExplorerEvent::OpenHome => self.open_home(false, window, cx),
+            ExplorerEvent::UpToHome(drive) => self.open_home_from_drive(drive, window, cx),
             ExplorerEvent::PathFromHome(path) => self.path_from_home(source, path, window, cx),
             ExplorerEvent::Navigated {
                 path,
@@ -240,14 +251,32 @@ impl Workspace {
                 cx,
             ),
             ExplorerEvent::ToggleSync => self.toggle_sync(tab_ix, cx),
-            ExplorerEvent::RenamePlace(path) => self.start_place_rename(path, window, cx),
+            ExplorerEvent::RenamePlace(path) => self.rename_shown_place(path, window, cx),
             ExplorerEvent::FolderMenu { path, position } => {
                 self.show_folder_menu(path, *position, cx);
             }
             ExplorerEvent::ToggleCompare => self.toggle_compare(tab_ix, cx),
             ExplorerEvent::SelectDifferences => self.select_differences(tab_ix, cx),
             ExplorerEvent::RemoteChanged(path) => self.reload_remote(path, cx),
+            ExplorerEvent::FoldersChanged { dir, gone, new } => {
+                self.tree_names_changed(dir, gone, new, cx);
+            }
+            ExplorerEvent::PathsGone(paths) => {
+                self.tree_folders_changed(paths, &[], cx);
+                self.relist_gone_folders(paths, cx);
+            }
+            ExplorerEvent::FolderRescanned(dir) => self.tree_folder_rescanned(dir, cx),
             ExplorerEvent::WindowMenu(position) => self.open_window_menu(*position, window, cx),
+            ExplorerEvent::LayoutMenu {
+                item,
+                shown,
+                position,
+                by_key,
+            } => self.open_pane_bar_menu(*item, shown, *position, *by_key, cx),
+            ExplorerEvent::HistoryMenu { back, position } => {
+                self.open_history_menu(source, *back, *position, cx);
+            }
+            ExplorerEvent::SideMenu(row) => self.run_sub_menu_row(*row, window, cx),
             ExplorerEvent::ImportSettings(path) => {
                 self.import_settings_from_menu(path.clone(), window, cx);
             }

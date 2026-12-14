@@ -27,6 +27,7 @@ use windows::core::{HSTRING, Owned, PCWSTR};
 
 use crate::types::CloudScan;
 use crate::windows::dll::system_dll;
+use crate::windows::long_path::shell_form;
 
 /// The Cloud Files API. A Windows without it (a stripped install) has no cloud status: every
 /// function here answers as if nothing were in the cloud, before anything calls into the DLL.
@@ -45,7 +46,7 @@ pub(crate) fn in_sync_root(dir: &Path) -> bool {
     if !available() {
         return false;
     }
-    let wide = HSTRING::from(dir.as_os_str());
+    let wide = HSTRING::from(shell_form(dir).as_os_str());
     let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
     let size = size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32;
     // SAFETY: `info` is a valid buffer of `size` bytes for the duration of the call.
@@ -68,7 +69,7 @@ pub(crate) fn sync_root_provider(dir: &Path) -> Option<(String, u16)> {
     if !available() {
         return None;
     }
-    let wide = HSTRING::from(dir.as_os_str());
+    let wide = HSTRING::from(shell_form(dir).as_os_str());
     // Room for the fixed part and the largest sync root identity (64 KB).
     let mut buffer = vec![0_u64; (size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + 65_536) / 8 + 1];
     let len = u32::try_from(std::mem::size_of_val(buffer.as_slice())).ok()?;
@@ -99,7 +100,7 @@ fn not_in_sync(path: &Path, buffer: &mut [u64]) -> Option<bool> {
     if !available() {
         return None;
     }
-    let wide = HSTRING::from(path.as_os_str());
+    let wide = HSTRING::from(arke_core::path::verbatim(path).as_os_str());
     // SAFETY: plain CreateFileW with a NUL-terminated path.
     let handle = unsafe {
         CreateFileW(
@@ -205,7 +206,7 @@ fn provider_state(path: &Path) -> Option<u32> {
     use windows::Win32::Storage::EnhancedStorage::PKEY_StorageProviderState;
     use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
 
-    let wide = HSTRING::from(path.as_os_str());
+    let wide = HSTRING::from(shell_form(path).as_os_str());
     // SAFETY: `wide` is a NUL-terminated string that outlives the call; COM is initialized here.
     let item: IShellItem2 =
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.ok()?;

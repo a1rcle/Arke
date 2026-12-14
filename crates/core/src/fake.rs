@@ -26,6 +26,9 @@ struct State {
     contents: HashMap<PathBuf, Vec<u8>>,
     links: HashMap<PathBuf, PathBuf>,
     watchers: Vec<(PathBuf, Weak<WatchCallback>)>,
+    /// Whether names match whatever their case ([`Fs::folds_case`]); yes if unset, as the fake
+    /// finds items whatever their case, the way Windows does.
+    folds_case: Option<bool>,
 }
 
 /// In-memory [`Fs`] with configurable delays, hangs and manual watch events.
@@ -40,6 +43,12 @@ impl FakeFs {
     /// Creates an empty file system (no directories).
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Sets whether every folder matches names whatever their case ([`Fs::folds_case`]), as on
+    /// Windows, or as written, as on Linux.
+    pub fn set_folds_case(&self, folds: bool) {
+        self.state.lock().folds_case = Some(folds);
     }
 
     #[track_caller]
@@ -308,6 +317,10 @@ impl Fs for FakeFs {
             .find(|e| e.name.eq_ignore_ascii_case(&name))
             .map(|e| Arc::clone(&e.name))?;
         (*listed != *name).then(|| listed.to_string())
+    }
+
+    fn folds_case(&self, _folder: &Path) -> bool {
+        self.state.lock().folds_case.unwrap_or(true)
     }
 
     fn watch(&self, path: &Path, on_event: WatchCallback) -> io::Result<Box<dyn Send>> {

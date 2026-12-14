@@ -11,6 +11,7 @@
 //! Nothing here runs per frame: rows only look their hit up in the selection. The hits as
 //! entries `Selection` takes are made once per set of hits, when a gesture first needs them.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,6 +20,9 @@ use gpui::{Bounds, Context, Modifiers, Pixels, ScrollStrategy};
 
 use super::Explorer;
 use super::similar::hit_at_row;
+
+/// Most tabs one "Open file location in new tab" opens (#487, #695).
+pub(crate) const MAX_LOCATION_TABS: usize = 8;
 
 /// The hits, and the same hits as entries named by `rel` (what `Selection` takes).
 type HitKeys = (Arc<Vec<Arc<SearchHit>>>, Arc<Vec<Entry>>);
@@ -42,7 +46,7 @@ pub(crate) struct SearchPick {
 impl Explorer {
     /// The hits as entries named by `rel`, which `Selection`'s index arguments refer to. Made
     /// again only when the hits changed (Arc clones: a few ms for 100k hits).
-    fn search_keys(&mut self) -> Option<Arc<Vec<Entry>>> {
+    pub(super) fn search_keys(&mut self) -> Option<Arc<Vec<Entry>>> {
         let hits = &self.search.results.as_ref()?.hits;
         if let Some((of, keys)) = &self.search_pick.keys
             && Arc::ptr_eq(of, hits)
@@ -152,21 +156,27 @@ impl Explorer {
     /// `explorer/selection.rs`).
     pub(super) fn search_press(&mut self, ix: usize, m: Modifiers, click_count: usize) {
         self.similar.unfocus();
-        self.press.narrow_to = None;
+        self.press.on_release = None;
         let Some(keys) = self.search_keys() else {
             return;
         };
         self.adopt_implicit(&keys);
-        if super::selection::press_selection(
+        self.press.on_release = super::selection::press_selection(
             &mut self.search_pick.selection,
             &keys,
             ix,
             m,
             click_count,
-        ) {
-            self.press.narrow_to = Some(ix);
-        }
+        )
+        .map(|what| (ix, what));
         self.search.cursor = Some(ix);
+    }
+
+    /// A Ctrl+click on the selected hit `ix` was let go: it leaves the selection.
+    pub(super) fn search_toggle(&mut self, ix: usize) {
+        if let Some(keys) = self.search_keys() {
+            self.search_pick.selection.toggle(&keys, ix);
+        }
     }
 
     /// Selects only hit `ix` (arrow keys, a click inside a multi-selection, a right-click
@@ -177,6 +187,19 @@ impl Explorer {
         };
         self.search_pick.picked = true;
         self.search_pick.selection.select_only(&keys, ix);
+        self.search.cursor = Some(ix);
+        self.similar.unfocus();
+    }
+
+    /// Ctrl+arrows: the cursor goes to hit `ix`, and what is selected stays as it is. The hit the
+    /// cursor was on, which counted as selected until the user chose, becomes the real selection
+    /// first.
+    pub(super) fn search_move_cursor(&mut self, ix: usize) {
+        let Some(keys) = self.search_keys() else {
+            return;
+        };
+        self.adopt_implicit(&keys);
+        self.search_pick.selection.move_cursor(&keys, ix);
         self.search.cursor = Some(ix);
         self.similar.unfocus();
     }
@@ -332,6 +355,48 @@ impl Explorer {
     /// Single-click mode, released on hit `ix`: whether the press was on its Location.
     pub(super) fn take_location_click(&mut self, ix: usize) -> bool {
         self.search_pick.location_click.take() == Some(ix) && self.search.mode
+    }
+
+    // ───────────────────────── Open file location (#487, #695) ─────────────────────────
+
+    /// The folders the selected hits are in, in the order of the selection's first hit in each,
+    /// with the names of the selected hits in that folder. One pass: a selection of 100k hits is
+    /// grouped as fast as it is read.
+    pub(crate) fn selected_hit_folders(&self) -> Vec<(PathBuf, Vec<Arc<str>>)> {
+        let mut folders: Vec<(PathBuf, Vec<Arc<str>>)> = Vec::new();
+        let mut at: HashMap<PathBuf, usize> = HashMap::new();
+        for (path, hit) in self.selected_hits() {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let name = Arc::clone(&hit.entry.name);
+            if let Some(&ix) = at.get(parent) {
+                folders[ix].1.push(name);
+            } else {
+                at.insert(parent.to_path_buf(), folders.len());
+                folders.push((parent.to_path_buf(), vec![name]));
+            }
+        }
+        folders
+    }
+
+    /// "Open file location" on the selected hit: its folder here, with it selected (the menu
+    /// offers it for one hit; with several, the first one's folder).
+    pub(super) fn open_selected_hit_location(&mut self, cx: &mut Context<Self>) {
+        if let Some((dir, names)) = self.selected_hit_folders().into_iter().next() {
+            self.navigate_selecting_all(dir, NavKind::New, names, cx);
+        }
+    }
+
+    /// "Open file location in new tab": one tab per folder the selected hits are in, the first
+    /// folder's in front. Past [`MAX_LOCATION_TABS`] folders the rest are left out, so a select-all
+    /// over a whole drive doesn't open hundreds of tabs.
+    pub(super) fn open_selected_hit_locations_in_tabs(&mut self, cx: &mut Context<Self>) {
+        let mut folders = self.selected_hit_folders();
+        folders.truncate(MAX_LOCATION_TABS);
+        if !folders.is_empty() {
+            cx.emit(super::ExplorerEvent::OpenLocations { folders });
+        }
     }
 
     /// Goes to hit `ix`'s folder and selects it there (Shift+Enter, a double-click on its

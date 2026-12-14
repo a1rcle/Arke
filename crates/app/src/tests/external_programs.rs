@@ -59,6 +59,7 @@ fn paste_one(view: &Entity<Explorer>, cx: &mut VisualTestContext, shell: &FakeSh
 /// of copying in Arke; a move goes to it only when its arguments have `{op}`, and a setting that
 /// can't be used leaves the job to Arke.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn copies_go_to_the_external_copy_program_when_set(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\q", vec![file("a.txt", 1)]);
@@ -116,6 +117,7 @@ fn copies_go_to_the_external_copy_program_when_set(cx: &mut TestAppContext) {
 /// item every time (it toggles its own preview, so Space again closes it), and Arke's stays
 /// closed.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn space_goes_to_the_external_preview_program_when_set(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\q", vec![file("a b.txt", 10)]);
@@ -192,6 +194,7 @@ const PIPE_LINE: &str = r"pipe:\\.\pipe\arke-test-tool Toggle|{file}";
 /// The pipe form of the preview setting writes one line to the pipe, as the item's path, and
 /// starts nothing; Space again writes again (the program toggles).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn space_writes_to_the_preview_pipe_without_starting_a_program(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\q", vec![file("a b.txt", 10)]);
@@ -225,6 +228,7 @@ fn space_writes_to_the_preview_pipe_without_starting_a_program(cx: &mut TestAppC
 /// No pipe (the program isn't running): its fallback command line starts it, and without one
 /// Arke's Quick Look opens, as for a program that doesn't start.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn space_starts_the_fallback_when_the_pipe_is_missing(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\q", vec![file("a b.txt", 10)]);
@@ -262,4 +266,77 @@ fn space_starts_the_fallback_when_the_pipe_is_missing(cx: &mut TestAppContext) {
         assert_eq!(v.error, None);
         assert_eq!(v.notice.text, None);
     });
+}
+
+fn set_switch(cx: &mut VisualTestContext, message: &str) {
+    let message = message.to_owned();
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.external_preview_switch = message, cx);
+        });
+    });
+}
+
+/// Lets the pause after a selection change run out (and what it sends be written).
+fn rest(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.run_until_parked();
+}
+
+/// With a message on selection change set, moving the selection while the external preview is
+/// open writes it to the pipe, once the selection rests (arrowing through several items sends
+/// the last one); nothing is sent with the message empty or once Space closed the preview (#145).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_selection_change_is_told_to_the_open_preview_program(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\q",
+        vec![file("a.txt", 1), file("b.txt", 1), file("c.txt", 1)],
+    );
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\q");
+    wait_until(cx, &view, "load", loaded(r"C:\q"));
+    let writes = || shell.pipe_writes.lock().clone();
+    let line = |text: &str| (r"\\.\pipe\arke-test-tool".to_owned(), text.to_owned());
+
+    // Not open yet: moving tells nothing, whatever the message.
+    set_programs(cx, "", PIPE_LINE);
+    set_switch(cx, "Switch|{file}");
+    cx.simulate_keystrokes("down");
+    rest(cx);
+    assert!(writes().is_empty(), "the preview isn't open");
+
+    // Open, with the message empty: nothing is sent when it moves.
+    set_switch(cx, "");
+    cx.simulate_keystrokes("space");
+    wait_pipe_writes(cx, &shell, 1);
+    cx.simulate_keystrokes("down");
+    rest(cx);
+    assert_eq!(writes().len(), 1, "no message set");
+
+    // Set: two quick moves send one message, for where the selection came to rest.
+    set_switch(cx, "Switch|{file}");
+    cx.simulate_keystrokes("up down down");
+    rest(cx);
+    assert_eq!(
+        writes(),
+        [
+            line("Toggle|C:\\q\\a.txt\r\n"),
+            line("Switch|C:\\q\\c.txt\r\n")
+        ]
+    );
+    // Back where the program shows it: nothing to tell.
+    cx.simulate_keystrokes("up down");
+    rest(cx);
+    assert_eq!(writes().len(), 2);
+
+    // Space closes the program's preview; moving then tells nothing.
+    cx.simulate_keystrokes("space");
+    wait_pipe_writes(cx, &shell, 3);
+    cx.simulate_keystrokes("up");
+    rest(cx);
+    assert_eq!(writes().len(), 3, "the preview is closed");
 }

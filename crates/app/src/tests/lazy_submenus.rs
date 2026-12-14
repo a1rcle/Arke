@@ -36,18 +36,7 @@ fn into_more_options(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> u64
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let more = format!("{} ›", t!("menu.more_options"));
-    let slot = menu_labels(view, cx)
-        .unwrap()
-        .iter()
-        .position(|l| *l == more)
-        .unwrap();
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(slot);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
     view.update(cx, |v, _| {
         v.context_menu.open.as_ref().unwrap().shell_state().1
@@ -353,16 +342,7 @@ fn commands_pinned_inside_submenus_filled_on_opening_show_up_top(cx: &mut TestAp
     let filled = shell.submenus_filled.lock().clone();
     assert_eq!(filled.iter().map(|(_, ix)| *ix).collect::<Vec<_>>(), [0, 1]);
     // It runs in the Windows menu, like any pinned command.
-    let pinned = rows_above_more_options(&view, cx)
-        .iter()
-        .position(|l| l == "Deep command")
-        .unwrap();
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(pinned);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, "Deep command");
     cx.simulate_keystrokes("enter");
     wait_shell("ran the pinned command", || {
         !shell.shell_invoked.lock().is_empty()

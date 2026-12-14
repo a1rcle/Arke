@@ -1,0 +1,3880 @@
+_version: 2
+# UI text: file operations (copy, move, delete, the Recycle Bin, archives, conflicts, failures,
+# notices, the Shelf, drives). The UI text is split by topic over the files of this folder;
+# rust-i18n reads them all. To add a language, add a line under each key in every file
+# (e.g. ja: ...) and map it in arke_platform::locale::locale_for.
+# %{name} is substituted; %USERPROFILE% (no braces) is left as is.
+
+drive.local:
+  en: Local Disk
+  zh-TW: 本機磁碟
+  zh-CN: 本地磁盘
+  de: Lokaler Datenträger
+  es: Disco local
+  pt-BR: Disco Local
+  ja: ローカル ディスク
+  ru: "Локальный диск"
+  fr: "Disque local"
+  ko: "로컬 디스크"
+  th: "ดิสก์ในเครื่อง"
+drive.root:
+  en: File System
+  zh-TW: 檔案系統
+  zh-CN: 文件系统
+  de: Dateisystem
+  es: Sistema de archivos
+  pt-BR: Sistema de Arquivos
+  ja: ファイルシステム
+  ru: "Файловая система"
+  fr: "Système de fichiers"
+  ko: "파일 시스템"
+  th: "ระบบไฟล์"
+drive.network:
+  en: Network Drive
+  zh-TW: 網路磁碟
+  zh-CN: 网络驱动器
+  de: Netzlaufwerk
+  es: Unidad de red
+  pt-BR: Unidade de Rede
+  ja: ネットワーク ドライブ
+  ru: "Сетевой диск"
+  fr: "Lecteur réseau"
+  ko: "네트워크 드라이브"
+  th: "ไดรฟ์เครือข่าย"
+drive.removable:
+  en: Removable Disk
+  zh-TW: 卸除式磁碟
+  zh-CN: 可移动磁盘
+  de: Wechseldatenträger
+  es: Disco extraíble
+  pt-BR: Disco Removível
+  ja: リムーバブル ディスク
+  ru: "Съемный диск"
+  fr: "Disque amovible"
+  ko: "이동식 디스크"
+  th: "ดิสก์ที่ถอดได้"
+drive.floppy:
+  en: Floppy Disk Drive
+  zh-TW: 軟碟機
+  zh-CN: 软盘驱动器
+  de: Diskettenlaufwerk
+  es: Unidad de disquete
+  pt-BR: Unidade de Disquete
+  ja: フロッピー ディスク ドライブ
+  ru: "Дисковод гибких дисков"
+  fr: "Lecteur de disquette"
+  ko: "플로피 디스크 드라이브"
+  th: "ไดรฟ์ฟลอปปีดิสก์"
+drive.cdrom:
+  en: CD Drive
+  zh-TW: 光碟機
+  zh-CN: CD 驱动器
+  de: CD-Laufwerk
+  es: Unidad de CD
+  pt-BR: Unidade de CD
+  ja: CD ドライブ
+  ru: "CD-дисковод"
+  fr: "Lecteur de CD"
+  ko: "CD 드라이브"
+  th: "ไดรฟ์ซีดี"
+drive.other:
+  en: Drive
+  zh-TW: 磁碟
+  zh-CN: 驱动器
+  de: Laufwerk
+  es: Unidad
+  pt-BR: Unidade
+  ja: ドライブ
+  ru: "Диск"
+  fr: "Lecteur"
+  ko: "드라이브"
+  th: "ไดรฟ์"
+error.format_failed:
+  en: The drive could not be formatted.
+  zh-TW: 無法格式化這個磁碟機。
+  zh-CN: 无法格式化此驱动器。
+  de: Das Laufwerk konnte nicht formatiert werden.
+  es: No se pudo formatear la unidad.
+  pt-BR: Não foi possível formatar a unidade.
+  ja: ドライブをフォーマットできませんでした。
+  ru: "Не удалось отформатировать диск."
+  fr: "Le lecteur n'a pas pu être formaté."
+  ko: "드라이브를 포맷할 수 없습니다."
+  th: "ฟอร์แมตไดรฟ์ไม่สำเร็จ"
+error.format_unsupported:
+  en: This drive can't be formatted.
+  zh-TW: 這個磁碟機無法格式化。
+  zh-CN: 此驱动器无法格式化。
+  de: Dieses Laufwerk kann nicht formatiert werden.
+  es: Esta unidad no se puede formatear.
+  pt-BR: Esta unidade não pode ser formatada.
+  ja: このドライブはフォーマットできません。
+  ru: "Этот диск нельзя отформатировать."
+  fr: "Ce lecteur ne peut pas être formaté."
+  ko: "이 드라이브는 포맷할 수 없습니다."
+  th: "ไม่สามารถฟอร์แมตไดรฟ์นี้ได้"
+confirm.cancel:
+  en: "Cancel"
+  zh-TW: "取消"
+  zh-CN: "取消"
+  de: Abbrechen
+  es: Cancelar
+  pt-BR: Cancelar
+  ja: キャンセル
+  ru: "Отмена"
+  fr: "Annuler"
+  ko: "취소"
+  th: "ยกเลิก"
+confirm.recycle_title:
+  en: "Move to the Recycle Bin?"
+  zh-TW: "移到資源回收筒？"
+  zh-CN: "移到回收站？"
+  de: In den Papierkorb verschieben?
+  es: "¿Mover a la Papelera de reciclaje?"
+  pt-BR: Mover para a Lixeira?
+  ja: ごみ箱に移動しますか?
+  ru: "Переместить в корзину?"
+  fr: "Déplacer vers la Corbeille ?"
+  ko: "휴지통으로 이동하시겠습니까?"
+  th: "ย้ายไปยังถังรีไซเคิลหรือไม่?"
+confirm.recycle_one:
+  en: "“%{name}” will be moved to the Recycle Bin."
+  zh-TW: "「%{name}」會移到資源回收筒。"
+  zh-CN: "“%{name}”将移到回收站。"
+  de: "„%{name}“ wird in den Papierkorb verschoben."
+  es: "“%{name}” se moverá a la Papelera de reciclaje."
+  pt-BR: "“%{name}” será movido para a Lixeira."
+  ja: "「%{name}」をごみ箱に移動します。"
+  ru: "«%{name}» будет перемещен в корзину."
+  fr: "« %{name} » sera déplacé vers la Corbeille."
+  ko: "“%{name}”을(를) 휴지통으로 이동합니다."
+  th: "“%{name}” จะถูกย้ายไปยังถังรีไซเคิล"
+confirm.recycle_many:
+  en: "%{count} items will be moved to the Recycle Bin."
+  zh-TW: "%{count} 個項目會移到資源回收筒。"
+  zh-CN: "%{count} 个项目将移到回收站。"
+  de: "%{count} Elemente werden in den Papierkorb verschoben."
+  es: "%{count} elementos se moverán a la Papelera de reciclaje."
+  pt-BR: "%{count} itens serão movidos para a Lixeira."
+  ja: "%{count} 個の項目をごみ箱に移動します。"
+  ru: "Элементов, которые будут перемещены в корзину: %{count}."
+  fr: "%{count} éléments seront déplacés vers la Corbeille."
+  ko: "항목 %{count}개를 휴지통으로 이동합니다."
+  th: "%{count} รายการจะถูกย้ายไปยังถังรีไซเคิล"
+confirm.recycle_ok:
+  en: "Move to Recycle Bin"
+  zh-TW: "移到資源回收筒"
+  zh-CN: "移到回收站"
+  de: In den Papierkorb verschieben
+  es: Mover a la Papelera de reciclaje
+  pt-BR: Mover para a Lixeira
+  ja: ごみ箱に移動
+  ru: "Переместить в корзину"
+  fr: "Déplacer vers la Corbeille"
+  ko: "휴지통으로 이동"
+  th: "ย้ายไปยังถังรีไซเคิล"
+confirm.ext_title:
+  en: "Change the file name extension?"
+  zh-TW: "要變更副檔名嗎？"
+  zh-CN: "要更改扩展名吗？"
+  de: Dateinamenerweiterung ändern?
+  es: "¿Cambiar la extensión del nombre de archivo?"
+  pt-BR: Alterar a extensão do nome do arquivo?
+  ja: ファイル名拡張子を変更しますか?
+  ru: "Изменить расширение имени файла?"
+  fr: "Modifier l'extension du nom de fichier ?"
+  ko: "파일 확장명을 바꾸시겠습니까?"
+  th: "เปลี่ยนนามสกุลไฟล์หรือไม่?"
+confirm.ext_body:
+  en: "After renaming to “%{name}”, the file might not open in its usual app."
+  zh-TW: "改成「%{name}」之後，檔案可能用原本的程式打不開。"
+  zh-CN: "改为“%{name}”后，文件可能无法用原来的程序打开。"
+  de: Nach dem Umbenennen in „%{name}“ lässt sich die Datei möglicherweise nicht mehr mit der gewohnten App öffnen.
+  es: Tras cambiar el nombre a “%{name}”, es posible que el archivo no se abra en su aplicación habitual.
+  pt-BR: Após renomear para “%{name}”, o arquivo pode não abrir no aplicativo de costume.
+  ja: "「%{name}」に名前を変更すると、ファイルが通常のアプリで開けなくなる可能性があります。"
+  ru: "После переименования в «%{name}» файл может не открываться в привычном приложении."
+  fr: "Après le renommage en « %{name} », le fichier risque de ne plus s'ouvrir avec son application habituelle."
+  ko: "“%{name}”(으)로 이름을 바꾸면 파일이 평소 사용하는 앱에서 열리지 않을 수 있습니다."
+  th: "หลังจากเปลี่ยนชื่อเป็น “%{name}” ไฟล์อาจเปิดด้วยแอปที่ใช้ตามปกติไม่ได้"
+confirm.ext_ok:
+  en: "Rename"
+  zh-TW: "重新命名"
+  zh-CN: "重命名"
+  de: Umbenennen
+  es: Cambiar nombre
+  pt-BR: Renomear
+  ja: 名前の変更
+  ru: "Переименовать"
+  fr: "Renommer"
+  ko: "이름 바꾸기"
+  th: "เปลี่ยนชื่อ"
+error.terminal_failed:
+  en: "Couldn't open a terminal: %{error}"
+  zh-TW: "無法開啟終端機：%{error}"
+  zh-CN: "无法打开终端：%{error}"
+  de: "Terminal konnte nicht geöffnet werden: %{error}"
+  es: "No se pudo abrir un terminal: %{error}"
+  pt-BR: "Não foi possível abrir um terminal: %{error}"
+  ja: "ターミナルを開けませんでした: %{error}"
+  ru: "Не удалось открыть терминал: %{error}"
+  fr: "Impossible d'ouvrir un terminal : %{error}"
+  ko: "터미널을 열 수 없습니다: %{error}"
+  th: "เปิดเทอร์มินัลไม่สำเร็จ: %{error}"
+# ─── Toasts
+toast.extracting:
+  en: Extracting “%{name}”
+  zh-TW: 正在解壓縮「%{name}」
+  zh-CN: 正在解压“%{name}”
+  de: "„%{name}“ wird extrahiert"
+  es: Extrayendo “%{name}”
+  pt-BR: Extraindo “%{name}”
+  ja: "「%{name}」を展開中"
+  ru: "Извлечение «%{name}»"
+  fr: "Extraction de « %{name} »"
+  ko: "“%{name}” 압축 푸는 중"
+  th: "กำลังแตกไฟล์ “%{name}”"
+toast.cancel:
+  en: Cancel
+  zh-TW: 取消
+  zh-CN: 取消
+  de: Abbrechen
+  es: Cancelar
+  pt-BR: Cancelar
+  ja: キャンセル
+  ru: "Отмена"
+  fr: "Annuler"
+  ko: "취소"
+  th: "ยกเลิก"
+toast.op_detail:
+  en: "%{op}: %{detail}"
+  zh-TW: "%{op}：%{detail}"
+  zh-CN: "%{op}：%{detail}"
+  de: "%{op}: %{detail}"
+  es: "%{op}: %{detail}"
+  pt-BR: "%{op}: %{detail}"
+  ja: "%{op}: %{detail}"
+  ru: "%{op}: %{detail}"
+  fr: "%{op} : %{detail}"
+  ko: "%{op}: %{detail}"
+  th: "%{op}: %{detail}"
+toast.op_preparing:
+  en: "%{op}: getting ready…"
+  zh-TW: "%{op}：準備中…"
+  zh-CN: "%{op}：正在准备…"
+  de: "%{op}: Vorbereitung…"
+  es: "%{op}: preparando…"
+  pt-BR: "%{op}: preparando…"
+  ja: "%{op}: 準備中…"
+  ru: "%{op}: подготовка…"
+  fr: "%{op} : préparation…"
+  ko: "%{op}: 준비하는 중…"
+  th: "%{op}: กำลังเตรียมการ…"
+toast.op_progress:
+  en: "%{op}: %{done} done"
+  zh-TW: "%{op}：已處理 %{done} 項"
+  zh-CN: "%{op}：已处理 %{done} 项"
+  de: "%{op}: %{done} erledigt"
+  es: "%{op}: %{done} completado"
+  pt-BR: "%{op}: %{done} concluídos"
+  ja: "%{op}: %{done} 完了"
+  ru: "%{op}: готово %{done}"
+  fr: "%{op} : %{done} effectués"
+  ko: "%{op}: %{done} 완료"
+  th: "%{op}: เสร็จแล้ว %{done}"
+toast.op_cancelling:
+  en: "%{op}: stopping…"
+  zh-TW: "%{op}：正在停止…"
+  zh-CN: "%{op}：正在停止…"
+  de: "%{op}: Wird beendet…"
+  es: "%{op}: deteniendo…"
+  pt-BR: "%{op}: parando…"
+  ja: "%{op}: 停止中…"
+  ru: "%{op}: остановка…"
+  fr: "%{op} : arrêt…"
+  ko: "%{op}: 중지하는 중…"
+  th: "%{op}: กำลังหยุด…"
+toast.ops_running:
+  en: File operation in progress…
+  zh-TW: 檔案操作進行中…
+  zh-CN: 文件操作进行中…
+  de: Dateivorgang läuft…
+  es: Operación de archivos en curso…
+  pt-BR: Operação de arquivo em andamento…
+  ja: ファイル操作を実行中…
+  ru: "Выполняется файловая операция…"
+  fr: "Opération sur les fichiers en cours…"
+  ko: "파일 작업을 진행하는 중…"
+  th: "กำลังดำเนินการกับไฟล์…"
+toast.close:
+  en: Close
+  zh-TW: 關閉
+  zh-CN: 关闭
+  de: Schließen
+  es: Cerrar
+  pt-BR: Fechar
+  ja: 閉じる
+  ru: "Закрыть"
+  fr: "Fermer"
+  ko: "닫기"
+  th: "ปิด"
+toast.undo:
+  en: "Undo"
+  zh-TW: "復原"
+  zh-CN: "撤销"
+  de: Rückgängig
+  es: Deshacer
+  pt-BR: Desfazer
+  ja: 元に戻す
+  ru: "Отменить"
+  fr: "Annuler"
+  ko: "실행 취소"
+  th: "เลิกทำ"
+error.link_no_target:
+  en: "Couldn't read where this link points: %{error}"
+  zh-TW: "無法讀取這個連結指向的位置：%{error}"
+  zh-CN: "无法读取此链接指向的位置：%{error}"
+  de: "Das Ziel dieses Links konnte nicht gelesen werden: %{error}"
+  es: "No se pudo leer a dónde apunta este vínculo: %{error}"
+  pt-BR: "Não foi possível ler para onde este link aponta: %{error}"
+  ja: "このリンクの参照先を読み取れませんでした: %{error}"
+  ru: "Не удалось определить, куда указывает эта ссылка: %{error}"
+  fr: "Impossible de lire la cible de ce lien : %{error}"
+  ko: "이 링크가 가리키는 위치를 읽을 수 없습니다: %{error}"
+  th: "อ่านปลายทางของลิงก์นี้ไม่ได้: %{error}"
+error.shortcut_no_target:
+  en: This shortcut doesn't point to a file or folder
+  zh-TW: "這個捷徑沒有指向檔案或資料夾"
+  zh-CN: 此快捷方式指向的不是文件或文件夹
+  de: Diese Verknüpfung verweist nicht auf eine Datei oder einen Ordner
+  es: Este acceso directo no apunta a un archivo ni a una carpeta
+  pt-BR: Este atalho não aponta para um arquivo ou pasta
+  ja: このショートカットはファイルまたはフォルダーを指していません
+  ru: "Этот ярлык не указывает на файл или папку"
+  fr: "Ce raccourci ne pointe pas vers un fichier ou un dossier"
+  ko: "이 바로 가기는 파일이나 폴더를 가리키지 않습니다"
+  th: "ทางลัดนี้ไม่ได้ชี้ไปยังไฟล์หรือโฟลเดอร์"
+error.cloud_pin_failed:
+  en: "Couldn't change how these files are kept: %{error}"
+  zh-TW: 無法變更這些檔案的保留方式：%{error}
+  zh-CN: 无法更改这些文件的保留方式：%{error}
+  de: "Die Aufbewahrung dieser Dateien konnte nicht geändert werden: %{error}"
+  es: "No se pudo cambiar cómo se conservan estos archivos: %{error}"
+  pt-BR: "Não foi possível alterar como estes arquivos são mantidos: %{error}"
+  ja: "これらのファイルの保持方法を変更できませんでした: %{error}"
+  ru: "Не удалось изменить способ хранения этих файлов: %{error}"
+  fr: "Impossible de modifier la façon dont ces fichiers sont conservés : %{error}"
+  ko: "이 파일들의 유지 방법을 변경할 수 없습니다: %{error}"
+  th: "เปลี่ยนวิธีเก็บไฟล์เหล่านี้ไม่สำเร็จ: %{error}"
+archive_password.title:
+  en: Enter password
+  zh-TW: 輸入密碼
+  zh-CN: 输入密码
+  de: Kennwort eingeben
+  es: Introducir contraseña
+  pt-BR: Digite a senha
+  ja: パスワードを入力
+  ru: "Введите пароль"
+  fr: "Saisir le mot de passe"
+  ko: "암호 입력"
+  th: "ป้อนรหัสผ่าน"
+archive_password.intro:
+  en: "“%{name}” is password-protected."
+  zh-TW: 「%{name}」有密碼保護。
+  zh-CN: “%{name}”受密码保护。
+  de: "„%{name}“ ist kennwortgeschützt."
+  es: "«%{name}» está protegido con contraseña."
+  pt-BR: "“%{name}” é protegido por senha."
+  ja: 「%{name}」はパスワードで保護されています。
+  ru: "«%{name}» защищен паролем."
+  fr: "« %{name} » est protégé par mot de passe."
+  ko: "“%{name}”은(는) 암호로 보호되어 있습니다."
+  th: "“%{name}” ได้รับการป้องกันด้วยรหัสผ่าน"
+archive_password.ok:
+  en: Extract
+  zh-TW: 解壓縮
+  zh-CN: 解压
+  de: Extrahieren
+  es: Extraer
+  pt-BR: Extrair
+  ja: 展開
+  ru: "Извлечь"
+  fr: "Extraire"
+  ko: "압축 풀기"
+  th: "แตกไฟล์"
+archive_password.wrong:
+  en: The password is incorrect. Try again.
+  zh-TW: 密碼不正確，請再試一次。
+  zh-CN: 密码不正确，请重试。
+  de: Das Kennwort ist falsch. Versuchen Sie es erneut.
+  es: La contraseña no es correcta. Inténtalo de nuevo.
+  pt-BR: A senha está incorreta. Tente novamente.
+  ja: パスワードが正しくありません。もう一度入力してください。
+  ru: "Неверный пароль. Попробуйте еще раз."
+  fr: "Le mot de passe est incorrect. Réessayez."
+  ko: "암호가 올바르지 않습니다. 다시 시도하세요."
+  th: "รหัสผ่านไม่ถูกต้อง ลองอีกครั้ง"
+error.not_on_remote:
+  en: Not available for items on a server
+  zh-TW: 伺服器上的項目無法使用這項功能
+  zh-CN: 服务器上的项目无法使用此功能
+  de: Für Elemente auf einem Server nicht verfügbar
+  es: No disponible para elementos de un servidor
+  pt-BR: Indisponível para itens em um servidor
+  ja: サーバー上の項目では使えません
+  ru: "Недоступно для элементов на сервере"
+  fr: "Indisponible pour les éléments d'un serveur"
+  ko: "서버의 항목에는 사용할 수 없습니다"
+  th: "ใช้ไม่ได้กับรายการบนเซิร์ฟเวอร์"
+# ─── Notices and errors
+ops.list_separator:
+  en: ", "
+  zh-TW: 、
+  zh-CN: 、
+  de: ", "
+  es: ", "
+  pt-BR: ", "
+  ja: "、"
+  ru: ", "
+  fr: ", "
+  ko: ", "
+  th: ","
+fail.in_use_by:
+  en: "“%{name}” is in use by %{apps}"
+  zh-TW: "「%{name}」正由 %{apps} 使用中"
+  zh-CN: "“%{name}”正由 %{apps} 使用"
+  de: "„%{name}“ wird von %{apps} verwendet"
+  es: "“%{name}” está en uso por %{apps}"
+  pt-BR: "“%{name}” está em uso por %{apps}"
+  ja: "「%{name}」は %{apps} が使用中です"
+  ru: "«%{name}» используется: %{apps}"
+  fr: "« %{name} » est utilisé par %{apps}"
+  ko: "“%{name}”은(는) %{apps}에서 사용 중입니다"
+  th: "“%{name}” กำลังถูกใช้งานโดย %{apps}"
+fail.app_pid:
+  en: "%{app} (PID %{pid})"
+  zh-TW: "%{app}（PID %{pid}）"
+  zh-CN: "%{app}（PID %{pid}）"
+  de: "%{app} (PID %{pid})"
+  es: "%{app} (PID %{pid})"
+  pt-BR: "%{app} (PID %{pid})"
+  ja: "%{app} (PID %{pid})"
+  ru: "%{app} (PID %{pid})"
+  fr: "%{app} (PID %{pid})"
+  ko: "%{app}(PID %{pid})"
+  th: "%{app} (PID %{pid})"
+fail.more_apps:
+  en: " and %{count} more"
+  zh-TW: " 等 %{count} 個程式"
+  zh-CN: " 等 %{count} 个程序"
+  de: " und %{count} weitere"
+  es: " y %{count} más"
+  pt-BR: " e mais %{count}"
+  ja: " ほか %{count} 件"
+  ru: " и еще %{count}"
+  fr: " et %{count} autre(s)"
+  ko: " 외 %{count}개"
+  th: " และอีก %{count}"
+fail.in_use:
+  en: "“%{name}” is open in another program"
+  zh-TW: "「%{name}」正由其他程式使用中"
+  zh-CN: "“%{name}”正由其他程序使用"
+  de: "„%{name}“ ist in einem anderen Programm geöffnet"
+  es: "“%{name}” está abierto en otro programa"
+  pt-BR: "“%{name}” está aberto em outro programa"
+  ja: "「%{name}」は別のプログラムで開かれています"
+  ru: "«%{name}» открыт в другой программе"
+  fr: "« %{name} » est ouvert dans un autre programme"
+  ko: "“%{name}”은(는) 다른 프로그램에서 열려 있습니다"
+  th: "“%{name}” เปิดอยู่ในโปรแกรมอื่น"
+fail.access_denied:
+  en: "No permission for “%{name}” (access denied)"
+  zh-TW: "沒有「%{name}」的權限（存取被拒）"
+  zh-CN: "没有“%{name}”的权限（拒绝访问）"
+  de: Keine Berechtigung für „%{name}“ (Zugriff verweigert)
+  es: Sin permiso para “%{name}” (acceso denegado)
+  pt-BR: Sem permissão para “%{name}” (acesso negado)
+  ja: "「%{name}」へのアクセス許可がありません（アクセスが拒否されました）"
+  ru: "Нет разрешения для «%{name}» (отказано в доступе)"
+  fr: "Aucune autorisation pour « %{name} » (accès refusé)"
+  ko: "“%{name}”에 대한 권한이 없습니다(액세스가 거부되었습니다)"
+  th: "ไม่มีสิทธิ์เข้าถึง “%{name}” (ถูกปฏิเสธการเข้าถึง)"
+fail.still_busy:
+  en: "“%{name}” is still in use; try again in a moment"
+  zh-TW: "「%{name}」仍在使用中，請稍後再試一次"
+  zh-CN: "“%{name}”仍在使用中，请稍后再试一次"
+  de: „%{name}“ ist noch in Gebrauch; versuchen Sie es gleich noch einmal
+  es: "“%{name}” sigue en uso; vuelva a intentarlo en un momento"
+  pt-BR: "“%{name}” ainda está em uso; tente novamente em instantes"
+  ja: "「%{name}」はまだ使用中です。しばらくしてからもう一度お試しください"
+  ru: "«%{name}» ещё используется; повторите попытку чуть позже"
+  fr: "« %{name} » est encore utilisé ; réessayez dans un instant"
+  ko: "“%{name}”이(가) 아직 사용 중입니다. 잠시 후 다시 시도하세요"
+  th: "“%{name}” ยังถูกใช้งานอยู่ ลองอีกครั้งในอีกสักครู่"
+fail.read_only:
+  en: "“%{name}” is read-only"
+  zh-TW: "「%{name}」是唯讀的"
+  zh-CN: "“%{name}”是只读的"
+  de: "„%{name}“ ist schreibgeschützt"
+  es: "“%{name}” es de solo lectura"
+  pt-BR: "“%{name}” é somente leitura"
+  ja: "「%{name}」は読み取り専用です"
+  ru: "«%{name}» доступен только для чтения"
+  fr: "« %{name} » est en lecture seule"
+  ko: "“%{name}”은(는) 읽기 전용입니다"
+  th: "“%{name}” เป็นแบบอ่านอย่างเดียว"
+fail.too_long:
+  en: "The path of “%{name}” is too long"
+  zh-TW: "「%{name}」的路徑太長"
+  zh-CN: "“%{name}”的路径太长"
+  de: Der Pfad von „%{name}“ ist zu lang
+  es: La ruta de “%{name}” es demasiado larga
+  pt-BR: O caminho de “%{name}” é longo demais
+  ja: "「%{name}」のパスが長すぎます"
+  ru: "Слишком длинный путь у «%{name}»"
+  fr: "Le chemin de « %{name} » est trop long"
+  ko: "“%{name}”의 경로가 너무 깁니다"
+  th: "พาธของ “%{name}” ยาวเกินไป"
+fail.no_recycle_bin:
+  en: "“%{name}” can't go to the Recycle Bin"
+  zh-TW: "「%{name}」無法移到資源回收筒"
+  zh-CN: "“%{name}”无法移到回收站"
+  de: "„%{name}“ kann nicht in den Papierkorb verschoben werden"
+  es: "“%{name}” no se puede enviar a la Papelera de reciclaje"
+  pt-BR: "“%{name}” não pode ir para a Lixeira"
+  ja: "「%{name}」はごみ箱に移動できません"
+  ru: "«%{name}» нельзя поместить в корзину"
+  fr: "« %{name} » ne peut pas aller dans la Corbeille"
+  ko: "“%{name}”은(는) 휴지통으로 이동할 수 없습니다"
+  th: "“%{name}” ไม่สามารถย้ายไปยังถังรีไซเคิลได้"
+fail.too_big_for_bin:
+  en: "“%{name}” is too big for the Recycle Bin"
+  zh-TW: "「%{name}」太大，無法放進資源回收筒"
+  zh-CN: "“%{name}”太大，无法放入回收站"
+  de: "„%{name}“ ist zu groß für den Papierkorb"
+  es: "“%{name}” es demasiado grande para la Papelera de reciclaje"
+  pt-BR: "“%{name}” é grande demais para a Lixeira"
+  ja: "「%{name}」はごみ箱に入れるには大きすぎます"
+  ru: "Элемент «%{name}» слишком велик для корзины"
+  fr: "« %{name} » est trop volumineux pour la Corbeille"
+  ko: "“%{name}”은(는) 휴지통에 넣기에는 너무 큽니다"
+  th: "“%{name}” ใหญ่เกินกว่าจะใส่ในถังรีไซเคิล"
+fail.bad_name:
+  en: "The Recycle Bin can't take the name “%{name}”"
+  zh-TW: "資源回收筒無法處理「%{name}」這個名稱"
+  zh-CN: "回收站无法处理“%{name}”这个名称"
+  de: Der Papierkorb kann den Namen „%{name}“ nicht aufnehmen
+  es: La Papelera de reciclaje no admite el nombre “%{name}”
+  pt-BR: A Lixeira não aceita o nome “%{name}”
+  ja: ごみ箱は「%{name}」という名前を受け付けません
+  ru: "Корзина не принимает имя «%{name}»"
+  fr: "La Corbeille n'accepte pas le nom « %{name} »"
+  ko: "휴지통에서 “%{name}”(이)라는 이름을 사용할 수 없습니다"
+  th: "ถังรีไซเคิลรับชื่อ “%{name}” ไม่ได้"
+fail.bad_name_inside:
+  en: "“%{name}” contains names the Recycle Bin can't take (ending in a period or space, or like “con”)"
+  zh-TW: "「%{name}」內有資源回收筒無法處理的名稱（結尾是句點或空格，或像「con」）"
+  zh-CN: "“%{name}”里有回收站无法处理的名称（结尾是句点或空格，或像“con”）"
+  de: "„%{name}“ enthält Namen, die der Papierkorb nicht aufnehmen kann (mit Punkt oder Leerzeichen am Ende oder wie „con“)"
+  es: "“%{name}” contiene nombres que la Papelera de reciclaje no admite (que terminan en punto o espacio, o como “con”)"
+  pt-BR: "“%{name}” contém nomes que a Lixeira não aceita (terminados em ponto ou espaço, ou como “con”)"
+  ja: "「%{name}」にごみ箱が受け付けない名前が含まれています（末尾がピリオドまたはスペース、「con」のような名前など）"
+  ru: "В «%{name}» есть имена, которые корзина не принимает (оканчиваются точкой или пробелом либо вроде «con»)"
+  fr: "« %{name} » contient des noms que la Corbeille n'accepte pas (se terminant par un point ou un espace, ou comme « con »)"
+  ko: "“%{name}”에 휴지통에서 사용할 수 없는 이름이 들어 있습니다(마침표나 공백으로 끝나거나 “con” 같은 이름)"
+  th: "“%{name}” มีชื่อที่ถังรีไซเคิลรับไม่ได้ (ลงท้ายด้วยจุดหรือช่องว่าง หรือเป็นชื่ออย่าง “con”)"
+fail.disk_full:
+  en: "Not enough space for “%{name}”"
+  zh-TW: "空間不足，無法處理「%{name}」"
+  zh-CN: "空间不足，无法处理“%{name}”"
+  de: Nicht genug Speicherplatz für „%{name}“
+  es: No hay espacio suficiente para “%{name}”
+  pt-BR: Espaço insuficiente para “%{name}”
+  ja: "「%{name}」の空き領域が足りません"
+  ru: "Недостаточно места для «%{name}»"
+  fr: "Espace insuffisant pour « %{name} »"
+  ko: "“%{name}”을(를) 위한 공간이 부족합니다"
+  th: "พื้นที่ไม่พอสำหรับ “%{name}”"
+fail.too_big_for_drive:
+  en: "“%{name}” is too large for this drive: FAT32 can't hold files over 4 GB"
+  zh-TW: "「%{name}」太大，無法放進這個磁碟機：FAT32 無法存放超過 4 GB 的檔案"
+  zh-CN: "“%{name}”太大，无法放入此驱动器：FAT32 无法存放超过 4 GB 的文件"
+  de: "„%{name}“ ist zu groß für dieses Laufwerk: FAT32 kann keine Dateien über 4 GB speichern"
+  es: "“%{name}” es demasiado grande para esta unidad: FAT32 no admite archivos de más de 4 GB"
+  pt-BR: "“%{name}” é grande demais para esta unidade: o FAT32 não aceita arquivos com mais de 4 GB"
+  ja: "「%{name}」は大きすぎてこのドライブに保存できません。FAT32 には 4 GB を超えるファイルを保存できません"
+  ru: "«%{name}» слишком велик для этого диска: FAT32 не поддерживает файлы больше 4 ГБ"
+  fr: "« %{name} » est trop volumineux pour ce lecteur : FAT32 n'accepte pas les fichiers de plus de 4 Go"
+  ko: "“%{name}”이(가) 너무 커서 이 드라이브에 저장할 수 없습니다. FAT32에는 4GB를 초과하는 파일을 저장할 수 없습니다"
+  th: "“%{name}” ใหญ่เกินไปสำหรับไดรฟ์นี้: FAT32 เก็บไฟล์ที่ใหญ่กว่า 4 GB ไม่ได้"
+fail.offline:
+  en: "Can't reach the network location of “%{name}”"
+  zh-TW: "無法連線到「%{name}」所在的網路位置"
+  zh-CN: "无法连接到“%{name}”所在的网络位置"
+  de: Der Netzwerkort von „%{name}“ ist nicht erreichbar
+  es: No se puede acceder a la ubicación de red de “%{name}”
+  pt-BR: Não foi possível acessar o local de rede de “%{name}”
+  ja: "「%{name}」のネットワークの場所に接続できません"
+  ru: "Не удается подключиться к сетевому расположению «%{name}»"
+  fr: "Impossible d'atteindre l'emplacement réseau de « %{name} »"
+  ko: "“%{name}”의 네트워크 위치에 연결할 수 없습니다"
+  th: "เข้าถึงตำแหน่งเครือข่ายของ “%{name}” ไม่ได้"
+fail.name_taken:
+  en: "An item named “%{name}” appeared there meanwhile and was left as it is"
+  zh-TW: "期間那裡出現了名為「%{name}」的項目，已保持原樣"
+  zh-CN: "期间那里出现了名为“%{name}”的项目，已保持原样"
+  de: "Dort ist inzwischen ein Element namens „%{name}“ entstanden; es bleibt, wie es ist"
+  es: "Mientras tanto apareció ahí un elemento llamado “%{name}”, que se dejó como estaba"
+  pt-BR: "Enquanto isso, apareceu ali um item chamado “%{name}”, que ficou como estava"
+  ja: "その間に「%{name}」という項目ができたため、そのままにしました"
+  ru: "Элемент с именем «%{name}» тем временем появился там и оставлен как есть"
+  fr: "Un élément nommé « %{name} » est apparu entre-temps à cet endroit et a été laissé tel quel"
+  ko: "그 사이에 “%{name}”(이)라는 항목이 생겨서 그대로 두었습니다"
+  th: "มีรายการชื่อ “%{name}” โผล่ขึ้นมาที่นั่นระหว่างนี้ และคงไว้ตามเดิม"
+fail.properties_lost:
+  en: "“%{name}” has properties the destination can't keep"
+  zh-TW: "「%{name}」有些屬性在目的地無法保留"
+  zh-CN: "“%{name}”有些属性在目标位置无法保留"
+  de: "„%{name}“ hat Eigenschaften, die das Ziel nicht speichern kann"
+  es: "“%{name}” tiene propiedades que el destino no puede conservar"
+  pt-BR: "“%{name}” tem propriedades que o destino não consegue manter"
+  ja: "「%{name}」には、宛先で保持できないプロパティがあります"
+  ru: "У «%{name}» есть свойства, которые назначение не может сохранить"
+  fr: "« %{name} » a des propriétés que la destination ne peut pas conserver"
+  ko: "“%{name}”에는 대상에서 유지할 수 없는 속성이 있습니다"
+  th: "“%{name}” มีคุณสมบัติที่ปลายทางเก็บไว้ไม่ได้"
+fail.drive_gone:
+  en: "Its drive is no longer connected"
+  zh-TW: "所在的磁碟機已經不在了"
+  zh-CN: "所在的驱动器已经不在了"
+  de: Das Laufwerk ist nicht mehr verbunden
+  es: Su unidad ya no está conectada
+  pt-BR: A unidade não está mais conectada
+  ja: ドライブが接続されていません
+  ru: "Его диск больше не подключен"
+  fr: "Son lecteur n'est plus connecté"
+  ko: "해당 드라이브가 더 이상 연결되어 있지 않습니다"
+  th: "ไดรฟ์ของรายการนี้ไม่ได้เชื่อมต่ออยู่แล้ว"
+fail.into_itself:
+  en: "The destination is inside it"
+  zh-TW: "目的地在它裡面"
+  zh-CN: "目标位置在它里面"
+  de: "Das Ziel liegt darin"
+  es: "El destino está dentro de él"
+  pt-BR: "O destino está dentro dele"
+  ja: "宛先がその中にあります"
+  ru: "Место назначения находится внутри него"
+  fr: "La destination se trouve à l'intérieur"
+  ko: "대상이 그 안에 있습니다"
+  th: "ปลายทางอยู่ภายในรายการนี้"
+fail.stopped:
+  en: "Stopped before the end"
+  zh-TW: "已在完成前停止"
+  zh-CN: "已在完成前停止"
+  de: Vorzeitig beendet
+  es: Detenido antes del final
+  pt-BR: Interrompido antes do fim
+  ja: 最後まで実行する前に停止しました
+  ru: "Остановлено до завершения"
+  fr: "Arrêté avant la fin"
+  ko: "끝나기 전에 중지되었습니다"
+  th: "หยุดก่อนเสร็จสิ้น"
+fail.partly_deleted:
+  en: "“%{name}” was only partly deleted; what's left of it is still in the Recycle Bin"
+  zh-TW: "「%{name}」只刪了一部分，剩下的仍在資源回收筒中"
+  zh-CN: "“%{name}”只删除了一部分，剩下的仍在回收站中"
+  de: "„%{name}“ wurde nur teilweise gelöscht; der Rest befindet sich noch im Papierkorb"
+  es: "“%{name}” solo se eliminó en parte; lo que queda sigue en la Papelera de reciclaje"
+  pt-BR: "“%{name}” foi excluído só em parte; o que sobrou ainda está na Lixeira"
+  ja: "「%{name}」は一部しか削除されませんでした。残りはごみ箱に残っています"
+  ru: "Элемент «%{name}» удален лишь частично; то, что от него осталось, по-прежнему в корзине"
+  fr: "« %{name} » n'a été que partiellement supprimé ; ce qu'il en reste est toujours dans la Corbeille"
+  ko: "“%{name}”은(는) 일부만 삭제되었습니다. 남은 항목은 휴지통에 있습니다"
+  th: "“%{name}” ถูกลบไปเพียงบางส่วน ส่วนที่เหลือยังอยู่ในถังรีไซเคิล"
+fail.many_one:
+  en: "%{count} item failed: %{list}"
+  zh-TW: "%{count} 個項目未完成：%{list}"
+  zh-CN: "%{count} 个项目未完成：%{list}"
+  de: "%{count} Element fehlgeschlagen: %{list}"
+  es: "Error en %{count} elemento: %{list}"
+  pt-BR: "%{count} item falhou: %{list}"
+  ja: "%{count} 個の項目が失敗しました: %{list}"
+  ru: "Не удалось обработать %{count} элемент: %{list}"
+  fr: "%{count} élément a échoué : %{list}"
+  ko: "항목 %{count}개 실패: %{list}"
+  th: "%{count} รายการไม่สำเร็จ: %{list}"
+fail.many_other:
+  en: "%{count} items failed: %{list}"
+  zh-TW: "%{count} 個項目未完成：%{list}"
+  zh-CN: "%{count} 个项目未完成：%{list}"
+  de: "%{count} Elemente fehlgeschlagen: %{list}"
+  es: "Error en %{count} elementos: %{list}"
+  pt-BR: "%{count} itens falharam: %{list}"
+  ja: "%{count} 個の項目が失敗しました: %{list}"
+  ru: "Не удалось обработать элементы (%{count}): %{list}"
+  fr: "%{count} éléments ont échoué : %{list}"
+  ko: "항목 %{count}개 실패: %{list}"
+  th: "%{count} รายการไม่สำเร็จ: %{list}"
+fail.why_names:
+  en: "%{why} (%{names})"
+  zh-TW: "%{why}（%{names}）"
+  zh-CN: "%{why}（%{names}）"
+  de: "%{why} (%{names})"
+  es: "%{why} (%{names})"
+  pt-BR: "%{why} (%{names})"
+  ja: "%{why}（%{names}）"
+  ru: "%{why} (%{names})"
+  fr: "%{why} (%{names})"
+  ko: "%{why}(%{names})"
+  th: "%{why} (%{names})"
+fail.more_items:
+  en: " and %{count} more"
+  zh-TW: " 等 %{count} 項"
+  zh-CN: " 等 %{count} 项"
+  de: " und %{count} weitere"
+  es: " y %{count} más"
+  pt-BR: " e mais %{count}"
+  ja: " ほか %{count} 件"
+  ru: " и еще %{count}"
+  fr: " et %{count} autre(s)"
+  ko: " 외 %{count}개"
+  th: " และอีก %{count}"
+fail.why_in_use:
+  en: in use by another program
+  zh-TW: 正由其他程式使用中
+  zh-CN: 正由其他程序使用
+  de: von einem anderen Programm verwendet
+  es: en uso por otro programa
+  pt-BR: em uso por outro programa
+  ja: 別のプログラムが使用中
+  ru: "используется другой программой"
+  fr: "utilisé par un autre programme"
+  ko: "다른 프로그램에서 사용 중"
+  th: "กำลังถูกใช้งานโดยโปรแกรมอื่น"
+fail.why_denied:
+  en: no permission
+  zh-TW: 沒有權限
+  zh-CN: 没有权限
+  de: keine Berechtigung
+  es: sin permiso
+  pt-BR: sem permissão
+  ja: アクセス許可がありません
+  ru: "нет разрешения"
+  fr: "aucune autorisation"
+  ko: "권한 없음"
+  th: "ไม่มีสิทธิ์"
+fail.why_still_busy:
+  en: still in use, try again in a moment
+  zh-TW: 仍在使用中，請稍後再試
+  zh-CN: 仍在使用中，请稍后再试
+  de: noch in Gebrauch, gleich noch einmal versuchen
+  es: sigue en uso, vuelva a intentarlo en un momento
+  pt-BR: ainda em uso, tente novamente em instantes
+  ja: まだ使用中です。しばらくしてからお試しください
+  ru: "ещё используется, повторите чуть позже"
+  fr: "encore utilisé, réessayez dans un instant"
+  ko: "아직 사용 중, 잠시 후 다시 시도"
+  th: "ยังถูกใช้งานอยู่ ลองอีกครั้งในอีกสักครู่"
+fail.why_read_only:
+  en: read-only
+  zh-TW: 唯讀
+  zh-CN: 只读
+  de: schreibgeschützt
+  es: de solo lectura
+  pt-BR: somente leitura
+  ja: 読み取り専用
+  ru: "только для чтения"
+  fr: "lecture seule"
+  ko: "읽기 전용"
+  th: "อ่านอย่างเดียว"
+fail.why_too_long:
+  en: path too long
+  zh-TW: 路徑太長
+  zh-CN: 路径太长
+  de: Pfad zu lang
+  es: ruta demasiado larga
+  pt-BR: caminho longo demais
+  ja: パスが長すぎます
+  ru: "слишком длинный путь"
+  fr: "chemin trop long"
+  ko: "경로가 너무 김"
+  th: "พาธยาวเกินไป"
+fail.why_no_bin:
+  en: can't go to the Recycle Bin
+  zh-TW: 無法移到資源回收筒
+  zh-CN: 无法移到回收站
+  de: kann nicht in den Papierkorb verschoben werden
+  es: no se puede enviar a la Papelera de reciclaje
+  pt-BR: não pode ir para a Lixeira
+  ja: ごみ箱に移動できません
+  ru: "нельзя поместить в корзину"
+  fr: "ne peut pas aller dans la Corbeille"
+  ko: "휴지통으로 이동할 수 없음"
+  th: "ย้ายไปยังถังรีไซเคิลไม่ได้"
+fail.why_bad_name:
+  en: names the Recycle Bin can't take
+  zh-TW: 資源回收筒無法處理的名稱
+  zh-CN: 回收站无法处理的名称
+  de: Namen, die der Papierkorb nicht aufnehmen kann
+  es: nombres que la Papelera de reciclaje no admite
+  pt-BR: nomes que a Lixeira não aceita
+  ja: ごみ箱が受け付けない名前
+  ru: "имена, которые корзина не принимает"
+  fr: "noms que la Corbeille n'accepte pas"
+  ko: "휴지통에서 사용할 수 없는 이름"
+  th: "ชื่อที่ถังรีไซเคิลรับไม่ได้"
+fail.why_disk_full:
+  en: not enough space
+  zh-TW: 空間不足
+  zh-CN: 空间不足
+  de: nicht genug Speicherplatz
+  es: no hay espacio suficiente
+  pt-BR: espaço insuficiente
+  ja: 空き領域が足りません
+  ru: "недостаточно места"
+  fr: "espace insuffisant"
+  ko: "공간 부족"
+  th: "พื้นที่ไม่พอ"
+fail.why_too_big_for_drive:
+  en: FAT32 can't hold files over 4 GB
+  zh-TW: FAT32 無法存放超過 4 GB 的檔案
+  zh-CN: FAT32 无法存放超过 4 GB 的文件
+  de: FAT32 kann keine Dateien über 4 GB speichern
+  es: FAT32 no admite archivos de más de 4 GB
+  pt-BR: o FAT32 não aceita arquivos com mais de 4 GB
+  ja: FAT32 には 4 GB を超えるファイルを保存できません
+  ru: "FAT32 не поддерживает файлы больше 4 ГБ"
+  fr: "FAT32 n'accepte pas les fichiers de plus de 4 Go"
+  ko: "FAT32에는 4GB를 초과하는 파일을 저장할 수 없음"
+  th: "FAT32 เก็บไฟล์ที่ใหญ่กว่า 4 GB ไม่ได้"
+fail.why_name_taken:
+  en: an item with the same name appeared there meanwhile
+  zh-TW: 期間那裡出現了同名的項目
+  zh-CN: 期间那里出现了同名的项目
+  de: dort ist inzwischen ein Element mit gleichem Namen entstanden
+  es: mientras tanto apareció ahí un elemento con el mismo nombre
+  pt-BR: enquanto isso, apareceu ali um item com o mesmo nome
+  ja: その間に同じ名前の項目ができました
+  ru: "элемент с таким же именем тем временем появился там"
+  fr: "un élément du même nom est apparu entre-temps à cet endroit"
+  ko: "그 사이에 같은 이름의 항목이 생김"
+  th: "มีรายการชื่อเดียวกันโผล่ขึ้นมาที่นั่นระหว่างนี้"
+fail.why_properties_lost:
+  en: "properties the destination can't keep"
+  zh-TW: "有目的地無法保留的屬性"
+  zh-CN: "有目标位置无法保留的属性"
+  de: "Eigenschaften, die das Ziel nicht speichern kann"
+  es: "propiedades que el destino no puede conservar"
+  pt-BR: "propriedades que o destino não consegue manter"
+  ja: "宛先で保持できないプロパティ"
+  ru: "свойства, которые назначение не может сохранить"
+  fr: "propriétés que la destination ne peut pas conserver"
+  ko: "대상에서 유지할 수 없는 속성"
+  th: "คุณสมบัติที่ปลายทางเก็บไว้ไม่ได้"
+fail.why_offline:
+  en: network location unreachable
+  zh-TW: 無法連線到網路位置
+  zh-CN: 无法连接到网络位置
+  de: Netzwerkort nicht erreichbar
+  es: ubicación de red inaccesible
+  pt-BR: local de rede inacessível
+  ja: ネットワークの場所に接続できません
+  ru: "сетевое расположение недоступно"
+  fr: "emplacement réseau inaccessible"
+  ko: "네트워크 위치에 연결할 수 없음"
+  th: "เข้าถึงตำแหน่งเครือข่ายไม่ได้"
+fail.why_gone:
+  en: not found
+  zh-TW: 找不到
+  zh-CN: 找不到
+  de: nicht gefunden
+  es: no encontrado
+  pt-BR: não encontrado
+  ja: 見つかりません
+  ru: "не найдено"
+  fr: "introuvable"
+  ko: "찾을 수 없음"
+  th: "ไม่พบ"
+fail.why_other:
+  en: an unexpected error
+  zh-TW: 發生未預期的錯誤
+  zh-CN: 发生意外错误
+  de: ein unerwarteter Fehler
+  es: un error inesperado
+  pt-BR: um erro inesperado
+  ja: 予期しないエラー
+  ru: "непредвиденная ошибка"
+  fr: "une erreur inattendue"
+  ko: "예기치 않은 오류"
+  th: "ข้อผิดพลาดที่ไม่คาดคิด"
+fail.sentence_gap:
+  en: ". "
+  zh-TW: "。"
+  zh-CN: "。"
+  de: ". "
+  es: ". "
+  pt-BR: ". "
+  ja: "。"
+  ru: ". "
+  fr: ". "
+  ko: ". "
+  th: "."
+fail.hint_close:
+  en: "Close it there, then try again."
+  zh-TW: "請在該程式中關閉後再試一次。"
+  zh-CN: "请在该程序中关闭后再试一次。"
+  de: Schließen Sie es dort und versuchen Sie es erneut.
+  es: Ciérrelo allí y vuelva a intentarlo.
+  pt-BR: Feche-o lá e tente novamente.
+  ja: そちらで閉じてから、もう一度お試しください。
+  ru: "Закройте его там и повторите попытку."
+  fr: "Fermez-le à cet endroit, puis réessayez."
+  ko: "해당 프로그램에서 닫은 다음 다시 시도하세요."
+  th: "ปิดที่นั่นก่อน แล้วลองอีกครั้ง"
+fail.hint_permanent:
+  en: "Shift+Delete deletes it permanently."
+  zh-TW: "按 Shift+Delete 可永久刪除。"
+  zh-CN: "按 Shift+Delete 可永久删除。"
+  de: Mit Umschalt+Entf wird es endgültig gelöscht.
+  es: Mayús+Supr lo elimina permanentemente.
+  pt-BR: Shift+Delete exclui permanentemente.
+  ja: Shift+Delete で完全に削除できます。
+  ru: "Shift+Delete удаляет окончательно."
+  fr: "Shift+Suppr le supprime définitivement."
+  ko: "Shift+Delete를 누르면 영구적으로 삭제됩니다."
+  th: "กด Shift+Delete เพื่อลบถาวร"
+confirm.gap:
+  en: " "
+  zh-TW: ""
+  zh-CN: ""
+  de: " "
+  es: " "
+  pt-BR: " "
+  ja: ""
+  ru: " "
+  fr: " "
+  ko: " "
+  th: ""
+confirm.no_bin_one:
+  en: "“%{name}” is on a drive without a Recycle Bin, so it will be permanently deleted. This can't be undone."
+  zh-TW: "「%{name}」所在的磁碟沒有資源回收筒，會永久刪除，無法復原。"
+  zh-CN: "“%{name}”所在的磁盘没有回收站，将永久删除，无法恢复。"
+  de: "„%{name}“ befindet sich auf einem Laufwerk ohne Papierkorb und wird endgültig gelöscht. Dies kann nicht rückgängig gemacht werden."
+  es: "“%{name}” está en una unidad sin Papelera de reciclaje, por lo que se eliminará permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "“%{name}” está em uma unidade sem Lixeira, então será excluído permanentemente. Isso não pode ser desfeito."
+  ja: "「%{name}」はごみ箱のないドライブにあるため、完全に削除されます。この操作は元に戻せません。"
+  ru: "Элемент «%{name}» находится на диске без корзины, поэтому он будет удален окончательно. Это нельзя отменить."
+  fr: "« %{name} » se trouve sur un lecteur sans Corbeille ; il sera donc supprimé définitivement. Cette action est irréversible."
+  ko: "“%{name}”은(는) 휴지통이 없는 드라이브에 있으므로 영구적으로 삭제됩니다. 이 작업은 되돌릴 수 없습니다."
+  th: "“%{name}” อยู่บนไดรฟ์ที่ไม่มีถังรีไซเคิล จึงจะถูกลบถาวร ไม่สามารถเลิกทำได้"
+confirm.no_bin_many:
+  en: "%{count} items are on a drive without a Recycle Bin, so they will be permanently deleted. This can't be undone."
+  zh-TW: "有 %{count} 個項目所在的磁碟沒有資源回收筒，會永久刪除，無法復原。"
+  zh-CN: "有 %{count} 个项目所在的磁盘没有回收站，将永久删除，无法恢复。"
+  de: "%{count} Elemente befinden sich auf einem Laufwerk ohne Papierkorb und werden endgültig gelöscht. Dies kann nicht rückgängig gemacht werden."
+  es: "%{count} elementos están en una unidad sin Papelera de reciclaje, por lo que se eliminarán permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "%{count} itens estão em uma unidade sem Lixeira, então serão excluídos permanentemente. Isso não pode ser desfeito."
+  ja: "%{count} 個の項目はごみ箱のないドライブにあるため、完全に削除されます。この操作は元に戻せません。"
+  ru: "Элементы (%{count}) находятся на диске без корзины, поэтому они будут удалены окончательно. Это нельзя отменить."
+  fr: "%{count} éléments se trouvent sur un lecteur sans Corbeille ; ils seront donc supprimés définitivement. Cette action est irréversible."
+  ko: "항목 %{count}개가 휴지통이 없는 드라이브에 있으므로 영구적으로 삭제됩니다. 이 작업은 되돌릴 수 없습니다."
+  th: "%{count} รายการอยู่บนไดรฟ์ที่ไม่มีถังรีไซเคิล จึงจะถูกลบถาวร ไม่สามารถเลิกทำได้"
+confirm.too_big_one:
+  en: "“%{name}” is too big for the Recycle Bin, so it can only be deleted permanently. This can't be undone."
+  zh-TW: "「%{name}」太大，無法放進資源回收筒，只能永久刪除，無法復原。"
+  zh-CN: "“%{name}”太大，无法放入回收站，只能永久删除，无法恢复。"
+  de: "„%{name}“ ist zu groß für den Papierkorb und kann nur endgültig gelöscht werden. Dies kann nicht rückgängig gemacht werden."
+  es: "“%{name}” es demasiado grande para la Papelera de reciclaje, por lo que solo se puede eliminar permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "“%{name}” é grande demais para a Lixeira, então só pode ser excluído permanentemente. Isso não pode ser desfeito."
+  ja: "「%{name}」はごみ箱に入れるには大きすぎるため、完全に削除するしかありません。この操作は元に戻せません。"
+  ru: "Элемент «%{name}» слишком велик для корзины, поэтому его можно только удалить окончательно. Это нельзя отменить."
+  fr: "« %{name} » est trop volumineux pour la Corbeille ; il ne peut être supprimé que définitivement. Cette action est irréversible."
+  ko: "“%{name}”은(는) 휴지통에 넣기에는 너무 커서 영구적으로만 삭제할 수 있습니다. 이 작업은 되돌릴 수 없습니다."
+  th: "“%{name}” ใหญ่เกินกว่าจะใส่ในถังรีไซเคิล จึงลบได้แบบถาวรเท่านั้น ไม่สามารถเลิกทำได้"
+confirm.too_big_many:
+  en: "%{count} items are too big for the Recycle Bin, so they can only be deleted permanently. This can't be undone."
+  zh-TW: "有 %{count} 個項目太大，無法放進資源回收筒，只能永久刪除，無法復原。"
+  zh-CN: "有 %{count} 个项目太大，无法放入回收站，只能永久删除，无法恢复。"
+  de: "%{count} Elemente sind zu groß für den Papierkorb und können nur endgültig gelöscht werden. Dies kann nicht rückgängig gemacht werden."
+  es: "%{count} elementos son demasiado grandes para la Papelera de reciclaje, por lo que solo se pueden eliminar permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "%{count} itens são grandes demais para a Lixeira, então só podem ser excluídos permanentemente. Isso não pode ser desfeito."
+  ja: "%{count} 個の項目はごみ箱に入れるには大きすぎるため、完全に削除するしかありません。この操作は元に戻せません。"
+  ru: "Элементы (%{count}) слишком велики для корзины, поэтому их можно только удалить окончательно. Это нельзя отменить."
+  fr: "%{count} éléments sont trop volumineux pour la Corbeille ; ils ne peuvent être supprimés que définitivement. Cette action est irréversible."
+  ko: "항목 %{count}개가 휴지통에 넣기에는 너무 커서 영구적으로만 삭제할 수 있습니다. 이 작업은 되돌릴 수 없습니다."
+  th: "%{count} รายการใหญ่เกินกว่าจะใส่ในถังรีไซเคิล จึงลบได้แบบถาวรเท่านั้น ไม่สามารถเลิกทำได้"
+confirm.lossy_title:
+  en: "Some properties can't be kept"
+  zh-TW: "部分屬性無法保留"
+  zh-CN: "部分属性无法保留"
+  de: "Einige Eigenschaften können nicht beibehalten werden"
+  es: "Algunas propiedades no se pueden conservar"
+  pt-BR: "Algumas propriedades não podem ser mantidas"
+  ja: "一部のプロパティを保持できません"
+  ru: "Некоторые свойства не удастся сохранить"
+  fr: "Certaines propriétés ne peuvent pas être conservées"
+  ko: "일부 속성을 유지할 수 없습니다"
+  th: "บางคุณสมบัติเก็บไว้ไม่ได้"
+confirm.lossy_one:
+  en: "“%{name}” has properties that can't be copied to the destination."
+  zh-TW: "「%{name}」有些屬性無法複製到目的地。"
+  zh-CN: "“%{name}”有些属性无法复制到目标位置。"
+  de: "„%{name}“ hat Eigenschaften, die nicht an das Ziel kopiert werden können."
+  es: "“%{name}” tiene propiedades que no se pueden copiar al destino."
+  pt-BR: "“%{name}” tem propriedades que não podem ser copiadas para o destino."
+  ja: "「%{name}」には、宛先にコピーできないプロパティがあります。"
+  ru: "У «%{name}» есть свойства, которые нельзя скопировать в назначение."
+  fr: "« %{name} » a des propriétés qui ne peuvent pas être copiées vers la destination."
+  ko: "“%{name}”에는 대상으로 복사할 수 없는 속성이 있습니다."
+  th: "“%{name}” มีคุณสมบัติที่คัดลอกไปยังปลายทางไม่ได้"
+confirm.lossy_many:
+  en: "%{count} items have properties that can't be copied to the destination (%{names})."
+  zh-TW: "有 %{count} 個項目有些屬性無法複製到目的地（%{names}）。"
+  zh-CN: "有 %{count} 个项目有些属性无法复制到目标位置（%{names}）。"
+  de: "%{count} Elemente haben Eigenschaften, die nicht an das Ziel kopiert werden können (%{names})."
+  es: "%{count} elementos tienen propiedades que no se pueden copiar al destino (%{names})."
+  pt-BR: "%{count} itens têm propriedades que não podem ser copiadas para o destino (%{names})."
+  ja: "%{count} 個の項目には、宛先にコピーできないプロパティがあります（%{names}）。"
+  ru: "У элементов (%{count}) есть свойства, которые нельзя скопировать в назначение (%{names})."
+  fr: "%{count} éléments ont des propriétés qui ne peuvent pas être copiées vers la destination (%{names})."
+  ko: "항목 %{count}개에 대상으로 복사할 수 없는 속성이 있습니다(%{names})."
+  th: "%{count} รายการมีคุณสมบัติที่คัดลอกไปยังปลายทางไม่ได้ (%{names})"
+confirm.lossy_copy:
+  en: "Copy without them"
+  zh-TW: "不含這些屬性複製"
+  zh-CN: "不含这些属性复制"
+  de: "Ohne sie kopieren"
+  es: "Copiar sin ellas"
+  pt-BR: "Copiar sem elas"
+  ja: "プロパティなしでコピー"
+  ru: "Копировать без них"
+  fr: "Copier sans elles"
+  ko: "속성 없이 복사"
+  th: "คัดลอกโดยไม่มีคุณสมบัติเหล่านั้น"
+confirm.lossy_move:
+  en: "Move without them"
+  zh-TW: "不含這些屬性移動"
+  zh-CN: "不含这些属性移动"
+  de: "Ohne sie verschieben"
+  es: "Mover sin ellas"
+  pt-BR: "Mover sem elas"
+  ja: "プロパティなしで移動"
+  ru: "Переместить без них"
+  fr: "Déplacer sans elles"
+  ko: "속성 없이 이동"
+  th: "ย้ายโดยไม่มีคุณสมบัติเหล่านั้น"
+confirm.no_bin_others_one:
+  en: "The other item goes to the Recycle Bin."
+  zh-TW: "另外 %{count} 個項目會移到資源回收筒。"
+  zh-CN: "另外 %{count} 个项目将移到回收站。"
+  de: Das andere Element kommt in den Papierkorb.
+  es: El otro elemento va a la Papelera de reciclaje.
+  pt-BR: O outro item vai para a Lixeira.
+  ja: ほかの項目はごみ箱に移動します。
+  ru: "Другой элемент отправляется в корзину."
+  fr: "L'autre élément va dans la Corbeille."
+  ko: "나머지 항목은 휴지통으로 이동합니다."
+  th: "อีกรายการหนึ่งจะถูกย้ายไปยังถังรีไซเคิล"
+confirm.no_bin_others_other:
+  en: "The other %{count} items go to the Recycle Bin."
+  zh-TW: "另外 %{count} 個項目會移到資源回收筒。"
+  zh-CN: "另外 %{count} 个项目将移到回收站。"
+  de: Die anderen %{count} Elemente kommen in den Papierkorb.
+  es: Los otros %{count} elementos van a la Papelera de reciclaje.
+  pt-BR: Os outros %{count} itens vão para a Lixeira.
+  ja: ほかの %{count} 個の項目はごみ箱に移動します。
+  ru: "Остальные элементы (%{count}) отправляются в корзину."
+  fr: "Les %{count} autres éléments vont dans la Corbeille."
+  ko: "나머지 항목 %{count}개는 휴지통으로 이동합니다."
+  th: "อีก %{count} รายการจะถูกย้ายไปยังถังรีไซเคิล"
+ops.lossy_skipped_one:
+  en: "Skipped “%{name}”: the destination can't keep its properties"
+  zh-TW: "已略過「%{name}」：目的地無法保留它的屬性"
+  zh-CN: "已跳过“%{name}”：目标位置无法保留它的属性"
+  de: "„%{name}“ übersprungen: Das Ziel kann seine Eigenschaften nicht behalten"
+  es: "Se omitió «%{name}»: el destino no puede conservar sus propiedades"
+  pt-BR: "“%{name}” ignorado: o destino não consegue manter as propriedades dele"
+  ja: "「%{name}」をスキップしました: 宛先ではプロパティを保持できません"
+  ru: "Пропущен «%{name}»: назначение не может сохранить его свойства"
+  fr: "« %{name} » ignoré : la destination ne peut pas conserver ses propriétés"
+  ko: "“%{name}”을(를) 건너뛰었습니다. 대상에서 속성을 유지할 수 없습니다"
+  th: "ข้าม “%{name}”: ปลายทางเก็บคุณสมบัติของรายการนี้ไม่ได้"
+ops.lossy_skipped_many:
+  en: "Skipped %{count} items: the destination can't keep their properties (%{names})"
+  zh-TW: "已略過 %{count} 個項目：目的地無法保留它們的屬性（%{names}）"
+  zh-CN: "已跳过 %{count} 个项目：目标位置无法保留它们的属性（%{names}）"
+  de: "%{count} Elemente übersprungen: Das Ziel kann ihre Eigenschaften nicht behalten (%{names})"
+  es: "Se omitieron %{count} elementos: el destino no puede conservar sus propiedades (%{names})"
+  pt-BR: "%{count} itens ignorados: o destino não consegue manter as propriedades deles (%{names})"
+  ja: "%{count} 個の項目をスキップしました: 宛先ではプロパティを保持できません（%{names}）"
+  ru: "Пропущено элементов (%{count}): назначение не может сохранить их свойства (%{names})"
+  fr: "%{count} éléments ignorés : la destination ne peut pas conserver leurs propriétés (%{names})"
+  ko: "항목 %{count}개를 건너뛰었습니다. 대상에서 속성을 유지할 수 없습니다(%{names})"
+  th: "ข้าม %{count} รายการ: ปลายทางเก็บคุณสมบัติของรายการเหล่านี้ไม่ได้ (%{names})"
+ops.virtual_none:
+  en: "The program the files came from didn't hand them over"
+  zh-TW: "拖曳來源的程式沒有交出檔案"
+  zh-CN: "拖动来源的程序没有交出文件"
+  de: Das Programm, aus dem die Dateien stammen, hat sie nicht übergeben
+  es: El programa de origen de los archivos no los entregó
+  pt-BR: O programa de origem dos arquivos não os entregou
+  ja: ファイルの取得元のプログラムがファイルを渡しませんでした
+  ru: "Программа, из которой взяты файлы, не передала их"
+  fr: "Le programme d'où viennent les fichiers ne les a pas transmis"
+  ko: "파일을 가져온 프로그램에서 파일을 넘겨주지 않았습니다"
+  th: "โปรแกรมต้นทางของไฟล์ไม่ได้ส่งไฟล์มาให้"
+ops.drop_refused:
+  en: "This folder doesn't take what was dropped"
+  zh-TW: "這個資料夾不接受拖進來的內容"
+  zh-CN: "这个文件夹不接受拖进来的内容"
+  de: Dieser Ordner nimmt das Abgelegte nicht an
+  es: Esta carpeta no acepta lo que se soltó
+  pt-BR: Esta pasta não aceita o que foi solto
+  ja: このフォルダーはドロップされた内容を受け付けません
+  ru: "Эта папка не принимает то, что было перетащено"
+  fr: "Ce dossier n'accepte pas ce qui a été déposé"
+  ko: "이 폴더는 놓은 항목을 받을 수 없습니다"
+  th: "โฟลเดอร์นี้ไม่รับสิ่งที่วางลงมา"
+ops.virtual_failed:
+  en: "Couldn't get “%{name}” from the program it came from: %{error}"
+  zh-TW: "無法從來源程式取得「%{name}」：%{error}"
+  zh-CN: "无法从来源程序获取“%{name}”：%{error}"
+  de: "„%{name}“ konnte nicht vom Ursprungsprogramm abgerufen werden: %{error}"
+  es: "No se pudo obtener “%{name}” del programa de origen: %{error}"
+  pt-BR: "Não foi possível obter “%{name}” do programa de origem: %{error}"
+  ja: "取得元のプログラムから「%{name}」を取得できませんでした: %{error}"
+  ru: "Не удалось получить «%{name}» из программы, откуда он взят: %{error}"
+  fr: "Impossible d'obtenir « %{name} » du programme d'où il vient : %{error}"
+  ko: "원본 프로그램에서 “%{name}”을(를) 가져올 수 없습니다: %{error}"
+  th: "ดึง “%{name}” จากโปรแกรมต้นทางไม่สำเร็จ: %{error}"
+ops.crashed:
+  en: "Something went wrong inside Arke; nothing more was done"
+  zh-TW: "Arke 內部發生錯誤，已停止這項作業"
+  zh-CN: "Arke 内部出错，已停止此操作"
+  de: In Arke ist etwas schiefgelaufen; es wurde nichts weiter getan
+  es: Algo falló dentro de Arke; no se hizo nada más
+  pt-BR: Algo deu errado dentro do Arke; nada mais foi feito
+  ja: Arke 内部で問題が発生しました。それ以降の処理は行われていません
+  ru: "Внутри Arke что-то пошло не так; больше ничего не выполнено"
+  fr: "Un problème est survenu dans Arke ; rien de plus n'a été fait"
+  ko: "Arke 내부에서 문제가 발생했습니다. 더 이상 작업을 진행하지 않았습니다"
+  th: "เกิดข้อผิดพลาดภายใน Arke จึงไม่ได้ดำเนินการต่อ"
+error.command_failed:
+  en: "Couldn't run “%{name}”: %{error}"
+  zh-TW: 無法執行「%{name}」：%{error}
+  zh-CN: 无法运行“%{name}”：%{error}
+  de: "„%{name}“ konnte nicht ausgeführt werden: %{error}"
+  es: "No se pudo ejecutar “%{name}”: %{error}"
+  pt-BR: "Não foi possível executar “%{name}”: %{error}"
+  ja: "「%{name}」を実行できませんでした: %{error}"
+  ru: "Не удалось выполнить «%{name}»: %{error}"
+  fr: "Impossible d'exécuter « %{name} » : %{error}"
+  ko: "“%{name}”을(를) 실행할 수 없습니다: %{error}"
+  th: "เรียกใช้ “%{name}” ไม่สำเร็จ: %{error}"
+notice.address_copied:
+  en: Copied the address
+  zh-TW: 已複製位址
+  zh-CN: 已复制地址
+  de: Adresse kopiert
+  es: Dirección copiada
+  pt-BR: Endereço copiado
+  ja: アドレスをコピーしました
+  ru: "Адрес скопирован"
+  fr: "Adresse copiée"
+  ko: "주소를 복사했습니다"
+  th: "คัดลอกที่อยู่แล้ว"
+notice.paths_copied_one:
+  en: "Copied 1 path"
+  zh-TW: "已複製 %{count} 個路徑"
+  zh-CN: "已复制 %{count} 个路径"
+  de: 1 Pfad kopiert
+  es: 1 ruta copiada
+  pt-BR: 1 caminho copiado
+  ja: 1 個のパスをコピーしました
+  ru: "Скопирован 1 путь"
+  fr: "1 chemin copié"
+  ko: "경로 1개를 복사했습니다"
+  th: "คัดลอก 1 พาธแล้ว"
+notice.paths_copied_other:
+  en: "Copied %{count} paths"
+  zh-TW: "已複製 %{count} 個路徑"
+  zh-CN: "已复制 %{count} 个路径"
+  de: "%{count} Pfade kopiert"
+  es: "%{count} rutas copiadas"
+  pt-BR: "%{count} caminhos copiados"
+  ja: "%{count} 個のパスをコピーしました"
+  ru: "Скопировано путей: %{count}"
+  fr: "%{count} chemins copiés"
+  ko: "경로 %{count}개를 복사했습니다"
+  th: "คัดลอก %{count} พาธแล้ว"
+notice.recycled_one:
+  en: "Moved to Recycle Bin"
+  zh-TW: "已移到資源回收筒"
+  zh-CN: "已移到回收站"
+  de: In den Papierkorb verschoben
+  es: Movido a la Papelera de reciclaje
+  pt-BR: Movido para a Lixeira
+  ja: ごみ箱に移動しました
+  ru: "Перемещено в корзину"
+  fr: "Déplacé vers la Corbeille"
+  ko: "휴지통으로 이동했습니다"
+  th: "ย้ายไปยังถังรีไซเคิลแล้ว"
+notice.recycled_other:
+  en: "Moved %{count} items to Recycle Bin"
+  zh-TW: "已將 %{count} 個項目移到資源回收筒"
+  zh-CN: "已将 %{count} 个项目移到回收站"
+  de: "%{count} Elemente in den Papierkorb verschoben"
+  es: "%{count} elementos movidos a la Papelera de reciclaje"
+  pt-BR: "%{count} itens movidos para a Lixeira"
+  ja: "%{count} 個の項目をごみ箱に移動しました"
+  ru: "В корзину перемещено элементов: %{count}"
+  fr: "%{count} éléments déplacés vers la Corbeille"
+  ko: "항목 %{count}개를 휴지통으로 이동했습니다"
+  th: "ย้าย %{count} รายการไปยังถังรีไซเคิลแล้ว"
+error.open_failed:
+  en: "Couldn't open %{name}: %{error}"
+  zh-TW: 無法開啟 %{name}：%{error}
+  zh-CN: 无法打开 %{name}：%{error}
+  de: "%{name} konnte nicht geöffnet werden: %{error}"
+  es: "No se pudo abrir %{name}: %{error}"
+  pt-BR: "Não foi possível abrir %{name}: %{error}"
+  ja: "%{name} を開けませんでした: %{error}"
+  ru: "Не удалось открыть %{name}: %{error}"
+  fr: "Impossible d'ouvrir %{name} : %{error}"
+  ko: "%{name}을(를) 열 수 없습니다: %{error}"
+  th: "เปิด %{name} ไม่สำเร็จ: %{error}"
+error.links_not_copied:
+  en: "Links to folders aren't copied, so the original was kept"
+  zh-TW: 資料夾連結不會一起複製，所以保留了原本的項目
+  zh-CN: 文件夹链接不会一起复制，所以保留了原来的项目
+  de: Verknüpfungen zu Ordnern werden nicht kopiert, daher wurde das Original beibehalten
+  es: Los vínculos a carpetas no se copian, por lo que se conservó el original
+  pt-BR: Links para pastas não são copiados, por isso o original foi mantido
+  ja: フォルダーへのリンクはコピーされないため、元の項目を残しました
+  ru: "Ссылки на папки не копируются, поэтому оригинал сохранен"
+  fr: "Les liens vers des dossiers ne sont pas copiés ; l'original a donc été conservé"
+  ko: "폴더 링크는 복사되지 않으므로 원본을 남겨 두었습니다"
+  th: "ไม่คัดลอกลิงก์ที่ชี้ไปยังโฟลเดอร์ จึงเก็บต้นฉบับไว้"
+error.share_list:
+  en: "A server's shares can't be changed here"
+  zh-TW: 無法在這裡變更伺服器的共用資料夾
+  zh-CN: 无法在这里更改服务器的共享文件夹
+  de: Die Freigaben eines Servers können hier nicht geändert werden
+  es: Los recursos compartidos de un servidor no se pueden cambiar aquí
+  pt-BR: Os compartilhamentos de um servidor não podem ser alterados aqui
+  ja: サーバーの共有はここでは変更できません
+  ru: "Общие ресурсы сервера здесь изменить нельзя"
+  fr: "Les partages d'un serveur ne peuvent pas être modifiés ici"
+  ko: "서버의 공유는 여기에서 변경할 수 없습니다"
+  th: "ไม่สามารถเปลี่ยนการแชร์ของเซิร์ฟเวอร์ได้ที่นี่"
+error.open_blocked:
+  en: "%{error} (antivirus or company policy may be blocking it)"
+  zh-TW: "%{error}（可能被防毒軟體或公司政策擋住）"
+  zh-CN: "%{error}（可能被杀毒软件或公司策略拦截）"
+  de: "%{error} (möglicherweise blockieren Antivirensoftware oder Unternehmensrichtlinien)"
+  es: "%{error} (el antivirus o la directiva de la empresa pueden estar bloqueándolo)"
+  pt-BR: "%{error} (antivírus ou política da empresa pode estar bloqueando)"
+  ja: "%{error}（ウイルス対策ソフトまたは会社のポリシーによりブロックされている可能性があります）"
+  ru: "%{error} (возможно, блокирует антивирус или политика организации)"
+  fr: "%{error} (un antivirus ou une stratégie d'entreprise le bloque peut-être)"
+  ko: "%{error}(바이러스 백신 또는 회사 정책 때문에 차단되었을 수 있습니다)"
+  th: "%{error} (โปรแกรมป้องกันไวรัสหรือนโยบายขององค์กรอาจกำลังบล็อกอยู่)"
+# A file whose type Windows opens with Arke itself (#913): opening it would only start Arke again.
+error.opens_with_arke:
+  en: "Windows opens this type of file with Arke. Choose another app under Open with"
+  zh-TW: "Windows 設定用 Arke 開啟這類檔案。請在「開啟檔案的方式」選擇其他應用程式"
+  zh-CN: "Windows 设置为用 Arke 打开这类文件。请在“打开方式”中选择其他应用"
+  de: "Windows öffnet diesen Dateityp mit Arke. Wählen Sie unter „Öffnen mit“ eine andere App"
+  es: "Windows abre este tipo de archivo con Arke. Elija otra aplicación en Abrir con"
+  pt-BR: "O Windows abre este tipo de arquivo com o Arke. Escolha outro aplicativo em Abrir com"
+  ja: "Windows はこの種類のファイルを Arke で開くよう設定されています。[プログラムから開く] で別のアプリを選んでください"
+  ru: "Windows открывает файлы этого типа в Arke. Выберите другое приложение в меню «Открыть с помощью»"
+  fr: "Windows ouvre ce type de fichier avec Arke. Choisissez une autre application dans Ouvrir avec"
+  ko: "Windows가 이 형식의 파일을 Arke로 열도록 설정되어 있습니다. [연결 프로그램]에서 다른 앱을 선택하세요"
+  th: "Windows เปิดไฟล์ประเภทนี้ด้วย Arke เลือกแอปอื่นได้ใน เปิดด้วย"
+error.no_app:
+  en: "No app is set to open this type of file"
+  zh-TW: "沒有設定開啟這類檔案的應用程式"
+  zh-CN: "没有设置打开此类文件的应用"
+  de: "Für diesen Dateityp ist keine App festgelegt"
+  es: "No hay ninguna aplicación configurada para abrir este tipo de archivo"
+  pt-BR: "Nenhum aplicativo está definido para abrir este tipo de arquivo"
+  ja: "この種類のファイルを開くアプリが設定されていません"
+  ru: "Не задано приложение для открытия файлов этого типа"
+  fr: "Aucune application n'est définie pour ouvrir ce type de fichier"
+  ko: "이 형식의 파일을 열 앱이 설정되어 있지 않습니다"
+  th: "ไม่มีแอปที่ตั้งค่าให้เปิดไฟล์ชนิดนี้"
+error.no_terminal:
+  en: "No terminal app was found"
+  zh-TW: "找不到終端機應用程式"
+  zh-CN: "找不到终端应用"
+  de: "Es wurde keine Terminal-App gefunden"
+  es: "No se encontró ninguna aplicación de terminal"
+  pt-BR: "Nenhum aplicativo de terminal foi encontrado"
+  ja: "ターミナル アプリが見つかりません"
+  ru: "Приложение терминала не найдено"
+  fr: "Aucune application de terminal n'a été trouvée"
+  ko: "터미널 앱을 찾을 수 없습니다"
+  th: "ไม่พบแอปเทอร์มินัล"
+error.reveal_failed:
+  en: "Couldn't open File Explorer: %{error}"
+  zh-TW: 無法開啟檔案總管：%{error}
+  zh-CN: 无法打开文件资源管理器：%{error}
+  de: "Datei-Explorer konnte nicht geöffnet werden: %{error}"
+  es: "No se pudo abrir el Explorador de archivos: %{error}"
+  pt-BR: "Não foi possível abrir o Explorador de Arquivos: %{error}"
+  ja: "エクスプローラーを開けませんでした: %{error}"
+  ru: "Не удалось открыть Проводник: %{error}"
+  fr: "Impossible d'ouvrir l'Explorateur de fichiers : %{error}"
+  ko: "파일 탐색기를 열 수 없습니다: %{error}"
+  th: "เปิดตัวสำรวจไฟล์ไม่สำเร็จ: %{error}"
+error.system_menu_failed:
+  en: "Couldn't show the system menu: %{error}"
+  zh-TW: 無法顯示系統選單：%{error}
+  zh-CN: 无法显示系统菜单：%{error}
+  de: "Systemmenü konnte nicht angezeigt werden: %{error}"
+  es: "No se pudo mostrar el menú del sistema: %{error}"
+  pt-BR: "Não foi possível mostrar o menu do sistema: %{error}"
+  ja: "システム メニューを表示できませんでした: %{error}"
+  ru: "Не удалось показать системное меню: %{error}"
+  fr: "Impossible d'afficher le menu système : %{error}"
+  ko: "시스템 메뉴를 표시할 수 없습니다: %{error}"
+  th: "แสดงเมนูระบบไม่สำเร็จ: %{error}"
+error.path:
+  en: "%{path}: %{error}"
+  zh-TW: "%{path}：%{error}"
+  zh-CN: "%{path}：%{error}"
+  de: "%{path}: %{error}"
+  es: "%{path}: %{error}"
+  pt-BR: "%{path}: %{error}"
+  ja: "%{path}: %{error}"
+  ru: "%{path}: %{error}"
+  fr: "%{path} : %{error}"
+  ko: "%{path}: %{error}"
+  th: "%{path}: %{error}"
+extract.failed:
+  en: "Couldn't extract %{name}: %{error}"
+  zh-TW: "無法解壓縮 %{name}：%{error}"
+  zh-CN: "无法解压 %{name}：%{error}"
+  de: "%{name} konnte nicht extrahiert werden: %{error}"
+  es: "No se pudo extraer %{name}: %{error}"
+  pt-BR: "Não foi possível extrair %{name}: %{error}"
+  ja: "%{name} を展開できませんでした: %{error}"
+  ru: "Не удалось извлечь %{name}: %{error}"
+  fr: "Impossible d'extraire %{name} : %{error}"
+  ko: "%{name}의 압축을 풀 수 없습니다: %{error}"
+  th: "แตกไฟล์ %{name} ไม่สำเร็จ: %{error}"
+extract.windows10_format:
+  en: "Windows 10 doesn't support %{format} files"
+  zh-TW: "Windows 10 不支援 %{format} 格式"
+  zh-CN: "Windows 10 不支持 %{format} 格式"
+  de: "Windows 10 unterstützt keine %{format}-Dateien"
+  es: "Windows 10 no admite archivos %{format}"
+  pt-BR: "O Windows 10 não oferece suporte a arquivos %{format}"
+  ja: "Windows 10 は %{format} ファイルに対応していません"
+  ru: "Windows 10 не поддерживает файлы %{format}"
+  fr: "Windows 10 ne prend pas en charge les fichiers %{format}"
+  ko: "Windows 10은 %{format} 파일을 지원하지 않습니다"
+  th: "Windows 10 ไม่รองรับไฟล์ %{format}"
+extract.cancelled_one:
+  en: "Extraction cancelled (1 file extracted)"
+  zh-TW: "已取消解壓縮（已解出 %{count} 個檔案）"
+  zh-CN: "已取消解压（已解压 %{count} 个文件）"
+  de: Extraktion abgebrochen (1 Datei extrahiert)
+  es: Extracción cancelada (1 archivo extraído)
+  pt-BR: Extração cancelada (1 arquivo extraído)
+  ja: 展開を中止しました（1 個のファイルを展開済み）
+  ru: "Извлечение отменено (извлечен 1 файл)"
+  fr: "Extraction annulée (1 fichier extrait)"
+  ko: "압축 풀기가 취소되었습니다(파일 1개 압축 해제됨)"
+  th: "ยกเลิกการแตกไฟล์แล้ว (แตกไฟล์แล้ว 1 ไฟล์)"
+extract.cancelled_other:
+  en: "Extraction cancelled (%{count} files extracted)"
+  zh-TW: "已取消解壓縮（已解出 %{count} 個檔案）"
+  zh-CN: "已取消解压（已解压 %{count} 个文件）"
+  de: Extraktion abgebrochen (%{count} Dateien extrahiert)
+  es: Extracción cancelada (%{count} archivos extraídos)
+  pt-BR: Extração cancelada (%{count} arquivos extraídos)
+  ja: 展開を中止しました（%{count} 個のファイルを展開済み）
+  ru: "Извлечение отменено (извлечено файлов: %{count})"
+  fr: "Extraction annulée (%{count} fichiers extraits)"
+  ko: "압축 풀기가 취소되었습니다(파일 %{count}개 압축 해제됨)"
+  th: "ยกเลิกการแตกไฟล์แล้ว (แตกไฟล์แล้ว %{count} ไฟล์)"
+extract.done_one:
+  en: "Extracted 1 file"
+  zh-TW: "已解壓縮 %{count} 個檔案"
+  zh-CN: "已解压 %{count} 个文件"
+  de: 1 Datei extrahiert
+  es: 1 archivo extraído
+  pt-BR: 1 arquivo extraído
+  ja: 1 個のファイルを展開しました
+  ru: "Извлечен 1 файл"
+  fr: "1 fichier extrait"
+  ko: "파일 1개의 압축을 풀었습니다"
+  th: "แตกไฟล์แล้ว 1 ไฟล์"
+extract.done_other:
+  en: "Extracted %{count} files"
+  zh-TW: "已解壓縮 %{count} 個檔案"
+  zh-CN: "已解压 %{count} 个文件"
+  de: "%{count} Dateien extrahiert"
+  es: "%{count} archivos extraídos"
+  pt-BR: "%{count} arquivos extraídos"
+  ja: "%{count} 個のファイルを展開しました"
+  ru: "Извлечено файлов: %{count}"
+  fr: "%{count} fichiers extraits"
+  ko: "파일 %{count}개의 압축을 풀었습니다"
+  th: "แตกไฟล์แล้ว %{count} ไฟล์"
+extract.skipped_existing_one:
+  en: ", skipped 1 existing file"
+  zh-TW: "，略過 %{count} 個已存在的檔案"
+  zh-CN: "，跳过 %{count} 个已存在的文件"
+  de: ", 1 vorhandene Datei übersprungen"
+  es: ", 1 archivo existente omitido"
+  pt-BR: ", 1 arquivo existente ignorado"
+  ja: "、既存の 1 個のファイルをスキップしました"
+  ru: ", пропущен 1 существующий файл"
+  fr: ", 1 fichier existant ignoré"
+  ko: ", 이미 있는 파일 1개를 건너뛰었습니다"
+  th: ", ข้าม 1 ไฟล์ที่มีอยู่แล้ว"
+extract.skipped_existing_other:
+  en: ", skipped %{count} existing files"
+  zh-TW: "，略過 %{count} 個已存在的檔案"
+  zh-CN: "，跳过 %{count} 个已存在的文件"
+  de: ", %{count} vorhandene Dateien übersprungen"
+  es: ", %{count} archivos existentes omitidos"
+  pt-BR: ", %{count} arquivos existentes ignorados"
+  ja: "、既存の %{count} 個のファイルをスキップしました"
+  ru: ", пропущено существующих файлов: %{count}"
+  fr: ", %{count} fichiers existants ignorés"
+  ko: ", 이미 있는 파일 %{count}개를 건너뛰었습니다"
+  th: ", ข้าม %{count} ไฟล์ที่มีอยู่แล้ว"
+extract.skipped_unsafe_one:
+  en: ", skipped 1 unsafe or unsupported item"
+  zh-TW: "，略過 %{count} 個不安全或不支援的項目"
+  zh-CN: "，跳过 %{count} 个不安全或不支持的项目"
+  de: ", 1 unsicheres oder nicht unterstütztes Element übersprungen"
+  es: ", 1 elemento no seguro o no compatible omitido"
+  pt-BR: ", 1 item inseguro ou não suportado ignorado"
+  ja: "、安全でない、またはサポートされていない 1 個の項目をスキップしました"
+  ru: ", пропущен 1 небезопасный или неподдерживаемый элемент"
+  fr: ", 1 élément dangereux ou non pris en charge ignoré"
+  ko: ", 안전하지 않거나 지원되지 않는 항목 1개를 건너뛰었습니다"
+  th: ", ข้าม 1 รายการที่ไม่ปลอดภัยหรือไม่รองรับ"
+extract.skipped_unsafe_other:
+  en: ", skipped %{count} unsafe or unsupported items"
+  zh-TW: "，略過 %{count} 個不安全或不支援的項目"
+  zh-CN: "，跳过 %{count} 个不安全或不支持的项目"
+  de: ", %{count} unsichere oder nicht unterstützte Elemente übersprungen"
+  es: ", %{count} elementos no seguros o no compatibles omitidos"
+  pt-BR: ", %{count} itens inseguros ou não suportados ignorados"
+  ja: "、安全でない、またはサポートされていない %{count} 個の項目をスキップしました"
+  ru: ", пропущено небезопасных или неподдерживаемых элементов: %{count}"
+  fr: ", %{count} éléments dangereux ou non pris en charge ignorés"
+  ko: ", 안전하지 않거나 지원되지 않는 항목 %{count}개를 건너뛰었습니다"
+  th: ", ข้าม %{count} รายการที่ไม่ปลอดภัยหรือไม่รองรับ"
+# ─── Clipboard and file operations
+clip.failed:
+  en: "Couldn't put the files on the clipboard: %{error}"
+  zh-TW: 無法放到剪貼簿：%{error}
+  zh-CN: 无法放到剪贴板：%{error}
+  de: "Die Dateien konnten nicht in die Zwischenablage gelegt werden: %{error}"
+  es: "No se pudieron colocar los archivos en el Portapapeles: %{error}"
+  pt-BR: "Não foi possível colocar os arquivos na área de transferência: %{error}"
+  ja: "ファイルをクリップボードに置けませんでした: %{error}"
+  ru: "Не удалось поместить файлы в буфер обмена: %{error}"
+  fr: "Impossible de placer les fichiers dans le Presse-papiers : %{error}"
+  ko: "파일을 클립보드에 넣을 수 없습니다: %{error}"
+  th: "ใส่ไฟล์ลงในคลิปบอร์ดไม่สำเร็จ: %{error}"
+clip.empty:
+  en: There are no files on the clipboard
+  zh-TW: 剪貼簿裡沒有檔案
+  zh-CN: 剪贴板中没有文件
+  de: Die Zwischenablage enthält keine Dateien
+  es: No hay archivos en el Portapapeles
+  pt-BR: Não há arquivos na área de transferência
+  ja: クリップボードにファイルがありません
+  ru: "В буфере обмена нет файлов"
+  fr: "Il n'y a aucun fichier dans le Presse-papiers"
+  ko: "클립보드에 파일이 없습니다"
+  th: "ไม่มีไฟล์ในคลิปบอร์ด"
+clip.remote_too_large:
+  en: More than 512 MB can't be downloaded for the clipboard. Drag the items into a folder in Arke instead
+  zh-TW: 超過 512 MB 無法下載到剪貼簿，請改成把項目拖曳到 Arke 裡的資料夾
+  zh-CN: 超过 512 MB 无法下载到剪贴板，请改为把项目拖动到 Arke 中的文件夹
+  de: Mehr als 512 MB können nicht für die Zwischenablage heruntergeladen werden. Ziehen Sie die Elemente stattdessen in einen Ordner in Arke
+  es: No se pueden descargar más de 512 MB para el Portapapeles. Arrastre los elementos a una carpeta de Arke
+  pt-BR: Não é possível baixar mais de 512 MB para a área de transferência. Arraste os itens para uma pasta no Arke
+  ja: 512 MB を超えるとクリップボード用にダウンロードできません。項目を Arke のフォルダーにドラッグしてください
+  ru: "Более 512 МБ нельзя скачать в буфер обмена. Вместо этого перетащите элементы в папку в Arke"
+  fr: "Plus de 512 Mo ne peuvent pas être téléchargés pour le Presse-papiers. Faites plutôt glisser les éléments dans un dossier dans Arke"
+  ko: "512 MB를 넘는 항목은 클립보드용으로 다운로드할 수 없습니다. 대신 항목을 Arke의 폴더로 끌어 놓으세요"
+  th: "ดาวน์โหลดข้อมูลเกิน 512 MB ลงคลิปบอร์ดไม่ได้ ให้ลากรายการไปยังโฟลเดอร์ใน Arke แทน"
+clip.busy:
+  en: The clipboard is being used by another program
+  zh-TW: 剪貼簿正被其他程式使用
+  zh-CN: 剪贴板正被其他程序使用
+  de: Die Zwischenablage wird von einem anderen Programm verwendet
+  es: Otro programa está usando el Portapapeles
+  pt-BR: A área de transferência está sendo usada por outro programa
+  ja: クリップボードは別のプログラムが使用中です
+  ru: "Буфер обмена используется другой программой"
+  fr: "Le Presse-papiers est utilisé par un autre programme"
+  ko: "다른 프로그램에서 클립보드를 사용 중입니다"
+  th: "คลิปบอร์ดกำลังถูกใช้งานโดยโปรแกรมอื่น"
+clip.lock_failed:
+  en: "The clipboard isn't available right now; try again"
+  zh-TW: "剪貼簿暫時無法使用，請再試一次"
+  zh-CN: "剪贴板暂时无法使用，请重试"
+  de: Die Zwischenablage ist gerade nicht verfügbar; versuchen Sie es erneut
+  es: El Portapapeles no está disponible ahora; inténtelo de nuevo
+  pt-BR: A área de transferência não está disponível agora; tente novamente
+  ja: クリップボードは現在使用できません。もう一度お試しください
+  ru: "Буфер обмена сейчас недоступен; повторите попытку"
+  fr: "Le Presse-papiers n'est pas disponible pour le moment ; réessayez"
+  ko: "클립보드를 지금은 사용할 수 없습니다. 다시 시도하세요"
+  th: "ขณะนี้ใช้คลิปบอร์ดไม่ได้ ลองอีกครั้ง"
+ops.same_folder:
+  en: Both panes show the same folder
+  zh-TW: "兩個窗格是同一個資料夾"
+  zh-CN: "两个窗格是同一个文件夹"
+  de: Beide Bereiche zeigen denselben Ordner
+  es: Ambos paneles muestran la misma carpeta
+  pt-BR: Os dois painéis mostram a mesma pasta
+  ja: 両方のペインが同じフォルダーを表示しています
+  ru: "В обеих панелях показана одна и та же папка"
+  fr: "Les deux volets affichent le même dossier"
+  ko: "두 창이 같은 폴더를 표시하고 있습니다"
+  th: "ทั้งสองบานหน้าต่างแสดงโฟลเดอร์เดียวกัน"
+ops.new_folder_name:
+  en: New folder
+  zh-TW: 新增資料夾
+  zh-CN: 新建文件夹
+  de: Neuer Ordner
+  es: Nueva carpeta
+  pt-BR: Nova pasta
+  ja: 新しいフォルダー
+  ru: "Новая папка"
+  fr: "Nouveau dossier"
+  ko: "새 폴더"
+  th: "โฟลเดอร์ใหม่"
+ops.new_text_file_name:
+  en: New Text Document
+  zh-TW: 新增文字文件
+  zh-CN: 新建文本文档
+  de: Neues Textdokument
+  es: Nuevo documento de texto
+  pt-BR: Novo Documento de Texto
+  ja: 新しいテキスト ドキュメント
+  ru: "Новый текстовый документ"
+  fr: "Nouveau document texte"
+  ko: "새 텍스트 문서"
+  th: "เอกสารข้อความใหม่"
+ops.pasted_name:
+  en: Pasted
+  zh-TW: 貼上
+  zh-CN: 粘贴
+  de: Eingefügt
+  es: Pegado
+  pt-BR: Colado
+  ja: 貼り付け
+  ru: "Вставлено"
+  fr: "Collé"
+  ko: "붙여넣기"
+  th: "ที่วาง"
+ops.new_shortcut_name:
+  en: New Shortcut
+  zh-TW: 新增捷徑
+  zh-CN: 新建快捷方式
+  de: Neue Verknüpfung
+  es: Nuevo acceso directo
+  pt-BR: Novo atalho
+  ja: 新しいショートカット
+  ru: "Новый ярлык"
+  fr: "Nouveau raccourci"
+  ko: "새 바로 가기"
+  th: "ทางลัดใหม่"
+ops.new_file_of_type:
+  en: New %{kind}
+  zh-TW: 新增 %{kind}
+  zh-CN: 新建 %{kind}
+  de: "%{kind} (neu)"
+  es: Nuevo %{kind}
+  pt-BR: Novo %{kind}
+  ja: 新規 %{kind}
+  ru: "Новый: %{kind}"
+  fr: "Nouveau %{kind}"
+  ko: "새 %{kind}"
+  th: "%{kind} ใหม่"
+ops.failed:
+  en: "%{op} failed: %{error}"
+  zh-TW: "%{op}失敗：%{error}"
+  zh-CN: "%{op}失败：%{error}"
+  de: "%{op} fehlgeschlagen: %{error}"
+  es: "Error en %{op}: %{error}"
+  pt-BR: "%{op} falhou: %{error}"
+  ja: "%{op}に失敗しました: %{error}"
+  ru: "%{op}: сбой — %{error}"
+  fr: "%{op} : échec (%{error})"
+  ko: "%{op} 실패: %{error}"
+  th: "%{op} ไม่สำเร็จ: %{error}"
+ops.cancelled:
+  en: "%{op} cancelled"
+  zh-TW: 已取消%{op}
+  zh-CN: 已取消%{op}
+  de: "%{op} abgebrochen"
+  es: "%{op} cancelado"
+  pt-BR: "%{op} cancelado"
+  ja: "%{op}をキャンセルしました"
+  ru: "%{op}: отменено"
+  fr: "%{op} : annulé"
+  ko: "%{op} 취소됨"
+  th: "ยกเลิก%{op}แล้ว"
+undo.nothing:
+  en: "Nothing to undo"
+  zh-TW: "沒有可以復原的操作"
+  zh-CN: "没有可撤销的操作"
+  de: Nichts zum Rückgängigmachen
+  es: Nada que deshacer
+  pt-BR: Nada para desfazer
+  ja: 元に戻す操作はありません
+  ru: "Нечего отменять"
+  fr: "Rien à annuler"
+  ko: "실행 취소할 작업이 없습니다"
+  th: "ไม่มีสิ่งที่ต้องเลิกทำ"
+undo.missing:
+  en: "Can't undo: %{name} is no longer there"
+  zh-TW: "找不到「%{name}」了，無法復原"
+  zh-CN: "找不到“%{name}”了，无法撤销"
+  de: "Rückgängig nicht möglich: %{name} ist nicht mehr vorhanden"
+  es: "No se puede deshacer: %{name} ya no está"
+  pt-BR: "Não é possível desfazer: %{name} não está mais lá"
+  ja: "元に戻せません: %{name} は既にありません"
+  ru: "Не удается отменить: %{name} больше нет на месте"
+  fr: "Impossible d'annuler : %{name} n'est plus là"
+  ko: "실행 취소할 수 없습니다. %{name}이(가) 더 이상 없습니다"
+  th: "เลิกทำไม่ได้: ไม่พบ %{name} อีกแล้ว"
+undo.unsupported:
+  en: "Undo isn't available here"
+  zh-TW: "這裡不能復原"
+  zh-CN: "此处无法撤销"
+  de: Rückgängig ist hier nicht verfügbar
+  es: Deshacer no está disponible aquí
+  pt-BR: Desfazer não está disponível aqui
+  ja: ここでは元に戻せません
+  ru: "Отмена здесь недоступна"
+  fr: "L'annulation n'est pas disponible ici"
+  ko: "여기에서는 실행 취소를 사용할 수 없습니다"
+  th: "ไม่สามารถเลิกทำได้ที่นี่"
+op.undo:
+  en: Undo
+  zh-TW: 復原
+  zh-CN: 撤销
+  de: Rückgängig
+  es: Deshacer
+  pt-BR: Desfazer
+  ja: 元に戻す
+  ru: "Отменить"
+  fr: "Annuler"
+  ko: "실행 취소"
+  th: "เลิกทำ"
+toast.compressing:
+  en: "Compressing %{name}"
+  zh-TW: "正在壓縮 %{name}"
+  zh-CN: "正在压缩 %{name}"
+  de: "%{name} wird komprimiert"
+  es: Comprimiendo %{name}
+  pt-BR: Compactando %{name}
+  ja: "%{name} を圧縮中"
+  ru: "Сжатие %{name}"
+  fr: "Compression de %{name}"
+  ko: "%{name} 압축하는 중"
+  th: "กำลังบีบอัด %{name}"
+compress.done_one:
+  en: "Compressed 1 file into “%{name}”"
+  zh-TW: "已把 %{count} 個檔案壓縮成「%{name}」"
+  zh-CN: "已将 %{count} 个文件压缩为“%{name}”"
+  de: 1 Datei in „%{name}“ komprimiert
+  es: 1 archivo comprimido en “%{name}”
+  pt-BR: 1 arquivo compactado em “%{name}”
+  ja: 1 個のファイルを「%{name}」に圧縮しました
+  ru: "1 файл сжат в «%{name}»"
+  fr: "1 fichier compressé dans « %{name} »"
+  ko: "파일 1개를 “%{name}”(으)로 압축했습니다"
+  th: "บีบอัด 1 ไฟล์เป็น “%{name}” แล้ว"
+compress.done_other:
+  en: "Compressed %{count} files into “%{name}”"
+  zh-TW: "已把 %{count} 個檔案壓縮成「%{name}」"
+  zh-CN: "已将 %{count} 个文件压缩为“%{name}”"
+  de: "%{count} Dateien in „%{name}“ komprimiert"
+  es: "%{count} archivos comprimidos en “%{name}”"
+  pt-BR: "%{count} arquivos compactados em “%{name}”"
+  ja: "%{count} 個のファイルを「%{name}」に圧縮しました"
+  ru: "Файлов сжато в «%{name}»: %{count}"
+  fr: "%{count} fichiers compressés dans « %{name} »"
+  ko: "파일 %{count}개를 “%{name}”(으)로 압축했습니다"
+  th: "บีบอัด %{count} ไฟล์เป็น “%{name}” แล้ว"
+compress.cancelled:
+  en: "Compression cancelled; the partial file was removed"
+  zh-TW: "已取消壓縮，未完成的檔案已刪除"
+  zh-CN: "已取消压缩，未完成的文件已删除"
+  de: Komprimierung abgebrochen; die unvollständige Datei wurde entfernt
+  es: Compresión cancelada; se quitó el archivo parcial
+  pt-BR: Compactação cancelada; o arquivo parcial foi removido
+  ja: 圧縮をキャンセルしました。作成途中のファイルは削除されました
+  ru: "Сжатие отменено; неполный файл удален"
+  fr: "Compression annulée ; le fichier partiel a été supprimé"
+  ko: "압축이 취소되었습니다. 만들던 파일은 삭제되었습니다"
+  th: "ยกเลิกการบีบอัดแล้ว ลบไฟล์ที่ทำค้างไว้แล้ว"
+compress.skipped:
+  en: " (skipped %{count}: links or unreadable)"
+  zh-TW: "（略過 %{count} 項：連結或讀不到）"
+  zh-CN: "（跳过 %{count} 项：链接或无法读取）"
+  de: " (%{count} übersprungen: Links oder nicht lesbar)"
+  es: " (%{count} omitidos: vínculos o ilegibles)"
+  pt-BR: " (%{count} ignorados: links ou ilegíveis)"
+  ja: "（%{count} 個スキップ: リンクまたは読み取り不可）"
+  ru: " (пропущено: %{count} — ссылки или нечитаемые)"
+  fr: " (%{count} ignoré(s) : liens ou illisibles)"
+  ko: " (%{count}개 건너뜀: 링크이거나 읽을 수 없음)"
+  th: " (ข้าม %{count}: เป็นลิงก์หรืออ่านไม่ได้)"
+compress.failed:
+  en: "Couldn't compress %{name}: %{error}"
+  zh-TW: "無法壓縮 %{name}：%{error}"
+  zh-CN: "无法压缩 %{name}：%{error}"
+  de: "%{name} konnte nicht komprimiert werden: %{error}"
+  es: "No se pudo comprimir %{name}: %{error}"
+  pt-BR: "Não foi possível compactar %{name}: %{error}"
+  ja: "%{name} を圧縮できませんでした: %{error}"
+  ru: "Не удалось сжать %{name}: %{error}"
+  fr: "Impossible de compresser %{name} : %{error}"
+  ko: "%{name}을(를) 압축할 수 없습니다: %{error}"
+  th: "บีบอัด %{name} ไม่สำเร็จ: %{error}"
+op.extract:
+  en: "Extract"
+  zh-TW: "解壓縮"
+  zh-CN: "解压"
+  de: Extrahieren
+  es: Extraer
+  pt-BR: Extrair
+  ja: 展開
+  ru: "Извлечь"
+  fr: "Extraire"
+  ko: "압축 풀기"
+  th: "แตกไฟล์"
+op.compress:
+  en: "Compress"
+  zh-TW: "壓縮"
+  zh-CN: "压缩"
+  de: Komprimieren
+  es: Comprimir
+  pt-BR: Compactar
+  ja: 圧縮
+  ru: "Сжать"
+  fr: "Compresser"
+  ko: "압축"
+  th: "บีบอัด"
+op.copy:
+  en: Copy
+  zh-TW: 複製
+  zh-CN: 复制
+  de: Kopieren
+  es: Copiar
+  pt-BR: Copiar
+  ja: コピー
+  ru: "Копировать"
+  fr: "Copier"
+  ko: "복사"
+  th: "คัดลอก"
+op.move:
+  en: Move
+  zh-TW: 移動
+  zh-CN: 移动
+  de: Verschieben
+  es: Mover
+  pt-BR: Mover
+  ja: 移動
+  ru: "Переместить"
+  fr: "Déplacer"
+  ko: "이동"
+  th: "ย้าย"
+op.recycle:
+  en: "Move to Recycle Bin"
+  zh-TW: "移到資源回收筒"
+  zh-CN: "移到回收站"
+  de: In den Papierkorb verschieben
+  es: Mover a la Papelera de reciclaje
+  pt-BR: Mover para a Lixeira
+  ja: ごみ箱に移動
+  ru: "Переместить в корзину"
+  fr: "Déplacer vers la Corbeille"
+  ko: "휴지통으로 이동"
+  th: "ย้ายไปยังถังรีไซเคิล"
+op.delete_permanently:
+  en: Permanent delete
+  zh-TW: 永久刪除
+  zh-CN: 永久删除
+  de: Endgültig löschen
+  es: Eliminación permanente
+  pt-BR: Exclusão permanente
+  ja: 完全に削除
+  ru: "Удалить окончательно"
+  fr: "Suppression définitive"
+  ko: "영구 삭제"
+  th: "ลบถาวร"
+op.rename:
+  en: Rename
+  zh-TW: 重新命名
+  zh-CN: 重命名
+  de: Umbenennen
+  es: Cambiar nombre
+  pt-BR: Renomear
+  ja: 名前の変更
+  ru: "Переименовать"
+  fr: "Renommer"
+  ko: "이름 바꾸기"
+  th: "เปลี่ยนชื่อ"
+op.new_folder:
+  en: New folder
+  zh-TW: 新增資料夾
+  zh-CN: 新建文件夹
+  de: Neuer Ordner
+  es: Nueva carpeta
+  pt-BR: Nova pasta
+  ja: 新しいフォルダー
+  ru: "Новая папка"
+  fr: "Nouveau dossier"
+  ko: "새 폴더"
+  th: "โฟลเดอร์ใหม่"
+op.new_file:
+  en: New file
+  zh-TW: 新增檔案
+  zh-CN: 新建文件
+  de: Neue Datei
+  es: Nuevo archivo
+  pt-BR: Novo arquivo
+  ja: 新しいファイル
+  ru: "Новый файл"
+  fr: "Nouveau fichier"
+  ko: "새 파일"
+  th: "ไฟล์ใหม่"
+op.paste:
+  en: Paste
+  zh-TW: 貼上
+  zh-CN: 粘贴
+  de: Einfügen
+  es: Pegar
+  pt-BR: Colar
+  ja: 貼り付け
+  ru: "Вставить"
+  fr: "Coller"
+  ko: "붙여넣기"
+  th: "วาง"
+eject.done:
+  en: "%{name} can be safely removed"
+  zh-TW: 可以安全地移除 %{name} 了
+  zh-CN: 现在可以安全地移除 %{name} 了
+  de: "%{name} kann jetzt sicher entfernt werden"
+  es: "%{name} se puede quitar con seguridad"
+  pt-BR: "%{name} pode ser removido com segurança"
+  ja: "%{name} を安全に取り外せます"
+  ru: "%{name} можно безопасно извлечь"
+  fr: "%{name} peut être retiré en toute sécurité"
+  ko: "%{name}을(를) 안전하게 제거할 수 있습니다"
+  th: "ถอด %{name} ได้อย่างปลอดภัยแล้ว"
+eject.failed:
+  en: "Couldn't eject %{name}: %{error}"
+  zh-TW: 無法退出 %{name}：%{error}
+  zh-CN: 无法弹出 %{name}：%{error}
+  de: "%{name} konnte nicht ausgeworfen werden: %{error}"
+  es: "No se pudo expulsar %{name}: %{error}"
+  pt-BR: "Não foi possível ejetar %{name}: %{error}"
+  ja: "%{name} を取り出せませんでした: %{error}"
+  ru: "Не удалось извлечь %{name}: %{error}"
+  fr: "Impossible d'éjecter %{name} : %{error}"
+  ko: "%{name}을(를) 꺼낼 수 없습니다: %{error}"
+  th: "ถอด %{name} ไม่สำเร็จ: %{error}"
+eject.busy:
+  en: it's in use; close the programs using it and try again
+  zh-TW: "裝置正在使用中，請關閉使用它的程式後再試一次"
+  zh-CN: 设备正在使用中，请关闭正在使用它的程序后重试
+  de: Es wird verwendet; schließen Sie die Programme, die es nutzen, und versuchen Sie es erneut
+  es: está en uso; cierre los programas que lo usan y vuelva a intentarlo
+  pt-BR: está em uso; feche os programas que o usam e tente novamente
+  ja: 使用中です。使用しているプログラムを閉じてから、もう一度お試しください
+  ru: "он используется; закройте использующие его программы и повторите попытку"
+  fr: "il est utilisé ; fermez les programmes qui l'utilisent et réessayez"
+  ko: "사용 중입니다. 사용 중인 프로그램을 닫고 다시 시도하세요"
+  th: "กำลังถูกใช้งานอยู่ ปิดโปรแกรมที่ใช้อยู่แล้วลองอีกครั้ง"
+eject.busy_by:
+  en: "%{name} is using it"
+  zh-TW: 「%{name}」正在使用它
+  zh-CN: “%{name}”正在使用它
+  de: "%{name} verwendet es"
+  es: "%{name} lo está usando"
+  pt-BR: "%{name} está usando"
+  ja: "%{name} が使用中です"
+  ru: "его использует %{name}"
+  fr: "%{name} l'utilise"
+  ko: "%{name}에서 사용 중입니다"
+  th: "%{name} กำลังใช้งานอยู่"
+eject.with_windows:
+  en: "Eject with Windows…"
+  zh-TW: 改用 Windows 退出…
+  zh-CN: 改用 Windows 弹出…
+  de: "Mit Windows auswerfen…"
+  es: "Expulsar con Windows…"
+  pt-BR: "Ejetar com o Windows…"
+  ja: "Windows で取り出す…"
+  ru: "Извлечь средствами Windows…"
+  fr: "Éjecter avec Windows…"
+  ko: "Windows로 꺼내기…"
+  th: "นำออกด้วย Windows…"
+eject.not_found:
+  en: couldn't find the device for this drive
+  zh-TW: "找不到這個磁碟機對應的裝置"
+  zh-CN: 找不到此驱动器对应的设备
+  de: Das Gerät für dieses Laufwerk wurde nicht gefunden
+  es: no se encontró el dispositivo de esta unidad
+  pt-BR: não foi possível encontrar o dispositivo desta unidade
+  ja: このドライブのデバイスが見つかりません
+  ru: "не удалось найти устройство для этого диска"
+  fr: "impossible de trouver le périphérique de ce lecteur"
+  ko: "이 드라이브의 장치를 찾을 수 없습니다"
+  th: "ไม่พบอุปกรณ์ของไดรฟ์นี้"
+eject.not_drive:
+  en: only drives can be ejected
+  zh-TW: 只能退出磁碟
+  zh-CN: 只能弹出驱动器
+  de: Nur Laufwerke können ausgeworfen werden
+  es: solo se pueden expulsar unidades
+  pt-BR: somente unidades podem ser ejetadas
+  ja: 取り出せるのはドライブのみです
+  ru: "извлекать можно только диски"
+  fr: "seuls les lecteurs peuvent être éjectés"
+  ko: "드라이브만 꺼낼 수 있습니다"
+  th: "นำออกได้เฉพาะไดรฟ์เท่านั้น"
+toast.retry:
+  en: Retry
+  zh-TW: 重試
+  zh-CN: 重试
+  de: Wiederholen
+  es: Reintentar
+  pt-BR: Tentar novamente
+  ja: 再試行
+  ru: "Повторить"
+  fr: "Réessayer"
+  ko: "다시 시도"
+  th: "ลองอีกครั้ง"
+toast.failures_show:
+  en: "Show all %{count}"
+  zh-TW: "顯示全部 %{count} 項"
+  zh-CN: "显示全部 %{count} 项"
+  de: "Alle %{count} anzeigen"
+  es: "Mostrar los %{count}"
+  pt-BR: "Mostrar todos (%{count})"
+  ja: "%{count} 件すべて表示"
+  ru: "Показать все (%{count})"
+  fr: "Tout afficher (%{count})"
+  ko: "%{count}개 모두 표시"
+  th: "แสดงทั้งหมด %{count} รายการ"
+toast.failures_hide:
+  en: Hide list
+  zh-TW: 收合清單
+  zh-CN: 收起列表
+  de: Liste ausblenden
+  es: Ocultar lista
+  pt-BR: Ocultar lista
+  ja: 一覧を閉じる
+  ru: "Скрыть список"
+  fr: "Masquer la liste"
+  ko: "목록 숨기기"
+  th: "ซ่อนรายการ"
+toast.open_default:
+  en: Open with default app
+  zh-TW: 用預設應用程式開啟
+  zh-CN: 用默认应用打开
+  de: Mit Standard-App öffnen
+  es: Abrir con la aplicación predeterminada
+  pt-BR: Abrir com o app padrão
+  ja: 既定のアプリで開く
+  ru: "Открыть в приложении по умолчанию"
+  fr: "Ouvrir avec l'application par défaut"
+  ko: "기본 앱으로 열기"
+  th: "เปิดด้วยแอปเริ่มต้น"
+toast.login:
+  en: Sign in…
+  zh-TW: 登入…
+  zh-CN: 登录…
+  de: Anmelden…
+  es: Iniciar sesión…
+  pt-BR: Entrar…
+  ja: サインイン…
+  ru: "Войти…"
+  fr: "Se connecter…"
+  ko: "로그인…"
+  th: "ลงชื่อเข้าใช้…"
+toast.unlock:
+  en: Unlock…
+  zh-TW: 解除鎖定…
+  zh-CN: 解除锁定…
+  de: Entsperren…
+  es: Desbloquear…
+  pt-BR: Desbloquear…
+  ja: ロック解除…
+  ru: "Разблокировать…"
+  fr: "Déverrouiller…"
+  ko: "잠금 해제…"
+  th: "ปลดล็อก…"
+error.drive_locked:
+  en: "This drive is locked by BitLocker. Unlock it to see what is on it."
+  zh-TW: 這個磁碟機已被 BitLocker 鎖定。解除鎖定後才能看到裡面的內容。
+  zh-CN: 此驱动器已被 BitLocker 锁定。解除锁定后才能查看其中的内容。
+  de: "Dieses Laufwerk ist durch BitLocker gesperrt. Entsperren Sie es, um den Inhalt zu sehen."
+  es: "Esta unidad está bloqueada por BitLocker. Desbloquéala para ver su contenido."
+  pt-BR: "Esta unidade está bloqueada pelo BitLocker. Desbloqueie-a para ver o conteúdo."
+  ja: "このドライブは BitLocker でロックされています。ロックを解除すると中身を表示できます。"
+  ru: "Этот диск заблокирован BitLocker. Разблокируйте его, чтобы увидеть содержимое."
+  fr: "Ce lecteur est verrouillé par BitLocker. Déverrouillez-le pour voir son contenu."
+  ko: "이 드라이브는 BitLocker로 잠겨 있습니다. 잠금을 해제하면 내용을 볼 수 있습니다."
+  th: "ไดรฟ์นี้ถูกล็อกด้วย BitLocker ปลดล็อกเพื่อดูสิ่งที่อยู่ในไดรฟ์"
+# A folder Windows keeps for itself, whose permissions refuse the user (System Volume
+# Information, WindowsApps, the Windows folder...): no access is offered (#1085).
+error.folder_protected:
+  en: "Windows doesn't allow opening this folder. File Explorer can't open it either."
+  zh-TW: "Windows 不允許開啟這個資料夾，檔案總管也無法開啟。"
+  zh-CN: "Windows 不允许打开此文件夹，文件资源管理器也无法打开。"
+  de: "Windows lässt das Öffnen dieses Ordners nicht zu. Auch der Datei-Explorer kann ihn nicht öffnen."
+  es: "Windows no permite abrir esta carpeta. El Explorador de archivos tampoco puede abrirla."
+  pt-BR: "O Windows não permite abrir esta pasta. O Explorador de Arquivos também não consegue abri-la."
+  ja: "Windows はこのフォルダーを開くことを許可していません。エクスプローラーでも開けません。"
+  ru: "Windows не позволяет открыть эту папку. Проводник тоже не может её открыть."
+  fr: "Windows ne permet pas d'ouvrir ce dossier. L'Explorateur de fichiers ne peut pas l'ouvrir non plus."
+  ko: "Windows에서 이 폴더를 열 수 없게 되어 있습니다. 파일 탐색기에서도 열 수 없습니다."
+  th: "Windows ไม่อนุญาตให้เปิดโฟลเดอร์นี้ และ File Explorer ก็เปิดไม่ได้เช่นกัน"
+# "Get access permanently" failed for another reason than a "no" at the prompt (#1085).
+error.get_access_failed:
+  en: "Couldn't get access to %{name}: %{error}"
+  zh-TW: 無法取得 %{name} 的存取權：%{error}
+  zh-CN: 无法获取 %{name} 的访问权限：%{error}
+  de: "Zugriff auf %{name} konnte nicht erteilt werden: %{error}"
+  es: "No se pudo obtener acceso a %{name}: %{error}"
+  pt-BR: "Não foi possível obter acesso a %{name}: %{error}"
+  ja: "%{name} へのアクセス許可を取得できませんでした: %{error}"
+  ru: "Не удалось получить доступ к %{name}: %{error}"
+  fr: "Impossible d'obtenir l'accès à %{name} : %{error}"
+  ko: "%{name}에 대한 액세스 권한을 얻을 수 없습니다: %{error}"
+  th: "รับสิทธิ์เข้าถึง %{name} ไม่สำเร็จ: %{error}"
+error.auto_retry:
+  en: " · Opens automatically when the server is back"
+  zh-TW: " · 伺服器恢復連線後會自動開啟"
+  zh-CN: " · 服务器恢复后会自动打开"
+  de: " · Öffnet automatisch, sobald der Server wieder erreichbar ist"
+  es: " · Se abre automáticamente cuando el servidor vuelva"
+  pt-BR: " · Abre automaticamente quando o servidor voltar"
+  ja: " · サーバーが復旧すると自動的に開きます"
+  ru: " · Откроется автоматически, когда сервер вернется"
+  fr: " · S'ouvre automatiquement au retour du serveur"
+  ko: " · 서버가 다시 연결되면 자동으로 열립니다"
+  th: " · จะเปิดอัตโนมัติเมื่อเซิร์ฟเวอร์กลับมาใช้งานได้"
+recycle.title:
+  en: "Recycle Bin"
+  zh-TW: "資源回收筒"
+  zh-CN: "回收站"
+  de: Papierkorb
+  es: Papelera de reciclaje
+  pt-BR: Lixeira
+  ja: ごみ箱
+  ru: "Корзина"
+  fr: "Corbeille"
+  ko: "휴지통"
+  th: "ถังรีไซเคิล"
+recycle.search_placeholder:
+  en: "Search Recycle Bin (Ctrl+F)"
+  zh-TW: "搜尋資源回收筒（Ctrl+F）"
+  zh-CN: "搜索回收站（Ctrl+F）"
+  de: "Papierkorb durchsuchen (Strg+F)"
+  es: "Buscar en la Papelera de reciclaje (Ctrl+F)"
+  pt-BR: "Pesquisar na Lixeira (Ctrl+F)"
+  ja: "ごみ箱を検索 (Ctrl+F)"
+  ru: "Поиск в корзине (Ctrl+F)"
+  fr: "Rechercher dans la Corbeille (Ctrl+F)"
+  ko: "휴지통 검색 (Ctrl+F)"
+  th: "ค้นหาในถังรีไซเคิล (Ctrl+F)"
+recycle.loading:
+  en: "Loading…"
+  zh-TW: "載入中…"
+  zh-CN: "正在加载…"
+  de: Wird geladen…
+  es: Cargando…
+  pt-BR: Carregando…
+  ja: 読み込み中…
+  ru: "Загрузка…"
+  fr: "Chargement…"
+  ko: "로드하는 중…"
+  th: "กำลังโหลด…"
+recycle.empty:
+  en: "The Recycle Bin is empty"
+  zh-TW: "資源回收筒是空的"
+  zh-CN: "回收站为空"
+  de: Der Papierkorb ist leer
+  es: La Papelera de reciclaje está vacía
+  pt-BR: A Lixeira está vazia
+  ja: ごみ箱は空です
+  ru: "Корзина пуста"
+  fr: "La Corbeille est vide"
+  ko: "휴지통이 비어 있습니다"
+  th: "ถังรีไซเคิลว่างเปล่า"
+recycle.empty_hint:
+  en: "Deleted files stay here until you restore them or delete them permanently"
+  zh-TW: "刪除的檔案會先放在這裡，可以還原，也可以永久刪除"
+  zh-CN: "删除的文件会先放在这里，可以还原，也可以永久删除"
+  de: Gelöschte Dateien bleiben hier, bis Sie sie wiederherstellen oder endgültig löschen
+  es: Los archivos eliminados permanecen aquí hasta que los restaure o los elimine permanentemente
+  pt-BR: Os arquivos excluídos ficam aqui até você restaurá-los ou excluí-los permanentemente
+  ja: 削除したファイルは、復元または完全に削除するまでここに残ります
+  ru: "Удаленные файлы остаются здесь, пока вы не восстановите их или не удалите окончательно"
+  fr: "Les fichiers supprimés restent ici jusqu'à ce que vous les restauriez ou les supprimiez définitivement"
+  ko: "삭제한 파일은 복원하거나 영구적으로 삭제할 때까지 여기에 남아 있습니다"
+  th: "ไฟล์ที่ลบจะอยู่ที่นี่จนกว่าคุณจะกู้คืนหรือลบถาวร"
+recycle.summary_one:
+  en: "1 item, %{size}"
+  zh-TW: "%{count} 個項目，共 %{size}"
+  zh-CN: "%{count} 个项目，共 %{size}"
+  de: 1 Element, %{size}
+  es: 1 elemento, %{size}
+  pt-BR: 1 item, %{size}
+  ja: 1 個の項目、%{size}
+  ru: "1 элемент, %{size}"
+  fr: "1 élément, %{size}"
+  ko: "항목 1개, %{size}"
+  th: "1 รายการ, %{size}"
+recycle.summary_other:
+  en: "%{count} items, %{size}"
+  zh-TW: "%{count} 個項目，共 %{size}"
+  zh-CN: "%{count} 个项目，共 %{size}"
+  de: "%{count} Elemente, %{size}"
+  es: "%{count} elementos, %{size}"
+  pt-BR: "%{count} itens, %{size}"
+  ja: "%{count} 個の項目、%{size}"
+  ru: "Элементов: %{count}, %{size}"
+  fr: "%{count} éléments, %{size}"
+  ko: "항목 %{count}개, %{size}"
+  th: "%{count} รายการ, %{size}"
+recycle.listing_one:
+  en: "Loading… 1 item so far"
+  zh-TW: "載入中… 目前 %{count} 個項目"
+  zh-CN: "正在加载… 已有 %{count} 个项目"
+  de: "Wird geladen… bisher 1 Element"
+  es: "Cargando… 1 elemento hasta ahora"
+  pt-BR: "Carregando… 1 item até agora"
+  ja: "読み込み中… これまでに 1 個の項目"
+  ru: "Загрузка… пока 1 элемент"
+  fr: "Chargement… 1 élément pour l'instant"
+  ko: "로드하는 중… 지금까지 항목 1개"
+  th: "กำลังโหลด… ได้ 1 รายการแล้ว"
+recycle.listing_other:
+  en: "Loading… %{count} items so far"
+  zh-TW: "載入中… 目前 %{count} 個項目"
+  zh-CN: "正在加载… 已有 %{count} 个项目"
+  de: "Wird geladen… bisher %{count} Elemente"
+  es: "Cargando… %{count} elementos hasta ahora"
+  pt-BR: "Carregando… %{count} itens até agora"
+  ja: "読み込み中… これまでに %{count} 個の項目"
+  ru: "Загрузка… пока элементов: %{count}"
+  fr: "Chargement… %{count} éléments pour l'instant"
+  ko: "로드하는 중… 지금까지 항목 %{count}개"
+  th: "กำลังโหลด… ได้ %{count} รายการแล้ว"
+recycle.selected:
+  en: "%{count} selected, %{size}"
+  zh-TW: "已選取 %{count} 個，共 %{size}"
+  zh-CN: "已选择 %{count} 个，共 %{size}"
+  de: "%{count} ausgewählt, %{size}"
+  es: "%{count} seleccionados, %{size}"
+  pt-BR: "%{count} selecionados, %{size}"
+  ja: "%{count} 個選択、%{size}"
+  ru: "Выбрано: %{count}, %{size}"
+  fr: "%{count} sélectionné(s), %{size}"
+  ko: "%{count}개 선택됨, %{size}"
+  th: "เลือกแล้ว %{count} รายการ, %{size}"
+recycle.restore:
+  en: "Restore"
+  zh-TW: "還原"
+  zh-CN: "还原"
+  de: Wiederherstellen
+  es: Restaurar
+  pt-BR: Restaurar
+  ja: 元に戻す
+  ru: "Восстановить"
+  fr: "Restaurer"
+  ko: "복원"
+  th: "กู้คืน"
+recycle.purge:
+  en: "Delete permanently"
+  zh-TW: "永久刪除"
+  zh-CN: "永久删除"
+  de: Endgültig löschen
+  es: Eliminar permanentemente
+  pt-BR: Excluir permanentemente
+  ja: 完全に削除
+  ru: "Удалить окончательно"
+  fr: "Supprimer définitivement"
+  ko: "영구 삭제"
+  th: "ลบถาวร"
+recycle.restore_all:
+  en: "Restore all"
+  zh-TW: "全部還原"
+  zh-CN: "全部还原"
+  de: Alle wiederherstellen
+  es: Restaurar todo
+  pt-BR: Restaurar tudo
+  ja: すべて元に戻す
+  ru: "Восстановить все"
+  fr: "Tout restaurer"
+  ko: "모두 복원"
+  th: "กู้คืนทั้งหมด"
+recycle.empty_bin:
+  en: "Empty Recycle Bin"
+  zh-TW: "清空資源回收筒"
+  zh-CN: "清空回收站"
+  de: Papierkorb leeren
+  es: Vaciar la Papelera de reciclaje
+  pt-BR: Esvaziar Lixeira
+  ja: ごみ箱を空にする
+  ru: "Очистить корзину"
+  fr: "Vider la Corbeille"
+  ko: "휴지통 비우기"
+  th: "ล้างถังรีไซเคิล"
+recycle.open_from:
+  en: "Open original location"
+  zh-TW: "開啟原來的位置"
+  zh-CN: "打开原位置"
+  de: Ursprünglichen Ort öffnen
+  es: Abrir ubicación original
+  pt-BR: Abrir local original
+  ja: 元の場所を開く
+  ru: "Открыть исходное расположение"
+  fr: "Ouvrir l'emplacement d'origine"
+  ko: "원래 위치 열기"
+  th: "เปิดตำแหน่งเดิม"
+recycle.col_from:
+  en: "Original location"
+  zh-TW: "原來的位置"
+  zh-CN: "原位置"
+  de: Ursprünglicher Ort
+  es: Ubicación original
+  pt-BR: Local original
+  ja: 元の場所
+  ru: "Исходное расположение"
+  fr: "Emplacement d'origine"
+  ko: "원래 위치"
+  th: "ตำแหน่งเดิม"
+recycle.col_deleted:
+  en: "Date deleted"
+  zh-TW: "刪除日期"
+  zh-CN: "删除日期"
+  de: Löschdatum
+  es: Fecha de eliminación
+  pt-BR: Data de exclusão
+  ja: 削除日時
+  ru: "Дата удаления"
+  fr: "Date de suppression"
+  ko: "삭제한 날짜"
+  th: "วันที่ลบ"
+recycle.restoring:
+  en: "Restoring…"
+  zh-TW: "正在還原…"
+  zh-CN: "正在还原…"
+  de: Wird wiederhergestellt…
+  es: Restaurando…
+  pt-BR: Restaurando…
+  ja: 元に戻しています…
+  ru: "Восстановление…"
+  fr: "Restauration…"
+  ko: "복원하는 중…"
+  th: "กำลังกู้คืน…"
+recycle.purging:
+  en: "Deleting permanently…"
+  zh-TW: "正在永久刪除…"
+  zh-CN: "正在永久删除…"
+  de: Wird endgültig gelöscht…
+  es: Eliminando permanentemente…
+  pt-BR: Excluindo permanentemente…
+  ja: 完全に削除しています…
+  ru: "Окончательное удаление…"
+  fr: "Suppression définitive…"
+  ko: "영구적으로 삭제하는 중…"
+  th: "กำลังลบถาวร…"
+recycle.restored_one:
+  en: "Restored 1 item"
+  zh-TW: "已還原 %{count} 個項目"
+  zh-CN: "已还原 %{count} 个项目"
+  de: 1 Element wiederhergestellt
+  es: 1 elemento restaurado
+  pt-BR: 1 item restaurado
+  ja: 1 個の項目を元に戻しました
+  ru: "Восстановлен 1 элемент"
+  fr: "1 élément restauré"
+  ko: "항목 1개를 복원했습니다"
+  th: "กู้คืน 1 รายการแล้ว"
+recycle.restored_other:
+  en: "Restored %{count} items"
+  zh-TW: "已還原 %{count} 個項目"
+  zh-CN: "已还原 %{count} 个项目"
+  de: "%{count} Elemente wiederhergestellt"
+  es: "%{count} elementos restaurados"
+  pt-BR: "%{count} itens restaurados"
+  ja: "%{count} 個の項目を元に戻しました"
+  ru: "Восстановлено элементов: %{count}"
+  fr: "%{count} éléments restaurés"
+  ko: "항목 %{count}개를 복원했습니다"
+  th: "กู้คืน %{count} รายการแล้ว"
+recycle.purged_one:
+  en: "Permanently deleted 1 item"
+  zh-TW: "已永久刪除 %{count} 個項目"
+  zh-CN: "已永久删除 %{count} 个项目"
+  de: 1 Element endgültig gelöscht
+  es: 1 elemento eliminado permanentemente
+  pt-BR: 1 item excluído permanentemente
+  ja: 1 個の項目を完全に削除しました
+  ru: "Окончательно удален 1 элемент"
+  fr: "1 élément supprimé définitivement"
+  ko: "항목 1개를 영구적으로 삭제했습니다"
+  th: "ลบถาวร 1 รายการแล้ว"
+recycle.purged_other:
+  en: "Permanently deleted %{count} items"
+  zh-TW: "已永久刪除 %{count} 個項目"
+  zh-CN: "已永久删除 %{count} 个项目"
+  de: "%{count} Elemente endgültig gelöscht"
+  es: "%{count} elementos eliminados permanentemente"
+  pt-BR: "%{count} itens excluídos permanentemente"
+  ja: "%{count} 個の項目を完全に削除しました"
+  ru: "Окончательно удалено элементов: %{count}"
+  fr: "%{count} éléments supprimés définitivement"
+  ko: "항목 %{count}개를 영구적으로 삭제했습니다"
+  th: "ลบถาวร %{count} รายการแล้ว"
+recycle.purged_partial_one:
+  en: "Permanently deleted 1 item; %{failed} couldn't be deleted"
+  zh-TW: "已永久刪除 %{count} 個項目；%{failed} 個無法刪除"
+  zh-CN: "已永久删除 %{count} 个项目；%{failed} 个无法删除"
+  de: "1 Element endgültig gelöscht; %{failed} konnten nicht gelöscht werden"
+  es: "1 elemento eliminado permanentemente; %{failed} no se pudieron eliminar"
+  pt-BR: "1 item excluído permanentemente; %{failed} não puderam ser excluídos"
+  ja: "1 個の項目を完全に削除しました。%{failed} 個は削除できませんでした"
+  ru: "Окончательно удалён 1 элемент; не удалось удалить: %{failed}"
+  fr: "1 élément supprimé définitivement ; %{failed} n'ont pas pu être supprimés"
+  ko: "항목 1개를 영구적으로 삭제했습니다. %{failed}개는 삭제하지 못했습니다"
+  th: "ลบถาวร 1 รายการแล้ว; ลบ %{failed} รายการไม่สำเร็จ"
+recycle.purged_partial_other:
+  en: "Permanently deleted %{count} items; %{failed} couldn't be deleted"
+  zh-TW: "已永久刪除 %{count} 個項目；%{failed} 個無法刪除"
+  zh-CN: "已永久删除 %{count} 个项目；%{failed} 个无法删除"
+  de: "%{count} Elemente endgültig gelöscht; %{failed} konnten nicht gelöscht werden"
+  es: "%{count} elementos eliminados permanentemente; %{failed} no se pudieron eliminar"
+  pt-BR: "%{count} itens excluídos permanentemente; %{failed} não puderam ser excluídos"
+  ja: "%{count} 個の項目を完全に削除しました。%{failed} 個は削除できませんでした"
+  ru: "Окончательно удалено элементов: %{count}; не удалось удалить: %{failed}"
+  fr: "%{count} éléments supprimés définitivement ; %{failed} n'ont pas pu être supprimés"
+  ko: "항목 %{count}개를 영구적으로 삭제했습니다. %{failed}개는 삭제하지 못했습니다"
+  th: "ลบถาวร %{count} รายการแล้ว; ลบ %{failed} รายการไม่สำเร็จ"
+recycle.confirm_purge_title:
+  en: "Delete permanently?"
+  zh-TW: "永久刪除？"
+  zh-CN: "永久删除？"
+  de: Endgültig löschen?
+  es: "¿Eliminar permanentemente?"
+  pt-BR: Excluir permanentemente?
+  ja: 完全に削除しますか?
+  ru: "Удалить окончательно?"
+  fr: "Supprimer définitivement ?"
+  ko: "영구적으로 삭제하시겠습니까?"
+  th: "ลบถาวรหรือไม่"
+recycle.confirm_purge_one:
+  en: "“%{name}” will be permanently deleted. This can't be undone."
+  zh-TW: "「%{name}」會永久刪除，無法復原。"
+  zh-CN: "“%{name}”将永久删除，无法恢复。"
+  de: "„%{name}“ wird endgültig gelöscht. Dies kann nicht rückgängig gemacht werden."
+  es: "“%{name}” se eliminará permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "“%{name}” será excluído permanentemente. Isso não pode ser desfeito."
+  ja: "「%{name}」を完全に削除します。この操作は元に戻せません。"
+  ru: "Элемент «%{name}» будет удален окончательно. Это нельзя отменить."
+  fr: "« %{name} » sera supprimé définitivement. Cette action est irréversible."
+  ko: "“%{name}”을(를) 영구적으로 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+  th: "“%{name}” จะถูกลบถาวร การดำเนินการนี้เลิกทำไม่ได้"
+recycle.confirm_purge_many:
+  en: "%{count} items will be permanently deleted. This can't be undone."
+  zh-TW: "%{count} 個項目會永久刪除，無法復原。"
+  zh-CN: "%{count} 个项目将永久删除，无法恢复。"
+  de: "%{count} Elemente werden endgültig gelöscht. Dies kann nicht rückgängig gemacht werden."
+  es: "%{count} elementos se eliminarán permanentemente. Esta acción no se puede deshacer."
+  pt-BR: "%{count} itens serão excluídos permanentemente. Isso não pode ser desfeito."
+  ja: "%{count} 個の項目を完全に削除します。この操作は元に戻せません。"
+  ru: "Элементы (%{count}) будут удалены окончательно. Это нельзя отменить."
+  fr: "%{count} éléments seront supprimés définitivement. Cette action est irréversible."
+  ko: "항목 %{count}개를 영구적으로 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+  th: "%{count} รายการจะถูกลบถาวร การดำเนินการนี้เลิกทำไม่ได้"
+recycle.confirm_empty_title:
+  en: "Empty the Recycle Bin?"
+  zh-TW: "清空資源回收筒？"
+  zh-CN: "清空回收站？"
+  de: Papierkorb leeren?
+  es: "¿Vaciar la Papelera de reciclaje?"
+  pt-BR: Esvaziar a Lixeira?
+  ja: ごみ箱を空にしますか?
+  ru: "Очистить корзину?"
+  fr: "Vider la Corbeille ?"
+  ko: "휴지통을 비우시겠습니까?"
+  th: "ล้างถังรีไซเคิลหรือไม่"
+recycle.confirm_empty_one:
+  en: "1 item will be permanently deleted. This can't be undone."
+  zh-TW: "裡面的 %{count} 個項目會永久刪除，無法復原。"
+  zh-CN: "其中的 %{count} 个项目将永久删除，无法恢复。"
+  de: 1 Element wird endgültig gelöscht. Dies kann nicht rückgängig gemacht werden.
+  es: 1 elemento se eliminará permanentemente. Esta acción no se puede deshacer.
+  pt-BR: 1 item será excluído permanentemente. Isso não pode ser desfeito.
+  ja: 1 個の項目を完全に削除します。この操作は元に戻せません。
+  ru: "1 элемент будет удален окончательно. Это нельзя отменить."
+  fr: "1 élément sera supprimé définitivement. Cette action est irréversible."
+  ko: "항목 1개를 영구적으로 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+  th: "1 รายการจะถูกลบถาวร การดำเนินการนี้เลิกทำไม่ได้"
+recycle.confirm_empty_other:
+  en: "All %{count} items will be permanently deleted. This can't be undone."
+  zh-TW: "裡面的 %{count} 個項目會永久刪除，無法復原。"
+  zh-CN: "其中的 %{count} 个项目将永久删除，无法恢复。"
+  de: Alle %{count} Elemente werden endgültig gelöscht. Dies kann nicht rückgängig gemacht werden.
+  es: Los %{count} elementos se eliminarán permanentemente. Esta acción no se puede deshacer.
+  pt-BR: Todos os %{count} itens serão excluídos permanentemente. Isso não pode ser desfeito.
+  ja: "%{count} 個の項目すべてを完全に削除します。この操作は元に戻せません。"
+  ru: "Все элементы (%{count}) будут удалены окончательно. Это нельзя отменить."
+  fr: "Les %{count} éléments seront supprimés définitivement. Cette action est irréversible."
+  ko: "항목 %{count}개를 모두 영구적으로 삭제합니다. 이 작업은 되돌릴 수 없습니다."
+  th: "ทั้ง %{count} รายการจะถูกลบถาวร การดำเนินการนี้เลิกทำไม่ได้"
+recycle.confirm_restore_all_title:
+  en: "Restore everything?"
+  zh-TW: "全部還原？"
+  zh-CN: "全部还原？"
+  de: Alles wiederherstellen?
+  es: "¿Restaurar todo?"
+  pt-BR: Restaurar tudo?
+  ja: すべて元に戻しますか?
+  ru: "Восстановить все?"
+  fr: "Tout restaurer ?"
+  ko: "모두 복원하시겠습니까?"
+  th: "กู้คืนทั้งหมดหรือไม่"
+recycle.confirm_restore_all_one:
+  en: "1 item will go back to where it was."
+  zh-TW: "%{count} 個項目會放回原來的位置。"
+  zh-CN: "%{count} 个项目将放回原位置。"
+  de: 1 Element wird an seinen ursprünglichen Ort zurückgelegt.
+  es: 1 elemento volverá a donde estaba.
+  pt-BR: 1 item voltará para onde estava.
+  ja: 1 個の項目が元の場所に戻ります。
+  ru: "1 элемент вернется на прежнее место."
+  fr: "1 élément retournera à son emplacement d'origine."
+  ko: "항목 1개가 원래 위치로 돌아갑니다."
+  th: "1 รายการจะกลับไปยังตำแหน่งเดิม"
+recycle.confirm_restore_all_other:
+  en: "%{count} items will go back to where they were."
+  zh-TW: "%{count} 個項目會放回原來的位置。"
+  zh-CN: "%{count} 个项目将放回原位置。"
+  de: "%{count} Elemente werden an ihren ursprünglichen Ort zurückgelegt."
+  es: "%{count} elementos volverán a donde estaban."
+  pt-BR: "%{count} itens voltarão para onde estavam."
+  ja: "%{count} 個の項目が元の場所に戻ります。"
+  ru: "Элементы (%{count}) вернутся на прежние места."
+  fr: "%{count} éléments retourneront à leur emplacement d'origine."
+  ko: "항목 %{count}개가 원래 위치로 돌아갑니다."
+  th: "%{count} รายการจะกลับไปยังตำแหน่งเดิม"
+title.admin:
+  en: "Running as administrator: folders opened by other programs each get their own window. Start Arke normally to avoid this."
+  zh-TW: "正以系統管理員身分執行：其他程式打開的資料夾會各開一個視窗。以一般方式啟動 Arke 就不會這樣。"
+  zh-CN: "正以管理员身份运行：其他程序打开的文件夹会各开一个窗口。以普通方式启动 Arke 就不会这样。"
+  de: "Läuft als Administrator: Ordner, die andere Programme öffnen, erhalten je ein eigenes Fenster. Arke normal starten, um das zu vermeiden."
+  es: "Se ejecuta como administrador: cada carpeta que abran otros programas tendrá su propia ventana. Inicie Arke normalmente para evitarlo."
+  pt-BR: "Executando como administrador: cada pasta aberta por outros programas terá sua própria janela. Inicie o Arke normalmente para evitar isso."
+  ja: "管理者として実行中: 他のプログラムが開くフォルダーはそれぞれ別のウィンドウになります。通常どおり Arke を起動すれば防げます。"
+  ru: "Запущено от имени администратора: каждая папка, открытая другой программой, получает отдельное окно. Чтобы этого не было, запустите Arke обычным образом."
+  fr: "Exécuté en tant qu'administrateur : chaque dossier ouvert par un autre programme a sa propre fenêtre. Démarrez Arke normalement pour l'éviter."
+  ko: "관리자 권한으로 실행 중: 다른 프로그램이 여는 폴더마다 창이 따로 열립니다. Arke를 일반 모드로 시작하면 이런 일이 없습니다."
+  th: "กำลังทำงานในฐานะผู้ดูแลระบบ: โฟลเดอร์ที่เปิดจากโปรแกรมอื่นจะเปิดในหน้าต่างของตัวเอง เริ่ม Arke แบบปกติเพื่อหลีกเลี่ยงปัญหานี้"
+ops.center_title:
+  en: "File operations"
+  zh-TW: "檔案操作"
+  zh-CN: "文件操作"
+  de: Dateivorgänge
+  es: Operaciones de archivos
+  pt-BR: Operações de arquivo
+  ja: ファイル操作
+  ru: "Файловые операции"
+  fr: "Opérations sur les fichiers"
+  ko: "파일 작업"
+  th: "การดำเนินการกับไฟล์"
+ops.center_running:
+  en: "File operations (%{count} running)"
+  zh-TW: "檔案操作（%{count} 個進行中）"
+  zh-CN: "文件操作（%{count} 个进行中）"
+  de: Dateivorgänge (%{count} aktiv)
+  es: Operaciones de archivos (%{count} en curso)
+  pt-BR: Operações de arquivo (%{count} em andamento)
+  ja: ファイル操作 (%{count} 件実行中)
+  ru: "Файловые операции (выполняется: %{count})"
+  fr: "Opérations sur les fichiers (%{count} en cours)"
+  ko: "파일 작업(%{count}개 실행 중)"
+  th: "การดำเนินการกับไฟล์ (กำลังทำงาน %{count})"
+ops.center_clear:
+  en: "Clear finished"
+  zh-TW: "清除已完成"
+  zh-CN: "清除已完成"
+  de: Abgeschlossene entfernen
+  es: Borrar finalizadas
+  pt-BR: Limpar concluídas
+  ja: 完了したものをクリア
+  ru: "Очистить завершенные"
+  fr: "Effacer les terminées"
+  ko: "완료된 항목 지우기"
+  th: "ล้างรายการที่เสร็จแล้ว"
+ops.subject_one:
+  en: "%{op} “%{name}”"
+  zh-TW: "%{op}「%{name}」"
+  zh-CN: "%{op}“%{name}”"
+  de: "%{op} „%{name}“"
+  es: "%{op} “%{name}”"
+  pt-BR: "%{op} “%{name}”"
+  ja: "「%{name}」の%{op}"
+  ru: "%{op} «%{name}»"
+  fr: "%{op} « %{name} »"
+  ko: "“%{name}” %{op}"
+  th: "%{op} “%{name}”"
+ops.subject_many:
+  en: "%{op} “%{name}” and others (%{count} items)"
+  zh-TW: "%{op}「%{name}」等 %{count} 項"
+  zh-CN: "%{op}“%{name}”等 %{count} 项"
+  de: "%{op} „%{name}“ und weitere (%{count} Elemente)"
+  es: "%{op} “%{name}” y otros (%{count} elementos)"
+  pt-BR: "%{op} “%{name}” e outros (%{count} itens)"
+  ja: "「%{name}」ほかの%{op} (%{count} 個の項目)"
+  ru: "%{op} «%{name}» и других (элементов: %{count})"
+  fr: "%{op} « %{name} » et autres (%{count} éléments)"
+  ko: "“%{name}” 외 %{op}(항목 %{count}개)"
+  th: "%{op} “%{name}” และอื่นๆ (%{count} รายการ)"
+ops.recycle_one:
+  en: "Move “%{name}” to Recycle Bin"
+  zh-TW: "將「%{name}」移到資源回收筒"
+  zh-CN: "将“%{name}”移到回收站"
+  de: "„%{name}“ in den Papierkorb verschieben"
+  es: Mover “%{name}” a la Papelera de reciclaje
+  pt-BR: Mover “%{name}” para a Lixeira
+  ja: "「%{name}」をごみ箱に移動"
+  ru: "Переместить «%{name}» в корзину"
+  fr: "Déplacer « %{name} » vers la Corbeille"
+  ko: "“%{name}”을(를) 휴지통으로 이동"
+  th: "ย้าย “%{name}” ไปยังถังรีไซเคิล"
+ops.recycle_many:
+  en: "Move “%{name}” and others to Recycle Bin (%{count} items)"
+  zh-TW: "將「%{name}」等 %{count} 項移到資源回收筒"
+  zh-CN: "将“%{name}”等 %{count} 项移到回收站"
+  de: "„%{name}“ und weitere in den Papierkorb verschieben (%{count} Elemente)"
+  es: Mover “%{name}” y otros a la Papelera de reciclaje (%{count} elementos)
+  pt-BR: Mover “%{name}” e outros para a Lixeira (%{count} itens)
+  ja: "「%{name}」ほかをごみ箱に移動 (%{count} 個の項目)"
+  ru: "Переместить «%{name}» и другие в корзину (элементов: %{count})"
+  fr: "Déplacer « %{name} » et autres vers la Corbeille (%{count} éléments)"
+  ko: "“%{name}” 외 항목을 휴지통으로 이동(항목 %{count}개)"
+  th: "ย้าย “%{name}” และอื่นๆ ไปยังถังรีไซเคิล (%{count} รายการ)"
+ops.state_percent:
+  en: "%{percent}% done"
+  zh-TW: 已完成 %{percent}%
+  zh-CN: 已完成 %{percent}%
+  de: "%{percent} % erledigt"
+  es: "%{percent}% completado"
+  pt-BR: "%{percent}% concluído"
+  ja: "%{percent}% 完了"
+  ru: "Выполнено: %{percent}%"
+  fr: "%{percent} % effectué"
+  ko: "%{percent}% 완료"
+  th: "เสร็จแล้ว %{percent}%"
+ops.state_received:
+  en: "%{size} received"
+  zh-TW: 已收到 %{size}
+  zh-CN: 已收到 %{size}
+  de: "%{size} empfangen"
+  es: "%{size} recibidos"
+  pt-BR: "%{size} recebidos"
+  ja: "%{size} 受信済み"
+  ru: "Получено: %{size}"
+  fr: "%{size} reçus"
+  ko: "%{size} 받음"
+  th: "ได้รับแล้ว %{size}"
+ops.state_preparing:
+  en: "Getting ready…"
+  zh-TW: "準備中…"
+  zh-CN: "正在准备…"
+  de: Vorbereitung…
+  es: Preparando…
+  pt-BR: Preparando…
+  ja: 準備中…
+  ru: "Подготовка…"
+  fr: "Préparation…"
+  ko: "준비하는 중…"
+  th: "กำลังเตรียมการ…"
+ops.state_preparing_items_one:
+  en: "Getting 1 item ready…"
+  zh-TW: "正在準備 %{count} 個項目…"
+  zh-CN: "正在准备 %{count} 个项目…"
+  de: 1 Element wird vorbereitet…
+  es: Preparando 1 elemento…
+  pt-BR: Preparando 1 item…
+  ja: 1 個の項目を準備中…
+  ru: "Подготовка 1 элемента…"
+  fr: "Préparation de 1 élément…"
+  ko: "항목 1개를 준비하는 중…"
+  th: "กำลังเตรียม 1 รายการ…"
+ops.state_preparing_items_other:
+  en: "Getting %{count} items ready…"
+  zh-TW: "正在準備 %{count} 個項目…"
+  zh-CN: "正在准备 %{count} 个项目…"
+  de: "%{count} Elemente werden vorbereitet…"
+  es: Preparando %{count} elementos…
+  pt-BR: Preparando %{count} itens…
+  ja: "%{count} 個の項目を準備中…"
+  ru: "Подготовка элементов: %{count}…"
+  fr: "Préparation de %{count} éléments…"
+  ko: "항목 %{count}개를 준비하는 중…"
+  th: "กำลังเตรียม %{count} รายการ…"
+ops.state_stopping:
+  en: "Stopping…"
+  zh-TW: "正在停止…"
+  zh-CN: "正在停止…"
+  de: Wird beendet…
+  es: Deteniendo…
+  pt-BR: Parando…
+  ja: 停止中…
+  ru: "Остановка…"
+  fr: "Arrêt…"
+  ko: "중지하는 중…"
+  th: "กำลังหยุด…"
+ops.state_running_one:
+  en: "1 item done"
+  zh-TW: "已處理 %{count} 項"
+  zh-CN: "已处理 %{count} 项"
+  de: 1 Element erledigt
+  es: 1 elemento completado
+  pt-BR: 1 item concluído
+  ja: 1 個の項目が完了
+  ru: "Готов 1 элемент"
+  fr: "1 élément effectué"
+  ko: "항목 1개 완료"
+  th: "เสร็จแล้ว 1 รายการ"
+ops.state_running_other:
+  en: "%{count} items done"
+  zh-TW: "已處理 %{count} 項"
+  zh-CN: "已处理 %{count} 项"
+  de: "%{count} Elemente erledigt"
+  es: "%{count} elementos completados"
+  pt-BR: "%{count} itens concluídos"
+  ja: "%{count} 個の項目が完了"
+  ru: "Готово элементов: %{count}"
+  fr: "%{count} éléments effectués"
+  ko: "항목 %{count}개 완료"
+  th: "เสร็จแล้ว %{count} รายการ"
+ops.rate_bytes:
+  en: "%{size}/s"
+  zh-TW: 每秒 %{size}
+  zh-CN: 每秒 %{size}
+  de: "%{size}/s"
+  es: "%{size}/s"
+  pt-BR: "%{size}/s"
+  ja: "%{size}/秒"
+  ru: "%{size}/с"
+  fr: "%{size}/s"
+  ko: "%{size}/초"
+  th: "%{size}/วินาที"
+ops.rate_one:
+  en: "1 item/s"
+  zh-TW: "每秒 %{count} 項"
+  zh-CN: "每秒 %{count} 项"
+  de: 1 Element/s
+  es: 1 elemento/s
+  pt-BR: 1 item/s
+  ja: 1 個/秒
+  ru: "1 элемент/с"
+  fr: "1 élément/s"
+  ko: "1개/초"
+  th: "1 รายการ/วินาที"
+ops.rate_other:
+  en: "%{count} items/s"
+  zh-TW: "每秒 %{count} 項"
+  zh-CN: "每秒 %{count} 项"
+  de: "%{count} Elemente/s"
+  es: "%{count} elementos/s"
+  pt-BR: "%{count} itens/s"
+  ja: "%{count} 個/秒"
+  ru: "Элементов/с: %{count}"
+  fr: "%{count} éléments/s"
+  ko: "%{count}개/초"
+  th: "%{count} รายการ/วินาที"
+ops.eta:
+  en: "about %{time} left"
+  zh-TW: "約剩 %{time}"
+  zh-CN: "剩余约 %{time}"
+  de: noch etwa %{time}
+  es: quedan aprox. %{time}
+  pt-BR: faltam aprox. %{time}
+  ja: 残り約 %{time}
+  ru: "осталось около %{time}"
+  fr: "encore env. %{time}"
+  ko: "약 %{time} 남음"
+  th: "เหลือ %{time}"
+ops.separator:
+  en: " · "
+  zh-TW: " · "
+  zh-CN: " · "
+  de: " · "
+  es: " · "
+  pt-BR: " · "
+  ja: " ·"
+  ru: " · "
+  fr: " · "
+  ko: " · "
+  th: " ·"
+ops.state_done_one:
+  en: "Done · 1 item · %{time}"
+  zh-TW: "已完成 · %{count} 項 · %{time}"
+  zh-CN: "已完成 · %{count} 项 · %{time}"
+  de: Fertig · 1 Element · %{time}
+  es: Listo · 1 elemento · %{time}
+  pt-BR: Concluído · 1 item · %{time}
+  ja: 完了 · 1 個の項目 · %{time}
+  ru: "Готово · 1 элемент · %{time}"
+  fr: "Terminé · 1 élément · %{time}"
+  ko: "완료 · 항목 1개 · %{time}"
+  th: "เสร็จสิ้น · 1 รายการ · %{time}"
+ops.state_done_other:
+  en: "Done · %{count} items · %{time}"
+  zh-TW: "已完成 · %{count} 項 · %{time}"
+  zh-CN: "已完成 · %{count} 项 · %{time}"
+  de: Fertig · %{count} Elemente · %{time}
+  es: Listo · %{count} elementos · %{time}
+  pt-BR: Concluído · %{count} itens · %{time}
+  ja: 完了 · %{count} 個の項目 · %{time}
+  ru: "Готово · элементов: %{count} · %{time}"
+  fr: "Terminé · %{count} éléments · %{time}"
+  ko: "완료 · 항목 %{count}개 · %{time}"
+  th: "เสร็จสิ้น · %{count} รายการ · %{time}"
+ops.state_cancelled_one:
+  en: "Cancelled · 1 item done"
+  zh-TW: "已取消 · 已完成 %{count} 項"
+  zh-CN: "已取消 · 已完成 %{count} 项"
+  de: Abgebrochen · 1 Element erledigt
+  es: Cancelado · 1 elemento completado
+  pt-BR: Cancelado · 1 item concluído
+  ja: キャンセル · 1 個の項目が完了
+  ru: "Отменено · готов 1 элемент"
+  fr: "Annulé · 1 élément effectué"
+  ko: "취소됨 · 항목 1개 완료"
+  th: "ยกเลิกแล้ว · เสร็จแล้ว 1 รายการ"
+ops.state_cancelled_other:
+  en: "Cancelled · %{count} items done"
+  zh-TW: "已取消 · 已完成 %{count} 項"
+  zh-CN: "已取消 · 已完成 %{count} 项"
+  de: Abgebrochen · %{count} Elemente erledigt
+  es: Cancelado · %{count} elementos completados
+  pt-BR: Cancelado · %{count} itens concluídos
+  ja: キャンセル · %{count} 個の項目が完了
+  ru: "Отменено · готово элементов: %{count}"
+  fr: "Annulé · %{count} éléments effectués"
+  ko: "취소됨 · 항목 %{count}개 완료"
+  th: "ยกเลิกแล้ว · เสร็จแล้ว %{count} รายการ"
+ops.state_failed:
+  en: "Failed: %{error}"
+  zh-TW: "失敗：%{error}"
+  zh-CN: "失败：%{error}"
+  de: "Fehlgeschlagen: %{error}"
+  es: "Error: %{error}"
+  pt-BR: "Falhou: %{error}"
+  ja: "失敗: %{error}"
+  ru: "Сбой: %{error}"
+  fr: "Échec : %{error}"
+  ko: "실패: %{error}"
+  th: "ไม่สำเร็จ: %{error}"
+ops.seconds:
+  en: "%{s} s"
+  zh-TW: "%{s} 秒"
+  zh-CN: "%{s} 秒"
+  de: "%{s} s"
+  es: "%{s} s"
+  pt-BR: "%{s} s"
+  ja: "%{s} 秒"
+  ru: "%{s} с"
+  fr: "%{s} s"
+  ko: "%{s}초"
+  th: "%{s} วินาที"
+ops.minutes:
+  en: "%{m} min"
+  zh-TW: "%{m} 分鐘"
+  zh-CN: "%{m} 分钟"
+  de: "%{m} min"
+  es: "%{m} min"
+  pt-BR: "%{m} min"
+  ja: "%{m} 分"
+  ru: "%{m} мин"
+  fr: "%{m} min"
+  ko: "%{m}분"
+  th: "%{m} นาที"
+ops.minutes_seconds:
+  en: "%{m} min %{s} s"
+  zh-TW: "%{m} 分 %{s} 秒"
+  zh-CN: "%{m} 分 %{s} 秒"
+  de: "%{m} min %{s} s"
+  es: "%{m} min %{s} s"
+  pt-BR: "%{m} min %{s} s"
+  ja: "%{m} 分 %{s} 秒"
+  ru: "%{m} мин %{s} с"
+  fr: "%{m} min %{s} s"
+  ko: "%{m}분 %{s}초"
+  th: "%{m} นาที %{s} วินาที"
+ops.hours_minutes:
+  en: "%{h} h %{m} min"
+  zh-TW: "%{h} 小時 %{m} 分"
+  zh-CN: "%{h} 小时 %{m} 分"
+  de: "%{h} h %{m} min"
+  es: "%{h} h %{m} min"
+  pt-BR: "%{h} h %{m} min"
+  ja: "%{h} 時間 %{m} 分"
+  ru: "%{h} ч %{m} мин"
+  fr: "%{h} h %{m} min"
+  ko: "%{h}시간 %{m}분"
+  th: "%{h} ชม. %{m} นาที"
+# ─── Redo, operation queue, verify after copy, external copy program
+toast.redo:
+  en: "Redo"
+  zh-TW: "重做"
+  zh-CN: "重做"
+  de: Wiederholen
+  es: Rehacer
+  pt-BR: Refazer
+  ja: やり直し
+  ru: "Вернуть"
+  fr: "Rétablir"
+  ko: "다시 실행"
+  th: "ทำซ้ำ"
+redo.nothing:
+  en: "Nothing to redo"
+  zh-TW: "沒有可以重做的操作"
+  zh-CN: "没有可重做的操作"
+  de: Nichts zum Wiederholen
+  es: Nada que rehacer
+  pt-BR: Nada para refazer
+  ja: やり直す操作はありません
+  ru: "Нечего возвращать"
+  fr: "Rien à rétablir"
+  ko: "다시 실행할 작업이 없습니다"
+  th: "ไม่มีสิ่งที่ต้องทำซ้ำ"
+ops.state_queued:
+  en: "Queued"
+  zh-TW: "排隊中"
+  zh-CN: "排队中"
+  de: In Warteschlange
+  es: En cola
+  pt-BR: Na fila
+  ja: 待機中
+  ru: "В очереди"
+  fr: "En attente"
+  ko: "대기 중"
+  th: "อยู่ในคิว"
+ops.state_queued_at:
+  en: "Queued (%{place} of %{total})"
+  zh-TW: "排隊中（第 %{place} / %{total}）"
+  zh-CN: "排队中（第 %{place} / %{total}）"
+  de: "In Warteschlange (%{place} von %{total})"
+  es: "En cola (%{place} de %{total})"
+  pt-BR: "Na fila (%{place} de %{total})"
+  ja: "待機中（%{place} / %{total}）"
+  ru: "В очереди (%{place} из %{total})"
+  fr: "En attente (%{place} sur %{total})"
+  ko: "대기 중(%{total}개 중 %{place}번째)"
+  th: "อยู่ในคิว (%{place} จาก %{total})"
+ops.state_queued_paused_at:
+  en: "Queued (%{place} of %{total}), queue paused"
+  zh-TW: "排隊中（第 %{place} / %{total}），佇列已暫停"
+  zh-CN: "排队中（第 %{place} / %{total}），队列已暂停"
+  de: "In Warteschlange (%{place} von %{total}), angehalten"
+  es: "En cola (%{place} de %{total}), cola en pausa"
+  pt-BR: "Na fila (%{place} de %{total}), fila pausada"
+  ja: "待機中（%{place} / %{total}、キューは一時停止中）"
+  ru: "В очереди (%{place} из %{total}), очередь приостановлена"
+  fr: "En attente (%{place} sur %{total}), file suspendue"
+  ko: "대기 중(%{total}개 중 %{place}번째), 대기열 일시 중지됨"
+  th: "อยู่ในคิว (%{place} จาก %{total}) คิวหยุดชั่วคราว"
+ops.state_queued_paused:
+  en: "Queued, queue paused"
+  zh-TW: "排隊中，佇列已暫停"
+  zh-CN: "排队中，队列已暂停"
+  de: In Warteschlange, angehalten
+  es: En cola, cola en pausa
+  pt-BR: Na fila, fila pausada
+  ja: 待機中（キューは一時停止中）
+  ru: "В очереди, очередь приостановлена"
+  fr: "En attente, file suspendue"
+  ko: "대기 중, 대기열 일시 중지됨"
+  th: "อยู่ในคิว คิวหยุดชั่วคราว"
+ops.state_checking:
+  en: "Checking names…"
+  zh-TW: "正在檢查名稱…"
+  zh-CN: "正在检查名称…"
+  de: Namen werden geprüft…
+  es: Comprobando nombres…
+  pt-BR: Verificando nomes…
+  ja: 名前を確認中…
+  ru: "Проверка имен…"
+  fr: "Vérification des noms…"
+  ko: "이름을 확인하는 중…"
+  th: "กำลังตรวจสอบชื่อ…"
+ops.state_asking:
+  en: "Waiting for your choice"
+  zh-TW: "等待你的選擇"
+  zh-CN: "等待你的选择"
+  de: Wartet auf deine Auswahl
+  es: Esperando tu elección
+  pt-BR: Aguardando sua escolha
+  ja: 選択を待っています
+  ru: "Ожидание вашего выбора"
+  fr: "En attente de votre choix"
+  ko: "선택을 기다리는 중"
+  th: "กำลังรอการเลือกของคุณ"
+ops.state_finishing:
+  en: "Finishing…"
+  zh-TW: "正在完成…"
+  zh-CN: "正在完成…"
+  de: Wird abgeschlossen…
+  es: Finalizando…
+  pt-BR: Finalizando…
+  ja: 完了処理中…
+  ru: "Завершение…"
+  fr: "Finalisation…"
+  ko: "마무리하는 중…"
+  th: "กำลังจบการทำงาน…"
+ops.state_verifying:
+  en: "Verifying…"
+  zh-TW: "正在驗證…"
+  zh-CN: "正在验证…"
+  de: Wird überprüft…
+  es: Verificando…
+  pt-BR: Verificando…
+  ja: 検証中…
+  ru: "Проверка…"
+  fr: "Vérification…"
+  ko: "확인하는 중…"
+  th: "กำลังตรวจสอบ…"
+ops.state_verifying_percent:
+  en: "Verifying, %{percent}% done"
+  zh-TW: "正在驗證，已完成 %{percent}%"
+  zh-CN: "正在验证，已完成 %{percent}%"
+  de: Überprüfung, %{percent} % erledigt
+  es: Verificando, %{percent}% completado
+  pt-BR: Verificando, %{percent}% concluído
+  ja: 検証中、%{percent}% 完了
+  ru: "Проверка, выполнено: %{percent}%"
+  fr: "Vérification, %{percent} % effectué"
+  ko: "확인하는 중, %{percent}% 완료"
+  th: "กำลังตรวจสอบ เสร็จแล้ว %{percent}%"
+ops.queue_pause:
+  en: "Pause queue"
+  zh-TW: "暫停佇列"
+  zh-CN: "暂停队列"
+  de: Warteschlange anhalten
+  es: Pausar cola
+  pt-BR: Pausar fila
+  ja: キューを一時停止
+  ru: "Приостановить очередь"
+  fr: "Suspendre la file"
+  ko: "대기열 일시 중지"
+  th: "หยุดคิวชั่วคราว"
+ops.queue_resume:
+  en: "Resume queue"
+  zh-TW: "繼續佇列"
+  zh-CN: "继续队列"
+  de: Warteschlange fortsetzen
+  es: Reanudar cola
+  pt-BR: Retomar fila
+  ja: キューを再開
+  ru: "Продолжить очередь"
+  fr: "Reprendre la file"
+  ko: "대기열 다시 시작"
+  th: "ทำคิวต่อ"
+ops.queue_pause_tip:
+  en: "Jobs that haven't started wait. A running job finishes first."
+  zh-TW: "尚未開始的工作會等候，進行中的工作會先做完"
+  zh-CN: "尚未开始的任务会等待，进行中的任务会先完成"
+  de: Nicht gestartete Aufträge warten. Ein laufender Auftrag wird zuerst beendet.
+  es: Los trabajos que no han empezado esperan. El trabajo en curso termina primero.
+  pt-BR: Tarefas que não começaram esperam. Uma tarefa em andamento termina primeiro.
+  ja: 開始前のジョブは待機します。実行中のジョブは先に完了します。
+  ru: "Задания, которые не начались, ждут. Выполняющееся задание сначала завершится."
+  fr: "Les tâches qui n'ont pas démarré attendent. Une tâche en cours se termine d'abord."
+  ko: "시작하지 않은 작업은 대기합니다. 실행 중인 작업은 먼저 끝납니다."
+  th: "งานที่ยังไม่เริ่มจะรอ งานที่กำลังทำงานจะเสร็จก่อน"
+ops.pause:
+  en: "Pause"
+  zh-TW: "暫停"
+  zh-CN: "暂停"
+  de: Anhalten
+  es: Pausar
+  pt-BR: Pausar
+  ja: 一時停止
+  ru: "Приостановить"
+  fr: "Suspendre"
+  ko: "일시 중지"
+  th: "หยุดชั่วคราว"
+ops.resume:
+  en: "Resume"
+  zh-TW: "繼續"
+  zh-CN: "继续"
+  de: Fortsetzen
+  es: Reanudar
+  pt-BR: Retomar
+  ja: 再開
+  ru: "Продолжить"
+  fr: "Reprendre"
+  ko: "다시 시작"
+  th: "ทำต่อ"
+ops.state_paused:
+  en: "Paused"
+  zh-TW: "已暫停"
+  zh-CN: "已暂停"
+  de: Angehalten
+  es: En pausa
+  pt-BR: Pausado
+  ja: 一時停止中
+  ru: "Приостановлено"
+  fr: "Suspendu"
+  ko: "일시 중지됨"
+  th: "หยุดชั่วคราวแล้ว"
+verify.failed_one:
+  en: "1 copy doesn't match its original: %{names}"
+  zh-TW: "%{count} 個複本與原檔不符：%{names}"
+  zh-CN: "%{count} 个副本与原文件不符：%{names}"
+  de: "1 Kopie stimmt nicht mit dem Original überein: %{names}"
+  es: "1 copia no coincide con su original: %{names}"
+  pt-BR: "1 cópia não corresponde ao original: %{names}"
+  ja: "1 個のコピーが元のファイルと一致しません: %{names}"
+  ru: "1 копия не совпадает с оригиналом: %{names}"
+  fr: "1 copie ne correspond pas à son original : %{names}"
+  ko: "복사본 1개가 원본과 일치하지 않습니다: %{names}"
+  th: "สำเนา 1 รายการไม่ตรงกับต้นฉบับ: %{names}"
+verify.failed_other:
+  en: "%{count} copies don't match their originals: %{names}"
+  zh-TW: "%{count} 個複本與原檔不符：%{names}"
+  zh-CN: "%{count} 个副本与原文件不符：%{names}"
+  de: "%{count} Kopien stimmen nicht mit den Originalen überein: %{names}"
+  es: "%{count} copias no coinciden con sus originales: %{names}"
+  pt-BR: "%{count} cópias não correspondem aos originais: %{names}"
+  ja: "%{count} 個のコピーが元のファイルと一致しません: %{names}"
+  ru: "Копии не совпадают с оригиналами (%{count}): %{names}"
+  fr: "%{count} copies ne correspondent pas à leurs originaux : %{names}"
+  ko: "복사본 %{count}개가 원본과 일치하지 않습니다: %{names}"
+  th: "สำเนา %{count} รายการไม่ตรงกับต้นฉบับ: %{names}"
+verify.more:
+  en: " and %{count} more"
+  zh-TW: "，另有 %{count} 項"
+  zh-CN: "，另有 %{count} 项"
+  de: " und %{count} weitere"
+  es: " y %{count} más"
+  pt-BR: " e mais %{count}"
+  ja: " ほか %{count} 件"
+  ru: " и еще %{count}"
+  fr: " et %{count} autre(s)"
+  ko: " 외 %{count}개"
+  th: " และอีก %{count} รายการ"
+verify.reason_missing:
+  en: "%{name} (missing)"
+  zh-TW: "%{name}（不見了）"
+  zh-CN: "%{name}（不见了）"
+  de: "%{name} (fehlt)"
+  es: "%{name} (falta)"
+  pt-BR: "%{name} (ausente)"
+  ja: "%{name}（見つかりません）"
+  ru: "%{name} (отсутствует)"
+  fr: "%{name} (manquant)"
+  ko: "%{name}(없음)"
+  th: "%{name} (หายไป)"
+verify.reason_size:
+  en: "%{name} (different size)"
+  zh-TW: "%{name}（大小不同）"
+  zh-CN: "%{name}（大小不同）"
+  de: "%{name} (andere Größe)"
+  es: "%{name} (tamaño distinto)"
+  pt-BR: "%{name} (tamanho diferente)"
+  ja: "%{name}（サイズが異なります）"
+  ru: "%{name} (другой размер)"
+  fr: "%{name} (taille différente)"
+  ko: "%{name}(크기가 다름)"
+  th: "%{name} (ขนาดต่างกัน)"
+verify.reason_content:
+  en: "%{name} (different content)"
+  zh-TW: "%{name}（內容不同）"
+  zh-CN: "%{name}（内容不同）"
+  de: "%{name} (anderer Inhalt)"
+  es: "%{name} (contenido distinto)"
+  pt-BR: "%{name} (conteúdo diferente)"
+  ja: "%{name}（内容が異なります）"
+  ru: "%{name} (другое содержимое)"
+  fr: "%{name} (contenu différent)"
+  ko: "%{name}(내용이 다름)"
+  th: "%{name} (เนื้อหาต่างกัน)"
+verify.reason_unreadable:
+  en: "%{name} (can't read: %{error})"
+  zh-TW: "%{name}（無法讀取：%{error}）"
+  zh-CN: "%{name}（无法读取：%{error}）"
+  de: "%{name} (nicht lesbar: %{error})"
+  es: "%{name} (no se puede leer: %{error})"
+  pt-BR: "%{name} (não foi possível ler: %{error})"
+  ja: "%{name}（読み取れません: %{error}）"
+  ru: "%{name} (не удается прочитать: %{error})"
+  fr: "%{name} (illisible : %{error})"
+  ko: "%{name}(읽을 수 없음: %{error})"
+  th: "%{name} (อ่านไม่ได้: %{error})"
+# ─── Cloud file states (badge tooltips)
+cloud.online_only:
+  en: "Online-only"
+  zh-TW: "僅限線上"
+  zh-CN: "仅联机"
+  de: Nur online
+  es: Solo en línea
+  pt-BR: Somente online
+  ja: オンライン専用
+  ru: "Только в сети"
+  fr: "En ligne uniquement"
+  ko: "온라인 전용"
+  th: "ออนไลน์เท่านั้น"
+cloud.local:
+  en: "Available on this device"
+  zh-TW: "可在此裝置上使用"
+  zh-CN: "在此设备上可用"
+  de: Auf diesem Gerät verfügbar
+  es: Disponible en este dispositivo
+  pt-BR: Disponível neste dispositivo
+  ja: このデバイスで利用可能
+  ru: "Доступно на этом устройстве"
+  fr: "Disponible sur cet appareil"
+  ko: "이 장치에서 사용 가능"
+  th: "พร้อมใช้งานบนอุปกรณ์นี้"
+cloud.pinned:
+  en: "Always available on this device"
+  zh-TW: "一律可在此裝置上使用"
+  zh-CN: "始终在此设备上可用"
+  de: Immer auf diesem Gerät verfügbar
+  es: Siempre disponible en este dispositivo
+  pt-BR: Sempre disponível neste dispositivo
+  ja: 常にこのデバイスで利用可能
+  ru: "Всегда доступно на этом устройстве"
+  fr: "Toujours disponible sur cet appareil"
+  ko: "항상 이 장치에서 사용 가능"
+  th: "พร้อมใช้งานบนอุปกรณ์นี้เสมอ"
+cloud.syncing:
+  en: "Syncing"
+  zh-TW: "正在同步"
+  zh-CN: "正在同步"
+  de: Synchronisierung läuft
+  es: Sincronizando
+  pt-BR: Sincronizando
+  ja: 同期中
+  ru: "Синхронизация"
+  fr: "Synchronisation"
+  ko: "동기화하는 중"
+  th: "กำลังซิงค์"
+cloud.not_synced:
+  en: "Not synced yet, or the sync client reported a problem"
+  zh-TW: "尚未同步，或同步用戶端回報了問題"
+  zh-CN: "尚未同步，或同步客户端报告了问题"
+  de: Noch nicht synchronisiert oder der Sync-Client hat ein Problem gemeldet
+  es: Aún sin sincronizar, o el cliente de sincronización informó de un problema
+  pt-BR: Ainda não sincronizado, ou o cliente de sincronização relatou um problema
+  ja: まだ同期されていないか、同期クライアントで問題が報告されました
+  ru: "Еще не синхронизировано, либо клиент синхронизации сообщил о проблеме"
+  fr: "Pas encore synchronisé, ou le client de synchronisation a signalé un problème"
+  ko: "아직 동기화되지 않았거나 동기화 클라이언트에서 문제가 보고되었습니다"
+  th: "ยังไม่ได้ซิงค์ หรือไคลเอนต์ซิงค์รายงานปัญหา"
+shelf.title:
+  en: Shelf
+  zh-TW: 暫存架
+  zh-CN: 暂存架
+  de: Ablage
+  es: Bandeja
+  pt-BR: Prateleira
+  ja: シェルフ
+  ru: "Полка"
+  fr: "Étagère"
+  ko: "임시 보관함"
+  th: "ชั้นวาง"
+shelf.tip:
+  en: "Collect files from different folders here, then copy or move them together. Drop files here or press Ctrl+Shift+A."
+  zh-TW: "把不同資料夾的檔案先收集到這裡，再一起複製或移動。把檔案拖到這裡，或按 Ctrl+Shift+A。"
+  zh-CN: "把不同文件夹的文件先收集到这里，再一起复制或移动。把文件拖到这里，或按 Ctrl+Shift+A。"
+  de: Sammeln Sie hier Dateien aus verschiedenen Ordnern und kopieren oder verschieben Sie sie gemeinsam. Dateien hierher ziehen oder Strg+Umschalt+A drücken.
+  es: Reúna aquí archivos de distintas carpetas y cópielos o muévalos juntos. Suelte archivos aquí o presione Ctrl+Shift+A.
+  pt-BR: Reúna aqui arquivos de pastas diferentes e depois copie ou mova todos juntos. Solte arquivos aqui ou pressione Ctrl+Shift+A.
+  ja: 別々のフォルダーのファイルをここに集めて、まとめてコピーや移動ができます。ここにファイルをドロップするか、Ctrl+Shift+A を押してください。
+  ru: "Собирайте здесь файлы из разных папок, а затем копируйте или перемещайте их вместе. Перетащите файлы сюда или нажмите Ctrl+Shift+A."
+  fr: "Rassemblez ici des fichiers de différents dossiers, puis copiez-les ou déplacez-les ensemble. Déposez des fichiers ici ou appuyez sur Ctrl+Shift+A."
+  ko: "서로 다른 폴더의 파일을 여기에 모아 한꺼번에 복사하거나 이동할 수 있습니다. 여기에 파일을 놓거나 Ctrl+Shift+A를 누르세요."
+  th: "รวบรวมไฟล์จากโฟลเดอร์ต่างๆ ไว้ที่นี่ แล้วคัดลอกหรือย้ายพร้อมกัน ลากไฟล์มาวางที่นี่หรือกด Ctrl+Shift+A"
+shelf.empty:
+  en: "Drop files here"
+  zh-TW: "把檔案拖到這裡"
+  zh-CN: "把文件拖到这里"
+  de: Dateien hier ablegen
+  es: Suelte archivos aquí
+  pt-BR: Solte arquivos aqui
+  ja: ここにファイルをドロップ
+  ru: "Перетащите файлы сюда"
+  fr: "Déposez des fichiers ici"
+  ko: "여기에 파일을 놓으세요"
+  th: "ลากไฟล์มาวางที่นี่"
+shelf.copy_here:
+  en: Copy here
+  zh-TW: 複製到這裡
+  zh-CN: 复制到此处
+  de: Hierher kopieren
+  es: Copiar aquí
+  pt-BR: Copiar para cá
+  ja: ここにコピー
+  ru: "Копировать сюда"
+  fr: "Copier ici"
+  ko: "여기에 복사"
+  th: "คัดลอกมาที่นี่"
+shelf.move_here:
+  en: Move here
+  zh-TW: 移動到這裡
+  zh-CN: 移动到此处
+  de: Hierher verschieben
+  es: Mover aquí
+  pt-BR: Mover para cá
+  ja: ここに移動
+  ru: "Переместить сюда"
+  fr: "Déplacer ici"
+  ko: "여기로 이동"
+  th: "ย้ายมาที่นี่"
+shelf.copy_to:
+  en: "Copy the items to %{name}"
+  zh-TW: "把項目複製到 %{name}"
+  zh-CN: "把项目复制到 %{name}"
+  de: Elemente nach %{name} kopieren
+  es: Copiar los elementos a %{name}
+  pt-BR: Copiar os itens para %{name}
+  ja: 項目を %{name} にコピー
+  ru: "Копировать элементы в «%{name}»"
+  fr: "Copier les éléments vers %{name}"
+  ko: "항목을 %{name}(으)로 복사"
+  th: "คัดลอกรายการไปยัง %{name}"
+shelf.move_to:
+  en: "Move the items to %{name}; they leave the shelf"
+  zh-TW: "把項目移動到 %{name}，並從暫存架移除"
+  zh-CN: "把项目移动到 %{name}，并从暂存架移除"
+  de: Elemente nach %{name} verschieben; sie verlassen die Ablage
+  es: Mover los elementos a %{name}; salen de la bandeja
+  pt-BR: Mover os itens para %{name}; eles saem da prateleira
+  ja: 項目を %{name} に移動します。シェルフからはなくなります
+  ru: "Переместить элементы в «%{name}»; они уйдут с полки"
+  fr: "Déplacer les éléments vers %{name} ; ils quittent l'étagère"
+  ko: "항목을 %{name}(으)로 이동합니다. 임시 보관함에서는 사라집니다"
+  th: "ย้ายรายการไปยัง %{name} รายการจะออกจากชั้นวาง"
+shelf.no_folder:
+  en: "Open a folder first"
+  zh-TW: "請先開啟一個資料夾"
+  zh-CN: "请先打开一个文件夹"
+  de: Öffnen Sie zuerst einen Ordner
+  es: Abra primero una carpeta
+  pt-BR: Abra uma pasta primeiro
+  ja: 先にフォルダーを開いてください
+  ru: "Сначала откройте папку"
+  fr: "Ouvrez d'abord un dossier"
+  ko: "먼저 폴더를 여세요"
+  th: "เปิดโฟลเดอร์ก่อน"
+shelf.clear:
+  en: Clear shelf
+  zh-TW: 清空暫存架
+  zh-CN: 清空暂存架
+  de: Ablage leeren
+  es: Vaciar bandeja
+  pt-BR: Limpar prateleira
+  ja: シェルフをクリア
+  ru: "Очистить полку"
+  fr: "Vider l'étagère"
+  ko: "임시 보관함 비우기"
+  th: "ล้างชั้นวาง"
+shelf.clear_short:
+  en: Clear
+  zh-TW: 清空
+  zh-CN: 清空
+  de: Leeren
+  es: Vaciar
+  pt-BR: Limpar
+  ja: クリア
+  ru: "Очистить"
+  fr: "Vider"
+  ko: "비우기"
+  th: "ล้าง"
+shelf.remove:
+  en: Remove from shelf
+  zh-TW: 從暫存架移除
+  zh-CN: 从暂存架移除
+  de: Von der Ablage entfernen
+  es: Quitar de la bandeja
+  pt-BR: Remover da prateleira
+  ja: シェルフから削除
+  ru: "Убрать с полки"
+  fr: "Retirer de l'étagère"
+  ko: "임시 보관함에서 제거"
+  th: "นำออกจากชั้นวาง"
+shelf.show_in_folder:
+  en: Show in folder
+  zh-TW: 在資料夾中顯示
+  zh-CN: 在文件夹中显示
+  de: Im Ordner anzeigen
+  es: Mostrar en carpeta
+  pt-BR: Mostrar na pasta
+  ja: フォルダーで表示
+  ru: "Показать в папке"
+  fr: "Afficher dans le dossier"
+  ko: "폴더에서 표시"
+  th: "แสดงในโฟลเดอร์"
+shelf.missing:
+  en: "No longer at %{path}"
+  zh-TW: "已不在 %{path}"
+  zh-CN: "已不在 %{path}"
+  de: Nicht mehr in %{path}
+  es: Ya no está en %{path}
+  pt-BR: Não está mais em %{path}
+  ja: "%{path} にはもうありません"
+  ru: "Больше нет в %{path}"
+  fr: "Ne se trouve plus dans %{path}"
+  ko: "%{path}에 더 이상 없습니다"
+  th: "ไม่อยู่ที่ %{path} แล้ว"
+shelf.missing_short:
+  en: Missing
+  zh-TW: 找不到
+  zh-CN: 找不到
+  de: Fehlt
+  es: Falta
+  pt-BR: Ausente
+  ja: 見つかりません
+  ru: "Отсутствует"
+  fr: "Manquant"
+  ko: "없음"
+  th: "หายไป"
+shelf.added_one:
+  en: "Added 1 item to the shelf"
+  zh-TW: "已將 %{count} 個項目加到暫存架"
+  zh-CN: "已将 %{count} 个项目添加到暂存架"
+  de: 1 Element zur Ablage hinzugefügt
+  es: 1 elemento agregado a la bandeja
+  pt-BR: 1 item adicionado à prateleira
+  ja: 1 個の項目をシェルフに追加しました
+  ru: "На полку добавлен 1 элемент"
+  fr: "1 élément ajouté à l'étagère"
+  ko: "항목 1개를 임시 보관함에 추가했습니다"
+  th: "เพิ่ม 1 รายการลงในชั้นวางแล้ว"
+shelf.added_other:
+  en: "Added %{count} items to the shelf"
+  zh-TW: "已將 %{count} 個項目加到暫存架"
+  zh-CN: "已将 %{count} 个项目添加到暂存架"
+  de: "%{count} Elemente zur Ablage hinzugefügt"
+  es: "%{count} elementos agregados a la bandeja"
+  pt-BR: "%{count} itens adicionados à prateleira"
+  ja: "%{count} 個の項目をシェルフに追加しました"
+  ru: "На полку добавлено элементов: %{count}"
+  fr: "%{count} éléments ajoutés à l'étagère"
+  ko: "항목 %{count}개를 임시 보관함에 추가했습니다"
+  th: "เพิ่ม %{count} รายการลงในชั้นวางแล้ว"
+shelf.already_one:
+  en: "Already on the shelf"
+  zh-TW: "已在暫存架上"
+  zh-CN: "已在暂存架上"
+  de: Bereits auf der Ablage
+  es: Ya está en la bandeja
+  pt-BR: Já está na prateleira
+  ja: 既にシェルフにあります
+  ru: "Уже на полке"
+  fr: "Déjà sur l'étagère"
+  ko: "이미 임시 보관함에 있습니다"
+  th: "อยู่ในชั้นวางแล้ว"
+shelf.already_other:
+  en: "All %{count} are already on the shelf"
+  zh-TW: "這 %{count} 個項目都已在暫存架上"
+  zh-CN: "这 %{count} 个项目都已在暂存架上"
+  de: Alle %{count} sind bereits auf der Ablage
+  es: Los %{count} ya están en la bandeja
+  pt-BR: Todos os %{count} já estão na prateleira
+  ja: "%{count} 個すべて既にシェルフにあります"
+  ru: "Все (%{count}) уже на полке"
+  fr: "Les %{count} sont déjà sur l'étagère"
+  ko: "%{count}개 모두 이미 임시 보관함에 있습니다"
+  th: "ทั้ง %{count} รายการอยู่ในชั้นวางแล้ว"
+shelf.nothing_to_do:
+  en: "The shelf's items are already in this folder"
+  zh-TW: "暫存架上的項目已在這個資料夾中"
+  zh-CN: "暂存架上的项目已在此文件夹中"
+  de: Die Elemente der Ablage befinden sich bereits in diesem Ordner
+  es: Los elementos de la bandeja ya están en esta carpeta
+  pt-BR: Os itens da prateleira já estão nesta pasta
+  ja: シェルフの項目は既にこのフォルダーにあります
+  ru: "Элементы полки уже в этой папке"
+  fr: "Les éléments de l'étagère sont déjà dans ce dossier"
+  ko: "임시 보관함의 항목이 이미 이 폴더에 있습니다"
+  th: "รายการในชั้นวางอยู่ในโฟลเดอร์นี้แล้ว"
+conflict.title:
+  en: "Some names are already taken"
+  zh-TW: "有些名稱已被使用"
+  zh-CN: "有些名称已被占用"
+  de: "Einige Namen sind schon vergeben"
+  es: "Algunos nombres ya existen"
+  pt-BR: "Alguns nomes já existem"
+  ja: "同じ名前の項目があります"
+  ru: "Некоторые имена уже заняты"
+  fr: "Certains noms sont déjà pris"
+  ko: "이름이 같은 항목이 있습니다"
+  th: "บางชื่อซ้ำกัน"
+conflict.one:
+  en: "“%{dest}” already has an item named “%{name}”."
+  zh-TW: "「%{dest}」裡已經有名為「%{name}」的項目。"
+  zh-CN: "“%{dest}”中已有名为“%{name}”的项目。"
+  de: "In „%{dest}“ gibt es schon ein Element namens „%{name}“."
+  es: "“%{dest}” ya tiene un elemento llamado “%{name}”."
+  pt-BR: "“%{dest}” já tem um item chamado “%{name}”."
+  ja: "「%{dest}」には「%{name}」という名前の項目が既にあります。"
+  ru: "В «%{dest}» уже есть элемент с именем «%{name}»."
+  fr: "« %{dest} » contient déjà un élément nommé « %{name} »."
+  ko: "“%{dest}”에 “%{name}”(이)라는 이름의 항목이 이미 있습니다."
+  th: "“%{dest}” มีรายการชื่อ “%{name}” อยู่แล้ว"
+conflict.many:
+  en: "%{count} items have names already taken in “%{dest}”."
+  zh-TW: "有 %{count} 個項目的名稱在「%{dest}」裡已被使用。"
+  zh-CN: "有 %{count} 个项目的名称在“%{dest}”中已被占用。"
+  de: "Die Namen von %{count} Elementen gibt es in „%{dest}“ schon."
+  es: "%{count} elementos tienen nombres que ya existen en “%{dest}”."
+  pt-BR: "%{count} itens têm nomes que já existem em “%{dest}”."
+  ja: "%{count} 個の項目と同じ名前が「%{dest}」に既にあります。"
+  ru: "В «%{dest}» уже заняты имена у элементов: %{count}."
+  fr: "%{count} éléments ont des noms déjà pris dans « %{dest} »."
+  ko: "항목 %{count}개와 같은 이름이 “%{dest}”에 이미 있습니다."
+  th: "%{count} รายการมีชื่อซ้ำกับรายการใน “%{dest}”"
+conflict.merged:
+  en: "Folders with the same name are merged, and same-named items inside them are listed too."
+  zh-TW: "同名的資料夾會合併，其中同名的項目也列在下面。"
+  zh-CN: "同名的文件夹会合并，其中同名的项目也列在下面。"
+  de: "Ordner mit gleichem Namen werden zusammengeführt; gleichnamige Elemente darin stehen auch in der Liste."
+  es: "Las carpetas con el mismo nombre se combinan; los elementos de dentro con el mismo nombre también aparecen en la lista."
+  pt-BR: "Pastas com o mesmo nome são mescladas; os itens dentro delas com o mesmo nome também aparecem na lista."
+  ja: "同じ名前のフォルダーは統合されます。その中で名前が重なる項目もここに表示されます。"
+  ru: "Папки с одинаковыми именами объединяются, а элементы с одинаковыми именами внутри них тоже перечислены."
+  fr: "Les dossiers du même nom sont fusionnés, et les éléments du même nom qu'ils contiennent sont aussi listés."
+  ko: "이름이 같은 폴더는 병합되며, 그 안에서 이름이 겹치는 항목도 여기에 표시됩니다."
+  th: "โฟลเดอร์ที่ชื่อเหมือนกันจะถูกรวมเข้าด้วยกัน และรายการที่ชื่อซ้ำกันภายในโฟลเดอร์เหล่านั้นจะแสดงในรายการด้วย"
+conflict.for_all:
+  en: "For all:"
+  zh-TW: "全部："
+  zh-CN: "全部："
+  de: "Für alle:"
+  es: "Para todos:"
+  pt-BR: "Para todos:"
+  ja: "すべて："
+  ru: "Для всех:"
+  fr: "Pour tous :"
+  ko: "모두:"
+  th: "สำหรับทั้งหมด:"
+conflict.all_keep_both:
+  en: "Keep both"
+  zh-TW: "全部保留兩者"
+  zh-CN: "全部保留两者"
+  de: "Alle behalten"
+  es: "Conservar ambos"
+  pt-BR: "Manter ambos"
+  ja: "すべて両方を残す"
+  ru: "Сохранить оба"
+  fr: "Conserver les deux"
+  ko: "모두 둘 다 유지"
+  th: "เก็บทั้งสอง"
+conflict.all_replace:
+  en: "Replace all"
+  zh-TW: "全部取代"
+  zh-CN: "全部替换"
+  de: "Alle ersetzen"
+  es: "Reemplazar todos"
+  pt-BR: "Substituir todos"
+  ja: "すべて置き換える"
+  ru: "Заменить все"
+  fr: "Tout remplacer"
+  ko: "모두 바꾸기"
+  th: "แทนที่ทั้งหมด"
+conflict.all_skip:
+  en: "Skip all"
+  zh-TW: "全部略過"
+  zh-CN: "全部跳过"
+  de: "Alle überspringen"
+  es: "Omitir todos"
+  pt-BR: "Ignorar todos"
+  ja: "すべてスキップ"
+  ru: "Пропустить все"
+  fr: "Tout ignorer"
+  ko: "모두 건너뛰기"
+  th: "ข้ามทั้งหมด"
+conflict.keep_both:
+  en: "Keep both"
+  zh-TW: "兩者都保留"
+  zh-CN: "两者都保留"
+  de: "Beide behalten"
+  es: "Conservar ambos"
+  pt-BR: "Manter ambos"
+  ja: "両方を残す"
+  ru: "Сохранить оба"
+  fr: "Conserver les deux"
+  ko: "둘 다 유지"
+  th: "เก็บทั้งสอง"
+conflict.replace:
+  en: "Replace"
+  zh-TW: "取代"
+  zh-CN: "替换"
+  de: "Ersetzen"
+  es: "Reemplazar"
+  pt-BR: "Substituir"
+  ja: "置き換える"
+  ru: "Заменить"
+  fr: "Remplacer"
+  ko: "바꾸기"
+  th: "แทนที่"
+conflict.skip:
+  en: "Skip"
+  zh-TW: "略過"
+  zh-CN: "跳过"
+  de: "Überspringen"
+  es: "Omitir"
+  pt-BR: "Ignorar"
+  ja: "スキップ"
+  ru: "Пропустить"
+  fr: "Ignorer"
+  ko: "건너뛰기"
+  th: "ข้าม"
+conflict.go:
+  en: "Continue"
+  zh-TW: "繼續"
+  zh-CN: "继续"
+  de: "Fortfahren"
+  es: "Continuar"
+  pt-BR: "Continuar"
+  ja: "続行"
+  ru: "Продолжить"
+  fr: "Continuer"
+  ko: "계속"
+  th: "ดำเนินการต่อ"
+conflict.said_all:
+  en: "Set to %{choice}: %{count}. Press %{go} to start"
+  zh-TW: "%{count} 項已設為「%{choice}」，按「%{go}」開始"
+  zh-CN: "%{count} 项已设为“%{choice}”，按“%{go}”开始"
+  de: "Auf „%{choice}“ gesetzt: %{count}. Zum Starten „%{go}“ drücken"
+  es: "Elegido «%{choice}»: %{count}. Pulse «%{go}» para empezar"
+  pt-BR: "Definido como “%{choice}”: %{count}. Pressione “%{go}” para começar"
+  ja: "%{count} 項目を「%{choice}」に設定しました。「%{go}」を押すと始まります"
+  ru: "Выбрано «%{choice}»: %{count}. Нажмите «%{go}», чтобы начать"
+  fr: "Réglé sur « %{choice} » : %{count}. Appuyez sur « %{go} » pour commencer"
+  ko: "%{count}개 항목을 '%{choice}'(으)로 설정했습니다. '%{go}'을(를) 누르면 시작합니다"
+  th: "ตั้งเป็น %{choice}: %{count} รายการ กด %{go} เพื่อเริ่ม"
+conflict.list:
+  en: "Items whose names are taken"
+  zh-TW: "名稱已被使用的項目"
+  zh-CN: "名称已被占用的项目"
+  de: "Elemente, deren Namen vergeben sind"
+  es: "Elementos cuyo nombre ya existe"
+  pt-BR: "Itens cujo nome já existe"
+  ja: "名前が重なる項目"
+  ru: "Элементы с занятыми именами"
+  fr: "Éléments dont les noms sont pris"
+  ko: "이름이 겹치는 항목"
+  th: "รายการที่ชื่อซ้ำ"
+conflict.incoming:
+  en: "This item: %{details}"
+  zh-TW: "這個項目：%{details}"
+  zh-CN: "此项目：%{details}"
+  de: "Dieses Element: %{details}"
+  es: "Este elemento: %{details}"
+  pt-BR: "Este item: %{details}"
+  ja: "この項目：%{details}"
+  ru: "Этот элемент: %{details}"
+  fr: "Cet élément : %{details}"
+  ko: "이 항목: %{details}"
+  th: "รายการนี้: %{details}"
+conflict.existing:
+  en: "Already there: %{details}"
+  zh-TW: "已有的：%{details}"
+  zh-CN: "已有的：%{details}"
+  de: "Schon vorhanden: %{details}"
+  es: "Ya existente: %{details}"
+  pt-BR: "Já existente: %{details}"
+  ja: "既存：%{details}"
+  ru: "Уже там: %{details}"
+  fr: "Déjà présent : %{details}"
+  ko: "이미 있음: %{details}"
+  th: "ที่มีอยู่แล้ว: %{details}"
+conflict.folder:
+  en: "Folder"
+  zh-TW: "資料夾"
+  zh-CN: "文件夹"
+  de: "Ordner"
+  es: "Carpeta"
+  pt-BR: "Pasta"
+  ja: "フォルダー"
+  ru: "Папка"
+  fr: "Dossier"
+  ko: "폴더"
+  th: "โฟลเดอร์"
+conflict.newer:
+  en: "Newer"
+  zh-TW: "較新"
+  zh-CN: "较新"
+  de: "Neuer"
+  es: "Más reciente"
+  pt-BR: "Mais recente"
+  ja: "新しい"
+  ru: "Новее"
+  fr: "Plus récent"
+  ko: "더 최신"
+  th: "ใหม่กว่า"
+elevate.title_copy:
+  en: "Copying to “%{place}” needs administrator permission"
+  zh-TW: "複製到「%{place}」需要系統管理員權限"
+  zh-CN: "复制到“%{place}”需要管理员权限"
+  de: "Kopieren nach „%{place}“ erfordert Administratorrechte"
+  es: "Copiar a “%{place}” requiere permiso de administrador"
+  pt-BR: "Copiar para “%{place}” requer permissão de administrador"
+  ja: "「%{place}」へのコピーには管理者の許可が必要です"
+  ru: "Для копирования в «%{place}» нужны права администратора"
+  fr: "La copie vers « %{place} » nécessite des autorisations d'administrateur"
+  ko: "“%{place}”(으)로 복사하려면 관리자 권한이 필요합니다"
+  th: "การคัดลอกไปยัง “%{place}” ต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_move:
+  en: "Moving to “%{place}” needs administrator permission"
+  zh-TW: "移動到「%{place}」需要系統管理員權限"
+  zh-CN: "移动到“%{place}”需要管理员权限"
+  de: "Verschieben nach „%{place}“ erfordert Administratorrechte"
+  es: "Mover a “%{place}” requiere permiso de administrador"
+  pt-BR: "Mover para “%{place}” requer permissão de administrador"
+  ja: "「%{place}」への移動には管理者の許可が必要です"
+  ru: "Для перемещения в «%{place}» нужны права администратора"
+  fr: "Le déplacement vers « %{place} » nécessite des autorisations d'administrateur"
+  ko: "“%{place}”(으)로 이동하려면 관리자 권한이 필요합니다"
+  th: "การย้ายไปยัง “%{place}” ต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_delete:
+  en: "Deleting “%{name}” needs administrator permission"
+  zh-TW: "刪除「%{name}」需要系統管理員權限"
+  zh-CN: "删除“%{name}”需要管理员权限"
+  de: "Löschen von „%{name}“ erfordert Administratorrechte"
+  es: "Eliminar “%{name}” requiere permiso de administrador"
+  pt-BR: "Excluir “%{name}” requer permissão de administrador"
+  ja: "「%{name}」の削除には管理者の許可が必要です"
+  ru: "Для удаления «%{name}» нужны права администратора"
+  fr: "La suppression de « %{name} » nécessite des autorisations d'administrateur"
+  ko: "“%{name}”을(를) 삭제하려면 관리자 권한이 필요합니다"
+  th: "การลบ “%{name}” ต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_delete_many:
+  en: "Deleting %{count} items needs administrator permission"
+  zh-TW: "刪除 %{count} 個項目需要系統管理員權限"
+  zh-CN: "删除 %{count} 个项目需要管理员权限"
+  de: "Löschen von %{count} Elementen erfordert Administratorrechte"
+  es: "Eliminar %{count} elementos requiere permiso de administrador"
+  pt-BR: "Excluir %{count} itens requer permissão de administrador"
+  ja: "%{count} 個の項目の削除には管理者の許可が必要です"
+  ru: "Для удаления элементов (%{count}) нужны права администратора"
+  fr: "La suppression de %{count} éléments nécessite des autorisations d'administrateur"
+  ko: "항목 %{count}개를 삭제하려면 관리자 권한이 필요합니다"
+  th: "การลบ %{count} รายการต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_rename:
+  en: "Renaming “%{name}” needs administrator permission"
+  zh-TW: "重新命名「%{name}」需要系統管理員權限"
+  zh-CN: "重命名“%{name}”需要管理员权限"
+  de: "Umbenennen von „%{name}“ erfordert Administratorrechte"
+  es: "Cambiar el nombre de “%{name}” requiere permiso de administrador"
+  pt-BR: "Renomear “%{name}” requer permissão de administrador"
+  ja: "「%{name}」の名前の変更には管理者の許可が必要です"
+  ru: "Для переименования «%{name}» нужны права администратора"
+  fr: "Le renommage de « %{name} » nécessite des autorisations d'administrateur"
+  ko: "“%{name}”의 이름을 바꾸려면 관리자 권한이 필요합니다"
+  th: "การเปลี่ยนชื่อ “%{name}” ต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_rename_many:
+  en: "Renaming %{count} items needs administrator permission"
+  zh-TW: "重新命名 %{count} 個項目需要系統管理員權限"
+  zh-CN: "重命名 %{count} 个项目需要管理员权限"
+  de: "Umbenennen von %{count} Elementen erfordert Administratorrechte"
+  es: "Cambiar el nombre de %{count} elementos requiere permiso de administrador"
+  pt-BR: "Renomear %{count} itens requer permissão de administrador"
+  ja: "%{count} 個の項目の名前の変更には管理者の許可が必要です"
+  ru: "Для переименования элементов (%{count}) нужны права администратора"
+  fr: "Le renommage de %{count} éléments nécessite des autorisations d'administrateur"
+  ko: "항목 %{count}개의 이름을 바꾸려면 관리자 권한이 필요합니다"
+  th: "การเปลี่ยนชื่อ %{count} รายการต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_new_folder:
+  en: "Creating a folder in “%{place}” needs administrator permission"
+  zh-TW: "在「%{place}」中新增資料夾需要系統管理員權限"
+  zh-CN: "在“%{place}”中新建文件夹需要管理员权限"
+  de: "Einen Ordner in „%{place}“ zu erstellen, erfordert Administratorrechte"
+  es: "Crear una carpeta en “%{place}” requiere permiso de administrador"
+  pt-BR: "Criar uma pasta em “%{place}” requer permissão de administrador"
+  ja: "「%{place}」でのフォルダーの作成には管理者の許可が必要です"
+  ru: "Для создания папки в «%{place}» нужны права администратора"
+  fr: "La création d'un dossier dans « %{place} » nécessite des autorisations d'administrateur"
+  ko: "“%{place}”에 폴더를 만들려면 관리자 권한이 필요합니다"
+  th: "การสร้างโฟลเดอร์ใน “%{place}” ต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.title_new_file:
+  en: "Creating a file in “%{place}” needs administrator permission"
+  zh-TW: "在「%{place}」中新增檔案需要系統管理員權限"
+  zh-CN: "在“%{place}”中新建文件需要管理员权限"
+  de: "Eine Datei in „%{place}“ zu erstellen, erfordert Administratorrechte"
+  es: "Crear un archivo en “%{place}” requiere permiso de administrador"
+  pt-BR: "Criar um arquivo em “%{place}” requer permissão de administrador"
+  ja: "「%{place}」でのファイルの作成には管理者の許可が必要です"
+  ru: "Для создания файла в «%{place}» нужны права администратора"
+  fr: "La création d'un fichier dans « %{place} » nécessite des autorisations d'administrateur"
+  ko: "“%{place}”에 파일을 만들려면 관리자 권한이 필요합니다"
+  th: "การสร้างไฟล์ใน “%{place}” ต้องใช้สิทธิ์ผู้ดูแลระบบ"
+elevate.waiting_one:
+  en: "1 item waiting · %{done} done"
+  zh-TW: "%{count} 個項目等待中 · 已完成 %{done} 個"
+  zh-CN: "%{count} 项等待中 · 已完成 %{done} 项"
+  de: "1 Element wartet · %{done} erledigt"
+  es: "1 elemento en espera · %{done} completados"
+  pt-BR: "1 item aguardando · %{done} concluídos"
+  ja: "%{count} 個の項目が待機中 · %{done} 個完了"
+  ru: "Ожидает 1 элемент · готово: %{done}"
+  fr: "1 élément en attente · %{done} effectués"
+  ko: "항목 1개 대기 중 · %{done}개 완료"
+  th: "รออยู่ 1 รายการ · เสร็จแล้ว %{done}"
+elevate.waiting_other:
+  en: "%{count} items waiting · %{done} done"
+  zh-TW: "%{count} 個項目等待中 · 已完成 %{done} 個"
+  zh-CN: "%{count} 项等待中 · 已完成 %{done} 项"
+  de: "%{count} Elemente warten · %{done} erledigt"
+  es: "%{count} elementos en espera · %{done} completados"
+  pt-BR: "%{count} itens aguardando · %{done} concluídos"
+  ja: "%{count} 個の項目が待機中 · %{done} 個完了"
+  ru: "Ожидают элементы: %{count} · готово: %{done}"
+  fr: "%{count} éléments en attente · %{done} effectués"
+  ko: "항목 %{count}개 대기 중 · %{done}개 완료"
+  th: "รออยู่ %{count} รายการ · เสร็จแล้ว %{done}"
+elevate.items_waiting_one:
+  en: "1 item waiting"
+  zh-TW: "%{count} 個項目等待中"
+  zh-CN: "%{count} 项等待中"
+  de: "1 Element wartet"
+  es: "1 elemento en espera"
+  pt-BR: "1 item aguardando"
+  ja: "%{count} 個の項目が待機中"
+  ru: "Ожидает 1 элемент"
+  fr: "1 élément en attente"
+  ko: "항목 1개 대기 중"
+  th: "รออยู่ 1 รายการ"
+elevate.items_waiting_other:
+  en: "%{count} items waiting"
+  zh-TW: "%{count} 個項目等待中"
+  zh-CN: "%{count} 项等待中"
+  de: "%{count} Elemente warten"
+  es: "%{count} elementos en espera"
+  pt-BR: "%{count} itens aguardando"
+  ja: "%{count} 個の項目が待機中"
+  ru: "Ожидают элементы: %{count}"
+  fr: "%{count} éléments en attente"
+  ko: "항목 %{count}개 대기 중"
+  th: "รออยู่ %{count} รายการ"
+elevate.not_approved:
+  en: "Not approved. Nothing was changed."
+  zh-TW: "未獲同意，沒有做任何變更。"
+  zh-CN: "未获批准，未做任何更改。"
+  de: "Nicht genehmigt. Es wurde nichts geändert."
+  es: "No se aprobó. No se cambió nada."
+  pt-BR: "Não aprovado. Nada foi alterado."
+  ja: "承認されませんでした。何も変更されていません。"
+  ru: "Не одобрено. Ничего не изменено."
+  fr: "Non approuvé. Rien n'a été modifié."
+  ko: "승인되지 않았습니다. 아무것도 변경되지 않았습니다."
+  th: "ไม่ได้รับการอนุมัติ ไม่มีการเปลี่ยนแปลงใดๆ"
+elevate.skip:
+  en: "Skip"
+  zh-TW: "略過"
+  zh-CN: "跳过"
+  de: "Überspringen"
+  es: "Omitir"
+  pt-BR: "Ignorar"
+  ja: "スキップ"
+  ru: "Пропустить"
+  fr: "Ignorer"
+  ko: "건너뛰기"
+  th: "ข้าม"
+elevate.continue:
+  en: "Continue"
+  zh-TW: "繼續"
+  zh-CN: "继续"
+  de: "Fortsetzen"
+  es: "Continuar"
+  pt-BR: "Continuar"
+  ja: "続行"
+  ru: "Продолжить"
+  fr: "Continuer"
+  ko: "계속"
+  th: "ดำเนินการต่อ"
+elevate.no_prompt:
+  en: "This system can't ask for administrator permission (pkexec or a polkit authentication agent is missing)"
+  zh-TW: "這個系統無法要求系統管理員權限（缺少 pkexec 或 polkit 驗證代理程式）"
+  zh-CN: "此系统无法请求管理员权限（缺少 pkexec 或 polkit 身份验证代理）"
+  de: "Dieses System kann nicht nach Administratorrechten fragen (pkexec oder ein polkit-Authentifizierungsagent fehlt)"
+  es: "Este sistema no puede pedir permiso de administrador (falta pkexec o un agente de autenticación de polkit)"
+  pt-BR: "Este sistema não consegue pedir permissão de administrador (falta o pkexec ou um agente de autenticação do polkit)"
+  ja: "このシステムでは管理者の許可を求められません (pkexec または polkit の認証エージェントがありません)"
+  ru: "Эта система не может запросить права администратора (нет pkexec или агента аутентификации polkit)"
+  fr: "Ce système ne peut pas demander l'autorisation d'administrateur (pkexec ou un agent d'authentification polkit manque)"
+  ko: "이 시스템에서는 관리자 권한을 요청할 수 없습니다 (pkexec 또는 polkit 인증 에이전트가 없음)"
+  th: "ระบบนี้ขอสิทธิ์ผู้ดูแลระบบไม่ได้ (ไม่มี pkexec หรือเอเจนต์ยืนยันตัวตนของ polkit)"
+elevate.not_here:
+  en: "Administrator permission doesn't reach here: it is on a network share or a mounted remote place, or one is mounted inside it"
+  zh-TW: "系統管理員權限無法用在這裡：它位於網路共用資料夾或掛載的遠端位置，或其中掛載了這類位置"
+  zh-CN: "管理员权限无法用于此处：它位于网络共享或已挂载的远程位置，或其中挂载了此类位置"
+  de: "Administratorrechte reichen nicht bis hierher: Es liegt auf einer Netzwerkfreigabe oder einem eingehängten entfernten Ort, oder ein solcher ist darin eingehängt"
+  es: "El permiso de administrador no llega aquí: está en un recurso compartido de red o un lugar remoto montado, o hay uno montado dentro"
+  pt-BR: "A permissão de administrador não alcança este local: ele está em um compartilhamento de rede ou local remoto montado, ou há um montado dentro dele"
+  ja: "管理者の許可はここには及びません: ネットワーク共有やマウントされたリモートの場所にあるか、その中にマウントされています"
+  ru: "Права администратора здесь не действуют: это сетевой ресурс или подключённое удалённое место, либо такое подключено внутри"
+  fr: "L'autorisation d'administrateur ne s'applique pas ici : c'est sur un partage réseau ou un emplacement distant monté, ou l'un d'eux y est monté"
+  ko: "관리자 권한이 여기에는 적용되지 않습니다. 네트워크 공유나 마운트된 원격 위치에 있거나, 그 안에 마운트되어 있습니다"
+  th: "สิทธิ์ผู้ดูแลระบบใช้กับที่นี่ไม่ได้: อยู่บนการแชร์เครือข่ายหรือตำแหน่งระยะไกลที่เมานต์ไว้ หรือมีตำแหน่งดังกล่าวเมานต์อยู่ภายใน"
+elevate.abandoned:
+  en: "The operation running as administrator didn't stop when cancelled; Arke stopped waiting for it, and it may still finish"
+  zh-TW: "以系統管理員身分執行的作業在取消後沒有停止；Arke 已不再等待，它仍可能完成"
+  zh-CN: "以管理员身份运行的操作在取消后没有停止；Arke 已不再等待，它仍可能完成"
+  de: "Der als Administrator laufende Vorgang hat beim Abbrechen nicht angehalten; Arke wartet nicht mehr darauf, er kann noch zu Ende laufen"
+  es: "La operación que se ejecutaba como administrador no se detuvo al cancelarla; Arke dejó de esperarla y aún puede terminar"
+  pt-BR: "A operação executada como administrador não parou ao ser cancelada; o Arke parou de esperar por ela, e ela ainda pode terminar"
+  ja: "管理者として実行中の操作はキャンセルしても停止しませんでした。Arke は待機をやめましたが、操作はまだ完了する可能性があります"
+  ru: "Операция от имени администратора не остановилась после отмены; Arke перестал её ждать, и она ещё может завершиться"
+  fr: "L'opération exécutée en tant qu'administrateur ne s'est pas arrêtée à l'annulation ; Arke a cessé de l'attendre, et elle peut encore se terminer"
+  ko: "관리자로 실행 중인 작업이 취소 후에도 멈추지 않았습니다. Arke는 더 이상 기다리지 않지만 작업은 아직 완료될 수 있습니다"
+  th: "การดำเนินการที่ทำงานในฐานะผู้ดูแลระบบไม่หยุดเมื่อยกเลิก Arke เลิกรอแล้ว และการดำเนินการอาจยังเสร็จสิ้นได้"
+elevate.polkit_description:
+  en: "Change files as administrator in Arke"
+  zh-TW: "在 Arke 中以系統管理員身分變更檔案"
+  zh-CN: "在 Arke 中以管理员身份更改文件"
+  de: "Dateien in Arke als Administrator ändern"
+  es: "Cambiar archivos como administrador en Arke"
+  pt-BR: "Alterar arquivos como administrador no Arke"
+  ja: "Arke で管理者としてファイルを変更する"
+  ru: "Изменять файлы от имени администратора в Arke"
+  fr: "Modifier des fichiers en tant qu'administrateur dans Arke"
+  ko: "Arke에서 관리자로 파일 변경"
+  th: "เปลี่ยนแปลงไฟล์ในฐานะผู้ดูแลระบบใน Arke"
+elevate.polkit_message:
+  en: "Arke needs administrator permission to change files that only an administrator may change"
+  zh-TW: "Arke 需要系統管理員權限，才能變更只有系統管理員可以變更的檔案"
+  zh-CN: "Arke 需要管理员权限，才能更改只有管理员可以更改的文件"
+  de: "Arke braucht Administratorrechte, um Dateien zu ändern, die nur ein Administrator ändern darf"
+  es: "Arke necesita permiso de administrador para cambiar archivos que solo un administrador puede cambiar"
+  pt-BR: "O Arke precisa de permissão de administrador para alterar arquivos que só um administrador pode alterar"
+  ja: "管理者だけが変更できるファイルを変更するには、Arke に管理者の許可が必要です"
+  ru: "Arke нужны права администратора, чтобы изменить файлы, которые может менять только администратор"
+  fr: "Arke a besoin de l'autorisation d'administrateur pour modifier des fichiers que seul un administrateur peut modifier"
+  ko: "관리자만 변경할 수 있는 파일을 변경하려면 Arke에 관리자 권한이 필요합니다"
+  th: "Arke ต้องใช้สิทธิ์ผู้ดูแลระบบเพื่อเปลี่ยนแปลงไฟล์ที่มีเพียงผู้ดูแลระบบเท่านั้นที่เปลี่ยนแปลงได้"

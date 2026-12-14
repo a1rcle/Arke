@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use arke_core::frecency::{Frecency, FrecencySnapshot, Visit};
@@ -179,6 +180,31 @@ pub(crate) struct SearchHistory {
     save_task: Option<Task<()>>,
 }
 
+/// The snapshot as of the last change, for searches on threads that have no GPUI context (the
+/// integration API's `search`, see `global_search::search_published`).
+static PUBLISHED: parking_lot::RwLock<Option<Arc<FrecencySnapshot>>> =
+    parking_lot::RwLock::new(None);
+
+/// Whether the history is used at all (Settings › Search), as the last settings change said.
+static USED: AtomicBool = AtomicBool::new(true);
+
+/// The values [`SearchHistory::snapshot_for_search`] gives, readable from any thread; `None` while
+/// history is off in settings (or nothing is remembered).
+pub(crate) fn published_for_search() -> Option<Arc<FrecencySnapshot>> {
+    if !USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    PUBLISHED
+        .read()
+        .clone()
+        .filter(|snapshot| !snapshot.is_empty())
+}
+
+/// Settings changed: whether history is used.
+pub(crate) fn publish_used(used: bool) {
+    USED.store(used, Ordering::Relaxed);
+}
+
 struct GlobalHistory(Entity<SearchHistory>);
 
 impl Global for GlobalHistory {}
@@ -282,6 +308,7 @@ impl SearchHistory {
 
     fn refresh_snapshot(&mut self) {
         self.snapshot = Arc::new(self.frecency.snapshot(now()));
+        *PUBLISHED.write() = Some(Arc::clone(&self.snapshot));
     }
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
@@ -347,6 +374,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
     fn servers_and_relative_paths_are_not_recorded() {
         assert!(recordable(Path::new(r"C:\Users")));
         assert!(recordable(Path::new(r"\\nas\share\x")));

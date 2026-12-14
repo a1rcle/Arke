@@ -132,10 +132,12 @@ fn several_archives_extract_each_into_its_own_folder(cx: &mut TestAppContext) {
         std::fs::read_to_string(dir.join("one").join("one.txt")).unwrap(),
         "first"
     );
+    // `two.zip` is one folder, `inside\`: its contents go straight into `two\` (#450).
     assert_eq!(
-        std::fs::read_to_string(dir.join("two").join("inside").join("two.txt")).unwrap(),
+        std::fs::read_to_string(dir.join("two").join("two.txt")).unwrap(),
         "second"
     );
+    assert!(!dir.join("two").join("inside").exists());
     let done = extractions(cx);
     assert_eq!(done.len(), 2, "{done:?}");
     assert!(
@@ -223,10 +225,11 @@ fn a_second_extraction_waits_in_the_line_and_can_be_cancelled(cx: &mut TestAppCo
     );
     let details: Vec<String> =
         cx.update(|_, cx| OpCenter::jobs(cx).iter().map(Job::detail).collect());
-    assert!(
-        details.iter().all(|d| *d == t!("ops.state_queued")),
-        "{details:?}"
-    );
+    // Each with its place in line (#741).
+    let mut details = details;
+    details.sort();
+    let place = |n: usize| t!("ops.state_queued_at", place = n, total = 2).to_string();
+    assert_eq!(details, [place(1), place(2)], "{details:?}");
     let cancel = cx
         .debug_bounds("op-center-action-0")
         .expect("the newest row has Cancel");

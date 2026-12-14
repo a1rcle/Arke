@@ -54,7 +54,8 @@ echo {"v":1,"cmd":"state"} | arke.exe --api -
 - When Arke is already running, the command asks it through Arke's single instance pipe.
 - When no Arke is running, `state` replies `{"v":1,"windows":[]}` and `commands` is answered
   without starting Arke. `open` and `run` start Arke in the background first, and then do what
-  was asked.
+  was asked. `search` needs the index of a running Arke and replies `unavailable` when there is
+  none; it doesn't start Arke.
 - `open` and `run` act on the Arke window used last.
 - A relative `path` is taken from the folder the command runs in.
 - `arke.exe "D:\Folder"` keeps working as before (in single window mode it opens a tab in the
@@ -73,6 +74,31 @@ ignored.
 | `open` | `path` (required), `new_tab` (default `false`), `select` (array of names, optional) | Shows `path` in the active pane of the window (or in a new tab with `new_tab`) and brings the window to the front; `select` selects those items once the folder is listed |
 | `run` | `id` (a command id) | Runs a command palette command in the window's active pane |
 | `commands` | none | Lists the ids and names `run` takes, so tools don't have to hard-code them |
+| `search` | `query` (required), `limit` (default `50`, at most `1000`), `scope` (default and only value `"computer"`) | Searches the whole computer's index, as the This PC search does, and replies with the best matches |
+
+`search` details:
+
+- `query` is Arke's own search syntax, the one the search box takes for This PC search: words for
+  names, and filters such as `ext:pdf`, `size:>10mb` or `dm:today`. Only the English keywords
+  (`ext:`, `size:`, `dm:today`...) are guaranteed to stay as they are. Date words of other
+  languages are a convenience for people typing in their own language, and a tool should not
+  rely on them.
+- `limit` is the most hits returned. A larger value than `1000` is cut to `1000`; `0`, a negative
+  or a non-integer value is a `bad_request`.
+- `scope` accepts `"computer"` only for now; any other value is a `bad_request`. More scopes may
+  be added later.
+- The hits come in the order the This PC search lists them. The index holds names only, so a
+  `content:` filter is ignored, and it leaves out what Settings › Search leaves out (excluded
+  drives and folders, hidden and system items).
+- Only the command line (`arke.exe --api`, which uses Arke's pipe) searches. A `search` sent as
+  `WM_COPYDATA` is answered `unavailable` without running: that message is handled on the
+  window's own thread, which a query must not hold up.
+- Only exact name matches are returned (the similar, fuzzy names the This PC search adds when
+  nothing matches are left out). While the first index is still being built the reply is
+  `unavailable`, even though some items are already known.
+- The query runs inside the running Arke, off the window's thread, against the index it already
+  has loaded: the command line never reads the index file. Without a running Arke, or while
+  This PC search is off or its first index is still being built, the reply is `unavailable`.
 
 `open` details:
 
@@ -166,6 +192,22 @@ commands leave the foreground alone.
 
 `name` is in Arke's interface language.
 
+### `search`
+
+```json
+{
+  "v": 1,
+  "hits": [
+    { "path": "C:\\docs\\report.pdf", "is_dir": false, "size": 12345 },
+    { "path": "C:\\docs\\reports", "is_dir": true, "size": null }
+  ]
+}
+```
+
+For the request `{"v":1,"cmd":"search","query":"report ext:pdf","limit":50,"scope":"computer"}`.
+There is no `ok` field (as in `state` and `commands`). `path` is a full path, `size` is in bytes
+and `null` for a folder, or when the index doesn't know it. No match is an empty `hits` list.
+
 ### Errors
 
 ```json
@@ -174,12 +216,12 @@ commands leave the foreground alone.
 
 | `code` | When |
 | --- | --- |
-| `bad_request` | Not valid JSON, not an object, a field missing or of the wrong type, or an `open` path that isn't a full path |
+| `bad_request` | Not valid JSON, not an object, a field missing or of the wrong type, an `open` path that isn't a full path, or a `search` with an empty `query`, a `limit` below 1 or a `scope` other than `"computer"` |
 | `unknown_command` | An unknown `cmd`, or a `run` id no command has |
 | `unsupported_version` | `v` is not `1` |
 | `not_allowed` | `run` of a command that changes files |
 | `not_found` | `open` of a path that doesn't exist |
-| `unavailable` | Command line only: Arke is running but didn't answer in time |
+| `unavailable` | Command line: Arke is running but didn't answer in time. `search`: sent as `WM_COPYDATA`, no Arke is running, the This PC index is off or not built yet, or the search didn't finish in time |
 
 `message` is English text for people; tools should look at `code`.
 

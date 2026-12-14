@@ -772,7 +772,7 @@ pub(super) fn name_pattern(name_part: &str, names: NameMatch) -> Pattern {
         NameMatch::Exact => exact_text(name_part),
         NameMatch::Any | NameMatch::Similar => fuzzy_text(name_part),
     };
-    Pattern::parse(&text, CaseMatching::Smart, Normalization::Smart)
+    Pattern::parse(&text, CaseMatching::Ignore, Normalization::Smart)
 }
 
 /// Pattern for the folder part of a query (`docs` in `docs\report`), matched against the full
@@ -781,11 +781,11 @@ pub(super) fn dir_pattern(dir_part: &str, names: NameMatch) -> Pattern {
     match names {
         NameMatch::Exact => Pattern::parse(
             &exact_text(dir_part),
-            CaseMatching::Smart,
+            CaseMatching::Ignore,
             Normalization::Smart,
         ),
         NameMatch::Any | NameMatch::Similar => {
-            Pattern::parse(dir_part, CaseMatching::Smart, Normalization::Smart)
+            Pattern::parse(dir_part, CaseMatching::Ignore, Normalization::Smart)
         }
     }
 }

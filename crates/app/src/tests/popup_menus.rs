@@ -8,6 +8,23 @@ use gpui::{AnyWindowHandle, Bounds, Modifiers, MouseButton, point, px, size};
 use super::*;
 use crate::popup::{Monitor, ScreenRect};
 
+/// Moves the context menu's highlight to the row labelled `label` with ↓, as a keyboard user
+/// does, in the level the keys move in. Which row is highlighted is read the way a screen reader
+/// is told it: as the focused item.
+pub(super) fn highlight_row(cx: &mut VisualTestContext, label: &str) {
+    screen::connect(cx);
+    for _ in 0..200 {
+        let highlighted = screen::Screen::read(cx)
+            .focused()
+            .is_some_and(|n| n.role() == "MenuItem" && n.label() == label);
+        if highlighted {
+            return;
+        }
+        cx.simulate_keystrokes("down");
+    }
+    panic!("no menu row {label:?} can be highlighted with the arrow keys");
+}
+
 /// The popup windows open now.
 fn popups(cx: &mut VisualTestContext) -> Vec<AnyWindowHandle> {
     cx.update(|_, cx| {
@@ -216,20 +233,7 @@ fn open_send_to(
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let more = format!("{} ›", t!("menu.more_options"));
-    let slot = menu_labels(view, cx)
-        .unwrap()
-        .iter()
-        .position(|l| *l == more)
-        .unwrap();
-    view.update(cx, |v, cx| {
-        v.context_menu
-            .open
-            .as_mut()
-            .unwrap()
-            .highlight_for_test(slot);
-        cx.notify();
-    });
+    highlight_row(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     // "Open", then "Compress with 7-Zip", then "Send to".
@@ -288,8 +292,7 @@ fn the_tab_menu_opens_in_a_window_of_its_own(cx: &mut TestAppContext) {
     fs.insert_dir(r"C:\a", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| ws.open_tab_menu_for_test(0, cx));
-    cx.run_until_parked();
+    side_menus::open_tab_menu(cx, 0);
     let popup = ws
         .update(cx, |ws, _| ws.menu_window())
         .expect("the menu has a window");
@@ -304,13 +307,11 @@ fn the_tab_menu_opens_in_a_window_of_its_own(cx: &mut TestAppContext) {
 fn a_settings_dropdown_closes_on_a_press_beside_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.simulate_resize(size(px(1400.), px(3000.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.about"), cx);
-    });
+    settings_category(cx, &t!("settings.about"));
     cx.run_until_parked();
     for id in ["update", "update-channel"] {
         let at = cx.debug_bounds(id).expect(id).center();
@@ -325,9 +326,10 @@ fn a_settings_dropdown_closes_on_a_press_beside_it(cx: &mut TestAppContext) {
     );
 }
 
-/// Opens Settings › Appearance in a short window, scrolls it to the bottom (where Language is) and
-/// opens the Language dropdown. Returns the button and the list as placed, on the screen.
-fn open_language_dropdown_scrolled(
+/// Opens Settings › Tabs and windows in a short window, scrolls it to the bottom (where "New
+/// windows open to" is) and opens that dropdown. Returns the button and the list as placed, on the
+/// screen.
+fn open_start_dropdown_scrolled(
     ws: &Entity<Workspace>,
     cx: &mut VisualTestContext,
 ) -> (ScreenRect, ScreenRect) {
@@ -338,18 +340,21 @@ fn open_language_dropdown_scrolled(
         work: ScreenRect::new(0, 0, 8000, 6000),
         scale,
     }]);
-    cx.simulate_resize(size(px(1200.), px(640.)));
+    cx.simulate_resize(size(px(1200.), px(360.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
+    settings_category(cx, &t!("settings.page_tabs_windows"));
     cx.simulate_event(gpui::ScrollEvent {
-        position: point(px(700.), px(400.)),
+        position: point(px(700.), px(200.)),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
         ..gpui::ScrollEvent::default()
     });
     cx.run_until_parked();
     let scrolled = read_settings(ws, cx, |p, _| p.scroll_for_test()).unwrap().0;
     assert!(scrolled < px(-100.), "the page scrolled: {scrolled:?}");
-    let button = cx.debug_bounds("language").expect("Language drawn");
+    let button = cx
+        .debug_bounds("start")
+        .expect("New windows open to is drawn");
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
     let control = cx.update(|window, _| crate::popup::rect_to_screen(window, button));
@@ -366,7 +371,7 @@ fn a_settings_dropdown_on_a_scrolled_page_opens_under_its_button(cx: &mut TestAp
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    let (control, placed) = open_language_dropdown_scrolled(&ws, cx);
+    let (control, placed) = open_start_dropdown_scrolled(&ws, cx);
     let gap = cx.update(|window, _| (4. * window.scale_factor()).round() as i32);
     assert_eq!(placed.top, control.bottom + gap, "{control:?} {placed:?}");
     assert_eq!(placed.right, control.right, "{control:?} {placed:?}");
@@ -381,7 +386,7 @@ fn a_dropdown_that_slides_in_rests_where_it_was_placed(cx: &mut TestAppContext) 
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    let (control, placed) = open_language_dropdown_scrolled(&ws, cx);
+    let (control, placed) = open_start_dropdown_scrolled(&ws, cx);
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
@@ -405,38 +410,91 @@ fn a_settings_dropdown_opened_with_the_mouse_shows_no_keyboard_cursor(cx: &mut T
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    let _ = open_language_dropdown_scrolled(&ws, cx);
+    let _ = open_start_dropdown_scrolled(&ws, cx);
     let cursor = |cx: &mut VisualTestContext| {
         read_settings(&ws, cx, |p, _| p.dropdown_cursor_for_test())
             .flatten()
             .expect("open")
     };
-    // The current choice is "Follow system", the first row.
-    assert_eq!(cursor(cx), (0, false), "no keyboard cursor shown");
+    // The current choice is Home, the second row (Home page is first).
+    assert_eq!(cursor(cx), (1, false), "no keyboard cursor shown");
     let popup = popups(cx)[0];
     let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
     let row = popup_cx
-        .debug_bounds("language-2")
+        .debug_bounds("start-2")
         .expect("third row drawn in the list's window");
     popup_cx.simulate_mouse_move(row.center(), None, Modifiers::none());
     popup_cx.run_until_parked();
     assert_eq!(
         cursor(cx),
-        (0, false),
+        (1, false),
         "hovering lights only the hovered row"
     );
     cx.simulate_keystrokes("down");
     assert_eq!(
         cursor(cx),
-        (1, true),
+        (2, true),
         "arrow keys start from the current choice"
     );
+}
+
+/// The font list, which is longer than the other dropdowns' lists, has the scrollbar of the other
+/// long lists (#1136): 120 fonts don't fit, so it scrolls, building only the rows in view.
+#[gpui::test]
+fn the_font_list_has_a_scrollbar(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let scale = cx.update(|window, _| window.scale_factor());
+    crate::popup::set_test_monitors(vec![Monitor {
+        bounds: ScreenRect::new(0, 0, 8000, 6000),
+        work: ScreenRect::new(0, 0, 8000, 6000),
+        scale,
+    }]);
+    // Tall enough that the whole Appearance page is in view.
+    cx.simulate_resize(size(px(1200.), px(3000.)));
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.appearance"));
+    let panel = ws
+        .read_with(cx, |ws, _| ws.settings_panel_for_test())
+        .expect("Settings is open");
+    let names: Vec<String> = (0..120).map(|i| format!("Font {i:03}")).collect();
+    panel.update(cx, |p, cx| {
+        p.set_fonts_for_test(&names);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("font").expect("the font dropdown is drawn");
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    let scrolled = |cx: &mut VisualTestContext| {
+        read_settings(&ws, cx, |p, _| p.list_scroll_for_test()).expect("Settings is open")
+    };
+    let (top, max) = scrolled(cx);
+    assert_eq!(top, px(0.), "starts at the top");
+    assert!(max > px(0.), "120 fonts don't fit: {max:?}");
+
+    // Only the rows in view are built, in the list's own window. (A press on the track can't be
+    // tried here: in tests a press makes the list's window the active one, and Settings closes
+    // its dropdowns when its window stops being active; Windows doesn't activate the list.)
+    let popup = popups(cx).pop().expect("the list has a window");
+    let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+    popup_cx.run_until_parked();
+    let drawn = (0..names.len())
+        .filter(|ix| {
+            let selector: &'static str = Box::leak(format!("font-{ix}").into_boxed_str());
+            popup_cx.debug_bounds(selector).is_some()
+        })
+        .count();
+    assert!(drawn > 0 && drawn < names.len(), "{drawn} rows drawn");
 }
 
 /// The › menu in the path bar opens under the bar at the › pressed, and above the bar when there
 /// is no room below, not over it. Opened with the mouse, it lights no row (the current folder is
 /// in bold); an arrow key lights the next one.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_path_bar_folder_menu_opens_under_the_bar_or_above_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![dir("b"), dir("c"), dir("d")]);
@@ -521,17 +579,20 @@ fn a_filter_menu_opened_with_the_mouse_lights_no_row(cx: &mut TestAppContext) {
     cx.simulate_click(button.expect("drawn").center(), Modifiers::none());
     cx.run_until_parked();
     let state = |cx: &mut VisualTestContext| {
-        let menu = cx
-            .update(|window, cx| view.update(cx, |v, _| v.panel_state_for_test(window).2))
-            .expect("menu open");
-        (
-            menu.1,
-            view.update(cx, |v, _| v.filter_menu_keys_for_test()),
-        )
+        let (_, at) = super::search::panel_read(cx).2.expect("menu open");
+        (at, view.update(cx, |v, _| v.filter_menu_keys_for_test()))
     };
-    assert_eq!(state(cx), (0, false), "on the current choice, not lit");
+    assert_eq!(
+        state(cx),
+        (Some(0), false),
+        "on the current choice, not lit"
+    );
     cx.simulate_keystrokes("down");
-    assert_eq!(state(cx), (1, true), "an arrow key lights the next row");
+    assert_eq!(
+        state(cx),
+        (Some(1), true),
+        "an arrow key lights the next row"
+    );
     // Right opens the next filter's menu from the keys: lit at once.
     cx.simulate_keystrokes("right");
     assert!(state(cx).1);
@@ -544,7 +605,7 @@ fn a_dropdown_across_two_monitors_takes_the_monitor_of_its_aligned_edge(cx: &mut
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
-    let (control, _) = open_language_dropdown_scrolled(&ws, cx);
+    let (control, _) = open_start_dropdown_scrolled(&ws, cx);
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(popups(cx).is_empty());
@@ -563,7 +624,9 @@ fn a_dropdown_across_two_monitors_takes_the_monitor_of_its_aligned_edge(cx: &mut
             scale,
         },
     ]);
-    let button = cx.debug_bounds("language").expect("Language drawn");
+    let button = cx
+        .debug_bounds("start")
+        .expect("New windows open to is drawn");
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
     let placed = read_settings(&ws, cx, |p, _| p.dropdown_placed_for_test())
@@ -578,6 +641,7 @@ fn a_dropdown_across_two_monitors_takes_the_monitor_of_its_aligned_edge(cx: &mut
 /// Pressing the › that opened the path bar's folder menu again closes it, as a menu's button does,
 /// rather than closing it on the press and opening it again on the release.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_path_bar_folder_menu_closes_when_its_chevron_is_pressed_again(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\a", vec![dir("b"), dir("c")]);
@@ -604,6 +668,7 @@ fn the_path_bar_folder_menu_closes_when_its_chevron_is_pressed_again(cx: &mut Te
 /// sidebar has it, nothing is read) and the network shares opened before. The drive the path is
 /// on is in bold and the keys start there; Enter opens the row, Home opens the Home page.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn the_path_bar_lists_the_drives_before_the_first_segment(cx: &mut TestAppContext) {
     use arke_core::format::format_size;
     let fs = FakeFs::new();
@@ -675,7 +740,7 @@ fn the_path_bar_lists_the_drives_before_the_first_segment(cx: &mut TestAppContex
     cx.simulate_keystrokes("up up up enter");
     cx.run_until_parked();
     assert!(
-        ws.update(cx, |ws, cx| ws.home_favorites_for_test(cx).is_some()),
+        shown_page(cx) == Some(t!("home.title").into_owned()),
         "Home opens"
     );
 }
@@ -716,11 +781,7 @@ fn a_menu_opened_from_the_keyboard_shows_its_access_keys(cx: &mut TestAppContext
     fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert_eq!(cues_and_depth(&view, cx), Some((true, 0)));
 }
@@ -749,11 +810,7 @@ fn shift_with_deletes_key_asks_to_delete_permanently(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
     cx.simulate_keystrokes("down");
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert!(cues_and_depth(&view, cx).is_some());
     cx.simulate_keystrokes("shift-d");
@@ -787,6 +844,7 @@ fn click_menu_delete(view: &Entity<Explorer>, cx: &mut VisualTestContext, modifi
 /// Shift+click on the menu's Delete button deletes permanently after asking, as in File Explorer:
 /// nothing is recycled. Space then confirms and the file is purged.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn shift_click_on_the_menus_delete_button_asks_to_delete_permanently(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
@@ -886,6 +944,7 @@ fn a_long_path_bar_folder_menu_has_a_scrollbar(cx: &mut TestAppContext) {
 
 /// A plain click on the menu's Delete button still recycles, without asking.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_plain_click_on_the_menus_delete_button_recycles(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
@@ -945,11 +1004,7 @@ fn in_a_folders_menu_t_opens_the_terminal(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, Arc::clone(&fs), Arc::clone(&shell), r"C:\m");
     wait_until(cx, &view, "load", loaded(r"C:\m"));
     cx.simulate_keystrokes("down");
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert!(cues_and_depth(&view, cx).is_some());
     cx.simulate_keystrokes("t");
@@ -966,6 +1021,17 @@ fn icon_row(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<(String,
             .as_ref()
             .expect("the menu is open")
             .icon_row_for_test()
+    })
+}
+
+/// Whether the open menu draws its icon row at the top (#671).
+fn icon_row_on_top(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> bool {
+    view.update(cx, |v, _| {
+        v.context_menu
+            .open
+            .as_ref()
+            .expect("the menu is open")
+            .icon_row_on_top(0)
     })
 }
 
@@ -1047,11 +1113,7 @@ fn icon_buttons_show_their_key_beside_the_icon_only_with_the_underlines(cx: &mut
     assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
 
     // And while it is: opened from the keyboard, T cuts.
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     assert_eq!(
         icon_row(&view, cx),
@@ -1095,10 +1157,27 @@ fn row_drawn(
     .expect("row drawn")
 }
 
-/// The highlighted row of the innermost menu level.
-fn highlighted(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Option<usize> {
+/// The highlighted row of the innermost menu level, as a screen reader is told it: the name of
+/// the item reported as focused.
+fn highlighted(cx: &mut VisualTestContext) -> Option<String> {
+    screen::connect(cx);
+    screen::Screen::read(cx)
+        .focused()
+        .filter(|n| n.role() == "MenuItem")
+        .map(|n| n.label().to_owned())
+}
+
+/// The name of row `ix` of menu level `level` (a submenu's without its arrow).
+fn row_name(
+    view: &Entity<Explorer>,
+    cx: &mut VisualTestContext,
+    level: usize,
+    ix: usize,
+) -> Option<String> {
     view.update(cx, |v, _| {
-        v.context_menu.open.as_ref().unwrap().highlighted_for_test()
+        let labels = v.context_menu.open.as_ref()?.labels_at(level);
+        let label = labels.get(ix)?;
+        Some(label.trim_end_matches(" ›").to_owned())
     })
 }
 
@@ -1125,7 +1204,7 @@ fn wheel_down(popup_cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
 #[gpui::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one menu, reached by the wheel and by each key in turn"
+    reason = "one scenario: the wheel, then the keys, over the same menu"
 )]
 fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mut TestAppContext) {
     let work = ScreenRect::new(0, 0, 1600, 300);
@@ -1156,6 +1235,13 @@ fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mu
     let buttons = |popup_cx: &mut VisualTestContext| {
         popup_cx.debug_bounds("menu-action-Cut").expect("Cut drawn")
     };
+    // Placed over the pointer with more of it above (the pointer is 200 px down a 300 px
+    // screen): it counts as opened up, so its buttons are at the bottom (#671), and Up from the
+    // first row comes round to the last row below.
+    assert!(
+        !icon_row_on_top(&view, cx),
+        "opened up over the pointer: {placed:?}"
+    );
     let cut = buttons(&mut popup_cx);
     assert!(
         cut.top() >= rows.bottom() && cut.bottom() <= panel.bottom(),
@@ -1183,9 +1269,11 @@ fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mu
     // Home goes back to the first row, at the top.
     let first = *selectable.first().unwrap();
     let last = *selectable.last().unwrap();
+    let (first_name, last_name) = (row_name(&view, cx, 0, first), row_name(&view, cx, 0, last));
+    assert!(first_name.is_some() && first_name != last_name);
     cx.simulate_keystrokes("home");
     cx.run_until_parked();
-    assert_eq!(highlighted(&view, cx), Some(first));
+    assert_eq!(highlighted(cx), first_name);
     let (_, _, rows) = rows_scroll(&view, cx, 0);
     assert_row_in_view(
         rows,
@@ -1197,7 +1285,7 @@ fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mu
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
     }
-    assert_eq!(highlighted(&view, cx), Some(last));
+    assert_eq!(highlighted(cx), last_name);
     let (offset, _, rows) = rows_scroll(&view, cx, 0);
     assert!(offset < px(0.), "scrolled along: {offset:?}");
     assert_row_in_view(rows, row_drawn(&view, cx, 0, last), "the last row, by Down");
@@ -1206,7 +1294,7 @@ fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mu
     cx.run_until_parked();
     cx.simulate_keystrokes("end");
     cx.run_until_parked();
-    assert_eq!(highlighted(&view, cx), Some(last));
+    assert_eq!(highlighted(cx), last_name);
     let (_, _, rows) = rows_scroll(&view, cx, 0);
     assert_row_in_view(rows, row_drawn(&view, cx, 0, last), "the last row, by End");
     // Home, then Up wraps around to it.
@@ -1214,18 +1302,14 @@ fn a_menu_taller_than_the_screen_fits_on_it_and_every_row_can_be_reached(cx: &mu
     cx.run_until_parked();
     cx.simulate_keystrokes("up");
     cx.run_until_parked();
-    assert_eq!(highlighted(&view, cx), Some(last));
+    assert_eq!(highlighted(cx), last_name);
     let (_, _, rows) = rows_scroll(&view, cx, 0);
     assert_row_in_view(rows, row_drawn(&view, cx, 0, last), "the last row, by Up");
 
     // Opened from the keyboard (Shift+F10) too: on the screen, the buttons whole in the panel.
     cx.simulate_keystrokes("escape");
     assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
-    cx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_context_menu_by_keyboard_for_test(window, cx);
-        });
-    });
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
     let (popup, placed) = level_popup(&view, cx, 0).expect("placed");
     assert!(
@@ -1251,20 +1335,7 @@ fn open_more_options(view: &Entity<Explorer>, cx: &mut VisualTestContext) {
             .as_ref()
             .is_some_and(|m| m.shell_state().0)
     });
-    let more = format!("{} ›", t!("menu.more_options"));
-    let slot = menu_labels(view, cx)
-        .unwrap()
-        .iter()
-        .position(|l| *l == more)
-        .unwrap();
-    view.update(cx, |v, cx| {
-        v.context_menu
-            .open
-            .as_mut()
-            .unwrap()
-            .highlight_for_test(slot);
-        cx.notify();
-    });
+    highlight_row(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     assert_eq!(
@@ -1327,7 +1398,7 @@ fn a_submenu_taller_than_the_screen_is_capped_and_scrolls(cx: &mut TestAppContex
         v.context_menu.open.as_ref().unwrap().rows_for_test(1)
     });
     let last = *selectable.last().unwrap();
-    assert_eq!(highlighted(&view, cx), Some(last));
+    assert_eq!(highlighted(cx), row_name(&view, cx, 1, last));
     let (offset, _, rows) = rows_scroll(&view, cx, 1);
     assert!(offset < px(0.), "scrolled: {offset:?}");
     assert_row_in_view(rows, row_drawn(&view, cx, 1, last), "the last command");
@@ -1507,4 +1578,513 @@ fn a_submenu_row_under_the_opening_pointer_waits_for_the_pointer_to_move(cx: &mu
         Some(1),
         "opens once it moves"
     );
+}
+
+/// Where the rows of a list of six files are: the list's top, a row's height, where the rows
+/// start and end across.
+struct Rows {
+    top: gpui::Pixels,
+    row: gpui::Pixels,
+    left: gpui::Pixels,
+    end: gpui::Pixels,
+}
+
+impl Rows {
+    /// The point at `x`, `rows` row heights below the top of the list (`0.5`: the first row's
+    /// middle).
+    fn at(&self, x: gpui::Pixels, rows: f32) -> gpui::Point<gpui::Pixels> {
+        point(x, self.top + self.row * rows)
+    }
+}
+
+/// A folder of six files in Details, with room for three more rows below them and to the left and
+/// right of a menu.
+fn six_rows(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestContext, Rows) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\m", 6);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    let (bounds, row, width) = view.update(cx, |v, _| {
+        (
+            v.list_bounds_for_test(),
+            v.row_height(),
+            v.row_width_for_test().expect("Details rows have a width"),
+        )
+    });
+    assert!(
+        bounds.size.height > row * 10.,
+        "need empty space below the rows: {bounds:?}"
+    );
+    let left = bounds.left() + crate::theme::list_inset();
+    let rows = Rows {
+        top: bounds.top(),
+        row,
+        left,
+        end: left + width,
+    };
+    assert!(
+        rows.end - rows.left > px(300.),
+        "rows too narrow: {width:?}"
+    );
+    (view, cx, rows)
+}
+
+/// A right press and release at `at` in the main window.
+fn right_press(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// The names of the selected rows.
+fn selected(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.update(cx, |v, _| selected_names(v))
+}
+
+/// The names of the rows, in the order they are shown.
+fn shown(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<String> {
+    view.update(cx, |v, _| {
+        v.view()
+            .map_or_default(|view| view.iter().map(|e| e.name.to_string()).collect())
+    })
+}
+
+/// A context menu is open, opened at `at` in the main window: the folder's (its first row is
+/// "New") if `folder`, an item's otherwise.
+fn assert_menu_at(
+    view: &Entity<Explorer>,
+    cx: &mut VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+    folder: bool,
+    what: &str,
+) {
+    let labels = menu_labels(view, cx);
+    let labels = labels.unwrap_or_else(|| panic!("{what}: no menu open"));
+    let new = format!("{} ›", t!("menu.new"));
+    assert_eq!(
+        labels.first() == Some(&new),
+        folder,
+        "{what}: the wrong menu: {labels:?}"
+    );
+    let placed = level_popup(view, cx, 0).map(|(_, placed)| placed);
+    let placed = placed.unwrap_or_else(|| panic!("{what}: no menu window"));
+    let (x, y) = cx.update(|window, _| crate::popup::to_screen(window, at));
+    // A menu that doesn't fit beside the pointer opens on its other side: a corner is at it.
+    assert!(
+        (placed.left == x || placed.right == x) && (placed.top == y || placed.bottom == y),
+        "{what}: opens at the pointer ({x}, {y}): {placed:?}"
+    );
+}
+
+/// #600: with a menu open, a right click anywhere else in the window closes it and opens the menu
+/// of what is under the pointer there, as in File Explorer: the folder's on empty space, an item's
+/// on an item. A left click outside only closes it.
+#[gpui::test]
+fn a_right_click_outside_an_open_menu_opens_the_menu_there(cx: &mut TestAppContext) {
+    let (view, cx, rows) = six_rows(cx);
+    let names = shown(&view, cx);
+    let (left, right) = (rows.left + px(40.), rows.end - px(30.));
+
+    right_press(cx, rows.at(right, 0.5));
+    assert_menu_at(&view, cx, rows.at(right, 0.5), false, "the first row");
+    assert_eq!(selected(&view, cx), [names[0].clone()]);
+
+    // Empty space left of that menu: the folder's menu, there, with nothing selected.
+    let blank = rows.at(left, 8.5);
+    right_press(cx, blank);
+    assert_menu_at(&view, cx, blank, true, "empty space");
+    assert!(selected(&view, cx).is_empty());
+
+    // Another row, above that menu: its menu, there.
+    let fourth = rows.at(left, 3.5);
+    right_press(cx, fourth);
+    assert_menu_at(&view, cx, fourth, false, "the fourth row");
+    assert_eq!(selected(&view, cx), [names[3].clone()]);
+
+    // A left press outside closes it, opens nothing and selects what it is on.
+    press(cx, rows.at(left, 1.5));
+    assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
+    assert_eq!(selected(&view, cx), [names[1].clone()]);
+}
+
+/// A press of `button` on the open menu's shadow, 10 px left of its panel and `down` below the
+/// panel's top, and its release. Returns the point under it in the main window.
+fn press_on_shadow(
+    view: &Entity<Explorer>,
+    cx: &mut VisualTestContext,
+    button: MouseButton,
+    down: gpui::Pixels,
+) -> gpui::Point<gpui::Pixels> {
+    let (popup, placed) = level_popup(view, cx, 0).expect("placed");
+    let panel = view
+        .update(cx, |v, _| {
+            v.context_menu
+                .open
+                .as_ref()
+                .and_then(|m| m.panel_for_test(0).0)
+        })
+        .expect("the menu is drawn");
+    // `down` below the menu's corner and a little left of it in the main window, then the same
+    // point in the popup (the test monitor is at 100%, the test window isn't).
+    let (below, (x, y)) = cx.update(|window, _| {
+        let origin = window.bounds().origin;
+        let scale = window.scale_factor();
+        let below = point(
+            px(placed.left as f32 / scale) - origin.x - px(5.),
+            px(placed.top as f32 / scale) - origin.y + down,
+        );
+        (below, crate::popup::to_screen(window, below))
+    });
+    let in_popup = point(
+        panel.left() + px((x - placed.left) as f32),
+        panel.top() + px((y - placed.top) as f32),
+    );
+    assert!(
+        in_popup.x > px(0.) && in_popup.y < panel.bottom(),
+        "{down:?} is beside the panel: {in_popup:?}"
+    );
+    let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+    popup_cx.simulate_mouse_down(in_popup, button, Modifiers::none());
+    cx.run_until_parked();
+    // The release goes where the press went, to the menu's window; once that is gone, to what is
+    // under the pointer.
+    if popups(cx).contains(&popup) {
+        popup_cx.simulate_mouse_up(in_popup, button, Modifiers::none());
+    } else {
+        cx.simulate_mouse_up(below, button, Modifiers::none());
+    }
+    cx.run_until_parked();
+    below
+}
+
+/// #600: the room around a menu's panel for its shadow isn't part of the menu: a right press there
+/// closes it and opens the menu of what is below, at that point, and a left press closes it.
+#[gpui::test]
+fn a_press_on_a_menus_shadow_acts_on_what_is_below(cx: &mut TestAppContext) {
+    let (view, cx, rows) = six_rows(cx);
+    let names = shown(&view, cx);
+    let x = rows.left + px(60.);
+    right_press(cx, rows.at(x, 0.5));
+    assert_menu_at(&view, cx, rows.at(x, 0.5), false, "the first row");
+
+    // Two rows down, over the third row: its menu.
+    let below = press_on_shadow(&view, cx, MouseButton::Right, rows.row * 2.);
+    assert_menu_at(&view, cx, below, false, "the shadow over the third row");
+    assert_eq!(selected(&view, cx), [names[2].clone()]);
+
+    // Five rows further down, below the last row: the folder's menu.
+    let below = press_on_shadow(&view, cx, MouseButton::Right, rows.row * 5.);
+    assert_menu_at(&view, cx, below, true, "the shadow over empty space");
+    assert!(selected(&view, cx).is_empty());
+
+    // A left press on the shadow closes it and selects the row below, as a press outside does
+    // (nothing was selected on empty space).
+    press_on_shadow(&view, cx, MouseButton::Left, rows.row);
+    assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
+    assert_eq!(selected(&view, cx).len(), 1, "the row below is selected");
+}
+
+/// #600: the tab menu and the file list's menu take each other's place on a right click, as the
+/// file list's menus do.
+#[gpui::test]
+fn a_right_click_on_a_tab_or_the_list_replaces_the_other_menu(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\o", 3);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    cx.run_until_parked();
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    assert!(
+        bounds.size.height > row * 7.,
+        "need empty space below the rows: {bounds:?}"
+    );
+    let blank = point(
+        bounds.left() + crate::theme::list_inset() + px(40.),
+        bounds.top() + row * 6.5,
+    );
+    let new = format!("{} ›", t!("menu.new"));
+
+    right_press(cx, blank);
+    assert_eq!(
+        menu_labels(&view, cx).and_then(|l| l.first().cloned()),
+        Some(new.clone()),
+        "the folder's menu"
+    );
+    super::side_menus::right_click(cx, "tab-0");
+    assert!(
+        view.update(cx, |v, _| v.context_menu.open.is_none()),
+        "the folder's menu closed"
+    );
+    let labels = super::side_menus::labels(cx).expect("the tab's menu opens");
+    assert!(
+        labels.contains(&t!("sidebar.close_tab").into_owned()),
+        "{labels:?}"
+    );
+
+    right_press(cx, blank);
+    assert_eq!(
+        ws.update(cx, |ws, _| ws.menu_labels()),
+        None,
+        "the tab's menu closed"
+    );
+    assert_eq!(
+        menu_labels(&view, cx).and_then(|l| l.first().cloned()),
+        Some(new),
+        "the folder's menu opens"
+    );
+}
+
+/// The labels of the icon buttons: Cut, Copy, Rename, Delete.
+fn icon_labels() -> [String; 4] {
+    ["menu.cut", "menu.copy", "menu.rename", "menu.delete"].map(|key| t!(key).to_string())
+}
+
+/// The highlighted row after pressing `keys`.
+fn after_keys(cx: &mut VisualTestContext, keys: &str) -> String {
+    cx.simulate_keystrokes(keys);
+    cx.run_until_parked();
+    highlighted(cx).unwrap_or_default()
+}
+
+/// Opens the menu of the selected file at `at` in the window once "Show more options" has come
+/// in, so the menu doesn't change size afterwards by itself.
+fn open_file_menu_at(
+    view: &Entity<Explorer>,
+    cx: &mut VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+) {
+    open_menu_at(view, cx, at);
+    wait_until(cx, view, "more options loaded", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.shell_state().0)
+    });
+}
+
+/// The rows a screen reader is told the menu has, in order.
+fn told_rows(cx: &mut VisualTestContext) -> Vec<String> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    screen.with_role("Menu").next().map_or_default(|menu| {
+        menu.children()
+            .into_iter()
+            .filter(|n| n.role() == "MenuItem")
+            .map(|n| n.label().to_owned())
+            .collect()
+    })
+}
+
+/// The icon row (#671) is on the pointer's side of the menu, as in File Explorer: at the top
+/// when the menu opens down from the pointer, at the bottom when it has to open upward. The other
+/// rows keep their order, and a screen reader is told the buttons where they are drawn.
+#[gpui::test]
+fn the_icon_row_is_at_the_top_when_the_menu_opens_down_and_at_the_bottom_when_up(
+    cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    cx.simulate_keystrokes("down");
+    let cut = t!("menu.cut").to_string();
+    let mut orders = Vec::new();
+    for (y, down) in [(50., true), (900., false)] {
+        let point_in_window = point(px(300.), px(y));
+        let at = cx.update(|window, _| crate::popup::to_screen(window, point_in_window));
+        // Room below the pointer, or only above it.
+        let bottom = if down { 4000 } else { at.1 + 10 };
+        crate::popup::set_test_monitors(one_monitor(ScreenRect::new(0, 0, 4000, bottom)));
+        open_file_menu_at(&view, cx, point_in_window);
+        let (popup, placed) = level_popup(&view, cx, 0).expect("placed");
+        if down {
+            assert_eq!(placed.top, at.1, "opened down: {placed:?}");
+        } else {
+            assert_eq!(placed.bottom, at.1, "opened up: {placed:?}");
+        }
+        assert_eq!(icon_row_on_top(&view, cx), down);
+        let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+        let button = drawn_in(&mut popup_cx, "menu-action-Cut").expect("Cut drawn");
+        let (_, _, rows) = rows_scroll(&view, cx, 0);
+        if down {
+            assert!(
+                button.bottom() <= rows.top(),
+                "the buttons are above the rows: {button:?} {rows:?}"
+            );
+        } else {
+            assert!(
+                button.top() >= rows.bottom(),
+                "the buttons are below the rows: {button:?} {rows:?}"
+            );
+        }
+        let told = told_rows(cx);
+        let ix = told.iter().position(|l| *l == cut).expect("Cut is told");
+        if down {
+            assert_eq!(ix, 0, "told first: {told:?}");
+        } else {
+            assert_eq!(ix + 4, told.len(), "told last: {told:?}");
+        }
+        orders.push(
+            told.into_iter()
+                .filter(|l| !icon_labels().contains(l))
+                .collect::<Vec<_>>(),
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
+    }
+    assert_eq!(orders[0], orders[1], "the other rows keep their order");
+}
+
+/// Where the icon row goes is decided once, as the menu opens (#671): a menu that opened down
+/// and then grows past the bottom of the screen is placed again, above the pointer, but keeps its
+/// icon row at the top instead of moving it to the other end.
+#[gpui::test]
+fn the_icon_row_stays_put_when_the_menu_grows_and_is_placed_again(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    cx.simulate_keystrokes("down");
+    let point_in_window = point(px(300.), px(600.));
+    let at = cx.update(|window, _| crate::popup::to_screen(window, point_in_window));
+    crate::popup::set_test_monitors(one_monitor(ScreenRect::new(0, 0, 4000, 4000)));
+    open_file_menu_at(&view, cx, point_in_window);
+    let (_, roomy) = level_popup(&view, cx, 0).expect("placed");
+    cx.simulate_keystrokes("escape");
+
+    // A screen with just room for it below the pointer.
+    crate::popup::set_test_monitors(one_monitor(ScreenRect::new(
+        0,
+        0,
+        4000,
+        at.1 + roomy.height(),
+    )));
+    open_file_menu_at(&view, cx, point_in_window);
+    let (popup, placed) = level_popup(&view, cx, 0).expect("placed");
+    assert_eq!(placed.top, at.1, "opened down: {placed:?}");
+    assert!(icon_row_on_top(&view, cx));
+
+    // Rows come in (as pinned commands and Windows' own do): it no longer fits below.
+    view.update(cx, |v, cx| {
+        let menu = v.context_menu.open.as_mut().expect("the menu is open");
+        let (_, footer) = menu.rows_for_test(0);
+        for _ in 0..4 {
+            let row = menu.entries[0].clone();
+            menu.entries.insert(footer, row);
+        }
+        cx.notify();
+    });
+    for _ in 0..3 {
+        cx.update(|_, cx| {
+            for popup in crate::popup::open_popups(cx) {
+                let _ = popup.update(cx, |_, window, _| window.refresh());
+            }
+        });
+        cx.run_until_parked();
+    }
+    let (_, grown) = level_popup(&view, cx, 0).expect("placed");
+    assert!(grown.height() > placed.height(), "{grown:?} {placed:?}");
+    assert_eq!(
+        grown.bottom, at.1,
+        "placed again, above the pointer: {grown:?}"
+    );
+    assert!(icon_row_on_top(&view, cx), "the icon row didn't move");
+    let mut popup_cx = VisualTestContext::from_window(popup, &cx.cx);
+    let button = drawn_in(&mut popup_cx, "menu-action-Cut").expect("Cut drawn");
+    let (_, _, rows) = rows_scroll(&view, cx, 0);
+    assert!(
+        button.bottom() <= rows.top(),
+        "still above the rows: {button:?} {rows:?}"
+    );
+}
+
+/// The icon row is reached with the arrows (#795) past the end of the rows it is drawn at
+/// (#671). Opened down from the pointer it is at the top: Up from the first row enters it, Left
+/// and Right move along it and stop at its ends, Up from it comes round to the last row and Down
+/// goes to the first, Down from the last row comes round to the first, past it, and Enter presses
+/// the button a screen reader is told is focused. Down from nothing still goes to the first row.
+#[gpui::test]
+fn the_arrow_keys_reach_the_icon_row_above_the_first_row(cx: &mut TestAppContext) {
+    crate::popup::set_test_monitors(one_monitor(ScreenRect::new(0, 0, 4000, 4000)));
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    cx.simulate_keystrokes("down shift-f10");
+    cx.run_until_parked();
+    assert!(
+        icon_row_on_top(&view, cx),
+        "opened down: the icon row on top"
+    );
+    let first = after_keys(cx, "down");
+    let [cut, copy, rename, delete] = icon_labels();
+    let icons = [&cut, &copy, &rename, &delete];
+    assert!(!first.is_empty() && !icons.contains(&&first), "{first}");
+    assert_eq!(after_keys(cx, "up"), cut, "Up from the first row enters it");
+    assert_eq!(after_keys(cx, "left"), cut, "stops at the first button");
+    assert_eq!(after_keys(cx, "right"), copy);
+    assert_eq!(after_keys(cx, "right right"), delete);
+    assert_eq!(after_keys(cx, "right"), delete, "stops at the last button");
+    assert_eq!(after_keys(cx, "left"), rename);
+    let last = after_keys(cx, "up");
+    assert!(
+        !icons.contains(&&last) && last != first,
+        "Up from the icon row comes round to the last row: {last}"
+    );
+    assert_eq!(
+        after_keys(cx, "down"),
+        first,
+        "Down from the last row comes round to the first, past the icon row"
+    );
+    assert_eq!(after_keys(cx, "up right"), copy);
+    assert_eq!(after_keys(cx, "down"), first, "Down from the icon row");
+    assert_eq!(after_keys(cx, "up right"), copy);
+    assert!(shell.clipboard().is_none());
+    cx.simulate_keystrokes("enter");
+    // The copy goes through the shell off the UI thread: a busy machine gets there later.
+    wait_shell_in(cx, "Enter pressed Copy", || shell.clipboard().is_some());
+    assert!(view.read_with(cx, |v, _| v.context_menu.open.is_none()));
+}
+
+/// Opened up, near the bottom of the screen, the icon row is at the bottom and the arrows reach
+/// it as before (#795): Down from the last row enters it, Up from the first row comes round to
+/// the last row, Up from the icon row goes back there and Down to the first row.
+#[gpui::test]
+fn the_arrow_keys_reach_the_icon_row_below_the_last_row_when_the_menu_opens_up(
+    cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\m", vec![file("a.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\m");
+    wait_until(cx, &view, "load", loaded(r"C:\m"));
+    cx.simulate_keystrokes("down");
+    let point_in_window = point(px(300.), px(900.));
+    let at = cx.update(|window, _| crate::popup::to_screen(window, point_in_window));
+    crate::popup::set_test_monitors(one_monitor(ScreenRect::new(0, 0, 4000, at.1 + 10)));
+    open_file_menu_at(&view, cx, point_in_window);
+    assert!(
+        !icon_row_on_top(&view, cx),
+        "opened up: the icon row at the bottom"
+    );
+    let [cut, copy, rename, delete] = icon_labels();
+    let icons = [&cut, &copy, &rename, &delete];
+    let first = after_keys(cx, "down");
+    assert!(!first.is_empty() && !icons.contains(&&first), "{first}");
+    let last = after_keys(cx, "up");
+    assert!(
+        !icons.contains(&&last) && last != first,
+        "Up from the first row comes round to the last row: {last}"
+    );
+    assert_eq!(
+        after_keys(cx, "down"),
+        cut,
+        "Down from the last row enters it"
+    );
+    assert_eq!(after_keys(cx, "right"), copy);
+    assert_eq!(after_keys(cx, "up"), last, "Up from the icon row");
+    assert_eq!(after_keys(cx, "down down"), first, "Down from the icon row");
 }

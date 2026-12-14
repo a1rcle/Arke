@@ -5,8 +5,10 @@
 pub mod app_id;
 pub(crate) mod bin_evict;
 pub(crate) mod bin_usage;
+pub mod bitlocker;
 pub mod cloud;
 pub mod devnotify;
+pub mod diagnostics;
 pub mod dll;
 pub mod dragimage;
 pub mod e_hook;
@@ -18,6 +20,7 @@ pub mod fast_copy;
 pub(crate) mod fast_move;
 pub mod fast_recycle;
 pub mod fileops;
+pub mod folder_access;
 pub mod folder_visit;
 pub mod hotkey;
 pub mod http;
@@ -29,6 +32,8 @@ pub mod media_info;
 pub mod menu;
 pub mod menu_parts;
 pub mod net;
+pub mod open_together;
+pub mod open_with;
 pub mod openinfolder;
 pub mod optical;
 pub mod packaged;
@@ -43,8 +48,13 @@ pub mod recycle;
 pub mod redirection_guard;
 pub mod registry;
 pub mod shell_drop;
+pub mod shell_new;
+pub mod shell_notify;
+pub(crate) mod stuck_io;
 pub mod takeover;
+pub mod taskbar_progress;
 pub mod text;
+pub mod to_explorer;
 pub mod tray;
 pub mod video;
 pub mod viewsite;
@@ -68,6 +78,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::core::PCWSTR;
 
+use crate::locale::display_locale_for;
+pub use crate::locale::text_locale;
 use crate::types::WindowRef;
 
 /// `GetDriveTypeW`: a fixed disk.
@@ -221,6 +233,34 @@ pub fn animations_enabled() -> bool {
     asked.is_err() || on.as_bool()
 }
 
+/// Whether Windows moves the pointer to a dialog's default button as it opens (Control Panel >
+/// Mouse > Pointer Options > "Automatically move pointer to the default button in a dialog box";
+/// `SPI_GETSNAPTODEFBUTTON`). Off if the query fails. Reads one system parameter, fine on the UI
+/// thread; ask it each time, the user can change it while Arke runs.
+pub fn snap_to_default_button() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETSNAPTODEFBUTTON, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut on = windows::core::BOOL::from(false);
+    // SAFETY: on is a correctly sized out param.
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETSNAPTODEFBUTTON,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_ok() && on.as_bool()
+}
+
+/// Puts the pointer at (`x`, `y`) on the screen, in physical pixels. A failure (a locked desktop)
+/// is ignored: the pointer just stays where it is.
+pub fn move_cursor_to(x: i32, y: i32) {
+    // SAFETY: no pointers; the call only moves the cursor.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(x, y) };
+}
+
 /// The system double-click time (Settings > Bluetooth & devices > Mouse); 500 ms by default.
 pub fn double_click_time() -> std::time::Duration {
     // SAFETY: no arguments, no side effects.
@@ -252,14 +292,27 @@ pub fn mouse_hover_time() -> std::time::Duration {
     })
 }
 
-/// Windows accent color as 0xRRGGBB. Asks DWM only (no registry); cheap enough for the UI thread.
+/// Windows accent color as 0xRRGGBB, as Settings shows it. One registry value, so cheap enough for
+/// the UI thread. DWM's own color is only the fallback: it is the accent blended for window
+/// frames, far darker with some accents (#958).
 pub fn system_accent() -> Option<u32> {
     use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    const DWM: &str = r"Software\Microsoft\Windows\DWM";
+    if let Some(abgr) = read_reg_dword(HKEY_CURRENT_USER, DWM, "AccentColor") {
+        return Some(rgb_of_abgr(abgr));
+    }
     let mut color = 0u32;
     let mut opaque = windows::core::BOOL::default();
     // SAFETY: both are correctly sized out params.
     unsafe { DwmGetColorizationColor(&raw mut color, &raw mut opaque) }.ok()?;
     Some(color & 0x00ff_ffff)
+}
+
+/// `0xAABBGGRR`, as Windows stores a color, as 0xRRGGBB.
+const fn rgb_of_abgr(abgr: u32) -> u32 {
+    let [red, green, blue, _alpha] = abgr.to_le_bytes();
+    u32::from_be_bytes([0, red, green, blue])
 }
 
 /// Sets a dark or light window frame (title bar, Mica). Needed when the app theme differs from
@@ -430,10 +483,10 @@ pub fn supports_mica() -> bool {
     status.is_ok() && info.dwMajorVersion >= 10 && info.dwBuildNumber >= 22000
 }
 
-/// UI language: `ARKE_LANG` wins, otherwise the user locale. Traditional Chinese locales
+/// UI language: `ARKE_LANG` wins, otherwise Windows' display language. Traditional Chinese locales
 /// (TW, HK, MO, Hant) map to zh-TW, other Chinese ones (CN, SG, Hans, plain zh) to zh-CN,
-/// Japanese, German, Spanish and Portuguese ones to ja, de, es and pt-BR, everything else to
-/// English.
+/// Japanese, German, Spanish and Portuguese ones to ja, de, es and pt-BR, Russian, French,
+/// Korean and Thai ones to ru, fr, ko and th, everything else to English.
 pub fn ui_locale() -> String {
     if let Ok(lang) = std::env::var("ARKE_LANG") {
         return lang;
@@ -441,10 +494,11 @@ pub fn ui_locale() -> String {
     system_locale().to_owned()
 }
 
-/// UI language Windows itself is set to (`zh-TW`, `zh-CN`, `ja`, `de`, `es`, `pt-BR` or `en`), ignoring `ARKE_LANG` and the
-/// Language setting.
+/// The language Windows itself is shown in, or English when Arke has no translation for it,
+/// ignoring `ARKE_LANG` and the Language setting. Not the regional format: an English Windows with
+/// German dates is English (#1076).
 pub(crate) fn system_locale() -> &'static str {
-    locale_for(&user_locale_name())
+    system_display_locale().unwrap_or("en")
 }
 
 /// The user's locale name as Windows reports it (`zh-HK`, `en-US`), empty if it can't be read.
@@ -458,31 +512,9 @@ pub fn user_locale_name() -> String {
         .map_or_default(|n| String::from_utf16_lossy(&buf[..n - 1]))
 }
 
-/// Locale text is laid out in for UI language `ui` on a system whose user locale is `system`
-/// (as [`user_locale_name`] reports it), or `None` to keep the system's.
-///
-/// DirectWrite picks the font for characters the UI font lacks by this locale, and Han characters
-/// shared by Chinese, Japanese and Korean take its shapes (U+7F29 in 「压缩」 is drawn
-/// Traditional under `zh-TW`). A CJK UI language sets its own locale unless the system's is
-/// already of that language and script, which keeps its region (`zh-HK` for a Traditional UI on
-/// a Hong Kong system). Other UI languages keep the system's: the file names on it are most
-/// likely written in its language.
-pub fn text_locale(ui: &str, system: &str) -> Option<&'static str> {
-    let lower = system.to_ascii_lowercase();
-    let (own, same) = match ui {
-        "zh-TW" => ("zh-TW", locale_for(system) == "zh-TW"),
-        // A bare `zh` names no script, so it doesn't count as Simplified here.
-        "zh-CN" => ("zh-CN", locale_for(system) == "zh-CN" && lower != "zh"),
-        "ja" => ("ja-JP", is_language(&lower, "ja")),
-        "ko" => ("ko-KR", is_language(&lower, "ko")),
-        _ => return None,
-    };
-    (!same).then_some(own)
-}
-
 /// The language Windows shows its own texts in (File Explorer's type names), as one of Arke's
-/// locales; `None` when Arke has no translation for it. Not the regional format of
-/// [`system_locale`].
+/// locales; `None` when Arke has no translation for it. Not the regional format
+/// ([`user_locale_name`]).
 pub fn system_display_locale() -> Option<&'static str> {
     let mut buf = [0u16; 85];
     // SAFETY: no arguments.
@@ -491,12 +523,6 @@ pub fn system_display_locale() -> Option<&'static str> {
     let len = unsafe { LCIDToLocaleName(lcid, Some(&mut buf), 0) };
     let len = usize::try_from(len).ok().filter(|&n| n > 0)?;
     display_locale_for(&String::from_utf16_lossy(&buf[..len - 1]))
-}
-
-/// [`locale_for`], but `None` for a language Arke has no locale for (it would read as English).
-fn display_locale_for(name: &str) -> Option<&'static str> {
-    let locale = locale_for(name);
-    (locale != "en" || is_language(&name.to_ascii_lowercase(), "en")).then_some(locale)
 }
 
 /// The temp folder under its long name. Some machines (CI runners) report it as 8.3 short names
@@ -530,39 +556,6 @@ pub fn long_tempdir(prefix: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
-fn locale_for(system: &str) -> &'static str {
-    let lower = system.to_ascii_lowercase();
-    // Traditional first: "zh-Hant-CN" style names would otherwise look Simplified.
-    if lower.starts_with("zh-tw")
-        || lower.starts_with("zh-hk")
-        || lower.starts_with("zh-mo")
-        || lower.contains("hant")
-    {
-        "zh-TW"
-    } else if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_") {
-        // zh-CN, zh-SG, zh-Hans-*, and plain zh default to Simplified.
-        "zh-CN"
-    } else if is_language(&lower, "ja") {
-        "ja"
-    } else if is_language(&lower, "de") {
-        "de"
-    } else if is_language(&lower, "es") {
-        "es"
-    } else if is_language(&lower, "pt") {
-        // Portugal's Portuguese reads Brazilian text far better than English.
-        "pt-BR"
-    } else {
-        "en"
-    }
-}
-
-/// Whether the lower-case locale name is `code` itself or one of its regions (`de`, `de-AT`).
-fn is_language(lower: &str, code: &str) -> bool {
-    lower
-        .strip_prefix(code)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_']))
-}
-
 /// The device behind a drive letter (`\Device\Floppy0`, `\Device\HarddiskVolume3`...), from the
 /// DOS device table only: no drive is touched. A `subst` drive maps to `\??\` plus its folder.
 pub fn dos_device(letter: char) -> Option<String> {
@@ -575,10 +568,20 @@ pub fn dos_device(letter: char) -> Option<String> {
     (!first.is_empty()).then(|| String::from_utf16_lossy(first))
 }
 
+/// The drives to list, a bit per letter (A: first): every drive but those the policy "Hide these
+/// specified drives in My Computer" (`NoDrives`) hides, as in File Explorer (#1088). Their folders
+/// still open when asked for.
+pub fn listed_drives() -> u32 {
+    use windows::Win32::UI::Shell::{REST_NODRIVES, SHRestricted};
+    // SAFETY: no arguments; reads the current drive letter bitmask.
+    let drives = unsafe { GetLogicalDrives() };
+    // SAFETY: plain query; the shell reads the policy, the machine's before the user's.
+    drives & !unsafe { SHRestricted(REST_NODRIVES) }
+}
+
 /// Fixed drive roots (`C:\`). Only asks for the drive type, no disk access; fine on the UI thread.
 pub fn fixed_drive_roots() -> Vec<PathBuf> {
-    // SAFETY: no arguments; reads the current drive letter bitmask.
-    let mask = unsafe { GetLogicalDrives() };
+    let mask = listed_drives();
     (0..26u8)
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| format!("{}:\\", char::from(b'A' + i)))
@@ -593,8 +596,7 @@ pub fn fixed_drive_roots() -> Vec<PathBuf> {
 
 /// Network drive roots (`X:\`). Only asks for the drive type, no network; fine on the UI thread.
 pub fn network_drive_roots() -> Vec<PathBuf> {
-    // SAFETY: no arguments; reads the current drive letter bitmask.
-    let mask = unsafe { GetLogicalDrives() };
+    let mask = listed_drives();
     (0..26u8)
         .filter(|i| mask & (1 << i) != 0)
         .map(|i| format!("{}:\\", char::from(b'A' + i)))
@@ -732,92 +734,94 @@ pub fn read_reg_string(
     Some(String::from_utf16_lossy(&buf[..len])).filter(|s| !s.is_empty())
 }
 
-#[cfg(test)]
-mod locale_tests {
-    use super::{display_locale_for, locale_for, text_locale};
-
-    #[test]
-    fn display_language_without_a_translation_is_none() {
-        assert_eq!(display_locale_for("en-US"), Some("en"));
-        assert_eq!(display_locale_for("zh-TW"), Some("zh-TW"));
-        assert_eq!(display_locale_for("fr-FR"), None);
+/// A value of any type as stored (strings unexpanded), with its type (`REG_SZ` is 1); `None`
+/// when it isn't there. Unlike [`read_reg_string`], an empty string is `Some`. Read only.
+pub fn read_reg_raw(
+    root: windows::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<(u32, Vec<u8>)> {
+    use windows::Win32::System::Registry::{
+        REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RegGetValueW,
+    };
+    let (key, value) = (wide(key), wide(value));
+    let flags = RRF_RT_ANY | RRF_NOEXPAND;
+    let mut kind = REG_VALUE_TYPE(0);
+    let mut bytes = 0u32;
+    // SAFETY: both names are NUL-terminated; this call only reads the type and size.
+    let sized = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            flags,
+            Some(&raw mut kind),
+            None,
+            Some(&raw mut bytes),
+        )
+    };
+    if sized.is_err() {
+        return None;
     }
-
-    /// A CJK UI language lays text out in its own locale, unless the system's is already of that
-    /// language and script; other UI languages keep the system's.
-    #[test]
-    fn maps_ui_languages_to_text_locales() {
-        for system in ["en-US", "zh-CN", "ja-JP", "ko-KR", "de-DE", ""] {
-            assert_eq!(text_locale("zh-TW", system), Some("zh-TW"), "{system}");
-        }
-        for system in ["en-US", "zh-TW", "zh-HK", "ja-JP", "ko-KR", "zh", ""] {
-            assert_eq!(text_locale("zh-CN", system), Some("zh-CN"), "{system}");
-        }
-        for system in ["en-US", "zh-TW", "zh-CN", "ko-KR", "jav"] {
-            assert_eq!(text_locale("ja", system), Some("ja-JP"), "{system}");
-        }
-        for system in ["en-US", "zh-TW", "zh-CN", "ja-JP", "kok-IN"] {
-            assert_eq!(text_locale("ko", system), Some("ko-KR"), "{system}");
-        }
-        // The system's own region stays (Hong Kong, Macao, Singapore glyph conventions).
-        for (ui, system) in [
-            ("zh-TW", "zh-TW"),
-            ("zh-TW", "zh-HK"),
-            ("zh-TW", "zh-MO"),
-            ("zh-TW", "zh-Hant-TW"),
-            ("zh-CN", "zh-CN"),
-            ("zh-CN", "zh-SG"),
-            ("zh-CN", "zh-Hans-HK"),
-            ("ja", "ja-JP"),
-            ("ja", "JA"),
-            ("ko", "ko-KR"),
-        ] {
-            assert_eq!(text_locale(ui, system), None, "{ui} on {system}");
-        }
-        for ui in ["en", "de", "es", "pt-BR", ""] {
-            for system in ["en-US", "zh-TW", "zh-CN", "ja-JP", "ko-KR"] {
-                assert_eq!(text_locale(ui, system), None, "{ui} on {system}");
-            }
-        }
+    if bytes == 0 {
+        return Some((kind.0, Vec::new()));
     }
-
-    #[test]
-    fn maps_system_locales_to_ui_languages() {
-        for tw in [
-            "zh-TW",
-            "zh-HK",
-            "zh-MO",
-            "zh-Hant",
-            "zh-Hant-TW",
-            "zh-Hant-CN",
-        ] {
-            assert_eq!(locale_for(tw), "zh-TW", "{tw}");
-        }
-        for cn in [
-            "zh-CN",
-            "zh-SG",
-            "zh-Hans",
-            "zh-Hans-CN",
-            "zh-Hans-HK",
-            "zh",
-            "ZH-cn",
-        ] {
-            assert_eq!(locale_for(cn), "zh-CN", "{cn}");
-        }
-        for (system, ui) in [
-            ("ja-JP", "ja"),
-            ("de-DE", "de"),
-            ("de-AT", "de"),
-            ("es-ES", "es"),
-            ("es-MX", "es"),
-            ("pt-BR", "pt-BR"),
-            ("pt-PT", "pt-BR"),
-            ("DE", "de"),
-        ] {
-            assert_eq!(locale_for(system), ui, "{system}");
-        }
-        for en in ["en-US", "fr-FR", "", "zhx", "dex", "jav", "ko-KR"] {
-            assert_eq!(locale_for(en), "en", "{en}");
-        }
+    let mut data = vec![0u8; bytes as usize];
+    // SAFETY: `data` holds `bytes` writable bytes; the names are NUL-terminated.
+    let read = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            flags,
+            Some(&raw mut kind),
+            Some(data.as_mut_ptr().cast()),
+            Some(&raw mut bytes),
+        )
+    };
+    if read.is_err() {
+        return None;
     }
+    data.truncate(bytes as usize);
+    Some((kind.0, data))
+}
+
+/// Names of a registry key's values (empty if it can't be opened). Read only.
+pub fn reg_value_names(root: windows::Win32::System::Registry::HKEY, key: &str) -> Vec<String> {
+    use windows::Win32::System::Registry::{HKEY, KEY_READ, RegEnumValueW, RegOpenKeyExW};
+    use windows::core::Owned;
+    let name = wide(key);
+    let mut handle = HKEY::default();
+    // SAFETY: name is NUL-terminated; the handle is closed by the Owned below.
+    let opened =
+        unsafe { RegOpenKeyExW(root, PCWSTR(name.as_ptr()), None, KEY_READ, &raw mut handle) };
+    if opened.is_err() {
+        return Vec::new();
+    }
+    // SAFETY: RegOpenKeyExW just opened this key for us; Owned closes it once, when it drops.
+    let handle = unsafe { Owned::new(handle) };
+    let mut out = Vec::new();
+    // Value names are at most 16383 characters.
+    let mut buf = vec![0u16; 16_384];
+    for index in 0.. {
+        let mut len = buf.len() as u32;
+        // SAFETY: buf holds len UTF-16 units; the type and data are not asked for.
+        let result = unsafe {
+            RegEnumValueW(
+                *handle,
+                index,
+                Some(windows::core::PWSTR(buf.as_mut_ptr())),
+                &raw mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if result.is_err() {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&buf[..len as usize]));
+    }
+    out
 }

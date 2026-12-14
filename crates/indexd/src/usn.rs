@@ -855,6 +855,8 @@ pub(crate) mod tests {
     #[test]
     fn waits_for_records_instead_of_polling() {
         use std::time::{Duration, Instant};
+        /// Well before the 10 s timeouts, with room for a busy machine (CI took 3 s once).
+        const SOON: Duration = Duration::from_secs(8);
         let root = temp_root();
         let (journal, next) = journal_of(&root);
         let waiter = Waiter::open_unprivileged(&root).unwrap();
@@ -871,11 +873,7 @@ pub(crate) mod tests {
         let woke = waiter.wait(journal, next, Duration::from_secs(10), stop.0);
         writer.join().unwrap();
         assert_eq!(woke.unwrap(), Wait::Ready);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
 
         // Nothing past a far position: the timeout cancels the read.
         let far = next + (1 << 40);
@@ -884,7 +882,7 @@ pub(crate) mod tests {
         assert_eq!(woke.unwrap(), Wait::TimedOut);
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_millis(190) && took < Duration::from_secs(2),
+            took >= Duration::from_millis(190) && took < SOON,
             "{took:?}"
         );
 
@@ -899,11 +897,7 @@ pub(crate) mod tests {
         let woke = waiter.wait(journal, far, Duration::from_secs(10), stop.0);
         stopper.join().unwrap();
         assert_eq!(woke.unwrap(), Wait::Stopped);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
+        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
         // The waiter is reusable after a cancel: a set stop event returns right away.
         assert_eq!(
             waiter

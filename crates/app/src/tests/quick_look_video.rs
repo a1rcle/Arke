@@ -95,6 +95,7 @@ fn opening_a_video_shows_the_player(cx: &mut TestAppContext) {
 /// K pauses and plays again (Space still closes Quick Look); Right and Left seek by 5 seconds and
 /// stay on the item; the play button does what K does.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn player_keys_send_commands(cx: &mut TestAppContext) {
     let (view, shell, cx) = look_at_videos(cx, &["trip.mp4", "walk.mp4"]);
     playing(cx, &view, &shell, 1);
@@ -148,6 +149,48 @@ fn player_keys_send_commands(cx: &mut TestAppContext) {
     wait_for_command(cx, &view, &shell, (1, &Command::Close, 1));
 }
 
+/// An audio file plays in Quick Look as a video does: the same host and bar (play, time, sound),
+/// no picture and so no fullscreen, and the bar stays up. K and the arrows work as for a video.
+#[gpui::test]
+fn an_audio_file_plays_with_a_bar_and_no_picture(cx: &mut TestAppContext) {
+    let (view, shell, cx) = look_at_videos(cx, &["song.mp3", "trip.mp4"]);
+    playing(cx, &view, &shell, 1);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ql-video").is_some(), "the player is drawn");
+    assert!(cx.debug_bounds("ql-video-controls").is_some());
+    assert!(cx.debug_bounds("ql-video-play").is_some());
+    assert!(cx.debug_bounds("ql-video-mute").is_some(), "it has sound");
+    assert!(
+        cx.debug_bounds("ql-video-fullscreen").is_none(),
+        "no picture to enlarge"
+    );
+    assert!(cx.debug_bounds("ql-video-note").is_none());
+    assert_eq!(commands_of(&shell, 1).first(), Some(&Command::Play));
+
+    // F has no fullscreen to switch; K and the arrows are the player's.
+    cx.simulate_keystrokes("f");
+    assert!(!fullscreen(cx));
+    cx.simulate_keystrokes("k");
+    wait_for_command(cx, &view, &shell, (1, &Command::Pause, 1));
+    assert_eq!(shown(&view, cx), Some(VideoShown::Paused));
+    cx.simulate_keystrokes("right");
+    wait_for_command(cx, &view, &shell, (1, &Command::Seek { seconds: 5. }, 1));
+    assert!(
+        view.update(cx, |v, cx| v
+            .preview
+            .read(cx)
+            .video_controls_shown_for_test()),
+        "the bar stays"
+    );
+
+    // On to the video: it plays and has its fullscreen button.
+    cx.simulate_keystrokes("down");
+    wait_for_command(cx, &view, &shell, (1, &Command::Close, 1));
+    playing(cx, &view, &shell, 2);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ql-video-fullscreen").is_some());
+}
+
 /// A video the host can't play falls back to its poster frame with a note and Open; K is no
 /// player's then. One with no player at all shows the poster frame as before, with no note.
 #[gpui::test]
@@ -181,6 +224,7 @@ fn a_host_error_falls_back_to_the_poster(cx: &mut TestAppContext) {
 /// Moving to another item closes the video in the host and plays the next one; an item that
 /// isn't a video plays nothing.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn switching_items_closes_the_video(cx: &mut TestAppContext) {
     let (view, shell, cx) = look_at_videos(cx, &["a.mp4", "b.mkv"]);
     playing(cx, &view, &shell, 1);
@@ -202,6 +246,112 @@ fn switching_items_closes_the_video(cx: &mut TestAppContext) {
     wait_for_command(cx, &view, &shell, (2, &Command::Close, 1));
     assert_eq!(shown(&view, cx), None, "a text file plays nothing");
     assert!(commands_of(&shell, 3).is_empty(), "no third session");
+}
+
+/// The volume and mute a video was left at are kept in the settings, and the next one starts with
+/// what they hold, as after a restart (#1482).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_volume_is_kept_for_the_next_video(cx: &mut TestAppContext) {
+    use crate::settings::SettingsStore;
+    let (view, shell, cx) = look_at_videos(cx, &["a.mp4", "b.mkv", "c.mp4"]);
+    playing(cx, &view, &shell, 1);
+    let saved = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let settings = &SettingsStore::global(cx).read(cx).settings;
+            (settings.video_volume, settings.video_muted)
+        })
+    };
+    assert_eq!(saved(cx), (100, false));
+
+    // The slider shows with the pointer on the sound button.
+    let button = cx.debug_bounds("ql-video-mute").unwrap().center();
+    cx.simulate_mouse_move(button, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let slider = cx.debug_bounds("ql-video-volume").expect("the slider");
+    cx.simulate_click(
+        gpui::point(slider.left() + slider.size.width / 4., slider.center().y),
+        gpui::Modifiers::none(),
+    );
+    // At once for the next video, and in the settings a moment later.
+    cx.simulate_keystrokes("down");
+    playing(cx, &view, &shell, 2);
+    let level = |commands: &[Command]| {
+        commands.iter().find_map(|c| match c {
+            Command::Volume { level } => Some((level * 100.).round() as u8),
+            _ => None,
+        })
+    };
+    let quiet = level(&commands_of(&shell, 2)).expect("the second video starts quieter");
+    assert!((15..=35).contains(&quiet), "{quiet}");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(saved(cx), (quiet, false));
+
+    // What another window, or an earlier run, left in the settings.
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.video_volume = 60;
+                    st.video_muted = true;
+                },
+                cx,
+            );
+        });
+    });
+    cx.simulate_keystrokes("down");
+    playing(cx, &view, &shell, 3);
+    let third = commands_of(&shell, 3);
+    assert_eq!(level(&third), Some(60));
+    let at = |command: &Command| third.iter().position(|c| c == command);
+    assert!(at(&Command::Mute { muted: true }) < at(&Command::Play));
+    assert!(at(&Command::Mute { muted: true }).is_some());
+}
+
+/// A `.ts` file is TypeScript or a recording (MPEG transport stream, D703): Quick Look shows the
+/// source as text and plays the recording, told apart by their first bytes.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_ts_recording_plays_and_typescript_reads(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    let mut stream = vec![0xff; 4 * 188];
+    for packet in 0..4 {
+        stream[packet * 188] = 0x47;
+    }
+    let source = "export const answer = 42;\n".repeat(40).into_bytes();
+    fs.insert_dir(
+        r"C:\clips",
+        vec![
+            file("app.ts", source.len() as u64),
+            file("tv.ts", stream.len() as u64),
+        ],
+    );
+    fs.set_content(r"C:\clips\app.ts", source);
+    fs.set_content(r"C:\clips\tv.ts", stream);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\clips");
+    wait_until(cx, &view, "load", loaded(r"C:\clips"));
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+
+    cx.simulate_keystrokes("down space");
+    wait_until_app(cx, &view, "the source shows as text", |v, cx| {
+        v.preview.read(cx).shown().is_some_and(|p| {
+            p.entry.name.as_ref() == "app.ts" && matches!(p.body, PreviewBody::Text { .. })
+        })
+    });
+    assert_eq!(shown(&view, cx), None, "TypeScript plays nothing");
+
+    cx.simulate_keystrokes("down");
+    playing(cx, &view, &shell, 1);
+    assert!(
+        shell
+            .video_thumbs
+            .lock()
+            .contains(&PathBuf::from(r"C:\clips\tv.ts")),
+        "its frame is the poster"
+    );
 }
 
 fn fullscreen(cx: &mut VisualTestContext) -> bool {

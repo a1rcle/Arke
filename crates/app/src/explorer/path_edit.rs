@@ -10,6 +10,35 @@ use gpui::{App, Context, Entity, FocusHandle, Focusable, Window};
 use super::{AppEvent, Explorer, FocusPathBar, TypingIn, spawn_thread};
 use crate::text_input::{InputEvent, TextInput};
 
+/// What File Explorer is to be given for `typed` when it names one of the shell's own places by
+/// prefix (`shell:Downloads`, `::{CLSID}`, `shell:::{CLSID}`) and Arke has no page for it (#504);
+/// `None` for anything else, and for the few places Arke does show (Home, the Recycle Bin), which
+/// go the way they did.
+fn namespace_argument(typed: &str) -> Option<String> {
+    let typed = arke_core::path::unquote(typed);
+    let lower = typed.to_ascii_lowercase();
+    if !(lower.starts_with("shell:") || lower.starts_with("::")) {
+        return None;
+    }
+    match arke_core::takeover::route_argument(typed) {
+        arke_core::takeover::Route::Explorer(arg) => Some(arg),
+        arke_core::takeover::Route::Arke(_) => None,
+    }
+}
+
+/// Opens `target` in File Explorer, or tells why not. Background thread.
+fn hand_to_explorer(shell: &dyn crate::shell::Shell, target: &str, tx: &flume::Sender<AppEvent>) {
+    // A place, not a program: "couldn't open", as for a folder that isn't there.
+    if let Err(e) = shell.open_namespace_in_explorer(target) {
+        let _ = tx.send(AppEvent::Notice(Err(t!(
+            "error.open_failed",
+            name = target,
+            error = e
+        )
+        .into_owned())));
+    }
+}
+
 impl Explorer {
     pub(super) fn on_path_event(
         &mut self,
@@ -132,14 +161,39 @@ impl Explorer {
         // Not a path (cmd, powershell, wt, `code .`, ...): run it in the current folder, like
         // Explorer.
         if let Some(command) = self.command_in_path_bar(&text) {
-            self.run_in_current_folder(command, cx);
+            // `Control Panel\Network and Internet`: the first word has no path character, but
+            // the text may be a place of the shell's own, which only the shell can tell (#504).
+            if command.contains('\\') && !self.path_bar.on_home() {
+                self.run_or_open_namespace(command, cx);
+            } else {
+                self.run_in_current_folder(command, cx);
+            }
             return;
         }
         let expanded = self.services.shell.expand_env(&text);
+        // `shell:...` and `::{CLSID}`: Explorer's places Arke can't list (#504).
+        if let Some(arg) = namespace_argument(&expanded) {
+            self.open_namespace(arg, cx);
+            return;
+        }
         let base = self
             .display_path()
             .map_or_else(|| PathBuf::from("C:\\"), Path::to_path_buf);
         if let Some(target) = arke_core::path::resolve_input(&base, &expanded) {
+            // A relative path that starts with no name in this folder may be a Control Panel page
+            // typed as Explorer shows it (`Control Panel\Network and Internet`): the shell says,
+            // off the UI thread, and Explorer opens it (#504). Typing a name that is here, or
+            // anything absolute, never asks.
+            if self.may_be_namespace_path(&expanded, &target) {
+                self.open_namespace_or_folder(expanded, target, cx);
+                return;
+            }
+            // A network location removed from the sidebar comes back when typed (#250).
+            if arke_core::net::server_of(&target).is_some() {
+                crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+                    s.update(|st| st.unforget_share(&target), cx);
+                });
+            }
             // Typed in a pinned tab: it may be a file, which shouldn't get a tab of its own.
             if self.locked_elsewhere(&target) {
                 self.locked_nav(target, Vec::new(), cx);
@@ -147,6 +201,54 @@ impl Explorer {
                 self.open_from_path_bar(target, cx);
             }
         }
+    }
+
+    /// Whether `typed` (what the path bar held, variables expanded) is a relative path that starts
+    /// with no name in this folder, so only the shell can tell whether it is one of its own places.
+    /// Cheap: no shell or disk access. Not on Home or in a pinned tab, where a path goes through
+    /// other routes, and never for a remote location.
+    fn may_be_namespace_path(&self, typed: &str, target: &Path) -> bool {
+        let typed = arke_core::path::unquote(typed);
+        let rooted = typed.starts_with(['\\', '/', '.']) || typed.contains(':');
+        if rooted
+            || self.path_bar.on_home()
+            || arke_core::remote::is_remote(target)
+            || arke_core::net::server_of(target).is_some()
+            || self.locked_elsewhere(target)
+        {
+            return false;
+        }
+        let first = typed.split(['\\', '/']).next().unwrap_or_default().trim();
+        !first.is_empty()
+            && !self
+                .model
+                .as_ref()
+                .is_some_and(|m| m.entries.iter().any(|e| e.name.eq_ignore_ascii_case(first)))
+    }
+
+    /// Hands a `shell:` or `::{CLSID}` place to File Explorer (#504), off the UI thread.
+    fn open_namespace(&mut self, target: String, cx: &mut Context<Self>) {
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        spawn_thread("open-namespace", move || {
+            hand_to_explorer(shell.as_ref(), &target, &tx);
+        });
+        cx.notify();
+    }
+
+    /// Asks the shell whether `typed` is one of its own places: Explorer shows it then, else
+    /// `target` is opened here as it would have been (and fails the same way) (#504).
+    fn open_namespace_or_folder(&mut self, typed: String, target: PathBuf, cx: &mut Context<Self>) {
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        spawn_thread("open-namespace", move || {
+            if shell.is_namespace_path(&typed) {
+                hand_to_explorer(shell.as_ref(), &typed, &tx);
+            } else {
+                let _ = tx.send(AppEvent::OpenFolder(target));
+            }
+        });
+        cx.notify();
     }
 
     /// The path bar holds a command rather than a path: the first word doesn't look like a path (no
@@ -167,6 +269,34 @@ impl Explorer {
                 .any(|e| e.is_dir_like() && e.name.eq_ignore_ascii_case(text))
         });
         (!folder_named).then(|| text.to_string())
+    }
+
+    /// Asks the shell, off the UI thread, whether `typed` is one of its own places: File Explorer
+    /// opens it then, else it runs as a command in this folder.
+    fn run_or_open_namespace(&mut self, typed: String, cx: &mut Context<Self>) {
+        let Some(dir) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        spawn_thread("open-namespace", move || {
+            if shell.is_namespace_path(&typed) {
+                hand_to_explorer(shell.as_ref(), &typed, &tx);
+            } else if let Err(e) = shell.run_in(&typed, &dir) {
+                let program = typed
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = tx.send(AppEvent::Notice(Err(t!(
+                    "error.command_failed",
+                    name = program,
+                    error = e
+                )
+                .into_owned())));
+            }
+        });
+        cx.notify();
     }
 
     fn run_in_current_folder(&mut self, command: String, cx: &mut Context<Self>) {

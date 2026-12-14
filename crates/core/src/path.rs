@@ -1,7 +1,6 @@
 //! Path string helpers: path bar input, breadcrumbs, file name validation and unique names.
 
 use rust_i18n::t;
-use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Turns path bar input into an absolute path. String handling only; never touches the
@@ -15,22 +14,46 @@ pub fn resolve_input(current: &Path, input: &str) -> Option<PathBuf> {
     if let Some(url) = crate::remote::RemoteUrl::parse_input(trimmed) {
         return Some(url.to_path());
     }
-    // Relative input inside a remote folder stays on that server.
-    if let Some(here) = crate::remote::RemoteUrl::from_path(current) {
+    // Relative input inside a remote folder stays on that server; a local absolute path
+    // (`C:\Windows`, `D:\`, `\\server\share`, `\\?\C:\x`) goes to that local location (#1343).
+    if let Some(here) = crate::remote::RemoteUrl::from_path(current)
+        && !is_local_absolute(trimmed)
+    {
         return Some(here.join(trimmed).to_path());
     }
-    let mut s = trimmed.replace('/', "\\");
-    // "C:" -> "C:\"; bare "C:" means the drive's current directory, which is surprising.
-    if s.len() == 2 && s.ends_with(':') {
-        s.push('\\');
-    }
+    // Windows takes either slash; a backslash elsewhere is part of a name.
+    #[cfg(windows)]
+    let s = {
+        let mut s = trimmed.replace('/', "\\");
+        // "C:" -> "C:\"; bare "C:" means the drive's current directory, which is surprising.
+        if s.len() == 2 && s.ends_with(':') {
+            s.push('\\');
+        }
+        s
+    };
+    #[cfg(not(windows))]
+    let s = trimmed.to_owned();
     let p = PathBuf::from(&s);
-    let joined = if p.is_absolute() || s.starts_with("\\\\") {
+    let joined = if p.is_absolute() || (cfg!(windows) && s.starts_with("\\\\")) {
         p
     } else {
         current.join(p)
     };
     Some(normalize(&joined))
+}
+
+/// Whether typed text names a local absolute location whatever folder is open: a drive path or
+/// drive root (`C:\Windows`, `D:\`, `D:`, `C:/x`), a UNC path (`\\server\share`, `//server`) or a
+/// verbatim path (`\\?\C:\x`). String handling only. A remote URL is not one (its scheme has more
+/// than one letter), and neither is drive-relative `C:name`.
+fn is_local_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_sep = |b: u8| b == b'\\' || b == b'/';
+    match bytes {
+        [d, b':', rest @ ..] if d.is_ascii_alphabetic() => rest.first().is_none_or(|b| is_sep(*b)),
+        [a, b, ..] => is_sep(*a) && is_sep(*b),
+        _ => false,
+    }
 }
 
 /// Removes `.` and resolves `..` without following symlinks.
@@ -147,11 +170,12 @@ pub fn breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
                 out.push((label, acc.clone()));
             }
             Component::RootDir => {
-                acc.push("\\");
+                // `\` on Windows, `/` elsewhere: pushing a `\` there would add a file named so.
+                acc.push(std::path::MAIN_SEPARATOR_STR);
                 if let Some(last) = out.last_mut() {
                     last.1.clone_from(&acc);
                 } else {
-                    out.push(("\\".into(), acc.clone()));
+                    out.push((std::path::MAIN_SEPARATOR_STR.into(), acc.clone()));
                 }
             }
             Component::Normal(name) => {
@@ -257,37 +281,105 @@ pub fn unverbatim(path: &Path) -> PathBuf {
     }
 }
 
-/// `path` as Windows compares it, as a string: `/` taken as `\`, no trailing separator (a drive
-/// root `C:\` is `c:`), lowercase. No `\\?\` handling, no `.` or `..`. String work only.
+/// The separator of a local path key.
+#[cfg(windows)]
+const SEP: char = '\\';
+#[cfg(not(windows))]
+const SEP: char = '/';
+
+/// The one rule for "is this the same file or folder": two paths name the same item exactly when
+/// their keys are equal. String work only; never asks the file system (no links, no 8.3 names, no
+/// `.` or `..`).
 ///
-/// Custom place names are saved under it (`place_names.rs`), so its output must not change.
-pub fn compare_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+/// - A remote URL ([`crate::remote::is_remote`]) is its canonical form, letter case kept: a server
+///   may tell `Docs` from `docs`.
+/// - On Windows: lowercase (non-ASCII letters too, as NTFS compares them), `/` taken as `\`, no
+///   `\\?\` or `\\?\UNC\` prefix, no trailing separator except a root's (`c:\`, since `c:` alone
+///   is the current folder on C:, not its root).
+/// - Elsewhere: as written (paths are case-sensitive), no trailing `/` except the root's.
+///
+/// Saved as the key of settings maps (custom place names and favorite names, with a drive root
+/// written `c:` as older versions read it; `place_names::key` in the app): a change to its output
+/// needs a settings migration that re-keys them (`Settings::migrate_to_2` in the app).
+/// Frecency and folder views save paths, not keys, and key them again on load; the saved index
+/// holds a hash of the excluded folders' keys, so a change there rebuilds it once
+/// (`BuildRules::fingerprint`).
+#[must_use]
+pub fn key(path: &Path) -> String {
+    if crate::remote::is_remote(path) {
+        return crate::remote::canonical(path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+    }
+    local_key(&path.to_string_lossy())
 }
 
-/// `text` without a leading `\\?\` (`\\?\UNC\server` becomes `\\server`); other text as it is.
-/// Expects `\` separators. String work only.
-///
-/// Frecency and the remembered folder views key folders with it, so its output must not change.
-pub fn strip_verbatim_text(text: &str) -> Cow<'_, str> {
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        Cow::Owned(format!(r"\\{rest}"))
+#[cfg(windows)]
+fn local_key(text: &str) -> String {
+    // Lowercase before taking the prefix off, so `\\?\unc\` (in keys saved by older versions, and
+    // accepted by Windows) goes too.
+    let lower = text.replace('/', "\\").to_lowercase();
+    let mut key = if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        rest.to_owned()
     } else {
-        Cow::Borrowed(text.strip_prefix(r"\\?\").unwrap_or(text))
+        lower
+    };
+    while key.ends_with(SEP) && !is_root_key(&key) {
+        key.pop();
+    }
+    key
+}
+
+#[cfg(not(windows))]
+fn local_key(text: &str) -> String {
+    let mut key = text.to_owned();
+    while key.ends_with(SEP) && !is_root_key(&key) {
+        key.pop();
+    }
+    key
+}
+
+/// A key that is a root and keeps its separator: `\` or a drive root `c:\` on Windows, `/`
+/// elsewhere.
+fn is_root_key(key: &str) -> bool {
+    if cfg!(windows) {
+        let bytes = key.as_bytes();
+        key == r"\" || (bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    } else {
+        key == "/"
     }
 }
 
-/// Whether `path` is `top` or inside it, compared the way Windows does (ignoring case, either
-/// slash, a trailing slash). String handling only.
-pub fn is_same_or_inside(path: &Path, top: &Path) -> bool {
-    let (path, top) = (compare_key(path), compare_key(top));
-    path == top
-        || path
-            .strip_prefix(&top)
-            .is_some_and(|rest| rest.starts_with('\\'))
+/// Whether `a` and `b` name the same item ([`key`]).
+#[must_use]
+pub fn same(a: &Path, b: &Path) -> bool {
+    key(a) == key(b)
+}
+
+/// Whether `inner` is `outer` or inside it ([`key`]), on whole names only: `c:\ab` is not
+/// within `c:\a`. Nothing is within an empty path.
+#[must_use]
+pub fn is_within(inner: &Path, outer: &Path) -> bool {
+    key_within(&key(inner), &key(outer))
+}
+
+/// [`is_within`] for keys made with [`key`], for callers that key each path once and compare it
+/// many times.
+#[must_use]
+pub fn key_within(inner: &str, outer: &str) -> bool {
+    if outer.is_empty() {
+        return false;
+    }
+    let sep = if crate::remote::is_remote(Path::new(outer)) {
+        '/'
+    } else {
+        SEP
+    };
+    inner
+        .strip_prefix(outer)
+        .is_some_and(|rest| rest.is_empty() || outer.ends_with(sep) || rest.starts_with(sep))
 }
 
 /// Whether the Windows shell (Explorer's copy engine, the Recycle Bin) chokes on this name even
@@ -466,9 +558,31 @@ pub fn rename_selection(name: &str, is_dir: bool) -> std::ops::Range<usize> {
     }
 }
 
+/// Splits a file name into what shows with "Show file extensions" off and the extension that
+/// stays hidden (with its dot): only the last extension is hidden, so `archive.tar.gz` is
+/// `("archive.tar", ".gz")`. A name without an extension, or a dot-name like `.gitignore`, has
+/// nothing hidden.
+pub fn split_hidden_extension(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_extension_is_hidden() {
+        assert_eq!(split_hidden_extension("a.txt"), ("a", ".txt"));
+        assert_eq!(
+            split_hidden_extension("archive.tar.gz"),
+            ("archive.tar", ".gz")
+        );
+        assert_eq!(split_hidden_extension(".gitignore"), (".gitignore", ""));
+        assert_eq!(split_hidden_extension("README"), ("README", ""));
+    }
 
     fn down(names: &[&str]) -> PathMove {
         PathMove::Down(names.iter().map(std::ffi::OsString::from).collect())
@@ -562,6 +676,52 @@ mod tests {
         );
         assert_eq!(parent(Path::new("sftp://h/")), None);
         assert_eq!(breadcrumbs(Path::new("https://h/a"))[0].0, "h");
+    }
+
+    #[test]
+    fn resolve_local_absolute_from_remote() {
+        let remote = Path::new("sftp://h/home/u");
+        assert_eq!(
+            resolve_input(remote, r"C:\Windows"),
+            Some(PathBuf::from(r"C:\Windows"))
+        );
+        assert_eq!(resolve_input(remote, r"D:\"), Some(PathBuf::from(r"D:\")));
+        assert_eq!(resolve_input(remote, "D:"), Some(PathBuf::from(r"D:\")));
+        assert_eq!(
+            resolve_input(remote, "C:/Users/me"),
+            Some(PathBuf::from(r"C:\Users\me"))
+        );
+        assert_eq!(
+            resolve_input(remote, r"\\nas\docs"),
+            Some(PathBuf::from(r"\\nas\docs"))
+        );
+        assert_eq!(
+            resolve_input(remote, r"\\?\C:\Temp"),
+            Some(PathBuf::from(r"\\?\C:\Temp"))
+        );
+        // Relative input and another remote URL are unchanged.
+        assert_eq!(
+            resolve_input(remote, "docs"),
+            Some(PathBuf::from("sftp://h/home/u/docs"))
+        );
+        assert_eq!(
+            resolve_input(remote, "/etc"),
+            Some(PathBuf::from("sftp://h/home/u/etc"))
+        );
+        assert_eq!(
+            resolve_input(remote, "sftp://w/x"),
+            Some(PathBuf::from("sftp://w/x"))
+        );
+    }
+
+    #[test]
+    fn local_absolute_detection() {
+        for yes in [r"C:\a", "c:/a", "C:", r"\\s\x", "//s/x", r"\\?\C:\a"] {
+            assert!(is_local_absolute(yes), "{yes}");
+        }
+        for no in ["", "docs", "C:name", "/etc", "sftp://h/a", r"a\b", "1:\\a"] {
+            assert!(!is_local_absolute(no), "{no}");
+        }
     }
 
     #[test]
@@ -767,26 +927,102 @@ mod tests {
     }
 
     #[test]
-    fn inside_compares_like_windows() {
-        let inside = |a: &str, b: &str| is_same_or_inside(Path::new(a), Path::new(b));
-        assert!(inside(r"C:\t\Folder\x.txt", r"c:\t\folder"));
-        assert!(inside("C:/t/folder/", r"C:\t\Folder"));
-        assert!(inside(r"C:\t\a", r"C:\t\a"));
-        assert!(!inside(r"C:\t\Folder2\x", r"C:\t\Folder"));
-        assert!(!inside(r"C:\t", r"C:\t\Folder"));
+    fn keys_fold_every_spelling_of_a_path() {
+        for (path, want) in [
+            // Drive roots keep their separator; `c:` alone is another place.
+            (r"C:\", r"c:\"),
+            ("C:/", r"c:\"),
+            (r"C:\\", r"c:\"),
+            ("C:", "c:"),
+            (r"\\?\C:\", r"c:\"),
+            (r"\\?\c:", "c:"),
+            // Trailing separators, `/`, case.
+            (r"C:\Users\Me\", r"c:\users\me"),
+            ("C:/Users/Me//", r"c:\users\me"),
+            (r"C:\USERS\me", r"c:\users\me"),
+            ("D:\\\u{c4}rger", "d:\\\u{e4}rger"),
+            // `\\?\` and `\\?\UNC\`, in any case.
+            (r"\\?\C:\X", r"c:\x"),
+            (r"\\?\UNC\nas\Share\a", r"\\nas\share\a"),
+            (r"\\?\unc\nas\share\a", r"\\nas\share\a"),
+            // Shares and servers.
+            (r"\\NAS\Docs\", r"\\nas\docs"),
+            (r"\\NAS", r"\\nas"),
+            // Remote URLs: canonical, letter case kept in the path.
+            (
+                "sftp://Alice@NAS:22/Home/Docs/",
+                "sftp://Alice@nas/Home/Docs",
+            ),
+            (r"sftp:\\nas\Home\Docs", "sftp://nas/Home/Docs"),
+            ("https://dav.example.com/", "https://dav.example.com"),
+            ("", ""),
+        ] {
+            assert_eq!(key(Path::new(path)), want, "{path:?}");
+        }
     }
 
-    /// Saved place names and frecency entries are keyed by these: the outputs are pinned.
+    /// A key keyed again is the same key. (A drive root's key is `c:\`; `c:` is another place,
+    /// although the custom names in settings still save a root that way for older versions.)
     #[test]
-    fn keys_keep_their_form() {
-        let key = |p: &str| compare_key(Path::new(p));
-        assert_eq!(key(r"Z:\"), "z:");
-        assert_eq!(key("C:/Users/Me//"), r"c:\users\me");
-        assert_eq!(key(r"\\NAS\Docs\"), r"\\nas\docs");
-        assert_eq!(key(r"\\?\C:\X"), r"\\?\c:\x");
-        assert_eq!(strip_verbatim_text(r"\\?\C:\X"), r"C:\X");
-        assert_eq!(strip_verbatim_text(r"\\?\UNC\nas\d"), r"\\nas\d");
-        assert_eq!(strip_verbatim_text(r"\\nas\d"), r"\\nas\d");
+    fn keys_are_stable() {
+        for path in [
+            r"C:\Users\Me",
+            r"\\?\UNC\nas\share",
+            r"Z:\",
+            "sftp://nas/Home",
+            "D:\\\u{c4}",
+        ] {
+            let once = key(Path::new(path));
+            assert_eq!(key(Path::new(&once)), once, "{path}");
+        }
+    }
+
+    #[test]
+    fn same_ignores_spelling_but_not_names() {
+        let same = |a: &str, b: &str| same(Path::new(a), Path::new(b));
+        assert!(same(r"C:\Work\", r"c:\WORK"));
+        assert!(same("C:/Work/Docs", r"C:\work\docs\"));
+        assert!(same(r"\\?\C:\Work", r"c:\work"));
+        assert!(same(r"\\?\UNC\nas\d", r"\\NAS\D\"));
+        assert!(same("D:\\\u{c4}rger", "d:\\\u{e4}RGER"));
+        assert!(same(r"C:\", "c:/"));
+        assert!(same("sftp://nas/A/", r"sftp:\\nas\A"));
+        assert!(!same(r"C:\Work", r"C:\Work2"));
+        assert!(!same(r"C:\Work", r"C:\Work\Docs"));
+        assert!(!same(r"C:\", "C:"), "`C:` is the current folder on C:");
+        assert!(
+            !same("sftp://nas/A", "sftp://nas/a"),
+            "servers may tell case apart"
+        );
+        assert!(!same("sftp://nas/A", "sftp://nas:2222/A"));
+    }
+
+    #[test]
+    fn within_takes_whole_names() {
+        let within = |a: &str, b: &str| is_within(Path::new(a), Path::new(b));
+        assert!(within(r"C:\t\Folder\x.txt", r"c:\t\folder"));
+        assert!(within("C:/t/folder/", r"C:\t\Folder"));
+        assert!(within(r"C:\t\a", r"C:\t\a"));
+        assert!(within(r"\\?\C:\t\a\b", r"C:\T\A\"));
+        assert!(within(r"C:\x", r"C:\"));
+        assert!(within(r"C:\x", "c:/"));
+        assert!(within(r"\\nas\share\a", r"\\NAS\Share"));
+        assert!(within(r"\\?\UNC\nas\share\a", r"\\nas\share"));
+        assert!(within("D:\\\u{c4}rger\\x", "d:\\\u{e4}rger"));
+        assert!(within("sftp://nas/a/b", "sftp://nas/a"));
+        assert!(within("sftp://nas/a", "sftp://nas"));
+        // Siblings sharing a prefix.
+        assert!(!within(r"C:\t\Folder2\x", r"C:\t\Folder"));
+        assert!(!within(r"C:\ab", r"C:\a"));
+        assert!(!within(r"\\nas\share2", r"\\nas\share"));
+        assert!(!within("sftp://nas/ab", "sftp://nas/a"));
+        assert!(!within("sftp://nas2/a", "sftp://nas"));
+        // Above, beside, nowhere.
+        assert!(!within(r"C:\t", r"C:\t\Folder"));
+        assert!(!within(r"D:\t", r"C:\t"));
+        assert!(!within("sftp://nas/A/b", "sftp://nas/a"));
+        assert!(!within(r"C:\x", ""));
+        assert!(!within("", ""));
     }
 
     #[test]
@@ -797,5 +1033,41 @@ mod tests {
         for name in ["a.txt", ".gitignore", "console", "x.y"] {
             assert!(!shell_unsafe_name(name), "{name}");
         }
+    }
+}
+
+/// The same on systems with one kind of slash (the tests above are Windows' paths).
+#[cfg(all(test, not(windows)))]
+mod unix_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{breadcrumbs, resolve_input};
+
+    #[test]
+    fn crumbs_start_at_the_file_system_root() {
+        let c = breadcrumbs(Path::new("/home/me"));
+        assert_eq!(
+            c,
+            [
+                ("/".to_string(), PathBuf::from("/")),
+                ("home".to_string(), PathBuf::from("/home")),
+                ("me".to_string(), PathBuf::from("/home/me")),
+            ]
+        );
+    }
+
+    /// Typed paths keep their slashes; a backslash is part of a name.
+    #[test]
+    fn typed_paths_resolve_as_unix_paths() {
+        let cur = Path::new("/home/me");
+        let at = |input| resolve_input(cur, input);
+        assert_eq!(at("/etc"), Some(PathBuf::from("/etc")));
+        assert_eq!(at(" \"/mnt/a b\" "), Some(PathBuf::from("/mnt/a b")));
+        assert_eq!(
+            at("Music/../.cache"),
+            Some(PathBuf::from("/home/me/.cache"))
+        );
+        assert_eq!(at("../.."), Some(PathBuf::from("/")));
+        assert_eq!(at(r"a\b"), Some(PathBuf::from(r"/home/me/a\b")));
     }
 }

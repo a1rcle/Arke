@@ -15,6 +15,7 @@
 //! with Home giving way to the results (`page_filter.rs`).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,14 +28,14 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use arke_core::filetype::kind_for_extension;
 use arke_core::format::format_size;
 
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::explorer::drop_policy::Role;
 use crate::explorer::scope::Scope;
-use crate::explorer::{DropPlace, TakesDrops as _, kind_icon, spawn_thread};
+use crate::explorer::{DropPlace, TakesDrops as _, path_icon, spawn_thread};
+use crate::key_reorder::KeyMove;
 use crate::page_filter::{FilterPage, FilterTarget, SearchBox, SearchBoxEvent};
 use crate::press_guard::is_double_click;
 use crate::settings::{SettingsStore, SidebarSection};
@@ -59,8 +60,10 @@ actions!(
         HomeLast,
         /// Enter: opens the card.
         HomeOpen,
-        /// Shift+F10 or the Menu key: the card's menu.
-        HomeMenu
+        /// Shift+F10 or the Menu key (with or without Shift): the card's menu.
+        HomeMenu,
+        /// F2: renames the favorite the keyboard is on, as Rename in its menu does.
+        HomeRename
     ]
 );
 
@@ -80,6 +83,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", HomeOpen, ctx),
         KeyBinding::new("shift-f10", HomeMenu, ctx),
         KeyBinding::new("menu", HomeMenu, ctx),
+        KeyBinding::new("shift-menu", HomeMenu, ctx),
+        KeyBinding::new("f2", HomeRename, ctx),
     ]);
 }
 
@@ -252,7 +257,7 @@ fn place_h() -> gpui::Pixels {
     crate::theme::scaled_px(72.)
 }
 /// Large icons on the cards.
-fn card_icon() -> gpui::Pixels {
+pub(crate) fn card_icon() -> gpui::Pixels {
     crate::theme::scaled_px(32.)
 }
 /// Drive usage bar thickness.
@@ -270,6 +275,16 @@ pub(crate) type Favorite = (PathBuf, String, Icon);
 /// otherwise on the second click of a double click.
 const fn recent_click_opens(single_click: bool, click_count: usize) -> bool {
     single_click || is_double_click(click_count)
+}
+
+/// The pointer over a recent file or a card: a hand where one click opens it, otherwise the arrow
+/// the file list has (#1448).
+fn card_cursor() -> gpui::CursorStyle {
+    if crate::prefs::single_click() {
+        gpui::CursorStyle::PointingHand
+    } else {
+        gpui::CursorStyle::Arrow
+    }
 }
 
 /// A card's background: the picked one wears the accent wash of a selected file row.
@@ -295,6 +310,19 @@ fn usage_bar(used: f32) -> gpui::Div {
                 .rounded(theme::R_FULL)
                 .bg(theme::usage_fill(used)),
         )
+}
+
+/// The space of a place that has a card among the drives (`Some(None)`: no space known), or `None`
+/// when it has none: mapped drives are shown with the network, unless that is hidden.
+#[expect(
+    clippy::option_option,
+    reason = "whether the place has a card, then whether its space is known"
+)]
+fn drive_card_space(place: &Place, network_hidden: bool) -> Option<Option<(u64, u64)>> {
+    match place.kind {
+        PlaceKind::Drive { remote, space } if !remote || network_hidden => Some(space),
+        _ => None,
+    }
 }
 
 /// What a card is known by while it is the picked one.
@@ -336,6 +364,8 @@ pub(crate) enum HomeEvent {
         path: PathBuf,
         position: gpui::Point<gpui::Pixels>,
     },
+    /// F2 on a favorite: its rename box, as Rename in its menu opens (#795).
+    RenameFavorite(PathBuf),
     /// A favorite card dragged over another: the favorite goes to slot `to` of the favorites, as
     /// a tile dragged in the sidebar (Home shows the same favorites).
     MoveFavorite { path: PathBuf, to: usize },
@@ -432,6 +462,9 @@ pub(crate) struct HomePage {
     places: Arc<[Place]>,
     /// The sidebar's favorites, in its order with its names (edited there, not here).
     favorites: Vec<Favorite>,
+    /// The custom icons of the favorites that have one (#274), as the sidebar's tiles show them;
+    /// the other cards keep their glyph.
+    favorite_images: HashMap<PathBuf, Arc<gpui::RenderImage>>,
     /// Recently opened shares (`\\server\share`)
     shares: Vec<PathBuf>,
     /// Names given to mapped drives and network places (settings).
@@ -474,6 +507,9 @@ pub(crate) struct HomePage {
     /// The favorites' order when a card drag started: the drag reorders them live, and Esc puts
     /// them back. Dropped when the drag ends.
     cards_origin: Option<Vec<PathBuf>>,
+    /// Where the favorite card under the ring was just moved with the keyboard, as screen
+    /// readers are told it ("2 of 6", #836), until the ring moves.
+    said: Option<String>,
 }
 
 impl EventEmitter<HomeEvent> for HomePage {}
@@ -608,6 +644,7 @@ impl HomePage {
             show_recent: true,
             places,
             favorites,
+            favorite_images: HashMap::new(),
             shares,
             names: crate::place_names::Names::new(),
             rename: None,
@@ -627,6 +664,7 @@ impl HomePage {
             _redraw: crate::redraw::follow(crate::redraw::Stores::SETTINGS, cx),
             drop_tab: None,
             cards_origin: None,
+            said: None,
         };
         this.reload(cx);
         this
@@ -681,10 +719,15 @@ impl HomePage {
     /// Reload recent files (when the home page opens or Arke regains focus).
     pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
         let shell = Arc::clone(&self.shell);
+        // Hidden in Settings (#710 #1021): the list isn't read either.
+        let wanted = SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .home_recent_files;
         let (tx, rx) = flume::bounded::<(bool, Vec<RecentFile>)>(1);
         spawn_thread("home-recent", move || {
             // Off in Windows: the list isn't even read.
-            let enabled = shell.recent_files_enabled();
+            let enabled = wanted && shell.recent_files_enabled();
             let files = if enabled {
                 shell.recent_files(RECENT_MAX)
             } else {
@@ -705,6 +748,36 @@ impl HomePage {
         .detach();
     }
 
+    /// "Remove from recent files" (#696): the row goes at once, and its shortcut in the Recent
+    /// folder in the background; the list is read again after, to bring in the next file.
+    pub(crate) fn remove_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(recent) = &mut self.recent {
+            recent.retain(|r| r.path != path);
+        }
+        if self.selected_recent.as_deref() == Some(path) {
+            self.selected_recent = None;
+        }
+        cx.notify();
+        let shell = Arc::clone(&self.shell);
+        let path = path.to_path_buf();
+        let (tx, rx) = flume::bounded::<()>(1);
+        spawn_thread("home-recent-remove", move || {
+            if let Err(err) = shell.remove_recent_file(&path) {
+                log::info!(
+                    "cannot remove {} from the recent files: {err}",
+                    path.display()
+                );
+            }
+            let _ = tx.send(());
+        });
+        cx.spawn(async move |this, cx| {
+            if rx.recv_async().await.is_ok() {
+                let _ = this.update(cx, Self::reload);
+            }
+        })
+        .detach();
+    }
+
     /// Drives or network locations changed (plugged, connected): swap in the new list.
     /// The workspace passes them on every frame Home is shown: the places are shared, and the
     /// shares copied only when they changed.
@@ -720,6 +793,25 @@ impl HomePage {
         self.favorites = favorites;
     }
 
+    /// The custom icons the favorites have, by folder: asked of the media cache by the workspace
+    /// as the sidebar's tiles are, so a card shows the icon its tile does.
+    pub(crate) fn set_favorite_images(
+        &mut self,
+        images: HashMap<PathBuf, Arc<gpui::RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        let same = images.len() == self.favorite_images.len()
+            && images.iter().all(|(path, image)| {
+                self.favorite_images
+                    .get(path)
+                    .is_some_and(|old| Arc::ptr_eq(old, image))
+            });
+        if !same {
+            self.favorite_images = images;
+            cx.notify();
+        }
+    }
+
     /// The favorite card `path` while a card is dragged: whether its cell is left empty (it is
     /// the one dragged), and where it slides in from, if it slides (tests).
     #[cfg(test)]
@@ -728,15 +820,6 @@ impl HomePage {
             self.cards.is_lifted(path),
             self.cards.sliding_from(&path.to_path_buf()),
         )
-    }
-
-    /// The favorites the page lists, as `(path, name)` (tests).
-    #[cfg(test)]
-    pub(crate) fn favorites_for_test(&self) -> Vec<(PathBuf, String)> {
-        self.favorites
-            .iter()
-            .map(|(path, name, _)| (path.clone(), name.clone()))
-            .collect()
     }
 
     /// Custom place names changed, or a place is (no longer) being renamed.
@@ -775,19 +858,6 @@ impl HomePage {
         }
     }
 
-    /// Whether the recent files section is drawn.
-    #[cfg(test)]
-    pub(crate) const fn recent_shown_for_test(&self) -> bool {
-        self.show_recent
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recent_for_test(&self) -> Option<Vec<PathBuf>> {
-        self.recent
-            .as_ref()
-            .map(|r| r.iter().map(|f| f.path.clone()).collect())
-    }
-
     fn open_file(&self, path: PathBuf, cx: &mut App) {
         crate::search_history::SearchHistory::record(&path, false, cx);
         let shell = Arc::clone(&self.shell);
@@ -798,15 +868,20 @@ impl HomePage {
         });
     }
 
-    /// Section heading, the same for every section.
+    /// Section heading, the same for every section: a heading screen readers can jump to, as
+    /// Settings' are.
     fn section(title: impl Into<SharedString>) -> impl IntoElement {
+        let title = title.into();
         div()
+            .id(SharedString::from(format!("home-section {title}")))
+            .a11y(gpui::Role::Heading, title.clone())
+            .aria_level(2)
             .pt(theme::s_24())
             .pb(theme::s_8())
             .px(theme::s_4())
             .text_size(theme::fs_15())
             .font_weight(theme::FW_STRONG)
-            .child(title.into())
+            .child(title)
     }
 
     fn time_label(&self, used: SystemTime) -> String {
@@ -849,10 +924,6 @@ impl HomePage {
                 .path
                 .parent()
                 .map_or_default(|p| short_folder(p, &self.named_places()));
-            let ext = file
-                .path
-                .extension()
-                .map_or_default(|e| e.to_string_lossy().to_lowercase());
             let open = file.path.clone();
             let reveal = file.path.clone();
             let menu_path = file.path.clone();
@@ -870,12 +941,12 @@ impl HomePage {
                 .items_center()
                 .gap(theme::s_12())
                 .when(ix > 0, |d| d.border_t_1().border_color(theme::line()))
-                .cursor_pointer()
+                .cursor(card_cursor())
                 .when(self.selected_recent.as_ref() == Some(&file.path), |d| {
                     d.bg(theme::selection())
                 })
                 .hover(|s| s.bg(theme::wash()))
-                .child(kind_icon(kind_for_extension(&ext), theme::icon()))
+                .child(path_icon(&file.path, theme::icon()))
                 .child(
                     div()
                         .flex_1()
@@ -1095,13 +1166,16 @@ impl HomePage {
             .bg(card_bg(selected))
             .border_1()
             .border_color(theme::line())
-            .cursor_pointer()
             .when(!selected, |d| d.hover(|s| s.bg(theme::wash())))
-            .child(crate::assets::tinted(
-                icon,
-                card_icon(),
-                theme::text_muted(),
-            ))
+            .child(match self.favorite_images.get(path) {
+                // The folder's own icon from its desktop.ini, in its own colors.
+                Some(image) => gpui::img(Arc::clone(image))
+                    .size(card_icon())
+                    .flex_none()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element(),
+                None => crate::assets::tinted(icon, card_icon(), theme::text_muted()),
+            })
             .child(
                 div()
                     .max_w_full()
@@ -1153,7 +1227,9 @@ impl HomePage {
             },
             cx,
         );
-        self.quick_cell(ix, crate::reorder::draggable(card, dragged), drag, cx)
+        // The cursor says how the card opens, over the hand of what drags to reorder.
+        let card = crate::reorder::draggable(card, dragged).cursor(card_cursor());
+        self.quick_cell(ix, card, drag, cx)
     }
 
     /// The cell a favorite card sits in, which is what is dragged to reorder the favorites.
@@ -1243,6 +1319,13 @@ impl HomePage {
                 1. - free as f32 / total as f32
             }
         });
+        // A locked BitLocker drive wears a lock (#623).
+        let visual = match (&menu_path, icon) {
+            (Some(root), Icon::Drive) => {
+                crate::assets::drive_icon(icon, card_icon(), theme::text_muted(), root)
+            }
+            _ => crate::assets::tinted(icon, card_icon(), theme::text_muted()),
+        };
         let card = div()
             .id(id)
             .a11y_lazy(gpui::Role::Button, || {
@@ -1258,13 +1341,9 @@ impl HomePage {
             .bg(card_bg(selected))
             .border_1()
             .border_color(theme::line())
-            .cursor_pointer()
+            .cursor(card_cursor())
             .when(!selected, |d| d.hover(|s| s.bg(theme::wash())))
-            .child(crate::assets::tinted(
-                icon,
-                card_icon(),
-                theme::text_muted(),
-            ))
+            .child(visual)
             .child(
                 div()
                     .flex_1()
@@ -1439,6 +1518,63 @@ impl HomePage {
             return;
         };
         self.pick(&spot);
+        self.said = None;
+        self.reveal.set(true);
+        cx.notify();
+    }
+
+    /// Shift+Alt with the arrows, Home or End on a favorite card: it moves among the favorites,
+    /// saved as a drag saves it (the sidebar's order), with the ring staying on it, and screen
+    /// readers are told its new place (#836). Other cards don't move.
+    fn move_card(&mut self, to: KeyMove, cx: &mut Context<Self>) {
+        let Some(ix) = self.acting_ix() else {
+            return;
+        };
+        let Some((spot, path)) = self.spots.borrow().get(ix).and_then(|s| match &s.menu {
+            Some((MenuOf::Favorite, path)) => Some((s.spot.clone(), path.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+        let count = self.favorites.len();
+        let Some(at) = self.favorites.iter().position(|(p, ..)| *p == path) else {
+            return;
+        };
+        let place = match to {
+            // A row up or down: where Up or Down takes the keyboard, when that is a favorite too.
+            KeyMove::Above | KeyMove::Below => {
+                let step = if to == KeyMove::Above {
+                    Step::Up
+                } else {
+                    Step::Down
+                };
+                let shapes: Vec<(Section, Option<Bounds<Pixels>>)> = self
+                    .spots
+                    .borrow()
+                    .iter()
+                    .map(|s| (s.section, s.at.get()))
+                    .collect();
+                let onto = step_to(&shapes, ix, step).and_then(|to| {
+                    match &self.spots.borrow().get(to)?.menu {
+                        Some((MenuOf::Favorite, onto)) => Some(onto.clone()),
+                        _ => None,
+                    }
+                });
+                onto.and_then(|onto| self.favorites.iter().position(|(p, ..)| *p == onto))
+            }
+            _ => crate::key_reorder::target(at, count, to),
+        };
+        let Some(place) = place else {
+            return;
+        };
+        // The cards in between slide over, as in a drag.
+        self.cards.moving();
+        let moving = self.favorites.remove(at);
+        self.favorites.insert(place, moving);
+        cx.emit(HomeEvent::MoveFavorite { path, to: place });
+        // The ring stays on the card moved, also when it was on the first card unpicked.
+        self.pick(&spot);
+        self.said = Some(crate::key_reorder::position_text(place, count));
         self.reveal.set(true);
         cx.notify();
     }
@@ -1489,6 +1625,28 @@ impl HomePage {
         self.reveal.set(true);
         cx.notify();
         true
+    }
+
+    /// Puts the keyboard on the card of the drive `root` (`C:\`), after Up left that drive's
+    /// root (#878): its card is the picked one, scrolled into view, and the page reports it as
+    /// the focused item to screen readers. Nothing happens when the drive has no card.
+    pub(crate) fn pick_drive(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let network_hidden = SettingsStore::global(cx)
+            .read(cx)
+            .settings
+            .is_hidden(SidebarSection::Network);
+        let Some(ix) = self
+            .places
+            .iter()
+            .filter(|p| drive_card_space(p, network_hidden).is_some())
+            .position(|p| arke_core::path::same(&p.path, root))
+        else {
+            return;
+        };
+        self.selected_card = Some(card_key(("home-drive", ix)));
+        self.selected_recent = None;
+        self.reveal.set(true);
+        cx.notify();
     }
 
     /// Tab (`forward`) or Shift+Tab into the page from the rest of the window: the first card of
@@ -1566,14 +1724,16 @@ impl HomePage {
         });
     }
 
-    /// The spot under the keyboard's cursor (tests): a card's key, or a recent file's path.
-    #[cfg(test)]
-    pub(crate) fn cursor_for_test(&self) -> Option<String> {
-        let ix = self.acting_ix()?;
-        self.spots.borrow().get(ix).map(|s| match &s.spot {
-            Spot::Card(key) => key.clone(),
-            Spot::Recent(path) => path.display().to_string(),
-        })
+    /// F2: the favorite the keyboard is on gets its rename box; other cards have no name to
+    /// change here.
+    fn home_rename(&mut self, _: &HomeRename, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.acting_ix() else {
+            return;
+        };
+        let menu = self.spots.borrow().get(ix).and_then(|s| s.menu.clone());
+        if let Some((MenuOf::Favorite, path)) = menu {
+            cx.emit(HomeEvent::RenameFavorite(path));
+        }
     }
 }
 
@@ -1605,6 +1765,12 @@ impl Render for HomePage {
             self.reveal.set(true);
         }
         self.spots.borrow_mut().clear();
+        // The recent files, unless Windows' own list is off or Settings hides them (#710 #1021).
+        let show_recent = self.show_recent
+            && SettingsStore::global(cx)
+                .read(cx)
+                .settings
+                .home_recent_files;
         // Favorites hidden in the sidebar (#323) are hidden here too (#539); collapsed is not.
         let favorites_hidden = SettingsStore::global(cx)
             .read(cx)
@@ -1629,10 +1795,7 @@ impl Render for HomePage {
         let places = Arc::clone(&self.places);
         let mut drives: Vec<AnyElement> = places
             .iter()
-            .filter_map(|p| match p.kind {
-                PlaceKind::Drive { remote, space } if !remote || network_hidden => Some((p, space)),
-                _ => None,
-            })
+            .filter_map(|p| drive_card_space(p, network_hidden).map(|space| (p, space)))
             .enumerate()
             .map(|(ix, (p, space))| {
                 let id = ("home-drive", ix);
@@ -1701,7 +1864,7 @@ impl Render for HomePage {
             })
             .collect();
         for share in self.shares.iter().filter(|_| !network_hidden) {
-            if !net.iter().any(|(_, p)| p == share) {
+            if !net.iter().any(|(_, p)| arke_core::path::same(p, share)) {
                 let label = crate::place_names::shown_name(&self.names, share)
                     .unwrap_or_else(|| share.display().to_string());
                 net.push((label, share.clone()));
@@ -1760,6 +1923,27 @@ impl Render for HomePage {
             .on_action(cx.listener(Self::home_last))
             .on_action(cx.listener(Self::home_open))
             .on_action(cx.listener(Self::home_menu))
+            .on_action(cx.listener(Self::home_rename))
+            // Shift+Alt with the arrows moves a favorite card (#836); where it went is told.
+            .on_action(cx.listener(|this, action: &crate::key_reorder::MoveEarlier, _, cx| {
+                this.move_card(action.into(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &crate::key_reorder::MoveLater, _, cx| {
+                this.move_card(action.into(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &crate::key_reorder::MoveAbove, _, cx| {
+                this.move_card(action.into(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &crate::key_reorder::MoveBelow, _, cx| {
+                this.move_card(action.into(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &crate::key_reorder::MoveFirst, _, cx| {
+                this.move_card(action.into(), cx);
+            }))
+            .on_action(cx.listener(|this, action: &crate::key_reorder::MoveLast, _, cx| {
+                this.move_card(action.into(), cx);
+            }))
+            .a11y_announce(|| self.said.clone())
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
@@ -1788,7 +1972,7 @@ impl Render for HomePage {
                             .when(has_net, |d| {
                                 d.child(Self::section(t!("home.network"))).child(cards(net))
                             })
-                            .when(self.show_recent, |d| {
+                            .when(show_recent, |d| {
                                 d.child(Self::section(t!("home.recent")))
                                     .child(self.render_recent(cx))
                             }),
@@ -1927,6 +2111,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn recent_folders_are_shortened_to_places() {
         let places = vec![
             place(

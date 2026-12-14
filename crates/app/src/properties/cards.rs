@@ -5,14 +5,15 @@ use arke_core::dirsize::Category;
 use arke_core::filetype::FileKind;
 use arke_core::format::format_size;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, MouseButton, SharedString, Window, div, prelude::*, px,
-    relative, svg,
+    AnyElement, App, ClickEvent, Context, SharedString, Window, div, prelude::*, px, relative, svg,
 };
 use rust_i18n::t;
 
 use super::{Counting, Drive, EST_GAP, EST_HEADING, HashState, Properties, Tri};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::components::{CheckState, Checkbox};
+use crate::keynav::KeyStop as _;
 use crate::shell::{ATTR_HIDDEN, ATTR_READONLY};
 use crate::theme;
 
@@ -158,14 +159,33 @@ pub(super) fn button(
 ) -> AnyElement {
     crate::components::Button::new(id, label.to_string())
         .in_row()
+        .key_stop()
         .on_click(on_click)
         .into_any_element()
 }
 
-/// A link-like click target (accent text).
+/// [`button`] on the focus handle `focus`, which the control drawn in its place next keeps: the
+/// keyboard stays on the row when the button is swapped for another (#795).
+fn button_on(
+    id: &'static str,
+    label: impl std::fmt::Display,
+    focus: &gpui::FocusHandle,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    crate::components::Button::new(id, label.to_string())
+        .in_row()
+        .key_stop()
+        .track_focus(focus)
+        .on_click(on_click)
+        .into_any_element()
+}
+
+/// A link-like click target (accent text), on the focus handle `focus` when given (see
+/// [`button_on`]).
 fn link(
     id: &'static str,
     text: impl Into<SharedString>,
+    focus: Option<&gpui::FocusHandle>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let text: SharedString = text.into();
@@ -173,6 +193,10 @@ fn link(
         .id(id)
         .debug_selector(move || id.to_owned())
         .a11y_row_button(text.clone())
+        .key_stop()
+        .when_some(focus, |d, focus| {
+            d.track_focus(&focus.clone().tab_stop(true))
+        })
         .flex_none()
         .cursor_pointer()
         .text_size(theme::fs_12())
@@ -183,41 +207,29 @@ fn link(
         .into_any_element()
 }
 
-fn check_box(state: Tri) -> gpui::Div {
-    let on = state != Tri::Off;
-    div()
-        .size(theme::icon())
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::r_4())
-        .border_1()
-        .when(on, |d| d.bg(theme::signal()).border_color(theme::signal()))
-        // The check box's edge; the paper's fill keeps it readable over the card.
-        .when(!on, |d| {
-            d.bg(theme::surface()).border_color(theme::line_strong())
-        })
-        .children(match state {
-            Tri::On => Some(
-                svg()
-                    .path(Icon::Check.path())
-                    .size(theme::icon_sm())
-                    .text_color(theme::on_signal())
-                    .into_any_element(),
-            ),
-            // The bar follows the box's size, as in `arke_ui::components::Checkbox`; its 2 px
-            // thickness is a hairline.
-            Tri::Mixed => Some(
-                div()
-                    .w(theme::scaled_px(8.))
-                    .h(px(2.))
-                    .rounded(px(1.))
-                    .bg(theme::on_signal())
-                    .into_any_element(),
-            ),
-            Tri::Off => None,
-        })
+/// A check box row of the Attributes card: a Tab stop of the window, toggled by Space (and by
+/// Enter, as every check box in Arke), read as a check box with its state, mixed included (#795).
+fn check_row(
+    id: &'static str,
+    label: String,
+    state: Tri,
+    on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let state = match state {
+        Tri::Off => CheckState::Unchecked,
+        Tri::Mixed => CheckState::Mixed,
+        Tri::On => CheckState::Checked,
+    };
+    Checkbox::new(id, label.clone(), state)
+        .key_stop()
+        .on_toggle(on_toggle)
+        .child(
+            div()
+                .text_size(theme::fs_13())
+                .text_color(theme::text())
+                .child(label),
+        )
+        .into_any_element()
 }
 
 /// The color of a category in the space bar: the color its kind of file has in the list.
@@ -231,7 +243,7 @@ fn category_color(category: Category) -> gpui::Rgba {
         Category::Archives => FileKind::Archive,
         Category::Other => return theme::text_subtle(),
     };
-    theme::file_glyph(kind).map_or_else(theme::text_subtle, |(_, color)| color)
+    theme::kind_color(kind)
 }
 
 fn category_name(category: Category) -> String {
@@ -258,6 +270,7 @@ impl Properties {
                     .id(id)
                     .debug_selector(move || id.to_owned())
                     .a11y_row_button(info.value.clone().into())
+                    .key_stop()
                     .min_w_0()
                     .truncate()
                     .cursor_pointer()
@@ -280,7 +293,12 @@ impl Properties {
                     d.child(link(
                         "props-stop",
                         t!("props.stop").to_string(),
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.stop_counting(cx)),
+                        None,
+                        // Stop goes once pressed: the keyboard stays in the window (#795).
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            window.focus(&this.focus, cx);
+                            this.stop_counting(cx);
+                        }),
                     ))
                 })
                 .into_any_element();
@@ -296,26 +314,52 @@ impl Properties {
             }
         }
         if let Some(target) = self.loaded.as_ref().and_then(|l| l.target.clone()) {
-            let shown = target.display().to_string();
-            rows.push(field(
-                t!("props.shortcut_target").to_string(),
-                div()
-                    .id("props-target")
-                    .debug_selector(|| "props-target".to_owned())
-                    .a11y_row_button(shown.clone().into())
-                    .cursor_pointer()
-                    .text_size(theme::fs_13())
-                    .text_color(theme::signal())
-                    .hover(gpui::Styled::underline)
-                    .child(shown)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        Self::reveal(&target, cx);
-                    }))
-                    .into_any_element(),
-                ROW_H + 8.,
+            rows.push(Self::target_row(
+                "props-target",
+                t!("props.shortcut_target").into_owned(),
+                target,
+                cx,
+            ));
+        }
+        // A symbolic link's or junction's target is here too, not only behind "Windows
+        // properties".
+        if let Some(target) = self.loaded.as_ref().and_then(|l| l.link_target.clone()) {
+            rows.push(Self::target_row(
+                "props-link-target",
+                t!("col.link_target").into_owned(),
+                target,
+                cx,
             ));
         }
         card(Icon::Info, t!("props.general").into_owned(), rows)
+    }
+
+    /// A row naming where an item points; clicking it shows that place in a window.
+    fn target_row(
+        id: &'static str,
+        label: String,
+        target: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> CardRow {
+        let shown = target.display().to_string();
+        field(
+            label,
+            div()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .a11y_row_button(shown.clone().into())
+                .key_stop()
+                .cursor_pointer()
+                .text_size(theme::fs_13())
+                .text_color(theme::signal())
+                .hover(gpui::Styled::underline)
+                .child(shown)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    Self::reveal(&target, cx);
+                }))
+                .into_any_element(),
+            ROW_H + 8.,
+        )
     }
 
     fn drive_rows(drive: &Drive) -> Vec<CardRow> {
@@ -344,14 +388,15 @@ impl Properties {
             )
             .into_any_element();
         let mut rows = vec![wide(bar, ROW_H)];
-        for (label, bytes) in [
-            (t!("props.used"), used),
-            (t!("props.free"), drive.free),
-            (t!("props.capacity"), drive.total),
+        // An id each: a screen reader keeps one node per id, so a shared one dropped two rows.
+        for (id, label, bytes) in [
+            ("props-drive-used", t!("props.used"), used),
+            ("props-drive-free", t!("props.free"), drive.free),
+            ("props-drive-total", t!("props.capacity"), drive.total),
         ] {
             rows.push(field(
                 label.into_owned(),
-                text_value("props-drive-stat", Self::size_text(bytes)),
+                text_value(id, Self::size_text(bytes)),
                 ROW_H,
             ));
         }
@@ -382,6 +427,7 @@ impl Properties {
                     div()
                         .id("props-app")
                         .debug_selector(|| "props-app".to_owned())
+                        .a11y_row_text(app.clone().into())
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -392,7 +438,7 @@ impl Properties {
                 .child(button(
                     "props-change-app",
                     t!("props.change"),
-                    cx.listener(|this, _: &ClickEvent, window, _| this.change_app(window)),
+                    cx.listener(|this, _: &ClickEvent, window, _| this.change_default_app(window)),
                 ))
                 .into_any_element(),
             ROW_H + 4.,
@@ -416,28 +462,11 @@ impl Properties {
         bit: u32,
         cx: &mut Context<Self>,
     ) -> CardRow {
-        let state = self.attribute(bit);
+        let this = cx.entity().downgrade();
         wide(
-            div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .a11y_toggle(label.clone(), state == Tri::On)
-                .flex()
-                .items_center()
-                .gap(theme::s_8())
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| this.toggle_attribute(bit, cx)),
-                )
-                .child(check_box(state))
-                .child(
-                    div()
-                        .text_size(theme::fs_13())
-                        .text_color(theme::text())
-                        .child(label),
-                )
-                .into_any_element(),
+            check_row(id, label, self.attribute(bit), move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.toggle_attribute(bit, cx));
+            }),
             ROW_H,
         )
     }
@@ -445,10 +474,14 @@ impl Properties {
     fn checksum_row(&self, cx: &mut Context<Self>) -> Option<CardRow> {
         self.single()
             .filter(|r| !r.entry.is_dir_like() && !r.entry.is_cloud_placeholder())?;
+        // Calculate, Cancel and Copy take turns on one focus handle, so the keyboard stays on the
+        // row as one replaces the other (#795).
+        let focus = &self.hash_focus;
         let value: AnyElement = match &self.hash {
-            HashState::Idle => button(
+            HashState::Idle => button_on(
                 "props-hash",
                 t!("props.hash_calculate"),
+                focus,
                 cx.listener(|this, _: &ClickEvent, _, cx| this.start_hash(cx)),
             ),
             HashState::Running(percent) => div()
@@ -459,6 +492,7 @@ impl Properties {
                 .child(link(
                     "props-hash-cancel",
                     t!("props.cancel").to_string(),
+                    Some(focus),
                     cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_hash(cx)),
                 ))
                 .into_any_element(),
@@ -473,15 +507,17 @@ impl Properties {
                         div()
                             .id("props-hash-value")
                             .debug_selector(|| "props-hash-value".to_owned())
+                            .a11y_row_text(hex.clone().into())
                             .flex_1()
                             .min_w_0()
                             .text_size(theme::fs_12())
                             .text_color(theme::text())
                             .child(format!("{a}\n{b}")),
                     )
-                    .child(button(
+                    .child(button_on(
                         "props-hash-copy",
                         t!("props.hash_copy"),
+                        focus,
                         cx.listener(move |this, _: &ClickEvent, _, _| {
                             this.copy_text(copy.clone());
                         }),
@@ -515,30 +551,19 @@ impl Properties {
         ];
         if self.any_folder() && !self.is_drive() {
             let state = if self.recursive { Tri::On } else { Tri::Off };
+            let this = cx.entity().downgrade();
             rows.push(wide(
-                div()
-                    .id("props-recursive")
-                    .debug_selector(|| "props-recursive".to_owned())
-                    .a11y_toggle(t!("props.apply_inside").to_string(), self.recursive)
-                    .flex()
-                    .items_center()
-                    .gap(theme::s_8())
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.recursive = !this.recursive;
+                check_row(
+                    "props-recursive",
+                    t!("props.apply_inside").to_string(),
+                    state,
+                    move |want, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.recursive = want;
                             cx.notify();
-                        }),
-                    )
-                    .child(check_box(state))
-                    .child(
-                        div()
-                            .text_size(theme::fs_13())
-                            .text_color(theme::text())
-                            .child(t!("props.apply_inside").to_string()),
-                    )
-                    .into_any_element(),
+                        });
+                    },
+                ),
                 ROW_H,
             ));
         }
@@ -551,7 +576,11 @@ impl Properties {
                 button(
                     "props-unblock",
                     t!("props.unblock"),
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.unblock(cx)),
+                    // Unblock goes once done: the keyboard stays in the window (#795).
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.unblock(cx);
+                    }),
                 ),
                 ROW_H,
             ));

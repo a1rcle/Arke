@@ -90,6 +90,18 @@ pub struct Inline {
     pub runs: Vec<Run>,
     /// Link targets, indexed by [`Style::link`].
     pub links: Vec<String>,
+    /// The images in the text, in order: each one's description (or placeholder) is where it
+    /// would be drawn, and the viewer may show the picture in its place (#554).
+    pub images: Vec<InlineImage>,
+}
+
+/// An image inside an [`Inline`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineImage {
+    /// Bytes of [`Inline::text`] that hold its description.
+    pub range: Range<usize>,
+    /// Where it comes from, as written (`img/a.png`, `https://...`).
+    pub src: String,
 }
 
 /// A run of [`Inline`] text in one style.
@@ -141,6 +153,12 @@ impl Inline {
     fn trim_end(&mut self) {
         let mut excess = self.text.len() - self.text.trim_end().len();
         self.text.truncate(self.text.len() - excess);
+        let len = self.text.len();
+        for image in &mut self.images {
+            image.range.end = image.range.end.min(len);
+        }
+        self.images
+            .retain(|image| image.range.start < image.range.end);
         while excess > 0 {
             let Some(last) = self.runs.last_mut() else {
                 break;
@@ -158,6 +176,147 @@ impl Inline {
     #[must_use]
     pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
+    }
+
+    /// The part of the text in `range` (byte offsets on character boundaries), with its runs and
+    /// the images inside it.
+    #[must_use]
+    pub fn slice(&self, range: Range<usize>) -> Self {
+        let mut out = Self {
+            text: self.text.get(range.clone()).unwrap_or_default().to_owned(),
+            links: self.links.clone(),
+            ..Self::default()
+        };
+        let mut at = 0;
+        for run in &self.runs {
+            let (start, end) = (at.max(range.start), (at + run.len).min(range.end));
+            if start < end {
+                out.runs.push(Run {
+                    len: end - start,
+                    style: run.style,
+                });
+            }
+            at += run.len;
+        }
+        out.images = self
+            .images
+            .iter()
+            .filter(|image| image.range.start >= range.start && image.range.end <= range.end)
+            .map(|image| InlineImage {
+                range: image.range.start - range.start..image.range.end - range.start,
+                src: image.src.clone(),
+            })
+            .collect();
+        out
+    }
+}
+
+/// Where a picture in a Markdown file may be read from: `src` as a path inside the file's own
+/// folder (`img/a.png`, `./a.png`, `a%20b.png`, `img\a.png`), as components to join to that
+/// folder. `None` for anything else: web addresses and other schemes (`https:`, `data:`), drive
+/// letters and absolute or network paths, any `..`, and names Windows reads as devices (`nul`,
+/// `con`...). Pure text work: it doesn't look at the disk.
+#[must_use]
+pub fn local_image_path(src: &str) -> Option<std::path::PathBuf> {
+    // `a.png?raw=true` and `a.png#x` name the file before them.
+    let src = src.trim();
+    let src = src.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_decode(src)?;
+    let unified = decoded.replace('\\', "/");
+    if unified.starts_with('/') {
+        return None;
+    }
+    let mut path = std::path::PathBuf::new();
+    for part in unified.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => {
+                if part.contains([':', '*', '?', '"', '<', '>', '|'])
+                    || part.chars().any(char::is_control)
+                    || part.ends_with(['.', ' '])
+                    || is_device_name(part)
+                {
+                    return None;
+                }
+                path.push(part);
+            }
+        }
+    }
+    (path.components().count() > 0).then_some(path)
+}
+
+/// `%20` and the like decoded as UTF-8; `None` if what comes out isn't text.
+fn percent_decode(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return Some(text.to_owned());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = text.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A file name Windows opens as a device whatever the extension (`NUL.png`, `com1`).
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (upper.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
+}
+
+impl Doc {
+    /// The distinct sources (as written) of the pictures in this document that may be read from
+    /// the file's folder, in order of appearance ([`local_image_path`]).
+    #[must_use]
+    pub fn local_images(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for block in &self.blocks {
+            collect_images(block, &mut found);
+        }
+        found
+    }
+}
+
+fn add_images(text: &Inline, found: &mut Vec<String>) {
+    for image in &text.images {
+        if local_image_path(&image.src).is_some() && !found.contains(&image.src) {
+            found.push(image.src.clone());
+        }
+    }
+}
+
+fn collect_images(block: &Block, found: &mut Vec<String>) {
+    match block {
+        Block::Heading { text, .. } | Block::Paragraph(text) => add_images(text, found),
+        Block::Table { head, rows, .. } => {
+            for cell in head.iter().chain(rows.iter().flatten()) {
+                add_images(cell, found);
+            }
+        }
+        Block::Quote(blocks) => blocks.iter().for_each(|b| collect_images(b, found)),
+        Block::List { items, .. } => {
+            for item in items {
+                item.blocks.iter().for_each(|b| collect_images(b, found));
+            }
+        }
+        Block::Code { .. } | Block::Rule => {}
     }
 }
 
@@ -226,8 +385,9 @@ struct Builder {
     link: Vec<usize>,
     /// Shown for an image without a description.
     placeholder: String,
-    /// Text length where each open Markdown image began, to tell whether it had a description.
-    image_starts: Vec<usize>,
+    /// Text length where each open Markdown image began, to tell whether it had a description,
+    /// and where it comes from.
+    image_starts: Vec<(usize, String)>,
     /// Open HTML `<a>` tags: whether each one started a link.
     html_links: Vec<bool>,
     /// The start of an HTML tag cut off by the end of its line, finished by the next HTML event.
@@ -377,9 +537,9 @@ impl Builder {
                 let ix = inline.links.len() - 1;
                 self.link.push(ix);
             }
-            Tag::Image { .. } => {
+            Tag::Image { dest_url, .. } => {
                 let start = self.inline().text.len();
-                self.image_starts.push(start);
+                self.image_starts.push((start, dest_url.into_string()));
                 self.image += 1;
             }
             _ => {}
@@ -463,14 +623,27 @@ impl Builder {
             }
             TagEnd::Image => {
                 // No description: show the placeholder so the image doesn't vanish.
-                if let Some(start) = self.image_starts.pop()
-                    && self.inline().text.len() == start
-                {
-                    self.placeholder_image();
+                if let Some((start, src)) = self.image_starts.pop() {
+                    if self.inline().text.len() == start {
+                        self.placeholder_image();
+                    }
+                    self.note_image(start, src);
                 }
                 self.image = self.image.saturating_sub(1);
             }
             _ => {}
+        }
+    }
+
+    /// Remembers that the text from `start` to its end is the description of the image `src`.
+    fn note_image(&mut self, start: usize, src: String) {
+        let inline = self.inline();
+        let end = inline.text.len();
+        if start < end && !src.trim().is_empty() {
+            inline.images.push(InlineImage {
+                range: start..end,
+                src,
+            });
         }
     }
 
@@ -556,6 +729,7 @@ impl Builder {
         if is("img") && !closing {
             let alt = attr(attrs, "alt").map_or_else(Default::default, unescape);
             let alt = alt.trim();
+            let start = self.inline().text.len();
             if alt.is_empty() {
                 self.placeholder_image();
             } else {
@@ -564,6 +738,9 @@ impl Builder {
                     ..self.style()
                 };
                 self.text(alt, style);
+            }
+            if let Some(src) = attr(attrs, "src") {
+                self.note_image(start, unescape(src).into_owned());
             }
         } else if is("br") || (is("summary") && closing) {
             // The summary is a line of its own above the content.
@@ -1034,5 +1211,97 @@ Extra text.
         let doc = parse("> - a\n> - b\n```\nopen code");
         assert!(matches!(&doc.blocks[0], Block::Quote(_)));
         assert!(matches!(&doc.blocks[1], Block::Code { text, .. } if text == "open code"));
+    }
+
+    #[test]
+    fn only_paths_inside_the_folder_are_local_images() {
+        let local = |src: &str| local_image_path(src).map(|p| p.to_string_lossy().into_owned());
+        // Joined with this system's separator: `img\a.png` on Windows, `img/a.png` elsewhere.
+        let in_img = |name: &str| {
+            std::path::Path::new("img")
+                .join(name)
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(local("a.png").as_deref(), Some("a.png"));
+        assert_eq!(local("./img/a.png"), Some(in_img("a.png")));
+        assert_eq!(local(r"img\a b.png"), Some(in_img("a b.png")));
+        assert_eq!(local("my%20pic.png").as_deref(), Some("my pic.png"));
+        assert_eq!(local("a.png?raw=true").as_deref(), Some("a.png"));
+        for outside in [
+            "../a.png",
+            "img/../../a.png",
+            "img/%2e%2e/a.png",
+            "/a.png",
+            r"\a.png",
+            r"\\server\share\a.png",
+            r"C:\a.png",
+            "C:/a.png",
+            "file:///C:/a.png",
+            "http://example.com/a.png",
+            "https://example.com/a.png",
+            "//example.com/a.png",
+            "data:image/png;base64,AAAA",
+            "nul.png",
+            "img/COM1.png",
+            "a.png::$DATA",
+            "",
+            "#top",
+            ".",
+        ] {
+            assert_eq!(local(outside), None, "{outside}");
+        }
+    }
+
+    #[test]
+    fn images_are_found_where_they_sit_in_the_text() {
+        let doc = parse("See ![the logo](img/a.png) and <img src=\"b.png\" alt=\"B\"> now.");
+        let text = paragraph(&doc, 0);
+        assert_eq!(text.text, "See the logo and B now.");
+        let found: Vec<_> = text
+            .images
+            .iter()
+            .map(|i| (&text.text[i.range.clone()], i.src.as_str()))
+            .collect();
+        assert_eq!(found, [("the logo", "img/a.png"), ("B", "b.png")]);
+        // An image with no description: the placeholder is what stands in its place.
+        let bare = parse("![](c.png)");
+        let bare = paragraph(&bare, 0);
+        assert_eq!(
+            &bare.text[bare.images[0].range.clone()],
+            DEFAULT_IMAGE_PLACEHOLDER
+        );
+    }
+
+    #[test]
+    fn local_images_leave_out_web_and_outside_paths() {
+        let doc = parse(
+            "![a](a.png) ![b](../b.png) ![c](https://x.test/c.png) ![d](/d.png) ![e](C:\\e.png)\n\n\
+             | h |\n|---|\n| <img src=\"t/f.png\" alt=\"f\"> |\n\n- ![a again](a.png)\n> ![g](g%20g.png)",
+        );
+        assert_eq!(doc.local_images(), ["a.png", "t/f.png", "g%20g.png"]);
+    }
+
+    #[test]
+    fn slicing_keeps_runs_and_images_in_step() {
+        let doc = parse("one **two ![pic](p.png) three** four");
+        let text = paragraph(&doc, 0);
+        let image = text.images[0].clone();
+        let before = text.slice(0..image.range.start);
+        assert_eq!(before.text, "one two ");
+        assert!(before.images.is_empty());
+        assert_eq!(
+            before.runs.iter().map(|r| r.len).sum::<usize>(),
+            before.text.len()
+        );
+        let after = text.slice(image.range.end..text.text.len());
+        assert_eq!(after.text, " three four");
+        assert!(after.runs[0].style.strong);
+        assert_eq!(
+            after.runs.iter().map(|r| r.len).sum::<usize>(),
+            after.text.len()
+        );
+        let whole = text.slice(0..text.text.len());
+        assert_eq!(&whole, text);
     }
 }

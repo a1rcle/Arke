@@ -66,6 +66,14 @@ pub(crate) fn activated(handle: AnyWindowHandle, cx: &mut App) {
     });
 }
 
+/// Every window is about to close for a quit (`finish_first.rs`): the saved session keeps them
+/// all.
+pub(crate) fn keep_all(cx: &mut App) {
+    if cx.has_global::<OpenWindows>() {
+        cx.global_mut::<OpenWindows>().0.clear();
+    }
+}
+
 fn closed(cx: &mut App, window: WindowId) {
     let others = cx
         .windows()

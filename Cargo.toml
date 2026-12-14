@@ -9,6 +9,8 @@ members = [
     "crates/platform",
     "crates/remote",
     "crates/ui",
+    "crates/video",
+    "crates/video-host",
     "tools/genfiles",
     "tools/genicon",
     "tools/xtask",
@@ -18,13 +20,31 @@ default-members = ["crates/app", "crates/indexd"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
+# Linux: the C library's calls the standard library doesn't wrap (local time, ...)
+libc = "0.2"
+# Linux: text in the locale's legacy character set (Big5, EUC-JP, ...); already in the build
+encoding_rs = "0.8"
+# Linux: the session bus (the XDG desktop portal), the same zbus GPUI's Linux platform uses
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Linux: the notification area icon (StatusNotifierItem and its dbusmenu) on that same zbus, with
+# its async-io backend: no second D-Bus stack and no async runtime of its own
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+# Linux: popups' monitors, work areas and input shapes under X11, the x11rb GPUI's X11 uses
+x11rb = { version = "0.13.1", default-features = false, features = ["randr", "shape"] }
+# Linux: HTTP for update checks and WebDAV (`linux/http.rs`): blocking, pure Rust (rustls with the
+# ring provider), any method (PROPFIND). The certificates are the system's, through
+# rustls-platform-verifier (the distro's CA store). No gzip: downloads must arrive byte for byte.
+ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
+# Linux: the names of the shared thumbnail cache's files, the MD5 of a file's URI
+# (`linux/thumbnailer.rs`); already in the lock file
+md5 = "0.8"
 arke-core = { path = "crates/core" }
 arke-formats = { path = "crates/formats" }
 arke-indexd = { path = "crates/indexd" }
@@ -32,6 +52,7 @@ arke-notes = { path = "crates/notes" }
 arke-platform = { path = "crates/platform" }
 arke-remote = { path = "crates/remote" }
 arke-ui = { path = "crates/ui" }
+arke-video = { path = "crates/video" }
 
 # The official `gpui` on crates.io stopped at 0.2.2; `gpui-pre` is a weekly snapshot of Zed
 # (0.3.14 = zed@f126950). The API changes between snapshots, so the version is pinned.
@@ -80,6 +101,8 @@ sevenz-rust2 = { version = "0.25", default-features = false, features = ["ppmd",
 # These are all the formats in the build (gpui's patched copies ask for no others). `ico`: icon
 # files are images to `filetype`, and the preview pane decodes them.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
+# SVG icons of Linux icon themes: the version gpui draws its own SVGs with, so one copy is built
+resvg = { version = "0.46", default-features = false }
 # Thumbnails: JPEGs decoded at 1/2 to 1/8 size in the DCT, so a big photo is never held at full size
 jpeg-decoder = { version = "0.3", default-features = false }
 log = "0.4"
@@ -209,16 +232,30 @@ opt-level = 3
 strip = "debuginfo"
 
 # For trying a build on a device (`cargo xtask build ... --fast`, ARM64 especially): fat LTO with
-# one codegen unit is the slowest combination to build. Not for releases, size budgets or
-# performance numbers, which stay on `release`.
+# one codegen unit is the slowest combination to build, so this one has no LTO and builds the
+# workspace crates incrementally. Not for releases, size budgets or performance numbers, which
+# stay on `release`.
 [profile.release-fast]
 inherits = "release"
-lto = "thin"
-codegen-units = 16
+lto = "off"
+codegen-units = 256
+incremental = true
 
-# GPUI and its Windows renderer with Arke's changes on top (third_party/README.md lists them).
-# Re-apply when gpui-pre is upgraded.
+# Build scripts and proc macros run once per build; incremental data for them is wasted space.
+[profile.release-fast.build-override]
+incremental = false
+
+# GPUI, its Windows and Linux platforms and its Linux renderer with Arke's changes on top
+# (third_party/README.md lists them). Re-apply when gpui-pre is upgraded.
 [patch.crates-io]
 # Test windows build the accessibility tree, so tests can read it (#322).
 gpui-pre = { path = "third_party/gpui-pre" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
+gpui-pre-linux = { path = "third_party/gpui-pre-linux" }
+gpui-pre-wgpu = { path = "third_party/gpui-pre-wgpu" }
+# AccessKit's Windows adapter, which GPUI's uses: a menu item's key and access key reach UI
+# Automation (#795). Re-apply when GPUI moves to another accesskit_windows.
+accesskit_windows = { path = "third_party/accesskit_windows" }
+# The COMPOUND_TEXT decoder of GPUI's X11 input method client: it read only UTF-8 segments and
+# zed-xim panicked on the rest, so typing Chinese with ibus on X11 ended Arke.
+xim-ctext = { path = "third_party/xim-ctext" }

@@ -1,8 +1,21 @@
-//! Videos playing in Quick Look (#37) are decoded in a separate process, `arke.exe --video-host`:
-//! the decoders Windows picks may be anyone's (Store codec extensions, codec packs), and they must
-//! never load into Arke. The host runs Media Foundation's media engine (`arke_platform`'s
-//! `windows/video.rs`), which decodes on the GPU and plays the sound; each new frame is copied into
-//! a ring of textures shared with Arke, which GPUI draws as a surface (`gpui::SharedTexture`).
+//! Videos playing in Quick Look (#37) are decoded in a separate process, never in Arke's: the
+//! decoders the system picks may be anyone's, and one that crashes or hangs must cost only its
+//! video.
+//!
+//! - Windows: `arke.exe --video-host` runs Media Foundation's media engine (`arke_platform`'s
+//!   `windows/video.rs`), which decodes on the GPU and plays the sound; each new frame is copied
+//!   into a ring of textures shared with Arke, which GPUI draws as a surface
+//!   (`gpui::SharedTexture`). Decoders Windows picks (Store codec extensions, codec packs) never
+//!   load into Arke.
+//! - Linux: `arke-video-host`, a program of its own next to `arke` (`crates/video-host`), plays
+//!   with GStreamer and its sound sink; each new frame is copied into a ring of NV12 pictures in
+//!   shared memory (`arke_video::ring`), whose descriptor comes over the host's output, a socket,
+//!   with the `opened` report. GPUI draws it as a surface too (`gpui::SharedFrames`,
+//!   `platform/linux/video.rs`). Arke itself never links GStreamer, so it starts where it isn't
+//!   installed: without the program, or when it can't start for want of GStreamer, Quick Look
+//!   shows videos as it does without a player ([`available`]).
+//!
+//! The protocol is `arke_video::protocol`'s, the host's loop `arke_video::host`'s.
 //!
 //! - Each video plays in a host of its own, so two Quick Looks (two panes, two windows) play at
 //!   once, and a decoder that crashes or hangs costs only its own video. A host is started when a
@@ -14,43 +27,30 @@
 //!   also gives up on a video that stops making progress while it plays (see
 //!   `explorer/preview/video.rs`), and [`VideoSession::abandon`] then ends its host instead of
 //!   keeping it.
-//! - Hosts belong to a job object that ends them when Arke ends.
-//!
-//! # Protocol
-//!
-//! One JSON object per line over the host's stdin and stdout ([`Command`], [`Report`]).
-//!
-//! Arke → host: `open` (path, Arke's adapter LUID and process id, the largest frame worth making),
-//! then `play`, `pause`, `seek` (seconds), `volume` (0 to 1), `mute`, and `close`. Commands after
-//! an `open` are for that video; an `open` replaces whatever was playing.
-//!
-//! Host → Arke, each naming the session its `open` gave: `opened` (frame size, length, whether it
-//! has sound, the ring's texture handles, already duplicated into Arke's process, and the adapter
-//! the decoder got), `frame` (which texture of the ring holds the newest frame, and the position in
-//! seconds), `position` (every [`HEARTBEAT`] while playing, so a picture that doesn't change still
-//! shows progress), `resized` (the picture changed size mid-stream: a new ring, new handles),
-//! `state` (playing, paused, ended), `error` (a line for the log; Quick Look shows its own words),
-//! and `closed`.
+//! - Hosts end when Arke ends: on Windows they belong to a job object; on Linux a host whose input
+//!   closes leaves even when its player is stuck.
 //!
 //! The handles in `opened` and `resized` are Arke's to close ([`VideoSession`] does it once the
 //! video, or that ring, is done with), also for one that arrives after Arke moved on.
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+#[cfg(not(target_os = "linux"))]
+use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) use arke_video::protocol::{Command, PlayState, Report};
+use arke_video::protocol::{decode, encode};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 
-use crate::platform::sys::{VideoEvent, VideoOpenRequest, VideoOpened};
-
-/// Starts arke.exe as the video host only: no window, no tray, no settings.
+/// Starts arke.exe as the video host only: no window, no tray, no settings (Windows; Linux's host
+/// is a program of its own).
 pub(crate) const HOST_ARG: &str = "--video-host";
-/// The host exits after this long without a video.
-#[cfg(not(test))]
+/// The host exits after this long without a video (Linux's host keeps its own).
+#[cfg(all(windows, not(test)))]
 const IDLE: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const IDLE: Duration = Duration::from_secs(5);
@@ -64,370 +64,111 @@ const OPEN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SPAWN_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long a closing video's host has to say it closed before it is ended instead of kept.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
-/// How often the host looks for a new frame while playing (and for a while after a command,
-/// so a seek while paused shows its frame at once).
-const TICK: Duration = Duration::from_millis(4);
-/// ... and while paused.
-const PAUSED_TICK: Duration = Duration::from_millis(50);
-/// How long after a command the host keeps looking for frames at [`TICK`].
-const BUSY: Duration = Duration::from_secs(1);
-/// While playing, the host reports the position at least this often, frames or not.
-const HEARTBEAT: Duration = Duration::from_millis(500);
-
-// ───────────────────────── Protocol ─────────────────────────
-
-/// What Arke asks of the host.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub(crate) enum Command {
-    /// Plays `path` (paused until `play`), replacing what was open. `adapter` is the LUID of the
-    /// adapter Arke renders with, `pid` Arke's process; frames are made no larger than
-    /// `max_width` × `max_height`.
-    Open {
-        session: u64,
-        path: PathBuf,
-        adapter: u64,
-        pid: u32,
-        max_width: u32,
-        max_height: u32,
-    },
-    Play,
-    Pause,
-    /// Goes to this many seconds from the start.
-    Seek {
-        seconds: f64,
-    },
-    /// 0 (silent) to 1 (full).
-    Volume {
-        level: f64,
-    },
-    Mute {
-        muted: bool,
-    },
-    /// Stops and closes the video.
-    Close,
-}
-
-/// Whether a video plays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PlayState {
-    Playing,
-    Paused,
-    Ended,
-}
-
-/// What the host tells Arke, about the session its `open` named.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "report", rename_all = "snake_case")]
-pub(crate) enum Report {
-    /// Ready: the frames' size, the length in seconds (`None`: unknown), whether there's sound,
-    /// the ring's texture handles (valid in Arke's process), and the LUID of the adapter the
-    /// decoder's device is on.
-    Opened {
-        session: u64,
-        width: u32,
-        height: u32,
-        duration: Option<f64>,
-        has_audio: bool,
-        handles: Vec<u64>,
-        #[serde(default)]
-        adapter: u64,
-    },
-    /// The ring's texture `index` holds the newest frame, at `position` seconds.
-    Frame {
-        session: u64,
-        index: usize,
-        position: f64,
-    },
-    /// Where playback is, sent while playing even when the picture doesn't change.
-    Position {
-        session: u64,
-        position: f64,
-    },
-    /// The picture changed size: frames now come in a new ring of this size, with these handles.
-    Resized {
-        session: u64,
-        width: u32,
-        height: u32,
-        handles: Vec<u64>,
-    },
-    State {
-        session: u64,
-        state: PlayState,
-    },
-    /// The video can't be played (here, or any further): why, for the log.
-    Error {
-        session: u64,
-        text: String,
-    },
-    /// Closed, as asked.
-    Closed {
-        session: u64,
-    },
-}
-
-impl Report {
-    /// The session the report is about.
-    pub(crate) const fn session(&self) -> u64 {
-        match self {
-            Self::Opened { session, .. }
-            | Self::Frame { session, .. }
-            | Self::Position { session, .. }
-            | Self::Resized { session, .. }
-            | Self::State { session, .. }
-            | Self::Error { session, .. }
-            | Self::Closed { session } => *session,
-        }
-    }
-
-    /// The texture handles the report hands over (Arke's to close).
-    fn handles(&self) -> &[u64] {
-        match self {
-            Self::Opened { handles, .. } | Self::Resized { handles, .. } => handles,
-            _ => &[],
-        }
-    }
-}
-
-/// One message as its line (without the line break).
-pub(crate) fn encode<T: Serialize>(message: &T) -> Option<String> {
-    serde_json::to_string(message).ok()
-}
-
-/// A line read from the other side; `None` for anything else (in tests, the harness's output).
-pub(crate) fn decode<T: for<'de> Deserialize<'de>>(line: &str) -> Option<T> {
-    serde_json::from_str(line.trim()).ok()
-}
+/// Linux's host program, next to Arke's.
+#[cfg(target_os = "linux")]
+const HOST_PROGRAM: &str = "arke-video-host";
 
 // ───────────────────────── Host side ─────────────────────────
 
-/// What the host plays with: Media Foundation's player, or in tests one that only pretends.
-trait HostPlayer: Sized {
-    fn open(request: &VideoOpenRequest<'_>) -> Result<(Self, VideoOpened), String>;
-    fn play(&self);
-    fn pause(&self);
-    fn seek(&self, seconds: f64);
-    fn set_volume(&self, level: f64);
-    fn set_muted(&self, muted: bool);
-    fn playing(&self) -> bool;
-    fn position(&self) -> f64;
-    fn events(&mut self) -> Vec<VideoEvent>;
-    fn tick(&mut self) -> Option<(usize, f64)>;
-}
+/// Media Foundation's player as the host's loop plays with it.
+#[cfg(all(windows, not(test)))]
+struct WindowsPlayer(crate::platform::sys::VideoPlayer);
 
-#[cfg(not(test))]
-impl HostPlayer for crate::platform::sys::VideoPlayer {
-    fn open(request: &VideoOpenRequest<'_>) -> Result<(Self, VideoOpened), String> {
-        Self::open(request).map_err(|e| e.to_string())
+#[cfg(all(windows, not(test)))]
+impl arke_video::host::Player for WindowsPlayer {
+    fn open(
+        request: &arke_video::host::OpenRequest<'_>,
+    ) -> Result<(Self, arke_video::host::Opened), arke_video::host::OpenError> {
+        let request = crate::platform::sys::VideoOpenRequest {
+            path: request.path,
+            adapter_luid: request.adapter_luid,
+            arke_pid: request.arke_pid,
+            max_width: request.max_width,
+            max_height: request.max_height,
+        };
+        let (player, opened) = crate::platform::sys::VideoPlayer::open(&request)
+            .map_err(|e| arke_video::host::OpenError::CantPlay(e.to_string()))?;
+        let opened = arke_video::host::Opened {
+            width: opened.width,
+            height: opened.height,
+            duration: opened.duration,
+            has_audio: opened.has_audio,
+            handles: opened.handles,
+            adapter_luid: opened.adapter_luid,
+        };
+        Ok((Self(player), opened))
     }
     fn play(&self) {
-        self.play();
+        self.0.play();
     }
     fn pause(&self) {
-        self.pause();
+        self.0.pause();
     }
     fn seek(&self, seconds: f64) {
-        self.seek(seconds);
+        self.0.seek(seconds);
     }
     fn set_volume(&self, level: f64) {
-        self.set_volume(level);
+        self.0.set_volume(level);
     }
     fn set_muted(&self, muted: bool) {
-        self.set_muted(muted);
+        self.0.set_muted(muted);
     }
     fn playing(&self) -> bool {
-        self.playing()
+        self.0.playing()
     }
     fn position(&self) -> f64 {
-        self.position()
+        self.0.position()
     }
-    fn events(&mut self) -> Vec<VideoEvent> {
-        self.events()
-    }
-    fn tick(&mut self) -> Option<(usize, f64)> {
-        self.tick()
-    }
-}
-
-/// Entry point of `arke.exe --video-host`: plays what Arke asks until Arke closes its input, or
-/// for [`IDLE`] nothing is open.
-pub(crate) fn run() {
-    #[cfg(not(test))]
-    serve_all::<crate::platform::sys::VideoPlayer>();
-    #[cfg(test)]
-    serve_all::<tests::FakePlayer>();
-}
-
-fn serve_all<P: HostPlayer>() {
-    crate::platform::sys::precise_video_timer();
-    let (tx, rx) = flume::unbounded::<Command>();
-    crate::platform::spawn_thread("video-host-in", move || {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            if let Some(command) = decode(&line)
-                && tx.send(command).is_err()
-            {
-                break;
-            }
-        }
-    });
-    let mut out = std::io::stdout().lock();
-    let mut send = |report: &Report| {
-        encode(report)
-            .is_some_and(|line| writeln!(out, "{line}").and_then(|()| out.flush()).is_ok())
-    };
-    let mut open: Option<(u64, P)> = None;
-    let mut busy_until = Instant::now();
-    let mut reported = Instant::now();
-    loop {
-        let wait = match &open {
-            Some((_, player)) if player.playing() || Instant::now() < busy_until => TICK,
-            Some(_) => PAUSED_TICK,
-            None => IDLE,
-        };
-        match rx.recv_timeout(wait) {
-            Ok(command) => {
-                busy_until = Instant::now() + BUSY;
-                if !serve(command, &mut open, &mut send) {
-                    break;
-                }
-            }
-            // Idle long enough with nothing open, or Arke is gone.
-            Err(flume::RecvTimeoutError::Timeout) => {
-                if open.is_none() {
-                    break;
-                }
-            }
-            Err(flume::RecvTimeoutError::Disconnected) => break,
-        }
-        let Some((session, player)) = open.as_mut() else {
-            continue;
-        };
-        let session = *session;
-        let mut ok = true;
-        for event in player.events() {
-            let report = match event {
-                VideoEvent::Playing => Report::State {
-                    session,
-                    state: PlayState::Playing,
-                },
-                VideoEvent::Paused => Report::State {
-                    session,
-                    state: PlayState::Paused,
-                },
-                VideoEvent::Ended => Report::State {
-                    session,
-                    state: PlayState::Ended,
-                },
+    fn events(&mut self) -> Vec<arke_video::host::Event> {
+        use crate::platform::sys::VideoEvent;
+        use arke_video::host::Event;
+        self.0
+            .events()
+            .into_iter()
+            .map(|event| match event {
+                VideoEvent::Playing => Event::Playing,
+                VideoEvent::Paused => Event::Paused,
+                VideoEvent::Ended => Event::Ended,
                 VideoEvent::Resized {
                     width,
                     height,
                     handles,
-                } => Report::Resized {
-                    session,
+                } => Event::Resized {
                     width,
                     height,
                     handles,
                 },
-                VideoEvent::Error(text) => Report::Error { session, text },
-            };
-            ok &= send(&report);
-        }
-        if let Some((index, position)) = player.tick() {
-            ok &= send(&Report::Frame {
-                session,
-                index,
-                position,
-            });
-            reported = Instant::now();
-        } else if player.playing() && reported.elapsed() >= HEARTBEAT {
-            ok &= send(&Report::Position {
-                session,
-                position: player.position(),
-            });
-            reported = Instant::now();
-        }
-        if !ok {
-            // Arke is gone.
-            break;
-        }
+                VideoEvent::Error(text) => Event::Error(text),
+            })
+            .collect()
+    }
+    fn tick(&mut self) -> Option<(usize, f64)> {
+        self.0.tick()
     }
 }
 
-/// Carries out one command; false when Arke can't be told anything any more.
-fn serve<P: HostPlayer>(
-    command: Command,
-    open: &mut Option<(u64, P)>,
-    send: &mut impl FnMut(&Report) -> bool,
-) -> bool {
-    match command {
-        Command::Open {
-            session,
-            path,
-            adapter,
-            pid,
-            max_width,
-            max_height,
-        } => {
-            // Whatever played stops first: one video per host.
-            *open = None;
-            let request = VideoOpenRequest {
-                path: &path,
-                adapter_luid: adapter,
-                arke_pid: pid,
-                max_width,
-                max_height,
-            };
-            match P::open(&request) {
-                Ok((player, opened)) => {
-                    *open = Some((session, player));
-                    send(&Report::Opened {
-                        session,
-                        width: opened.width,
-                        height: opened.height,
-                        duration: opened.duration,
-                        has_audio: opened.has_audio,
-                        handles: opened.handles,
-                        adapter: opened.adapter_luid,
-                    })
-                }
-                Err(text) => send(&Report::Error { session, text }),
-            }
-        }
-        Command::Close => match open.take() {
-            Some((session, player)) => {
-                drop(player);
-                send(&Report::Closed { session })
-            }
-            None => true,
-        },
-        command => {
-            if let Some((_, player)) = open.as_ref() {
-                match command {
-                    Command::Play => player.play(),
-                    Command::Pause => player.pause(),
-                    Command::Seek { seconds } => player.seek(seconds),
-                    Command::Volume { level } => player.set_volume(level),
-                    Command::Mute { muted } => player.set_muted(muted),
-                    Command::Open { .. } | Command::Close => {}
-                }
-            }
-            true
-        }
-    }
+/// Entry point of `arke.exe --video-host`: plays what Arke asks until Arke closes its input, or
+/// for [`IDLE`] nothing is open. Test builds play with a fake player; on Linux the host is
+/// `arke-video-host`, and Arke itself plays nothing.
+pub(crate) fn run() {
+    crate::platform::sys::precise_video_timer();
+    #[cfg(all(windows, not(test)))]
+    arke_video::host::serve::<WindowsPlayer>(IDLE, arke_video::host::stdout());
+    #[cfg(test)]
+    arke_video::host::serve::<tests::FakePlayer>(IDLE, arke_video::host::stdout());
+    #[cfg(all(not(windows), not(test)))]
+    log::info!("{HOST_ARG}: videos play in their own program here");
 }
 
 // ───────────────────────── Arke side ─────────────────────────
 
 /// A video opened in a host, as Quick Look holds it: commands go in, reports come out (only this
-/// session's). Dropping it closes the video in the host and closes the texture handles it was
-/// given.
+/// session's). Dropping it closes the video in the host and closes the handles it was given.
 pub(crate) struct VideoSession {
     pub(crate) id: u64,
     commands: flume::Sender<Command>,
     pub(crate) reports: flume::Receiver<Report>,
-    /// Closes a texture handle the host gave (a no-op for a fake host).
+    /// Closes a handle the host gave (a no-op for a fake host).
     release: fn(u64),
     /// The handles taken in with [`VideoSession::keep_handles`] and not released yet.
     handles: Mutex<Vec<u64>>,
@@ -437,7 +178,7 @@ pub(crate) struct VideoSession {
 
 impl VideoSession {
     /// A session whose commands and reports are the given channel ends; `release` closes a
-    /// texture handle. The real host's is made by [`open`]; tests make their own.
+    /// handle. The real host's is made by [`open`]; tests make their own.
     pub(crate) fn new(
         id: u64,
         commands: flume::Sender<Command>,
@@ -459,8 +200,8 @@ impl VideoSession {
         let _ = self.commands.send(command);
     }
 
-    /// Takes texture handles (of an `opened` or `resized`) into the session's keeping, to be
-    /// closed with it.
+    /// Takes handles (of an `opened` or `resized`) into the session's keeping, to be closed with
+    /// it.
     pub(crate) fn keep_handles(&self, handles: &[u64]) {
         self.handles.lock().extend_from_slice(handles);
     }
@@ -520,6 +261,27 @@ impl Host {
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+
+    /// Whether the process ended because the system couldn't start its program: on Linux the
+    /// dynamic loader's 127 when a library it links (GStreamer's) is missing. Waits a little for
+    /// a host whose output just ended to be gone.
+    #[cfg(target_os = "linux")]
+    fn failed_to_load(&mut self) -> bool {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    return status.signal().is_none() && matches!(status.code(), Some(126 | 127));
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return false,
+            }
+        }
+    }
 }
 
 impl Drop for Host {
@@ -534,10 +296,40 @@ impl Drop for Host {
 static SPARE: Mutex<Option<Host>> = Mutex::new(None);
 /// Until when not to try starting a host again, after one failed to start.
 static BLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// A host found that videos can't be played on this system (`unavailable`): Quick Look stops
+/// asking.
+static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Whether videos can be played here, as far as is known: the host program is installed next to
+/// Arke's, and no host found what it plays with missing (GStreamer). Says so in the log once
+/// when not. Reads no file after the first call.
+#[cfg(target_os = "linux")]
+pub(crate) fn available() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let installed = *INSTALLED.get_or_init(|| {
+        let program = host_program();
+        let found = program.as_ref().is_some_and(|p| p.is_file());
+        if !found {
+            log::info!(
+                "videos won't play in Quick Look: no video host ({})",
+                program.map_or_else(|| HOST_PROGRAM.into(), |p| p.display().to_string())
+            );
+        }
+        found
+    });
+    installed && !UNAVAILABLE.load(Ordering::Relaxed)
+}
+
+/// Linux's host program: `arke-video-host` next to the running program.
+#[cfg(target_os = "linux")]
+fn host_program() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name(HOST_PROGRAM))
+}
 
 /// Opens `path` in a video host, on a thread of its own: the caller gets the session at once and
 /// hears from it through its reports. `adapter` is the LUID of the adapter Arke renders with (0:
-/// unknown, and the video falls back); `max` the largest frame worth making, in device pixels.
+/// unknown, and the video falls back; always 0 on Linux); `max` the largest frame worth making,
+/// in device pixels.
 pub(crate) fn open(path: &Path, adapter: u64, max: (u32, u32)) -> VideoSession {
     let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let (commands, from_session) = flume::unbounded();
@@ -591,6 +383,14 @@ enum Inbox {
     Report(Result<Report, flume::RecvError>),
 }
 
+/// Why no host took the open.
+enum StartError {
+    /// This time; the text is for the log.
+    Failed(String),
+    /// Ever: the host program can't run here.
+    Unavailable(String),
+}
+
 /// A session's thread: gets a host, sends the open, then passes commands to the host and its
 /// reports to Quick Look until the video closes, the host ends, or the open isn't answered.
 fn drive(d: &Drive) {
@@ -601,10 +401,22 @@ fn drive(d: &Drive) {
             text: text.to_owned(),
         });
     };
+    let unavailable = |text: String| {
+        log::info!("videos won't play in Quick Look: {text}");
+        UNAVAILABLE.store(true, Ordering::Relaxed);
+        let _ = d.reports.send(Report::Unavailable {
+            session: d.id,
+            text,
+        });
+    };
     let mut host = match start(&d.open, true) {
         Ok(host) => host,
-        Err(err) => {
+        Err(StartError::Failed(err)) => {
             fail(&err);
+            return;
+        }
+        Err(StartError::Unavailable(err)) => {
+            unavailable(err);
             return;
         }
     };
@@ -638,12 +450,23 @@ fn drive(d: &Drive) {
                     continue;
                 }
                 answered |= log_answer(d, &report);
-                // Quick Look moved on meanwhile: nobody takes the textures.
+                if matches!(report, Report::Unavailable { .. }) {
+                    UNAVAILABLE.store(true, Ordering::Relaxed);
+                }
+                // Quick Look moved on meanwhile: nobody takes the handles.
                 if let Err(flume::SendError(report)) = d.reports.send(report) {
                     close_handles(report.handles());
                 }
             }
             Ok(Inbox::Report(Err(_))) => {
+                #[cfg(target_os = "linux")]
+                if !answered && host.failed_to_load() {
+                    unavailable(format!(
+                        "{HOST_PROGRAM} can't start: a library it needs is missing (is \
+                         GStreamer installed?)"
+                    ));
+                    return;
+                }
                 // A spare that exited (its idle exit) as it was handed the video: once more in a
                 // new host.
                 if !answered && !restarted {
@@ -653,8 +476,12 @@ fn drive(d: &Drive) {
                             host = new;
                             continue;
                         }
-                        Err(err) => {
+                        Err(StartError::Failed(err)) => {
                             fail(&err);
+                            return;
+                        }
+                        Err(StartError::Unavailable(err)) => {
+                            unavailable(err);
                             return;
                         }
                     }
@@ -704,13 +531,17 @@ fn log_answer(d: &Drive, report: &Report) -> bool {
             log::info!("video {}: {text}", d.shown);
             true
         }
+        Report::Unavailable { text, .. } => {
+            log::info!("videos won't play in Quick Look: {text}");
+            true
+        }
         _ => false,
     }
 }
 
 /// A host with the open sent: the spare (if `spare` and there is one) or a new one; a spare that
 /// can't take it is replaced by a new one.
-fn start(open: &Command, spare: bool) -> Result<Host, String> {
+fn start(open: &Command, spare: bool) -> Result<Host, StartError> {
     if spare {
         let kept = SPARE.lock().take();
         if let Some(mut host) = kept
@@ -721,19 +552,36 @@ fn start(open: &Command, spare: bool) -> Result<Host, String> {
         }
     }
     if BLOCKED_UNTIL.lock().is_some_and(|t| Instant::now() < t) {
-        return Err("the video host can't start (tried recently)".into());
+        return Err(StartError::Failed(
+            "the video host can't start (tried recently)".into(),
+        ));
     }
     let mut host = match spawn() {
         Ok(host) => host,
+        // The program isn't there (Linux, removed since Arke started): it won't be.
+        Err(err) if cfg!(target_os = "linux") && err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StartError::Unavailable(format!(
+                "the video host can't start: {err}"
+            )));
+        }
         Err(err) => {
             *BLOCKED_UNTIL.lock() = Some(Instant::now() + SPAWN_COOLDOWN);
-            return Err(format!("the video host can't start: {err}"));
+            // Once per failure: the cooldown above keeps the next tries from reaching here.
+            log::warn!(
+                "video host can't start: {err} (code {})",
+                crate::platform::os_code(&err)
+            );
+            return Err(StartError::Failed(format!(
+                "the video host can't start: {err}"
+            )));
         }
     };
     if host.write(open) {
         Ok(host)
     } else {
-        Err("the video host doesn't take requests".into())
+        Err(StartError::Failed(
+            "the video host doesn't take requests".into(),
+        ))
     }
 }
 
@@ -751,7 +599,7 @@ fn finish(mut host: Host, id: u64, abandoned: bool) {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
             Ok(Report::Closed { session }) if session == id => break,
-            // Textures of a video already closed on this side.
+            // Handles of a video already closed on this side.
             Ok(report) if report.session() == id => close_handles(report.handles()),
             Ok(_) => {}
             Err(_) => {
@@ -781,11 +629,11 @@ fn close_handles(handles: &[u64]) {
     }
 }
 
-/// The command that starts a host: this exe with [`HOST_ARG`]; in tests the test binary running
-/// only `tests::host_child`.
+/// The command that starts a host: this exe with [`HOST_ARG`] (Linux: the host program next to
+/// it); in tests the test binary running only `tests::host_child`.
 fn host_command() -> std::io::Result<Process> {
-    let mut command = Process::new(std::env::current_exe()?);
     if cfg!(test) {
+        let mut command = Process::new(std::env::current_exe()?);
         command
             .args([
                 "video_host::tests::host_child",
@@ -796,10 +644,20 @@ fn host_command() -> std::io::Result<Process> {
                 "1",
             ])
             .env("ARKE_VIDEO_HOST_CHILD", "1");
-    } else {
-        command.arg(HOST_ARG);
+        return Ok(command);
     }
-    Ok(command)
+    #[cfg(target_os = "linux")]
+    {
+        let program = host_program()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, HOST_PROGRAM))?;
+        Ok(Process::new(program))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut command = Process::new(std::env::current_exe()?);
+        command.arg(HOST_ARG);
+        Ok(command)
+    }
 }
 
 fn spawn() -> std::io::Result<Host> {
@@ -807,31 +665,77 @@ fn spawn() -> std::io::Result<Host> {
         return Err(std::io::Error::other("blocked (test)"));
     }
     let mut command = host_command()?;
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.stdin(Stdio::piped()).stderr(Stdio::null());
+    // Linux: the host decodes into memory and shows nothing, so it gets no display. With one,
+    // GStreamer's VA-API decoders open it (Wayland's EGL, X11's) instead of the GPU's render node,
+    // and crashed on GNOME's Wayland with an NVIDIA card in the computer; without one they take
+    // the render node directly.
+    #[cfg(target_os = "linux")]
+    command.env_remove("WAYLAND_DISPLAY").env_remove("DISPLAY");
+    // Linux: when Arke's log takes debug lines, so does the host's (which decoder plays the
+    // video...), read from its error output.
+    #[cfg(target_os = "linux")]
+    let log_host = !cfg!(test) && log::log_enabled!(log::Level::Debug);
+    #[cfg(target_os = "linux")]
+    if log_host {
+        command
+            .env("ARKE_VIDEO_HOST_LOG", "debug")
+            .stderr(Stdio::piped());
+    }
+    // Linux: the host's output is a socket, so the descriptors of its frames can go with its
+    // reports.
+    #[cfg(target_os = "linux")]
+    let ours = {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+        command.stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)));
+        ours
+    };
+    #[cfg(not(target_os = "linux"))]
+    command.stdout(Stdio::piped());
     // Normal priority, unlike the other helpers: it plays sound and keeps time.
-    let mut child = crate::platform::sys::without_console(&mut command).spawn()?;
+    let spawned = crate::platform::sys::without_console(&mut command).spawn();
+    // The host's end of the socket, which only the host may hold, or its end is never seen.
+    drop(command);
+    let mut child = spawned?;
     crate::platform::sys::end_with_arke(&child);
-    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    #[cfg(target_os = "linux")]
+    if let Some(stderr) = child.stderr.take() {
+        let id = child.id();
+        let _ = std::thread::Builder::new()
+            .name("video-host-log".into())
+            .spawn(move || {
+                use std::io::BufRead as _;
+                for line in std::io::BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    log::debug!("{HOST_PROGRAM} {id}: {line}");
+                }
+            });
+    }
+    let Some(stdin) = child.stdin.take() else {
         let _ = child.kill();
-        return Err(std::io::Error::other("no pipes to the video host"));
+        return Err(std::io::Error::other("no pipe to the video host"));
     };
     let (tx, reports) = flume::unbounded();
-    std::thread::Builder::new()
-        .name("video-host-read".into())
-        .spawn(move || {
+    #[cfg(target_os = "linux")]
+    let read = move || read_reports(arke_video::wire::Receiver::new(ours.into()), &tx);
+    #[cfg(not(target_os = "linux"))]
+    let read = {
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            return Err(std::io::Error::other("no pipe from the video host"));
+        };
+        move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if let Some(report) = decode::<Report>(&line)
-                    && let Err(flume::SendError(report)) = tx.send(report)
-                {
-                    // The host's owner is gone: nobody takes these textures.
-                    close_handles(report.handles());
+                if let Some(report) = decode::<Report>(&line) {
+                    pass_on(&tx, report);
                 }
             }
-        })?;
+        }
+    };
+    std::thread::Builder::new()
+        .name("video-host-read".into())
+        .spawn(read)?;
     Ok(Host {
         child,
         stdin,
@@ -839,14 +743,56 @@ fn spawn() -> std::io::Result<Host> {
     })
 }
 
+/// Hands a report to the session's thread; if the host's owner is gone, nobody takes its handles.
+fn pass_on(tx: &flume::Sender<Report>, report: Report) {
+    if let Err(flume::SendError(report)) = tx.send(report) {
+        close_handles(report.handles());
+    }
+}
+
+/// Linux: reads the host's reports from its socket, with the descriptors that came with them in
+/// place of the host's numbers for them.
+#[cfg(target_os = "linux")]
+fn read_reports(mut from: arke_video::wire::Receiver, tx: &flume::Sender<Report>) {
+    use std::os::fd::IntoRawFd as _;
+
+    while let Ok(Some(line)) = from.next_line() {
+        let Some(mut report) = std::str::from_utf8(&line).ok().and_then(decode::<Report>) else {
+            continue;
+        };
+        if let Some(handles) = report.handles_mut()
+            && !handles.is_empty()
+        {
+            let fds = from.take_fds(handles.len());
+            if fds.len() == handles.len() {
+                *handles = fds
+                    .into_iter()
+                    .map(|fd| u64::try_from(fd.into_raw_fd()).unwrap_or(u64::MAX))
+                    .collect();
+            } else {
+                // Dropping them closes them.
+                drop(fds);
+                report = Report::Error {
+                    session: report.session(),
+                    text: "the video host's frames didn't come with its report".into(),
+                };
+            }
+        }
+        pass_on(tx, report);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::Cell;
+    use std::path::PathBuf;
+
+    use arke_video::host::{Event, OpenError, OpenRequest, Opened, Player};
 
     use super::*;
 
     /// The host process in tests: the test binary started by [`host_command`] runs only this,
-    /// with [`FakePlayer`] in place of Media Foundation.
+    /// with [`FakePlayer`] in place of the system's player.
     #[test]
     #[ignore = "started by the video host tests as their host process"]
     #[expect(
@@ -864,18 +810,21 @@ pub(crate) mod tests {
     /// A player that decodes nothing: a 64 × 36 clip of ten seconds with sound, a frame every
     /// 30 ms while playing. File names choose what happens: `crash*` ends the process as it opens,
     /// `hang*` never answers the open, `resize*` changes size after its third frame, `still*`
-    /// never makes a frame (only positions).
+    /// never makes a frame (only positions), `broken*` can't be played, `nogst*` finds what it
+    /// plays with missing. On Linux, `frames*` hands over a real ring of frames and writes them.
     pub(crate) struct FakePlayer {
         name: String,
         playing: Cell<bool>,
         position: Cell<f64>,
         last: Cell<Instant>,
         frames: usize,
-        pending: Vec<VideoEvent>,
+        pending: Vec<Event>,
+        #[cfg(target_os = "linux")]
+        ring: Option<arke_video::ring::Writer>,
     }
 
-    impl HostPlayer for FakePlayer {
-        fn open(request: &VideoOpenRequest<'_>) -> Result<(Self, VideoOpened), String> {
+    impl Player for FakePlayer {
+        fn open(request: &OpenRequest<'_>) -> Result<(Self, Opened), OpenError> {
             let name = request
                 .path
                 .file_name()
@@ -889,14 +838,33 @@ pub(crate) mod tests {
                 }
             }
             if name.starts_with("broken") {
-                return Err("no codec (test)".into());
+                return Err(OpenError::CantPlay("no codec (test)".into()));
             }
-            let opened = VideoOpened {
+            if name.starts_with("nogst") {
+                return Err(OpenError::Unavailable("no player (test)".into()));
+            }
+            #[cfg(target_os = "linux")]
+            let ring = name
+                .starts_with("frames")
+                .then(|| arke_video::ring::Writer::new(64, 36))
+                .transpose()
+                .map_err(|e| OpenError::CantPlay(e.to_string()))?;
+            #[cfg(target_os = "linux")]
+            let handles = ring
+                .iter()
+                .map(|r| {
+                    use std::os::fd::AsRawFd as _;
+                    r.fd().as_raw_fd() as u64
+                })
+                .collect();
+            #[cfg(not(target_os = "linux"))]
+            let handles = Vec::new();
+            let opened = Opened {
                 width: 64,
                 height: 36,
                 duration: Some(10.),
                 has_audio: true,
-                handles: Vec::new(),
+                handles,
                 adapter_luid: request.adapter_luid,
             };
             let player = Self {
@@ -906,6 +874,8 @@ pub(crate) mod tests {
                 last: Cell::new(Instant::now()),
                 frames: 0,
                 pending: Vec::new(),
+                #[cfg(target_os = "linux")]
+                ring,
             };
             Ok((player, opened))
         }
@@ -927,7 +897,7 @@ pub(crate) mod tests {
         fn position(&self) -> f64 {
             self.position.get()
         }
-        fn events(&mut self) -> Vec<VideoEvent> {
+        fn events(&mut self) -> Vec<Event> {
             std::mem::take(&mut self.pending)
         }
         fn tick(&mut self) -> Option<(usize, f64)> {
@@ -941,11 +911,26 @@ pub(crate) mod tests {
             self.position.set(self.position.get() + 0.03);
             self.frames += 1;
             if self.frames == 3 && self.name.starts_with("resize") {
-                self.pending.push(VideoEvent::Resized {
+                self.pending.push(Event::Resized {
                     width: 128,
                     height: 72,
                     handles: Vec::new(),
                 });
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(ring) = &mut self.ring {
+                // Luma and chroma that tell the frames apart: the frame's number.
+                let value = (self.frames % 200) as u8;
+                return ring
+                    .write(
+                        self.position.get(),
+                        arke_video::ring::Color::default(),
+                        |p| {
+                            p.y.fill(value);
+                            p.cb_cr.fill(128);
+                        },
+                    )
+                    .map(|slot| (slot, self.position.get()));
             }
             Some((self.frames % 3, self.position.get()))
         }
@@ -955,11 +940,16 @@ pub(crate) mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn clip(name: &str) -> VideoSession {
-        open(
-            &PathBuf::from(format!(r"C:\clips\{name}")),
-            0x1_0000_0042,
-            (640, 360),
-        )
+        // Joined, so the fake player reads `name` as the file's name on every system.
+        open(&clip_path(name), 0x1_0000_0042, (640, 360))
+    }
+
+    fn clip_path(name: &str) -> PathBuf {
+        if cfg!(windows) {
+            Path::new(r"C:\clips").join(name)
+        } else {
+            Path::new("/clips").join(name)
+        }
     }
 
     /// Reports of `session` until `done` says so (or the deadline passes, failing the test).
@@ -975,144 +965,6 @@ pub(crate) mod tests {
                 return;
             }
         }
-    }
-
-    /// Every message survives its line: tagged by kind, fields by name.
-    #[test]
-    fn messages_round_trip() {
-        let commands = [
-            Command::Open {
-                session: 7,
-                path: PathBuf::from(r"C:\clips\trip.mp4"),
-                adapter: 0x1_0000_00ab,
-                pid: 4242,
-                max_width: 2560,
-                max_height: 1440,
-            },
-            Command::Play,
-            Command::Pause,
-            Command::Seek { seconds: 12.5 },
-            Command::Volume { level: 0.25 },
-            Command::Mute { muted: true },
-            Command::Close,
-        ];
-        for command in commands {
-            let line = encode(&command).unwrap();
-            assert!(!line.contains('\n'));
-            assert_eq!(decode::<Command>(&line), Some(command));
-        }
-        let reports = [
-            Report::Opened {
-                session: 7,
-                width: 1920,
-                height: 1080,
-                duration: Some(61.5),
-                has_audio: true,
-                handles: vec![0x4a8, 0x4ac, 0x4b0],
-                adapter: 0x1_0000_00ab,
-            },
-            Report::Opened {
-                session: 8,
-                width: 640,
-                height: 360,
-                duration: None,
-                has_audio: false,
-                handles: vec![],
-                adapter: 0,
-            },
-            Report::Frame {
-                session: 7,
-                index: 2,
-                position: 3.25,
-            },
-            Report::Position {
-                session: 7,
-                position: 4.5,
-            },
-            Report::Resized {
-                session: 7,
-                width: 1280,
-                height: 720,
-                handles: vec![0x500, 0x504, 0x508],
-            },
-            Report::State {
-                session: 7,
-                state: PlayState::Ended,
-            },
-            Report::Error {
-                session: 7,
-                text: "can't play the file: no codec".into(),
-            },
-            Report::Closed { session: 7 },
-        ];
-        for report in reports {
-            let line = encode(&report).unwrap();
-            assert_eq!(decode::<Report>(&line), Some(report));
-        }
-    }
-
-    /// The wire format is what the module documents; an `opened` without the adapter (an older
-    /// host) still reads.
-    #[test]
-    fn lines_are_tagged_by_kind() {
-        assert_eq!(encode(&Command::Play).unwrap(), r#"{"cmd":"play"}"#);
-        assert_eq!(
-            encode(&Command::Seek { seconds: 5.0 }).unwrap(),
-            r#"{"cmd":"seek","seconds":5.0}"#
-        );
-        assert_eq!(
-            encode(&Report::State {
-                session: 3,
-                state: PlayState::Playing
-            })
-            .unwrap(),
-            r#"{"report":"state","session":3,"state":"playing"}"#
-        );
-        assert_eq!(
-            decode::<Report>(r#"{"report":"frame","session":3,"index":1,"position":0.5}"#),
-            Some(Report::Frame {
-                session: 3,
-                index: 1,
-                position: 0.5
-            })
-        );
-        assert!(matches!(
-            decode::<Report>(
-                r#"{"report":"opened","session":3,"width":2,"height":2,"duration":null,"has_audio":false,"handles":[]}"#
-            ),
-            Some(Report::Opened { adapter: 0, .. })
-        ));
-    }
-
-    /// Lines that aren't messages (the test harness's own output, a truncated line) are skipped.
-    #[test]
-    fn other_lines_are_skipped() {
-        assert_eq!(decode::<Report>("running 1 test"), None);
-        assert_eq!(decode::<Report>(r#"{"report":"frame","session":3"#), None);
-        assert_eq!(decode::<Command>(r#"{"cmd":"rewind"}"#), None);
-        assert_eq!(decode::<Report>(""), None);
-    }
-
-    /// Each report names its session, and says which handles it hands over.
-    #[test]
-    fn reports_name_their_session() {
-        assert_eq!(Report::Closed { session: 9 }.session(), 9);
-        let resized = Report::Resized {
-            session: 4,
-            width: 2,
-            height: 2,
-            handles: vec![5, 6],
-        };
-        assert_eq!(resized.session(), 4);
-        assert_eq!(resized.handles(), [5, 6]);
-        assert!(
-            Report::Position {
-                session: 4,
-                position: 1.
-            }
-            .handles()
-            .is_empty()
-        );
     }
 
     /// Dropping a session closes the video and the handles it kept, once; released handles are
@@ -1198,5 +1050,54 @@ pub(crate) mod tests {
                 }
             )
         });
+    }
+
+    /// A host that finds no player says so, and after that Quick Look stops asking for one.
+    #[test]
+    fn a_missing_player_stops_the_asking() {
+        let _serial = SERIAL.lock();
+        let video = clip("nogst.mp4");
+        reports_until(&video, "unavailable", |r| {
+            matches!(r, Report::Unavailable { .. })
+        });
+        assert!(UNAVAILABLE.swap(false, Ordering::Relaxed));
+    }
+
+    /// Linux: the ring's descriptor comes with the `opened` report, as a descriptor of Arke's
+    /// own (not the host's number), and the frames the host writes into it read back here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn frames_come_through_shared_memory() {
+        use std::os::fd::BorrowedFd;
+
+        let _serial = SERIAL.lock();
+        let video = clip("frames.mp4");
+        let mut handle = None;
+        reports_until(&video, "opened", |r| match r {
+            Report::Opened { handles, .. } => {
+                handle = handles.first().copied();
+                true
+            }
+            _ => false,
+        });
+        let handle = handle.expect("a handle");
+        video.keep_handles(&[handle]);
+        // SAFETY: the session keeps the descriptor open until it is dropped, after this.
+        let fd = unsafe { BorrowedFd::borrow_raw(handle as i32) };
+        let ring = arke_video::ring::Reader::open(fd).unwrap();
+        video.send(Command::Play);
+        let mut seen = Vec::new();
+        reports_until(&video, "frames", |r| {
+            if let Report::Frame { index, .. } = r
+                && let Some(value) = ring.read(*index, |f| f.y[0])
+            {
+                seen.push(value);
+            }
+            seen.len() >= 4
+        });
+        // Each frame's own picture: they count up (a slot the host wrote again since its report
+        // shows a later frame, never an earlier one).
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert!(seen[0] < seen[seen.len() - 1], "{seen:?}");
     }
 }

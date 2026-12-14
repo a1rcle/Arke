@@ -18,6 +18,29 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
 
+/// Starts the packaged app with the ID `app` (`family!App`) with `args`, as its Start menu tile
+/// does. Fails when it isn't installed. Background thread; initializes COM.
+pub fn activate(app: &str, args: &str) -> Result<(), crate::error::PlatformError> {
+    use windows::Win32::System::Com::{
+        CLSCTX_LOCAL_SERVER, CoAllowSetForegroundWindow, CoCreateInstance,
+    };
+    use windows::Win32::UI::Shell::{
+        AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
+    };
+    use windows::core::PCWSTR;
+    let _com = crate::windows::fileops::Com::init()?;
+    let (app, args) = (arke_core::wide(app), arke_core::wide(args));
+    // SAFETY: COM is initialized on this thread; a built-in Windows component.
+    let manager: IApplicationActivationManager =
+        unsafe { CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) }?;
+    // Ignored: without it the app's window may open behind Arke's.
+    // SAFETY: manager is a valid interface; nothing is reserved.
+    let _ = unsafe { CoAllowSetForegroundWindow(&manager, None) };
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe { manager.ActivateApplication(PCWSTR(app.as_ptr()), PCWSTR(args.as_ptr()), AO_NONE) }?;
+    Ok(())
+}
+
 /// Item types (`Directory`, `Directory\Background`, `Drive`, `*`, `.txt`...) the command with
 /// class id `clsid` (`{...}`) is registered for; empty when the manifest can't be read.
 pub fn item_types(clsid: &str) -> Vec<String> {
@@ -67,6 +90,139 @@ pub fn commands() -> Vec<(String, Vec<String>)> {
         }
     }
     out
+}
+
+/// How long [`commands_kept`] keeps the list before it reads the manifests again (an app
+/// installed meanwhile shows from then on).
+const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// [`commands`], kept for a while: every menu asks for it (#809), and reading every package's
+/// manifest each time would be wasted. Background thread.
+pub fn commands_kept() -> std::sync::Arc<[(String, Vec<String>)]> {
+    type Kept = Option<(std::time::Instant, std::sync::Arc<[(String, Vec<String>)]>)>;
+    static KEPT: parking_lot::Mutex<Kept> = parking_lot::Mutex::new(None);
+    let kept = KEPT.lock().clone();
+    if let Some((read, list)) = kept
+        && read.elapsed() < KEPT_FOR
+    {
+        return list;
+    }
+    let list: std::sync::Arc<[(String, Vec<String>)]> = commands().into();
+    *KEPT.lock() = Some((std::time::Instant::now(), std::sync::Arc::clone(&list)));
+    list
+}
+
+/// A file type a packaged app registers for "New", as its manifest has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackagedNew {
+    /// Its extension, `.bmp`, lowercased.
+    pub ext: String,
+    /// The template, relative to the package's folder (`uap4:ShellNewFileName`).
+    pub template: String,
+    /// Its name in the menu (`uap4:ShellNewDisplayName`), text or `ms-resource:`.
+    pub name: Option<String>,
+}
+
+/// Every file type the user's packaged apps register for "New", with its package's full name and
+/// folder. A package's full name has its version, so each manifest is read once while Arke runs,
+/// however often this is asked. Background thread.
+pub(crate) fn new_types() -> Vec<(String, PathBuf, PackagedNew)> {
+    const PACKAGES: &str =
+        r"Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    /// By package; a package without a type for "New" keeps only its name here.
+    type Kept = HashMap<String, Option<(PathBuf, Vec<PackagedNew>)>>;
+    static KEPT: parking_lot::Mutex<Option<Kept>> = parking_lot::Mutex::new(None);
+    let read = |package: &str| {
+        let root = PathBuf::from(crate::windows::read_reg_string(
+            HKEY_CLASSES_ROOT,
+            &format!(r"{PACKAGES}\{package}"),
+            "PackageRootFolder",
+        )?);
+        // Only a manifest of its own: the types need a template beside it.
+        let manifest = root.join("AppxManifest.xml");
+        if std::fs::metadata(&manifest).ok()?.len() > MAX_MANIFEST {
+            return None;
+        }
+        let types = manifest_new_types(&std::fs::read_to_string(&manifest).ok()?);
+        (!types.is_empty()).then_some((root, types))
+    };
+    let mut kept = KEPT.lock();
+    let mut before = kept.take().unwrap_or_default();
+    let now: Kept = crate::windows::reg_subkeys(HKEY_CLASSES_ROOT, PACKAGES)
+        .into_iter()
+        .map(|package| {
+            let types = before.remove(&package).unwrap_or_else(|| read(&package));
+            (package, types)
+        })
+        .collect();
+    let mut out: Vec<(String, PathBuf, PackagedNew)> = now
+        .iter()
+        .filter_map(|(package, found)| Some((package, found.as_ref()?)))
+        .flat_map(|(package, (root, types))| {
+            types
+                .iter()
+                .map(|t| (package.clone(), root.clone(), t.clone()))
+        })
+        .collect();
+    *kept = Some(now);
+    drop(kept);
+    // Two apps with the same type: always the same one first.
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The file types a manifest registers for "New": each `uap:FileType` with a template.
+pub(crate) fn manifest_new_types(xml: &str) -> Vec<PackagedNew> {
+    if !xml.contains("ShellNewFileName") {
+        return Vec::new();
+    }
+    let mut reader = Reader::from_str(xml);
+    let mut current: Option<(String, Option<String>)> = None;
+    let mut out: Vec<PackagedNew> = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "FileType" => {
+                current =
+                    attr(&e, "ShellNewFileName").map(|t| (t, attr(&e, "ShellNewDisplayName")));
+            }
+            Ok(Event::End(e)) if e.local_name().as_ref() == "FileType" => current = None,
+            Ok(Event::Text(text)) => {
+                let ext = text.trim().to_lowercase();
+                if ext.len() > 1
+                    && ext.starts_with('.')
+                    && let Some((template, name)) = current.take()
+                {
+                    out.push(PackagedNew {
+                        ext,
+                        template,
+                        name,
+                    });
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    out
+}
+
+/// `name` from package `package`'s manifest as `SHLoadIndirectString` reads it:
+/// `ms-resource:Resources/Name` in the package's own resources; any other text as it is.
+pub(crate) fn resource_name(package: &str, name: &str) -> String {
+    let Some(resource) = name.strip_prefix("ms-resource:") else {
+        return name.to_owned();
+    };
+    if resource.starts_with("//") {
+        return format!("@{{{package}?ms-resource:{resource}}}");
+    }
+    let identity = package.split('_').next().unwrap_or(package);
+    // A bare name is in the default `Resources`.
+    let at = match resource.strip_prefix('/') {
+        Some(rooted) => rooted.to_owned(),
+        None if resource.contains('/') => resource.to_owned(),
+        None => format!("Resources/{resource}"),
+    };
+    format!("@{{{package}?ms-resource://{identity}/{at}}}")
 }
 
 /// The context menu commands in a manifest (`{...}`, as written there plus braces), each with
@@ -236,6 +392,57 @@ mod tests {
             ]
         );
         assert!(manifest_commands("<Package/>").is_empty());
+    }
+
+    /// The types for "New", as Paint, Python and Notepad register them; a type without a
+    /// template is only one the app opens (#702).
+    #[test]
+    fn lists_the_types_for_new() {
+        let xml = r#"<Package xmlns:uap="u" xmlns:uap4="u4"><uap:SupportedFileTypes>
+            <uap:FileType>.png</uap:FileType>
+            <uap:FileType uap4:ShellNewFileName="Assets\New.bmp"
+                uap4:ShellNewDisplayName="ms-resource:Resources/Name_Bmp">.BMP</uap:FileType>
+            <uap:FileType ContentType="text/x-python" uap4:ShellNewFileName="t\template.py">
+                .py
+            </uap:FileType>
+            <uap:FileType uap4:ShellNewFileName="t\none"></uap:FileType>
+            <uap:FileType>.txt</uap:FileType>
+        </uap:SupportedFileTypes></Package>"#;
+        let kind = |ext: &str, template: &str, name: Option<&str>| PackagedNew {
+            ext: ext.into(),
+            template: template.into(),
+            name: name.map(Into::into),
+        };
+        assert_eq!(
+            manifest_new_types(xml),
+            [
+                kind(
+                    ".bmp",
+                    r"Assets\New.bmp",
+                    Some("ms-resource:Resources/Name_Bmp")
+                ),
+                kind(".py", r"t\template.py", None),
+            ]
+        );
+        assert!(manifest_new_types("<Package/>").is_empty());
+    }
+
+    #[test]
+    fn a_manifest_name_is_looked_up_in_its_package() {
+        let package = "Microsoft.Paint_11.1.0.0_x64__8wekyb3d8bbwe";
+        let name = |n: &str| resource_name(package, n);
+        let at = |r: &str| format!("@{{{package}?ms-resource://{r}}}");
+        assert_eq!(
+            name("ms-resource:Resources/Bmp"),
+            at("Microsoft.Paint/Resources/Bmp")
+        );
+        assert_eq!(name("ms-resource:Bmp"), at("Microsoft.Paint/Resources/Bmp"));
+        assert_eq!(
+            name("ms-resource:/Files/Bmp"),
+            at("Microsoft.Paint/Files/Bmp")
+        );
+        assert_eq!(name("ms-resource://Other/Bmp"), at("Other/Bmp"));
+        assert_eq!(name("Bitmap image"), "Bitmap image");
     }
 
     /// Many commands (and repeats of them) keep their first-seen order, one entry per class id.

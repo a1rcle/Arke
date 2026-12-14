@@ -1,0 +1,21 @@
+Arke: an X11 window without an input method server (no IBus or Fcitx, or one that went away) skips the input method quietly. Upstream logged "bug: XIM connection not set" as an error on every focus change and click.
+
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+index 7e8b9b415e6f78b0c98a6798cc88f2f2b03ed39d..38209559a6907017e045f361d4de150b0487475b 100644
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -1980,11 +1980,9 @@ impl X11ClientState {
+     }
+ 
+     fn take_xim(&mut self) -> Option<(X11rbClient<Rc<XCBConnection>>, XimHandler)> {
+-        let ximc = self
+-            .ximc
+-            .take()
+-            .ok_or(anyhow!("bug: XIM connection not set"))
+-            .log_err()?;
++        // No connection is no input method server (none runs, or it went away): nothing to do,
++        // and nothing to log on every focus change.
++        let ximc = self.ximc.take()?;
+         if let Some(xim_handler) = self.xim_handler.take() {
+             Some((ximc, xim_handler))
+         } else {

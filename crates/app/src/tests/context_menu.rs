@@ -21,12 +21,7 @@ fn background_menu_new_text_file_and_more_options(cx: &mut TestAppContext) {
     let labels = menu_labels(&view, cx).unwrap();
     // New folder and New text document are in "New", at the top (#190).
     assert_eq!(labels[0], format!("{} ›", t!("menu.new")));
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(0);
-        }
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, &t!("menu.new"));
     cx.simulate_keystrokes("right");
     assert_eq!(
         view.update(cx, |v, _| v
@@ -34,8 +29,10 @@ fn background_menu_new_text_file_and_more_options(cx: &mut TestAppContext) {
             .open
             .as_ref()
             .map(|m| m.labels_at(1))),
+        // No file types registered for "New" in the fake: Folder and Arke's own text document.
         Some(vec![
-            t!("menu.new_folder").into_owned(),
+            t!("menu.new_sub_folder").into_owned(),
+            "—".to_owned(),
             t!("menu.new_text_file").into_owned()
         ])
     );
@@ -74,6 +71,7 @@ fn background_menu_new_text_file_and_more_options(cx: &mut TestAppContext) {
 /// Shortcuts to folders open inside Arke; shortcuts to files go to the default app. The menu has
 /// "Open file location" (select the target in its folder) and "Open with...".
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows shortcuts")]
 fn shortcuts_to_folders_open_inside_arke(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\s", vec![file("app.lnk", 1), file("Work.lnk", 1)]);
@@ -112,7 +110,7 @@ fn shortcuts_to_folders_open_inside_arke(cx: &mut TestAppContext) {
         "{labels:?}"
     );
     assert!(
-        labels.contains(&t!("menu.choose_app").into_owned()),
+        labels.contains(&format!("{} ›", t!("menu.open_with_menu"))),
         "{labels:?}"
     );
     run_command(&view, cx, MenuCommand::Open);
@@ -128,9 +126,11 @@ fn shortcuts_to_folders_open_inside_arke(cx: &mut TestAppContext) {
     });
 }
 
-/// "Open with..." hands the one selected file to Windows' "Choose another app" dialog (the one
-/// with "Always") off the UI thread. Folders and multi-selections don't offer it.
+/// "Open with" › "Choose another app" hands the one selected file to Windows' "Choose another
+/// app" dialog (the one with "Always") off the UI thread. Folders and multi-selections don't
+/// offer "Open with".
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn open_with_opens_choose_another_app_for_one_file(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -141,7 +141,7 @@ fn open_with_opens_choose_another_app_for_one_file(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\w");
     wait_until(cx, &view, "load", loaded(r"C:\w"));
     // Order: docs, a.log, b.log.
-    let choose = t!("menu.choose_app").into_owned();
+    let choose = format!("{} ›", t!("menu.open_with_menu"));
 
     right_click(&view, cx, Some(1));
     let labels = menu_labels(&view, cx).expect("menu should be open");
@@ -174,6 +174,7 @@ fn open_with_opens_choose_another_app_for_one_file(cx: &mut TestAppContext) {
 /// are kept, click again to undo) and "Free up space", run in the background. Not shown outside
 /// cloud folders.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn cloud_folders_offer_keep_and_free_up_space(cx: &mut TestAppContext) {
     use crate::shell::CloudPin;
     const PINNED: u32 = 0x8_0000;
@@ -324,6 +325,7 @@ fn pinned_shell_commands_show_in_the_main_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 #[expect(
     clippy::too_many_lines,
     clippy::redundant_closure_for_method_calls,
@@ -476,13 +478,13 @@ fn context_menu_items_selection_and_keyboard(cx: &mut TestAppContext) {
     assert_eq!(labels.first(), Some(&format!("{} ›", t!("menu.new"))));
     cx.simulate_keystrokes("escape");
 
-    // Keyboard: Shift+F10 opens the menu; Down x6 then Enter runs the sixth enabled item (after
-    // "Add to shelf"). Cut, copy, rename and delete are in the icon row, and the keyboard uses
-    // their shortcuts.
+    // Keyboard: Shift+F10 opens the menu; Down x7 then Enter runs the seventh enabled item (after
+    // "Add to favorites" and "Add to shelf"). Cut, copy, rename and delete are in the icon row,
+    // and the keyboard uses their shortcuts.
     *shell.clipboard_text.lock() = None;
     cx.simulate_keystrokes("home down shift-f10");
     assert!(menu_labels(&view, cx).is_some());
-    cx.simulate_keystrokes("down down down down down down enter");
+    cx.simulate_keystrokes("down down down down down down down enter");
     wait_shell("copy path", || shell.clipboard_text.lock().is_some());
     assert_eq!(
         shell.clipboard_text.lock().as_deref(),
@@ -550,12 +552,14 @@ fn hidden_menu_items_leave_the_context_menu(cx: &mut TestAppContext) {
     assert!(!zip.iter().any(|l| extract.contains(l)), "{zip:?}");
 }
 
-/// User-added apps appear under "Open with" and disappear once removed.
+/// User-added apps appear in a file's "Open with" submenu, by name (#821), and in a folder's menu
+/// as "Open with <app>" rows; they disappear once removed.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn custom_open_with_programs_show_in_the_menu(cx: &mut TestAppContext) {
     use crate::settings::SettingsStore;
     let fs = FakeFs::new();
-    fs.insert_dir(r"C:\ow", vec![file("a.txt", 1)]);
+    fs.insert_dir(r"C:\ow", vec![dir("d"), file("a.txt", 1)]);
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\ow");
     wait_until(cx, &view, "load", loaded(r"C:\ow"));
     let set = |cx: &mut VisualTestContext, extra: Vec<PathBuf>| {
@@ -564,23 +568,106 @@ fn custom_open_with_programs_show_in_the_menu(cx: &mut TestAppContext) {
                 .update(cx, |s, cx| s.update(|st| st.open_with_extra = extra, cx));
         });
     };
+    let submenu = |view: &Entity<Explorer>, cx: &mut VisualTestContext| {
+        super::popup_menus::highlight_row(cx, &t!("menu.open_with_menu"));
+        cx.simulate_keystrokes("right");
+        view.update(cx, |v, _| {
+            v.context_menu
+                .open
+                .as_ref()
+                .map_or_else(Vec::new, |m| m.labels_at(1))
+        })
+    };
     set(cx, vec![PathBuf::from(r"C:\Tools\Notepad++\notepad++.exe")]);
+    // Order: d, a.txt.
+    right_click(&view, cx, Some(1));
+    let labels = submenu(&view, cx);
+    assert!(labels.iter().any(|l| l == "notepad++"), "{labels:?}");
+    cx.simulate_keystrokes("escape escape");
     right_click(&view, cx, Some(0));
     let labels = menu_labels(&view, cx).unwrap();
     assert!(
         labels
             .iter()
             .any(|l| *l == t!("menu.open_with", name = "notepad++")),
-        "{labels:?}"
+        "a folder's: {labels:?}"
     );
     cx.simulate_keystrokes("escape");
     set(cx, Vec::new());
-    right_click(&view, cx, Some(0));
-    let labels = menu_labels(&view, cx).unwrap();
+    right_click(&view, cx, Some(1));
+    let labels = submenu(&view, cx);
     assert!(
         !labels.iter().any(|l| l.contains("notepad++")),
         "{labels:?}"
     );
+}
+
+/// #821: a file's "Open with" is a submenu, as in File Explorer, opened with its access key: the
+/// apps Windows offers for the type, read only once it opens (never for a menu that doesn't open
+/// it), then "Choose another app". The keyboard lands on the first app, and Enter opens the
+/// file with it, off the UI thread.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn open_with_lists_the_types_apps_when_it_opens(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\ow", vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    shell.type_apps.lock().extend([
+        (r"C:\Windows\notepad.exe".to_owned(), "Notepad".to_owned()),
+        (
+            "AppX43hnxtbyyps62jhe9sqpdzxn1790zetc".to_owned(),
+            "Photos".to_owned(),
+        ),
+    ]);
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\ow");
+    wait_until(cx, &view, "load", loaded(r"C:\ow"));
+    let reads = || {
+        shell
+            .type_apps_read
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+
+    right_click(&view, cx, Some(0));
+    let labels = menu_labels(&view, cx).unwrap();
+    assert!(
+        labels.contains(&format!("{} ›", t!("menu.open_with_menu"))),
+        "{labels:?}"
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        reads(),
+        0,
+        "the menu doesn't wait for the apps, nor read them"
+    );
+
+    // Its access key, as "Open with…" had (H, as in File Explorer), opens it.
+    cx.simulate_keystrokes(&t!("access.choose_app").to_lowercase());
+    let want = [
+        "Notepad".to_owned(),
+        "Photos".to_owned(),
+        "—".to_owned(),
+        t!("menu.choose_another_app").into_owned(),
+    ];
+    wait_until(cx, &view, "the type's apps", |v| {
+        v.context_menu
+            .open
+            .as_ref()
+            .is_some_and(|m| m.depth() == 1 && m.labels_at(1) == want)
+    });
+    assert_eq!(reads(), 1);
+    cx.simulate_keystrokes("enter");
+    wait_shell("opened with Notepad", || {
+        !shell.opened_with.lock().is_empty()
+    });
+    assert_eq!(
+        *shell.opened_with.lock(),
+        [(
+            PathBuf::from(r"C:\ow\a.txt"),
+            r"C:\Windows\notepad.exe".to_owned()
+        )]
+    );
+    assert!(shell.chose_app.lock().is_empty());
+    assert!(view.update(cx, |v, _| v.context_menu.open.is_none()));
 }
 
 /// #114: a menu taller than the screen stays inside its work area and scrolls; the keyboard brings

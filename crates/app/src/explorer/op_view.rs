@@ -95,10 +95,6 @@ impl RingState {
 }
 
 /// One list row, copied out of the global state so events can be attached while drawing.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts about the job, copied for one frame"
-)]
 struct Row {
     id: u64,
     icon: Icon,
@@ -114,12 +110,14 @@ struct Row {
     redo: Option<u64>,
     /// A failed job that can be tried again on the failed items.
     retry: bool,
-    /// A failed job whose refused items can run again as administrator.
-    elevate: bool,
+    /// Its card asks to run items as administrator, or waits on the system's prompt (#586).
+    admin: Option<crate::op_center::AdminAsk>,
     /// A job that failed on several items: the list of every one, and whether it is open.
     failures: Option<crate::shell::FailureList>,
     /// Waiting in the queue.
     queued: bool,
+    /// Its card offers Pause, or Resume while `true` ([`crate::op_center::Job::can_pause`]).
+    pause: Option<bool>,
 }
 
 /// The progress center's dropdown: whether it is open and its fade out once dismissed. Only
@@ -136,15 +134,23 @@ impl OpsList {
     pub(crate) const fn is_open(&self) -> bool {
         self.open
     }
-
-    /// Opens the list without marking the jobs seen, for a test that only looks at it.
-    #[cfg(test)]
-    pub(crate) const fn open_for_test(&mut self) {
-        self.open = true;
-    }
 }
 
 impl Explorer {
+    /// The top bar's ring for the jobs `running`: its start and length, and whether all of them
+    /// are paused. Then it stands still, grey, where they got to, as their bars do.
+    fn header_ring(
+        &self,
+        running: &[&Row],
+        overall: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> (f32, f32, bool) {
+        let paused = running.iter().all(|row| row.pause == Some(true));
+        let overall = overall.or_else(|| paused.then_some(0.));
+        let (start, sweep) = self.ring_frame(overall, cx);
+        (start, sweep, paused)
+    }
+
     /// The ring's start and length for this frame (`overall`: progress, `None` while unknown),
     /// scheduling the next frame while it moves.
     fn ring_frame(&self, overall: Option<f32>, cx: &mut Context<Self>) -> (f32, f32) {
@@ -161,11 +167,16 @@ impl Explorer {
     /// Opens or closes the list from its button; closing it there fades it out.
     fn toggle_ops(&mut self, cx: &mut Context<Self>) {
         if !self.close_ops(cx) {
-            self.ops_list.open = true;
-            self.ops_list.closing = None;
-            OpCenter::mark_seen(cx);
-            cx.notify();
+            self.open_ops(cx);
         }
+    }
+
+    /// Opens the list (its button, or a click on the progress toast).
+    pub(super) fn open_ops(&mut self, cx: &mut Context<Self>) {
+        self.ops_list.open = true;
+        self.ops_list.closing = None;
+        OpCenter::mark_seen(cx);
+        cx.notify();
     }
 
     /// Dismisses the list (its button or a click outside): it fades out. Returns whether it was
@@ -209,9 +220,14 @@ impl Explorer {
                     .redo
                     .filter(|id| crate::explorer::RedoStack::has(cx, *id)),
                 retry: job.retry.is_some(),
-                elevate: job.elevate.is_some(),
+                // Approved, it runs like any job.
+                admin: job
+                    .admin
+                    .clone()
+                    .filter(|a| a.asks() || !job.progress.approved.load(Ordering::Relaxed)),
                 failures: job.failures.clone(),
                 queued: job.queued(),
+                pause: job.can_pause().then(|| job.paused()),
             })
             .collect();
         let running: Vec<&Row> = rows
@@ -224,7 +240,8 @@ impl Explorer {
             .map(|row| row.fraction)
             .sum::<Option<f32>>()
             .map(|sum| sum / running.len().max(1) as f32);
-        let unseen = OpCenter::unseen(cx);
+        // A card asking about permission waits on the user: the button keeps a dot until then.
+        let unseen = OpCenter::unseen(cx).or_else(|| OpCenter::asking_admin(cx).then_some(false));
         let open = self.ops_list.is_open();
         let tip = if running.is_empty() {
             t!("ops.center_title").into_owned()
@@ -238,7 +255,7 @@ impl Explorer {
             .rev()
             .filter(|job| job.running())
             .find_map(crate::op_center::Job::speed_text);
-        let ring = busy.then(|| self.ring_frame(overall, cx));
+        let ring = busy.then(|| self.header_ring(&running, overall, cx));
         let button = button(ring, unseen, open, tip, speed, cx);
         let viewport = window.viewport_size();
         // A short window: the list ends above the window's edge (and scrolls) rather than being
@@ -316,10 +333,11 @@ impl Explorer {
     }
 }
 
-/// Top bar button: a ring while running (`ring`: its start and length in turns), a check when
-/// done, and a dot if something finished while the list was closed.
+/// Top bar button: a ring while running (`ring`: its start and length in turns, and whether every
+/// job running is paused, which greys it as their bars are), a check when done, and a dot if
+/// something finished while the list was closed.
 fn button(
-    ring: Option<(f32, f32)>,
+    ring: Option<(f32, f32, bool)>,
     unseen: Option<bool>,
     open: bool,
     tip: String,
@@ -353,8 +371,8 @@ fn button(
                 .text_color(theme::text_muted())
                 .child(speed)
         }))
-        .child(if let Some((start, sweep)) = ring {
-            self::ring(start, sweep).into_any_element()
+        .child(if let Some((start, sweep, paused)) = ring {
+            self::ring(start, sweep, paused).into_any_element()
         } else {
             svg()
                 .path(Icon::History.path())
@@ -475,15 +493,33 @@ fn rule(selector: String) -> gpui::Div {
 }
 
 /// One job (`ix`: its place in the list): the icon, then the title, status line and progress
-/// bar, then its button (Cancel, Retry, Undo or Redo) or a check. The icon and the button are
-/// centered on the text between them, so they sit with the job rather than on its first line.
+/// bar, then its button (Cancel, with Pause before it while it runs; Retry, Undo or Redo) or a
+/// check. The icon and the buttons are centered on the text between them, so they sit with the
+/// job rather than on its first line.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one job row: icon, text, bar and each button, read top to bottom"
+)]
 fn job_row(ix: usize, mut row: Row, cx: &mut Context<Explorer>) -> AnyElement {
+    if let Some(ask) = row.admin.take() {
+        return admin_row(ix, row, &ask, cx);
+    }
     let running = row.state == JobState::Running;
     let failed = matches!(row.state, JobState::Failed(_));
     let trailing = match &row.state {
-        JobState::Running if !row.stopping => Some(cancel_button(ix, &row, cx)),
-        // Refused for lack of permission: run those items again as administrator (#586).
-        JobState::Failed(_) if row.elevate => Some(elevate_button(ix, row.id, cx)),
+        JobState::Running if !row.stopping => Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(theme::s_4())
+                .children(
+                    row.pause
+                        .map(|paused| pause_job_button(ix, &row, paused, cx)),
+                )
+                .child(cancel_button(ix, &row, cx))
+                .into_any_element(),
+        ),
         // Failed on some items: Retry those (what was done, if anything, stays undoable via
         // Ctrl+Z).
         JobState::Failed(_) if row.retry => Some(retry_button(ix, row.id, cx)),
@@ -566,7 +602,12 @@ fn job_row(ix: usize, mut row: Row, cx: &mut Context<Explorer>) -> AnyElement {
                                     div()
                                         .h_full()
                                         .rounded(theme::R_FULL)
-                                        .bg(theme::signal())
+                                        // Paused: grey, standing still where it got to.
+                                        .bg(if row.pause == Some(true) {
+                                            theme::text_subtle()
+                                        } else {
+                                            theme::signal()
+                                        })
                                         .w(gpui::relative(row.fraction.unwrap_or(0.3))),
                                 )
                             }),
@@ -709,7 +750,8 @@ fn cancel_button(ix: usize, row: &Row, cx: &mut Context<Explorer>) -> AnyElement
         t!("toast.cancel").into_owned(),
         true,
         cx.listener(move |_, _: &ClickEvent, _, cx| {
-            progress.cancel.store(true, Ordering::Relaxed);
+            // A paused job wakes up to stop.
+            progress.request_cancel();
             // A queued job leaves the line right away.
             crate::op_queue::wake();
             cx.notify();
@@ -717,6 +759,29 @@ fn cancel_button(ix: usize, row: &Row, cx: &mut Context<Explorer>) -> AnyElement
     )
     .debug_selector(move || format!("op-center-action-{ix}"))
     .a11y_button(t!("toast.cancel"))
+    .into_any_element()
+}
+
+/// Pause on a running row, before its Cancel, or Resume while it is `paused`: a word, as Cancel
+/// and Retry are, and as on the job's toast.
+fn pause_job_button(ix: usize, row: &Row, paused: bool, cx: &mut Context<Explorer>) -> AnyElement {
+    let progress = Arc::clone(&row.progress);
+    let label = if paused {
+        t!("ops.resume")
+    } else {
+        t!("ops.pause")
+    };
+    let id = usize::try_from(row.id).unwrap_or(0) * 2 + usize::from(paused);
+    text_button(
+        ("op-center-hold", id),
+        label.into_owned(),
+        true,
+        cx.listener(move |_, _: &ClickEvent, _, cx| {
+            OpCenter::set_paused(cx, &progress, !paused);
+            cx.notify();
+        }),
+    )
+    .debug_selector(move || format!("op-center-row-{ix}-pause"))
     .into_any_element()
 }
 
@@ -737,22 +802,108 @@ fn retry_button(ix: usize, row: u64, cx: &mut Context<Explorer>) -> AnyElement {
     .into_any_element()
 }
 
-/// "Continue as administrator" on a failed row: runs the items refused for lack of permission
-/// again, with the system's permission prompt.
-fn elevate_button(ix: usize, row: u64, cx: &mut Context<Explorer>) -> AnyElement {
-    text_button(
-        ("op-center-elevate", usize::try_from(row).unwrap_or(0)),
-        t!("elevate.continue").into_owned(),
-        true,
-        cx.listener(move |this, _: &ClickEvent, _, cx| {
-            if let Some(op) = OpCenter::take_elevate(cx, row) {
-                this.continue_elevated(op, cx);
-            }
-        }),
-    )
-    .debug_selector(move || format!("op-center-action-{ix}"))
-    .a11y_button(t!("elevate.continue"))
-    .into_any_element()
+/// A job whose card asks to run items as administrator (#586), the same as its toast: the UAC
+/// shield, the sentence naming what and where, and under it how many items wait (or the item's
+/// name) or that the system's prompt waits; Continue (and Skip, for several items) while it asks.
+/// Neutral, not red: it asks, it isn't a failure yet.
+fn admin_row(
+    ix: usize,
+    row: Row,
+    ask: &crate::op_center::AdminAsk,
+    cx: &mut Context<Explorer>,
+) -> AnyElement {
+    let sentence = super::elevate::sentence(&ask.op);
+    let status = super::elevate::status(ask);
+    let label = crate::a11y::item_label(&sentence, &[&status]);
+    let names_item = ask.phase == crate::op_center::AdminPhase::Asking && ask.of <= 1;
+    let id = row.id;
+    let job = usize::try_from(id).unwrap_or(0);
+    let answers = ask.asks().then(|| {
+        div()
+            .ml_auto()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::s_4())
+            .child(
+                crate::components::Button::new(
+                    ("op-center-continue", job),
+                    t!("elevate.continue").into_owned(),
+                )
+                .variant(crate::components::ButtonVariant::Primary)
+                .uac_shield()
+                .selector(format!("op-center-action-{ix}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.continue_admin(id, cx);
+                })),
+            )
+            .when(ask.of > 1, |d| {
+                d.child(
+                    crate::components::Button::new(
+                        ("op-center-skip", job),
+                        t!("elevate.skip").into_owned(),
+                    )
+                    .selector(format!("op-center-skip-{ix}"))
+                    // Skip: the items stay as they are, and the job is the failure it was.
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        OpCenter::decline_admin(cx, id);
+                        cx.notify();
+                    })),
+                )
+            })
+    });
+    div()
+        .id(("op-center-job", job))
+        .debug_selector(move || format!("op-center-row-{ix}"))
+        .a11y_lazy(gpui::Role::ListItem, move || label)
+        .flex_none()
+        .px(theme::s_8())
+        .py(theme::s_8())
+        .flex()
+        .items_start()
+        .gap(theme::s_8())
+        .rounded(theme::r_8())
+        .hover(|s| s.bg(theme::wash()))
+        .child(
+            div()
+                .debug_selector(move || format!("op-center-row-{ix}-icon"))
+                .pt(theme::s_2())
+                .child(crate::components::uac_shield(theme::icon())),
+        )
+        .child(
+            // Like the toast's card: the whole sentence, then its line with the answers beside it
+            // (under it, at the right, when the two don't fit).
+            div()
+                .debug_selector(move || format!("op-center-row-{ix}-text"))
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(theme::s_4())
+                .child(div().child(sentence))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(theme::s_8())
+                        .gap_y(theme::s_4())
+                        .child(
+                            div()
+                                .when(names_item, gpui::Styled::flex_1)
+                                .when(!names_item, gpui::Styled::flex_auto)
+                                .min_w_0()
+                                .text_size(theme::fs_12())
+                                .text_color(theme::text_muted())
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .child(status),
+                        )
+                        .children(answers),
+                ),
+        )
+        .into_any_element()
 }
 
 /// "Undo" on a finished row: undoes that operation like Ctrl+Z would, even if newer ones exist.
@@ -815,7 +966,7 @@ fn pause_button(enabled: bool, paused: bool, cx: &mut Context<Explorer>) -> AnyE
 /// Ring: a thin track with the done portion on top, or a short spinning arc while the total is
 /// unknown. Both are SVG layers (see `assets::ring_arc`), drawn as sprites: vector paths would
 /// need a window-sized multisampled texture each frame.
-fn ring(start: f32, sweep: f32) -> impl IntoElement {
+fn ring(start: f32, sweep: f32, paused: bool) -> impl IntoElement {
     let layer = |path: SharedString| {
         svg()
             .absolute()
@@ -831,7 +982,11 @@ fn ring(start: f32, sweep: f32) -> impl IntoElement {
         .child(layer(crate::assets::RING_TRACK.into()).text_color(theme::line_strong()))
         .child(
             layer(crate::assets::ring_arc(sweep).into())
-                .text_color(theme::signal())
+                .text_color(if paused {
+                    theme::text_subtle()
+                } else {
+                    theme::signal()
+                })
                 .with_transformation(Transformation::rotate(radians(
                     start * std::f32::consts::TAU,
                 ))),

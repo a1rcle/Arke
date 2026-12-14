@@ -1385,6 +1385,16 @@ impl App {
         self.platform.graphical_environment()
     }
 
+    /// Arke: an activation token another process passed on (on Linux, the
+    /// `XDG_ACTIVATION_TOKEN` a launcher gave the process that asked this one for a window), for
+    /// the next window opened or activated to take focus with. On Wayland a window can't take
+    /// focus without one from a recent user action. On X11 it is the startup notification id
+    /// (`DESKTOP_STARTUP_ID`), whose time lets the next window activated take the focus. Replaces
+    /// a token not used yet; does nothing on other platforms.
+    pub fn set_activation_token(&self, token: String) {
+        self.platform.set_activation_token(token);
+    }
+
     /// Arke: hides the mouse cursor until it moves over one of the app's windows again (a video
     /// player's controls fading out in fullscreen take the pointer with them).
     pub fn hide_cursor_until_mouse_moves(&self) {
@@ -1991,6 +2001,34 @@ impl App {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn write_to_primary(&self, item: ClipboardItem) {
         self.platform.write_to_primary(item)
+    }
+
+    /// Puts data on the clipboard in several MIME types at once, each with its own bytes.
+    /// Only available on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn write_mime_types_to_clipboard(&self, data: Vec<(String, Vec<u8>)>) -> Result<()> {
+        self.platform.write_mime_types_to_clipboard(data)
+    }
+
+    /// The MIME types the clipboard's content is offered in, without reading it.
+    /// Only available on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn clipboard_mime_types(&self) -> Vec<String> {
+        self.platform.clipboard_mime_types()
+    }
+
+    /// Reads the clipboard's content as one MIME type.
+    /// Only available on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
+        self.platform.read_mime_type_from_clipboard(mime_type)
+    }
+
+    /// A number that changes whenever the clipboard's content does.
+    /// Only available on Linux.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn clipboard_change_count(&self) -> u32 {
+        self.platform.clipboard_change_count()
     }
 
     /// Reads data from macOS's "Find" pasteboard.

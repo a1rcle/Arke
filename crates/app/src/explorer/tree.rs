@@ -18,6 +18,7 @@
 use crate::a11y::A11yExt as _;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arke_core::tree::{self as core_tree, Expansion, TreeRow};
@@ -65,6 +66,15 @@ struct FlatCache {
     rows: Arc<Vec<TreeRow>>,
 }
 
+/// Folders to expand again once the folder they were expanded in is listed: a saved workspace
+/// opening (#760).
+struct Restore {
+    /// The folder shown they belong to.
+    path: PathBuf,
+    /// Their row names (paths relative to `path`), parents before what is inside them.
+    names: Vec<Arc<str>>,
+}
+
 /// A tab's tree state.
 pub(super) struct Tree {
     /// The setting is on.
@@ -75,6 +85,8 @@ pub(super) struct Tree {
     /// Bumped whenever a node or its listing changes.
     revision: u64,
     flat: RefCell<Option<FlatCache>>,
+    /// Expansions still to bring back, each once its parent is listed.
+    restore: Option<Restore>,
 }
 
 impl Tree {
@@ -85,6 +97,7 @@ impl Tree {
             next_id: 0,
             revision: 0,
             flat: RefCell::new(None),
+            restore: None,
         }
     }
 
@@ -186,6 +199,7 @@ impl Explorer {
                     "tree-chevron".into(),
                     u64::try_from(ix).unwrap_or_default(),
                 ))
+                .debug_selector(|| format!("tree-chevron {name}"))
                 .size(theme::tree_chevron())
                 .flex()
                 .items_center()
@@ -445,15 +459,114 @@ impl Explorer {
         drop_within(&mut self.selection, |n| core_tree::parent(n).is_some());
     }
 
+    // ───────────────────────── Saved workspaces (#760) ─────────────────────────
+
+    /// The folders expanded in the Details list, by row name (`sub\deeper`), parents first: what
+    /// a saved workspace keeps of this pane. Those still waiting to come back count too, so a
+    /// workspace updated right after it opened keeps them.
+    pub(crate) fn expanded_folders(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tree.nodes.keys().map(ToString::to_string).collect();
+        if let Some(restore) = &self.tree.restore
+            && self
+                .display_path()
+                .is_some_and(|p| super::same_folder(p, &restore.path))
+        {
+            names.extend(restore.names.iter().map(ToString::to_string));
+        }
+        names.sort_by(|a, b| by_depth(a, b));
+        names.dedup();
+        names
+    }
+
+    /// Expands the folders `names` (row names, as [`Self::expanded_folders`] gives them) once
+    /// `path` is listed in this pane, each as soon as the folder holding it is: a saved workspace
+    /// opening (#760). Forgotten when the pane goes elsewhere first, when the tree isn't shown
+    /// there, and for a folder that is no longer there.
+    pub(crate) fn restore_expanded(&mut self, path: PathBuf, names: &[String]) {
+        let mut names: Vec<Arc<str>> = names
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| Arc::from(n.as_str()))
+            .collect();
+        names.sort_by(|a, b| by_depth(a, b));
+        names.dedup();
+        self.tree.restore = (!names.is_empty()).then_some(Restore { path, names });
+    }
+
+    /// Expands what [`Self::restore_expanded`] asked for whose folder is listed by now. Runs
+    /// whenever the listing or an expanded folder's listing changes; only looks at the listing
+    /// while something is still to come back.
+    pub(super) fn tree_apply_restore(&mut self, cx: &mut Context<Self>) {
+        let Some(restore) = self.tree.restore.take() else {
+            return;
+        };
+        let here = self
+            .display_path()
+            .is_some_and(|p| super::same_folder(p, &restore.path));
+        if !here || self.failed.is_some() {
+            // Gone somewhere else, or the folder can't be listed: nothing to come back to.
+            if self.display_path().is_none() {
+                self.tree.restore = Some(restore);
+            }
+            return;
+        }
+        // Wait for the folder's whole listing, and for a navigation still on its way.
+        if self.pending.is_some() || !self.model.as_ref().is_some_and(|m| m.complete) {
+            self.tree.restore = Some(restore);
+            return;
+        }
+        if !self.tree_active() {
+            return;
+        }
+        let Restore { path, names } = restore;
+        let wanted: HashSet<&str> = names.iter().map(|n| &**n).collect();
+        let found: HashMap<Arc<str>, Entry> = self
+            .view()
+            .iter()
+            .flat_map(|view| view.iter())
+            .filter(|e| e.is_dir_like() && wanted.contains(&*e.name))
+            .map(|e| (Arc::clone(&e.name), e.clone()))
+            .collect();
+        let mut waiting: Vec<Arc<str>> = Vec::new();
+        // Parents come first, so a folder expanded here is a node by the time its own folders
+        // are looked at: they wait for its listing.
+        for name in &names {
+            if self.tree.nodes.contains_key(name) {
+                continue;
+            }
+            if let Some(entry) = found.get(name) {
+                self.expand(entry, cx);
+                continue;
+            }
+            let parent_listing = core_tree::parent(name).is_some_and(|parent| {
+                self.tree.nodes.get(parent).map_or_else(
+                    || waiting.iter().any(|w| &**w == parent),
+                    |node| !node.model.complete,
+                )
+            });
+            if parent_listing {
+                waiting.push(Arc::clone(name));
+            }
+        }
+        if !waiting.is_empty() {
+            self.tree.restore = Some(Restore {
+                path,
+                names: waiting,
+            });
+        }
+    }
+
     // ───────────────────────── Listings ─────────────────────────
 
     /// How expanded folders and the column view's parent column are listed: the tab's sort and
-    /// hidden-items setting, watched.
+    /// hidden-items setting, watched. A folder shortcut shows what it holds: only opening it goes
+    /// to its target.
     pub(super) const fn tree_list_options(&self) -> ListOptions {
         ListOptions {
             sort: self.sort,
             show_hidden: self.display.show_hidden,
             watch: true,
+            follow_shortcut: false,
         }
     }
 
@@ -569,7 +682,7 @@ impl Explorer {
             return None;
         }
         let view = self.view()?;
-        let row_h = self.row_height();
+        let row_h = self.laid_out_row_height();
         if row_h <= px(0.) {
             return None;
         }
@@ -604,7 +717,7 @@ impl Explorer {
         else {
             return;
         };
-        let item_top = self.row_height() * self.display_row(ix) as f32;
+        let item_top = self.laid_out_row_height() * self.display_row(ix) as f32;
         let top = (item_top - anchor.offset).max(px(0.));
         let state = self.scroll.0.borrow();
         let x = state.base_handle.offset().x;
@@ -661,22 +774,10 @@ impl Explorer {
         v
     }
 
-    /// Collapses the folder row `name` (tests).
-    #[cfg(test)]
-    pub(crate) fn collapse_for_test(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.collapse(&Arc::from(name), true, cx);
-    }
-
     /// Where a drop on the row `ix` goes, and whether that row is drawn as the target (tests).
     #[cfg(test)]
     pub(crate) fn drop_dir_for_test(&self, ix: usize) -> Option<(std::path::PathBuf, bool)> {
         self.drop_dir(ix)
-    }
-
-    /// Clicks the chevron of the folder row `name` (tests).
-    #[cfg(test)]
-    pub(crate) fn click_chevron_for_test(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.toggle_expanded(&Arc::from(name), cx);
     }
 
     /// Whether `dir` is the folder an expanded row lists (tests).
@@ -684,6 +785,13 @@ impl Explorer {
     pub(crate) fn tree_lists(&self, dir: &std::path::Path) -> bool {
         self.tree.nodes.values().any(|n| n.model.path == dir)
     }
+}
+
+/// Row names in the order they can be expanded: a folder before the folders inside it.
+fn by_depth(a: &str, b: &str) -> std::cmp::Ordering {
+    core_tree::depth_of(a)
+        .cmp(&core_tree::depth_of(b))
+        .then_with(|| a.cmp(b))
 }
 
 /// Removes selected names matching `inside` (the cursor stays; it resolves to nothing if hidden).

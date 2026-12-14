@@ -607,6 +607,9 @@ pub trait Platform: 'static {
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         None
     }
+    /// Arke: keeps an activation token another process passed on, for the next window opened or
+    /// activated to take focus with. See [`App::set_activation_token`].
+    fn set_activation_token(&self, _token: String) {}
     fn app_path(&self) -> Result<PathBuf>;
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
@@ -647,6 +650,32 @@ pub trait Platform: 'static {
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
+
+    /// Puts data on the clipboard in several MIME types at once, each with its own bytes (a
+    /// file list in the formats file managers read, say). Text among them
+    /// (`text/plain;charset=utf-8` or `UTF8_STRING`) is what [`Platform::read_from_clipboard`]
+    /// returns while it is there. Fails when the clipboard can't be taken.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn write_mime_types_to_clipboard(&self, data: Vec<(String, Vec<u8>)>) -> Result<()> {
+        let _ = data;
+        bail!("the clipboard takes no MIME types here")
+    }
+    /// The MIME types the clipboard's content is offered in. Nothing is read.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn clipboard_mime_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The clipboard's content as `mime_type`; `None` when it isn't offered so or can't be read.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
+        let _ = mime_type;
+        None
+    }
+    /// A number that changes whenever the clipboard's content does, whoever changed it.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn clipboard_change_count(&self) -> u32 {
+        0
+    }
 
     #[cfg(target_os = "macos")]
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
@@ -1372,6 +1401,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_display_changed(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    /// Arke: the callback is asked which window control (if any) is at a point of the window
+    /// (logical, window coordinates), as the system asks for that point (#658). Beside upstream's
+    /// method rather than in its place, so the other systems' platform crates still build.
+    fn on_hit_test_window_control_at(
+        &self,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
+    }
     fn on_close(&self, callback: Box<dyn FnOnce()>);
 
     /// Adds a platform view beneath the window's rendered content, hidden
@@ -1473,11 +1510,31 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }
+    /// Arke: starts the system's drag and drop of `paths` from this window, while the button
+    /// that pressed in it is still down (the drag left the window). `done` is called once, from
+    /// the window's event loop, with how the drag ended. `false`: no drag started (the system
+    /// has none here, or turned it down), and `done` is dropped without being called.
+    fn start_file_drag_out(
+        &self,
+        _paths: &[PathBuf],
+        _actions: crate::FileDragActions,
+        _done: Box<dyn FnOnce(crate::FileDragOutcome)>,
+    ) -> bool {
+        false
+    }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_exclusive_zone(&self, _zone: Pixels) {}
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+    /// See [`Window::place_popup`](crate::Window::place_popup).
+    fn place_popup(
+        &self,
+        _options: &popup::PopupOptions,
+        _size: Size<Pixels>,
+        _geometry: Bounds<Pixels>,
+    ) {
+    }
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
@@ -1530,6 +1587,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     /// Initialize the accessibility adapter with callbacks.
     fn a11y_init(&self, _callbacks: A11yCallbacks) {}
+
+    /// Arke: shows a window opened to be shown that the platform kept hidden until its
+    /// accessibility adapter existed ([`Self::a11y_init`]), or until now when there is none.
+    /// Called once, right after `a11y_init`; nothing for a platform that shows it on opening.
+    fn show_deferred(&self) {}
 
     /// Provide a TreeUpdate to the accessibility adapter.
     fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {}
@@ -2838,6 +2900,12 @@ pub struct WindowParams {
 
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
+
+    /// Arke: the window opens maximized (`WindowBounds::Maximized`; `bounds` are then its
+    /// restore bounds). The Windows backend shows it maximized at once instead of showing it
+    /// at `bounds` and maximizing a moment later (#244).
+    #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
+    pub maximized: bool,
 
     /// An image to set as the window icon (x11 only)
     #[cfg_attr(feature = "wayland", allow(dead_code))]

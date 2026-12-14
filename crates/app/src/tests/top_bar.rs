@@ -21,6 +21,41 @@ fn settle(cx: &mut VisualTestContext) {
     }
 }
 
+/// The title row has Windows' shield only while Arke runs as administrator on its own (#955).
+#[gpui::test]
+fn the_title_row_marks_an_administrators_arke(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    settle(cx);
+    assert!(cx.debug_bounds("admin-mark").is_none());
+    cx.update(|_, cx| cx.set_global(crate::explorer::AdminAlone));
+    settle(cx);
+    let mark = cx.debug_bounds("admin-mark").expect("the shield");
+    let row = cx.debug_bounds("title-row").expect("the title row");
+    assert!(mark.left() > row.center().x && mark.right() <= row.right());
+}
+
+/// Whether a screen reader reads the pane row's button `id` as focused: the one the keyboard is
+/// on. The two "⋯" buttons have one name, so the element tells them apart.
+fn keyboard_on(cx: &mut VisualTestContext, id: &str) -> bool {
+    screen::connect(cx);
+    let element = format!("\"{id}\"");
+    screen::Screen::read(cx).focused().is_some_and(|n| {
+        n.json()["element_id"]
+            .as_str()
+            .is_some_and(|e| e.contains(&element))
+    })
+}
+
+/// Presses "⋯" in the pane row where it is drawn, and lets the menu it opens settle.
+fn press_row_more(cx: &mut VisualTestContext) {
+    settle(cx);
+    let more = cx.debug_bounds("row-more").expect("⋯ is drawn");
+    cx.simulate_click(more.center(), Modifiers::none());
+    settle(cx);
+}
+
 fn open_deep(
     cx: &mut TestAppContext,
     width: f32,
@@ -286,8 +321,8 @@ fn a_click_in_the_preview_pane_leaves_the_search_box(cx: &mut TestAppContext) {
 /// the column headers, the title row, the search box.
 #[gpui::test]
 fn a_press_outside_the_path_input_ends_editing(cx: &mut TestAppContext) {
-    let (_ws, view, cx) = open_deep(cx, 1000.);
-    let editing = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.editing_path_for_test());
+    let (_ws, _view, cx) = open_deep(cx, 1000.);
+    let editing = super::path_bar::editing_path;
     for target in ["headers", "title", "search"] {
         cx.dispatch_action(FocusPathBar);
         settle(cx);
@@ -345,7 +380,8 @@ fn conditions_are_tokens_in_the_search_box(cx: &mut TestAppContext) {
     use arke_core::index_query::Facet;
     let (_ws, view, cx) = open_deep(cx, 1600.);
     let query = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.query.clone());
-    let terms = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.filter_terms_for_test());
+    // The tokens as a screen reader finds them: each named on its × button.
+    let terms = super::search::search_tokens;
     let input = view.update(cx, |v, _| v.filter_input_for_test());
     let typed = |cx: &mut VisualTestContext| input.update(cx, |i, _| i.text().to_owned());
     cx.dispatch_action(FocusFilter);
@@ -356,7 +392,7 @@ fn conditions_are_tokens_in_the_search_box(cx: &mut TestAppContext) {
     });
     settle(cx);
     assert_eq!(query(cx), "type:image");
-    assert_eq!(terms(cx), ["type:image"]);
+    assert_eq!(terms(cx), [t!("filter.type_image").into_owned()]);
     assert_eq!(typed(cx), "", "the term is a token, not text");
     assert!(cx.debug_bounds("filter-token-0").is_some());
     assert!(
@@ -432,21 +468,34 @@ fn conditions_collapse_to_a_count_in_a_narrow_box(cx: &mut TestAppContext) {
 }
 
 /// Split view: only the active pane has the accent edge, as a thin outline over the paper (never
-/// a shadow, which tints the translucent paper through).
+/// a shadow, which tints the translucent paper through), and a faint tint of its paper under
+/// the rows, on the same pane (D779).
 #[gpui::test]
-fn the_active_pane_has_a_thin_outline_not_a_tint(cx: &mut TestAppContext) {
+fn the_active_pane_has_a_thin_outline_and_a_faint_tint(cx: &mut TestAppContext) {
     let (ws, left, cx) = open_deep(cx, 1600.);
     assert!(cx.debug_bounds("active-pane-outline").is_none(), "unsplit");
+    assert!(cx.debug_bounds("active-pane-tint").is_none(), "unsplit");
     split(&ws, &left, cx);
     let outline = bounds(cx, "active-pane-outline");
     assert!(outline.size.width < px(1600.) / 2.);
     assert!(outline.top() >= bounds(cx, "title-row").bottom());
+    assert_eq!(
+        bounds(cx, "active-pane-tint"),
+        outline,
+        "the tint covers the active pane's paper, the one with the edge"
+    );
+    let tint = crate::theme::active_paper_tint();
+    assert!(
+        tint.a > 0. && tint.a < crate::theme::signal_tint().a,
+        "faint: fainter than the layout editor's tint"
+    );
     // Unsplit again: the one pane left is no longer marked.
     let right = ws.update(cx, |ws, _| ws.pane_views()[1].clone());
     right.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
     cx.run_until_parked();
     settle(cx);
     assert!(cx.debug_bounds("active-pane-outline").is_none());
+    assert!(cx.debug_bounds("active-pane-tint").is_none());
 }
 
 /// #646: the path bar is a field at rest in each pane of a split tab, with the search box's
@@ -480,7 +529,8 @@ fn the_path_bar_is_a_field_in_each_pane(cx: &mut TestAppContext) {
         v.focus_path_bar(&crate::explorer::FocusPathBar, window, cx);
     });
     settle(cx);
-    assert!(right.update(cx, |v, _| v.editing_path_for_test()));
+    // A bar is edited; the right pane's, as its field drawn below says.
+    assert!(super::path_bar::editing_path(cx));
     let (editing_bar, editing_field) = field(cx, &right);
     assert_eq!(
         editing_field,
@@ -498,23 +548,21 @@ fn the_path_bar_is_a_field_in_each_pane(cx: &mut TestAppContext) {
 
 /// A search box too narrow for "Search <folder> (Ctrl+F)" shows the short placeholder.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_narrow_search_box_shows_the_short_placeholder(cx: &mut TestAppContext) {
-    let placeholder = |cx: &mut VisualTestContext, view: &Entity<Explorer>| {
-        view.update(cx, |v, cx| {
-            v.filter_input_for_test().read(cx).placeholder_for_test()
-        })
-    };
-    let (_ws, view, cx) = open_deep(cx, 1600.);
-    let wide = placeholder(cx, &view);
+    // A screen reader names the box by the placeholder it shows.
+    let placeholder = super::search::search_box_name;
+    let (_ws, _view, cx) = open_deep(cx, 1600.);
+    let wide = placeholder(cx);
     assert!(wide.contains("reports"), "{wide}");
     cx.simulate_resize(size(px(800.), px(650.)));
     settle(cx);
-    let narrow = placeholder(cx, &view);
+    let narrow = placeholder(cx);
     assert_eq!(narrow, t!("filter.placeholder").into_owned());
     assert!(!narrow.contains("reports"));
     cx.simulate_resize(size(px(1600.), px(650.)));
     settle(cx);
-    assert_eq!(placeholder(cx, &view), wide);
+    assert_eq!(placeholder(cx), wide);
 }
 
 /// A click in the split tab's shared preview leaves the search box too.
@@ -587,6 +635,7 @@ fn path_keep() -> Pixels {
 /// width: with any of them in the row the path bar keeps [`path_keep`] and the current folder,
 /// and the full fold leaves the path bar as wide as with nothing selected, give or take the "⋯".
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_selection_never_squeezes_the_path_bar(cx: &mut TestAppContext) {
     let (ws, left, cx) = open_deep(cx, 1600.);
     // `crumb`: the current folder's breadcrumb.
@@ -684,6 +733,7 @@ const ONE_ITEM_BUTTONS: [&str; 5] = [
 /// same row at every width, the path bar keeping its share while any button is drawn and the deep
 /// path collapsing levels inside it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_buttons_fold_by_the_width_alone(cx: &mut TestAppContext) {
     let (_ws, view, cx) = open_pair(cx, 2200.);
     cx.update(|_, cx| {
@@ -708,7 +758,7 @@ fn the_buttons_fold_by_the_width_alone(cx: &mut TestAppContext) {
         let more = cx.debug_bounds("sel-more").is_some();
         let sort = cx.debug_bounds("sort-options").is_some();
         let switcher = cx.debug_bounds("view-switcher").is_some();
-        let shown = view.update_in(cx, |v, window, _| v.crumb_labels_for_test(window).len());
+        let shown = super::path_bar::crumbs(cx).len();
         let share = view.update(cx, |v, _| v.path_bar_share_for_test());
         let row = view.update(cx, |v, _| v.row_debug_for_test());
         let at = format!(
@@ -861,16 +911,13 @@ fn the_folded_sort_is_in_the_menu(cx: &mut TestAppContext) {
     view.update_in(cx, Explorer::focus_toolbar);
     settle(cx);
     for _ in 0..20 {
-        if view.update(cx, |v, _| v.toolbar_at_for_test()) == Some("row-more") {
+        if keyboard_on(cx, "row-more") {
             break;
         }
         cx.simulate_keystrokes("right");
         settle(cx);
     }
-    assert_eq!(
-        view.update(cx, |v, _| v.toolbar_at_for_test()),
-        Some("row-more")
-    );
+    assert!(keyboard_on(cx, "row-more"));
     // GPUI presses the focused control on the release of Enter.
     cx.simulate_keystrokes("enter");
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
@@ -954,8 +1001,7 @@ fn the_folded_toggles_take_access_keys(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(f32::from(width)), px(650.)));
     settle(cx);
     let menu = |cx: &mut VisualTestContext| {
-        right.update_in(cx, Explorer::open_more_menu_for_test);
-        settle(cx);
+        press_row_more(cx);
         let sync = t!("compare.sync_tip").into_owned();
         let compare = t!("compare.compare_tip").into_owned();
         right
@@ -1013,8 +1059,7 @@ fn the_dual_pane_toggles_fold_into_the_menu(cx: &mut TestAppContext) {
     let sync = t!("compare.sync_tip").into_owned();
     let compare = t!("compare.compare_tip").into_owned();
     let menu = |cx: &mut VisualTestContext| {
-        right.update_in(cx, Explorer::open_more_menu_for_test);
-        settle(cx);
+        press_row_more(cx);
         right
             .update(cx, |v, _| {
                 v.context_menu
@@ -1031,15 +1076,7 @@ fn the_dual_pane_toggles_fold_into_the_menu(cx: &mut TestAppContext) {
     );
     assert!(!checked.contains(&sync), "off: {checked:?}");
     // Enter on synchronized browsing turns it on, as its button does, and closes the menu.
-    let slot = labels.iter().position(|l| *l == sync).expect("sync row");
-    right.update(cx, |v, cx| {
-        v.context_menu
-            .open
-            .as_mut()
-            .expect("menu")
-            .highlight_for_test(slot);
-        cx.notify();
-    });
+    super::popup_menus::highlight_row(cx, &sync);
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert!(
@@ -1056,6 +1093,7 @@ fn the_dual_pane_toggles_fold_into_the_menu(cx: &mut TestAppContext) {
 /// are decided from the bar's width on the frame before, so they come out a little over; the
 /// middle levels and the current folder take that, never the drive's short name.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn the_drive_stays_whole_while_the_path_folds(cx: &mut TestAppContext) {
     let (_ws, _view, cx) = open_deep(cx, 1600.);
     let drive = bounds(cx, "crumb-0").size.width;
@@ -1077,6 +1115,55 @@ fn the_drive_stays_whole_while_the_path_folds(cx: &mut TestAppContext) {
         folded |= cx.debug_bounds("crumb-more").is_some();
     }
     assert!(folded, "the path folded on the way");
+}
+
+/// A folder right under a drive keeps its name in a split pane with the tabs in the title bar,
+/// where the path bar is at its narrowest: "C: › …" said nothing (D#620). The blank end for
+/// clicking gives way first, whatever the width.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_folder_under_the_drive_keeps_its_name(cx: &mut TestAppContext) {
+    let (ws, left, cx) = open_deep(cx, 2400.);
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| st.tab_layout = crate::settings::TabLayout::Horizontal,
+                cx,
+            );
+        });
+    });
+    // C: › other
+    split(&ws, &left, cx);
+    settle(cx);
+    let whole = bounds(cx, "crumb-1").size.width;
+    let mut narrowest = px(f32::MAX);
+    for width in (700..=2400_u16).rev().step_by(20) {
+        cx.simulate_resize(size(px(f32::from(width)), px(650.)));
+        settle(cx);
+        let bar = bounds(cx, "path-bar");
+        // Not even the name alone fits from there on.
+        if bar.size.width < px(80.) {
+            break;
+        }
+        let name = bounds(cx, "crumb-1");
+        // Alone in the bar it has no › before it.
+        let alone = cx.debug_bounds("crumb-0").is_none() && cx.debug_bounds("crumb-more").is_none();
+        let needs = if alone { whole - theme::s_20() } else { whole };
+        assert!(
+            near(name.size.width, needs, 0.5),
+            "{width} px: the name is {name:?} of {needs:?}, in {bar:?}"
+        );
+        assert!(
+            name.right() <= bar.right(),
+            "{width} px: {name:?} in {bar:?}"
+        );
+        assert!(
+            bounds(cx, "path-blank").size.width >= px(8.),
+            "{width} px: somewhere to click stays"
+        );
+        narrowest = narrowest.min(bar.size.width);
+    }
+    assert!(narrowest < px(215.), "as narrow as reported: {narrowest:?}");
 }
 
 /// Resizes the window and draws the way the platform does: a frame at the new size, then one
@@ -1145,16 +1232,13 @@ fn the_folded_selection_opens_from_the_keyboard(cx: &mut TestAppContext) {
     view.update_in(cx, Explorer::focus_toolbar);
     settle(cx);
     for _ in 0..20 {
-        if view.update(cx, |v, _| v.toolbar_at_for_test()) == Some("sel-more") {
+        if keyboard_on(cx, "sel-more") {
             break;
         }
         cx.simulate_keystrokes("right");
         settle(cx);
     }
-    assert_eq!(
-        view.update(cx, |v, _| v.toolbar_at_for_test()),
-        Some("sel-more")
-    );
+    assert!(keyboard_on(cx, "sel-more"));
     // GPUI presses the focused control on the release of Enter.
     cx.simulate_keystrokes("enter");
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
@@ -1212,15 +1296,16 @@ fn a_narrow_pane_folds_the_selection_actions_into_a_menu(cx: &mut TestAppContext
     assert!(folded(cx), "folded");
     let actions = bounds(cx, "selection-actions");
     assert!(actions.size.width < px(100.), "only ⋯: {actions:?}");
-    for view in [&left, &right] {
-        let (count, text) = view.update(cx, |v, cx| {
-            (v.selection.len(), v.status_chip_text_for_test(cx))
-        });
+    // The status rows a screen reader finds, the left pane's first.
+    let rows = super::status_chip::status_rows(cx);
+    assert_eq!(rows.len(), 2, "a row per pane: {rows:?}");
+    for (view, text) in [&left, &right].into_iter().zip(&rows) {
+        let count = view.update(cx, |v, _| v.selection.len());
         if count > 0 {
             let selected =
                 t!("sel.count", count = arke_core::format::format_count(count)).into_owned();
             assert!(
-                text.as_deref().is_some_and(|t| t.contains(&selected)),
+                text.contains(&selected),
                 "the chip says {selected:?}: {text:?}"
             );
         }
@@ -1364,15 +1449,15 @@ fn tooltips_clear_the_pointer(cx: &mut TestAppContext) {
 /// The search box's placeholder always starts with the same verb, whatever the scope (#388): the
 /// folder shown, the subfolders of it, the whole PC. The shortcut hint stays on the folder one.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_search_placeholder_follows_the_scope(cx: &mut TestAppContext) {
     use crate::explorer::scope::Scope;
     rust_i18n::set_locale("en");
     let (_ws, view, cx) = open_deep(cx, 1600.);
+    // A screen reader names the box by the placeholder it shows.
     let shown = |cx: &mut VisualTestContext| {
         settle(cx);
-        view.update(cx, |v, cx| {
-            v.filter_input_for_test().read(cx).placeholder_for_test()
-        })
+        super::search::search_box_name(cx)
     };
     assert_eq!(shown(cx), "Search reports (Ctrl+F)");
     view.update(cx, |v, cx| v.set_scope(Scope::Subfolders, cx));
@@ -1442,6 +1527,7 @@ fn the_window_moves_once_per_press(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn dragging_in_the_search_box_while_typing_selects_text(cx: &mut TestAppContext) {
     let (_ws, view, cx) = open_deep(cx, 1600.);
     cx.dispatch_action(FocusFilter);
@@ -1460,4 +1546,40 @@ fn dragging_in_the_search_box_while_typing_selects_text(cx: &mut TestAppContext)
     assert_eq!(cx.window_moves(), 0);
     assert!(searching(cx, &view));
     assert!(!input.read_with(cx, |i, _| i.selection().is_empty()));
+}
+
+/// #806: a split tab whose active side is in the column view previews in that side's own last
+/// column only; no shared preview is drawn beside it to say so. Back in another view, the shared
+/// preview is back.
+#[gpui::test]
+fn the_column_view_side_of_a_split_has_no_shared_preview(cx: &mut TestAppContext) {
+    use crate::explorer::ViewMode;
+    let (ws, left, cx) = open_deep(cx, 1700.);
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(|st| st.preview_pane = true, cx));
+    });
+    let right = split(&ws, &left, cx);
+    settle(cx);
+    assert!(
+        ws.update(cx, |ws, _| ws.shared_preview_for_test())
+            .is_some(),
+        "the details view gets the shared preview"
+    );
+    right.update(cx, |v, cx| v.pick_view_mode(ViewMode::Columns, cx));
+    settle(cx);
+    assert!(
+        ws.update(cx, |ws, _| ws.shared_preview_for_test())
+            .is_none(),
+        "the column view previews in its own last column"
+    );
+    assert!(cx.debug_bounds("shared-preview").is_none());
+
+    right.update(cx, |v, cx| v.pick_view_mode(ViewMode::Details, cx));
+    settle(cx);
+    assert!(
+        ws.update(cx, |ws, _| ws.shared_preview_for_test())
+            .is_some(),
+        "back in the details view, the shared preview is back"
+    );
 }

@@ -20,6 +20,9 @@ pub struct Entry {
     pub created: Option<SystemTime>,
     /// Windows `FILE_ATTRIBUTE_*` bits; 0 on other platforms.
     pub attributes: u32,
+    /// Unix `st_mode`, file type bits included, so a file whose permissions are all off still has
+    /// one; 0 where there is none (Windows, search results, archives).
+    pub mode: u32,
     /// Windows' sort key for the name, made when first needed ([`Self::collation`]). Whatever
     /// builds an entry under another name starts this afresh.
     pub(crate) collation: OnceLock<Arc<[u8]>>,
@@ -147,6 +150,7 @@ impl Entry {
             modified,
             created: None,
             attributes,
+            mode: 0,
             collation: OnceLock::new(),
             shown: None,
         }
@@ -198,6 +202,13 @@ impl Entry {
         self
     }
 
+    /// The same entry with a Unix `st_mode` ([`Self::mode`]).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: u32) -> Self {
+        self.mode = mode;
+        self
+    }
+
     /// Builds from a `std::fs::DirEntry`. On Windows `DirEntry::metadata()` reuses the
     /// FindNextFileW data, so there is no extra syscall.
     pub fn from_dir_entry(entry: &std::fs::DirEntry) -> Option<Self> {
@@ -227,6 +238,7 @@ impl Entry {
         };
         Self::new(name, kind, size, meta.modified().ok(), attributes)
             .with_created(meta.created().ok())
+            .with_mode(mode_of(meta))
     }
 
     /// Folder, or a link to a folder: something to navigate into.
@@ -279,6 +291,18 @@ impl Entry {
             != 0
     }
 
+    /// This entry as it will be once its cloud content is downloaded: the attributes that say it
+    /// is online-only taken away. For asking what it would show (a thumbnail of what kind) without
+    /// reading it (#1317).
+    #[must_use]
+    pub fn as_downloaded(&self) -> Self {
+        let mut local = self.clone();
+        local.attributes &= !(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_OFFLINE);
+        local
+    }
+
     /// Cloud file pinned with "Always keep on this device" (attributes only).
     pub const fn is_cloud_pinned(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_PINNED != 0
@@ -319,6 +343,16 @@ impl Entry {
     /// Attributes column in File Explorer); empty when none is set.
     pub const fn attribute_letters(&self) -> &'static str {
         attribute_letters(self.attributes)
+    }
+
+    /// What the Attributes column shows: the permissions as `ls -l` writes them (`rwxr-xr-x`)
+    /// where the entry has a Unix mode, else [`Self::attribute_letters`].
+    pub fn attributes_shown(&self) -> &'static str {
+        if self.mode == 0 {
+            self.attribute_letters()
+        } else {
+            permissions(self.mode)
+        }
     }
 
     /// Whether this is a symlink or junction.
@@ -368,6 +402,65 @@ pub const fn attribute_letters(attributes: u32) -> &'static str {
     ATTRIBUTE_LETTERS[ix]
 }
 
+/// `rwxr-xr-x` for every permission and special bit combination, made at compile time, so the
+/// column and sorting by it allocate nothing.
+static PERMISSIONS: [[u8; 9]; 0o10000] = permission_table();
+
+#[expect(
+    clippy::large_stack_arrays,
+    reason = "only ever run by the compiler, to make the static"
+)]
+const fn permission_table() -> [[u8; 9]; 0o10000] {
+    // Read, write and run for owner, group and others, then the bit that replaces each `x`
+    // (set-user-ID, set-group-ID, sticky) with its letters when `x` is on and off.
+    const SPECIAL: [(u32, u8, u8); 3] = [
+        (0o4000, b's', b'S'),
+        (0o2000, b's', b'S'),
+        (0o1000, b't', b'T'),
+    ];
+    let mut table = [[b'-'; 9]; 0o10000];
+    let mut mode = 0;
+    while mode < 0o10000 {
+        let mut who = 0;
+        while who < 3 {
+            let bits = (mode >> (6 - 3 * who)) & 0o7;
+            let row = &mut table[mode as usize];
+            if bits & 0o4 != 0 {
+                row[3 * who as usize] = b'r';
+            }
+            if bits & 0o2 != 0 {
+                row[3 * who as usize + 1] = b'w';
+            }
+            let (special, on, off) = SPECIAL[who as usize];
+            row[3 * who as usize + 2] = match (bits & 0o1 != 0, mode & special != 0) {
+                (true, true) => on,
+                (false, true) => off,
+                (true, false) => b'x',
+                (false, false) => b'-',
+            };
+            who += 1;
+        }
+        mode += 1;
+    }
+    table
+}
+
+/// The permissions of a Unix `mode` as `ls -l` writes them, without the file type letter.
+pub fn permissions(mode: u32) -> &'static str {
+    std::str::from_utf8(&PERMISSIONS[(mode & 0o7777) as usize]).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    meta.mode()
+}
+
+#[cfg(not(unix))]
+fn mode_of(_meta: &std::fs::Metadata) -> u32 {
+    0
+}
+
 #[cfg(windows)]
 fn attributes_of(meta: &std::fs::Metadata) -> u32 {
     use std::os::windows::fs::MetadataExt;
@@ -415,6 +508,48 @@ mod tests {
         assert_eq!(e.extension(), "");
         let e = Entry::new(format!("a.b{sep}Notes.TXT"), EntryKind::File, 1, None, 0);
         assert_eq!(e.extension(), "txt");
+    }
+
+    /// As `ls -l` writes them, special bits in the `x` places; the file type bits don't show.
+    #[test]
+    fn permissions_are_written_as_ls_does() {
+        assert_eq!(permissions(0o100_644), "rw-r--r--");
+        assert_eq!(permissions(0o040_755), "rwxr-xr-x");
+        assert_eq!(permissions(0o100_600), "rw-------");
+        assert_eq!(permissions(0o100_000), "---------");
+        assert_eq!(permissions(0o104_755), "rwsr-xr-x");
+        assert_eq!(permissions(0o102_745), "rwxr-Sr-x");
+        assert_eq!(permissions(0o041_777), "rwxrwxrwt");
+        assert_eq!(permissions(0o041_776), "rwxrwxrwT");
+    }
+
+    /// The column shows permissions where there is a mode, even all off, and attribute letters
+    /// where there isn't.
+    #[test]
+    fn the_attributes_column_shows_permissions_where_there_is_a_mode() {
+        let file = Entry::new("a", EntryKind::File, 1, None, 0x1);
+        assert_eq!(file.attributes_shown(), "R");
+        assert_eq!(
+            file.clone().with_mode(0o100_000).attributes_shown(),
+            "---------"
+        );
+        assert_eq!(file.with_mode(0o100_640).attributes_shown(), "rw-r-----");
+    }
+
+    /// A listed file carries its mode, so its permissions show.
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_file_shows_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let entry = std::fs::read_dir(dir.path())
+            .unwrap()
+            .find_map(|e| Entry::from_dir_entry(&e.unwrap()))
+            .unwrap();
+        assert_eq!(entry.attributes_shown(), "rw-r-----");
     }
 
     #[test]

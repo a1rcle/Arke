@@ -5,9 +5,13 @@
 pub(crate) use arke_platform::http::HttpError;
 
 /// What Arke's requests call themselves (the User-Agent): `Arke/<version>`.
-fn user_agent() -> String {
+pub(super) fn user_agent() -> String {
     format!("Arke/{}", crate::build_info::VERSION)
 }
+
+// Where Arke isn't ported: every request fails.
+#[cfg(not(windows))]
+pub(crate) use super::port::http::{get_resumed_via, get_text, get_text_via};
 
 /// GETs `url` and returns the body as text.
 #[cfg(windows)]

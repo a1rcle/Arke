@@ -1,21 +1,31 @@
 //! "Continue as administrator" (#586): an operation refused for lack of permission (in Program
-//! Files, at the root of the system drive) runs again with the system's permission prompt.
+//! Files, at the root of the system drive) runs again with the system's permission prompt, but
+//! only once the user says so; nothing asks for permission by itself.
 //!
 //! - [`elevation_of`] picks out what can go through as administrator: items refused with "access
 //!   denied", and nothing that was in use, missing or too long, which permission doesn't fix.
+//! - A copy, move or delete asks on its own card: its progress toast and its row in the operation
+//!   center turn into a request (`op_center::AdminAsk`, `view/toasts.rs`, `op_view.rs`) once its
+//!   other items are done. A rename or a new item has no card, and asks in a dialog instead
+//!   (`confirm.rs`). One Continue covers every item waiting; whatever is still refused as
+//!   administrator is only reported, never asked about again.
 //! - Run as administrator, the copy engine shows no window of its own, and would settle a name
 //!   conflict by replacing what is there. A copy or move settles its names with the user first,
 //!   in the same dialog as any other (`conflicts.rs`, `conflict_dialog.rs`), on the job's thread
 //!   before anything runs; the platform layer stops the engine if a name is taken after that.
-//! - The operation itself runs like any other job (`ops.rs`, `Explorer::run_elevated`), in the
-//!   operation center, with nothing to undo.
+//! - The operation itself runs like any other job (`ops.rs`, `Explorer::run_elevated`), with
+//!   nothing to undo. A "no" at the system's prompt changes nothing, and the card or the dialog
+//!   asks again.
 
 use std::path::{Path, PathBuf};
 
 use arke_core::failure::FailReason;
+use arke_core::format::format_count;
 use gpui::Context;
+use rust_i18n::t;
 
 use super::Explorer;
+use crate::op_center::{AdminAsk, AdminPhase, OpCenter};
 use crate::shell::{FileOp, ShellError};
 
 /// What can run again as administrator after `op` failed with `error`: the items refused with
@@ -37,13 +47,20 @@ pub(crate) fn elevation_of(op: &FileOp, error: &ShellError) -> Option<FileOp> {
         ShellError::Io(e) => return (from_io(e) == FailReason::AccessDenied).then(|| op.clone()),
         _ => return None,
     };
-    if denied.is_empty() {
+    roots_with(op, &denied)
+}
+
+/// The part of `op` on the items `failed` names: each by itself, inside it, or (a copy or move)
+/// where it was going; or by name alone, when the engine gave no path. `None` when none is.
+fn roots_with(op: &FileOp, failed: &[&Path]) -> Option<FileOp> {
+    if failed.is_empty() {
         return None;
     }
+    let denied = failed;
     // A failure reported by name alone (the engine gave no path) still finds its item.
     let hit = |path: &Path| {
         denied.iter().any(|d| {
-            arke_core::path::is_same_or_inside(d, path)
+            arke_core::path::is_within(d, path)
                 || (d.parent().is_none_or(|p| p.as_os_str().is_empty())
                     && path
                         .file_name()
@@ -95,14 +112,126 @@ pub(crate) fn elevation_of(op: &FileOp, error: &ShellError) -> Option<FileOp> {
     Some(again)
 }
 
+/// How many of `op`'s items failed (for any reason): all of them when the whole operation was
+/// refused before it started.
+pub(crate) fn failed_items(op: &FileOp, error: &ShellError) -> usize {
+    match error {
+        ShellError::Items { failed } | ShellError::Stopped { failed, .. } => {
+            let paths: Vec<&Path> = failed.iter().map(|f| f.path.as_path()).collect();
+            roots_with(op, &paths).map_or(0, |part| crate::op_center::item_count(&part))
+        }
+        _ => crate::op_center::item_count(op),
+    }
+}
+
+/// The rest of a failure, apart from the items refused for lack of permission: what the error
+/// toast still reports while the card or the dialog asks about those. `None` when permission is
+/// all the operation lacked (every item that failed was refused, or the whole of it was).
+pub(crate) fn other_failures(error: &ShellError) -> Option<ShellError> {
+    let ShellError::Items { failed } = error else {
+        return None;
+    };
+    let rest: Vec<_> = failed
+        .iter()
+        .filter(|f| f.reason != FailReason::AccessDenied)
+        .cloned()
+        .collect();
+    (!rest.is_empty()).then_some(ShellError::Items { failed: rest })
+}
+
+/// Most characters of a name in the sentence that asks; a longer one keeps its start and its end
+/// (the type) with "…" between, so the sentence stays short.
+const SENTENCE_NAME: usize = 32;
+
+/// `name`, cut in the middle to at most `max` characters.
+pub(crate) fn shorten(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max || max < 3 {
+        return name.to_owned();
+    }
+    let tail = (max - 1) / 3;
+    let head = max - 1 - tail;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
+/// The sentence that asks, naming what and where: "Copying to “Program Files” needs administrator
+/// permission", "Deleting 3 items needs administrator permission".
+pub(crate) fn sentence(op: &FileOp) -> String {
+    let short = |path: &Path| shorten(&super::confirm::item_name(path), SENTENCE_NAME);
+    let count = |n: usize| format_count(n);
+    match op {
+        FileOp::Copy { dest, .. } => t!("elevate.title_copy", place = short(dest)),
+        FileOp::Move { dest, .. } => t!("elevate.title_move", place = short(dest)),
+        FileOp::Delete { paths, .. } => match paths.as_slice() {
+            [one] => t!("elevate.title_delete", name = short(one)),
+            many => t!("elevate.title_delete_many", count = count(many.len())),
+        },
+        FileOp::Rename { path, .. } => t!("elevate.title_rename", name = short(path)),
+        FileOp::RenameMany { items } => match items.as_slice() {
+            [(one, _)] => t!("elevate.title_rename", name = short(one)),
+            many => t!("elevate.title_rename_many", count = count(many.len())),
+        },
+        FileOp::NewFolder { parent, .. } => t!("elevate.title_new_folder", place = short(parent)),
+        FileOp::NewFile { parent, .. } => t!("elevate.title_new_file", place = short(parent)),
+    }
+    .into_owned()
+}
+
+/// The first item waiting, by name: what a card about one item says under its sentence.
+pub(crate) fn first_name(op: &FileOp) -> String {
+    let path = match op {
+        FileOp::Copy { sources: paths, .. }
+        | FileOp::Move { sources: paths, .. }
+        | FileOp::Delete { paths, .. } => paths.first().cloned(),
+        FileOp::Rename { path, .. } => Some(path.clone()),
+        FileOp::RenameMany { items } => items.first().map(|(path, _)| path.clone()),
+        FileOp::NewFolder { parent, name } | FileOp::NewFile { parent, name } => {
+            Some(parent.join(name))
+        }
+    };
+    path.map_or_else(String::new, |p| super::confirm::item_name(&p))
+}
+
+/// The card's line under its sentence: how many items wait and how many are done (or the item's
+/// name, for one), "Waiting for administrator approval…" while the system's prompt is up, and
+/// "Not approved. Nothing was changed." after a no.
+pub(crate) fn status(ask: &AdminAsk) -> String {
+    match ask.phase {
+        AdminPhase::Approving => t!("search.service_busy").into_owned(),
+        AdminPhase::NotApproved => t!("elevate.not_approved").into_owned(),
+        AdminPhase::Asking if ask.of > 1 && ask.done == 0 => {
+            tn!("elevate.items_waiting", ask.waiting()).into_owned()
+        }
+        AdminPhase::Asking if ask.of > 1 => tn!(
+            "elevate.waiting",
+            ask.waiting(),
+            done = format_count(ask.done)
+        )
+        .into_owned(),
+        AdminPhase::Asking => first_name(&ask.op),
+    }
+}
+
 impl Explorer {
-    /// "Continue as administrator", on the error toast or in the operation center: runs `op`
-    /// again as administrator. A copy or move asks about the names taken in its destination
-    /// first, on the job's thread, so nothing lands on a taken name without a decision.
-    pub(crate) fn continue_elevated(&mut self, op: FileOp, cx: &mut Context<Self>) {
-        self.error = None;
-        self.error_action = None;
-        self.run_elevated(op, cx);
+    /// Continue, on a card (#586): the job runs again on the items waiting for permission, as
+    /// administrator, after the system's prompt. A copy or move asks about the names taken in its
+    /// destination first, on the job's thread, so nothing lands on a taken name without a
+    /// decision; names the user settled before Continue, still as they were, aren't asked again.
+    pub(crate) fn continue_admin(&mut self, job: u64, cx: &mut Context<Self>) {
+        if let Some((op, progress, answers)) = OpCenter::continue_admin(cx, job) {
+            self.run_elevated(op, Some((job, progress)), answers, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs `op` as administrator with no card or dialog asking first (tests of what running so
+    /// does: settling names, the engine's run).
+    #[cfg(test)]
+    pub(crate) fn run_elevated_for_test(&mut self, op: FileOp, cx: &mut Context<Self>) {
+        self.run_elevated(op, None, Vec::new(), cx);
     }
 }
 
@@ -127,6 +256,7 @@ mod tests {
     /// the selected items holding a refused path. Items in use, gone or with a path too long
     /// aren't offered: permission doesn't fix them.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn only_access_denied_is_offered_to_run_as_administrator() {
         let op = copy(
             &[r"C:\s\a.txt", r"C:\s\b", r"C:\s\c.txt"],

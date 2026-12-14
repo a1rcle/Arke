@@ -1,0 +1,646 @@
+Arke: the Linux side of gpui-pre's clipboard types and activation token. Clipboard: X11 follows who owns CLIPBOARD through XFixes and reads the new owner's TARGETS on a short-lived thread; Wayland counts each selection offer that isn't its own and serves every type written; a write that can't take the clipboard (no focus or input serial) now fails instead of marking the clipboard as Arke's. Activation: Wayland keeps the token and uses it for the next activation instead of asking for one, which comes without focus; X11 has nothing to do with it.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 8166df3a4e7ef05e351edabf9e6561d3aba09256..091dae3bb3e9f22e1fe6dcd786079c442671e1c8 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -249,6 +249,7 @@ features = [
+     "resource_manager",
+     "sync",
+     "dri3",
++    "xfixes",
+ ]
+ optional = true
+ 
+diff --git a/src/linux/display_connection.rs b/src/linux/display_connection.rs
+index d7849d0c4a1f3490b4c0b8e22785dc0f3dad0618..4c0e377fef19da847b609913250a495a95156c35 100644
+--- a/src/linux/display_connection.rs
++++ b/src/linux/display_connection.rs
+@@ -114,6 +114,12 @@ impl DisplayConnection {
+         dispatch!(self, connection => Some(connection.graphical_environment()), headless => None)
+     }
+ 
++    /// Arke: keeps `token` for the next window opened or activated to take focus with. Headless
++    /// windows take no focus.
++    pub(crate) fn set_activation_token(&self, token: String) {
++        dispatch!(self, connection => connection.set_activation_token(token), headless => ())
++    }
++
+     pub(crate) fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
+         dispatch!(
+             self,
+@@ -190,6 +196,33 @@ impl DisplayConnection {
+         dispatch!(self, connection => connection.read_from_clipboard(), headless => None)
+     }
+ 
++    pub(crate) fn write_mime_types_to_clipboard(
++        &self,
++        data: Vec<(String, Vec<u8>)>,
++    ) -> anyhow::Result<()> {
++        dispatch!(
++            self,
++            connection => connection.write_mime_types_to_clipboard(data),
++            headless => Err(anyhow::anyhow!("no clipboard while headless"))
++        )
++    }
++
++    pub(crate) fn clipboard_mime_types(&self) -> Vec<String> {
++        dispatch!(self, connection => connection.clipboard_mime_types(), headless => Vec::new())
++    }
++
++    pub(crate) fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
++        dispatch!(
++            self,
++            connection => connection.read_mime_type_from_clipboard(mime_type),
++            headless => None
++        )
++    }
++
++    pub(crate) fn clipboard_change_count(&self) -> u32 {
++        dispatch!(self, connection => connection.clipboard_change_count(), headless => 0)
++    }
++
+     #[cfg(any(feature = "wayland", feature = "x11"))]
+     pub(crate) fn window_identifier(
+         &self,
+diff --git a/src/linux/platform.rs b/src/linux/platform.rs
+index c9bbd2defd8f37c2a5f1d01928828ec11cf4e133..a9d8c423a0d395d1b4edd3035da51fdc77f0be8f 100644
+--- a/src/linux/platform.rs
++++ b/src/linux/platform.rs
+@@ -700,6 +700,10 @@ impl Platform for LinuxPlatform {
+         self.connection.borrow().graphical_environment()
+     }
+ 
++    fn set_activation_token(&self, token: String) {
++        self.connection.borrow().set_activation_token(token);
++    }
++
+     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
+         use std::os::unix::process::CommandExt as _;
+ 
+@@ -1174,6 +1178,24 @@ impl Platform for LinuxPlatform {
+         self.connection.borrow().read_from_clipboard()
+     }
+ 
++    fn write_mime_types_to_clipboard(&self, data: Vec<(String, Vec<u8>)>) -> Result<()> {
++        self.connection.borrow().write_mime_types_to_clipboard(data)
++    }
++
++    fn clipboard_mime_types(&self) -> Vec<String> {
++        self.connection.borrow().clipboard_mime_types()
++    }
++
++    fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
++        self.connection
++            .borrow()
++            .read_mime_type_from_clipboard(mime_type)
++    }
++
++    fn clipboard_change_count(&self) -> u32 {
++        self.connection.borrow().clipboard_change_count()
++    }
++
+     fn add_recent_document(&self, _path: &Path) {}
+ }
+ 
+diff --git a/src/linux/wayland/client.rs b/src/linux/wayland/client.rs
+index d80663486e2f5f768a8ddcf2f6cb3fb81f21237e..979ae9af2efe990b9f4a2533f5cde115c9066de4 100644
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -716,6 +716,14 @@ impl WaylandClientStatePtr {
+             .activation_context()
+     }
+ 
++    /// Arke: takes the token kept for the next window to take focus with
++    /// (`WaylandConnection::set_activation_token`, or the startup one no window used), if any.
++    pub fn take_activation_token(&self) -> Option<String> {
++        let client = self.0.upgrade()?;
++        let mut state = client.try_borrow_mut().ok()?;
++        state.startup_activation_token.take()
++    }
++
+     pub fn start_external_drag(
+         &self,
+         surface: &wl_surface::WlSurface,
+@@ -1297,6 +1305,12 @@ impl WaylandConnection {
+     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
+         self.0.borrow().graphical_environment.clone()
+     }
++
++    /// Arke: keeps `token` for the next toplevel window opened (as the startup token is) or
++    /// activated to take focus with.
++    pub(crate) fn set_activation_token(&self, token: String) {
++        self.0.borrow_mut().startup_activation_token = Some(token);
++    }
+ }
+ 
+ impl WaylandConnection {
+@@ -1528,13 +1542,13 @@ impl WaylandConnection {
+             return;
+         };
+         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
+-            state.clipboard.set(item);
+             let Some(serial) = state.serial_tracker.selection_serial() else {
+                 log::warn!(
+                     "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
+                 );
+                 return;
+             };
++            state.clipboard.set(item);
+             let data_source = data_device_manager
+                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+             for mime_type in TEXT_MIME_TYPES {
+@@ -1545,6 +1559,47 @@ impl WaylandConnection {
+         }
+     }
+ 
++    pub(crate) fn write_mime_types_to_clipboard(
++        &self,
++        data: Vec<(String, Vec<u8>)>,
++    ) -> anyhow::Result<()> {
++        let mut state = self.0.borrow_mut();
++        let (Some(data_device_manager), Some(data_device)) = (
++            state.globals.data_device_manager.clone(),
++            state.data_device.clone(),
++        ) else {
++            anyhow::bail!("the compositor has no clipboard");
++        };
++        // Only a program with the focus may take the clipboard.
++        if state.mouse_focused_window.is_none() && state.keyboard_focused_window.is_none() {
++            anyhow::bail!("no window has the focus");
++        }
++        let Some(serial) = state.serial_tracker.selection_serial() else {
++            anyhow::bail!("no keyboard or pointer press serial has been received");
++        };
++        let data_source =
++            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
++        for (mime_type, _) in &data {
++            data_source.offer(mime_type.clone());
++        }
++        data_source.offer(state.clipboard.self_mime());
++        state.clipboard.set_mime_types(data);
++        data_device.set_selection(Some(&data_source), serial.as_raw());
++        Ok(())
++    }
++
++    pub(crate) fn clipboard_mime_types(&self) -> Vec<String> {
++        self.0.borrow().clipboard.mime_types()
++    }
++
++    pub(crate) fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
++        self.0.borrow().clipboard.read_mime_type(mime_type)
++    }
++
++    pub(crate) fn clipboard_change_count(&self) -> u32 {
++        self.0.borrow().clipboard.change_count()
++    }
++
+     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+         self.0.borrow_mut().clipboard.read_primary()
+     }
+diff --git a/src/linux/wayland/clipboard.rs b/src/linux/wayland/clipboard.rs
+index 86dc7da97b97834acc32206b4b31b143b77b4967..34d7fb1737b1a7952b0fd8c1b1b21444bd0736a5 100644
+--- a/src/linux/wayland/clipboard.rs
++++ b/src/linux/wayland/clipboard.rs
+@@ -29,6 +29,12 @@ pub(crate) struct Clipboard {
+     // Internal clipboard
+     contents: Option<ClipboardItem>,
+     primary_contents: Option<ClipboardItem>,
++    // Data in named MIME types, offered instead of `contents`' text when there is any
++    mime_contents: Vec<(String, Vec<u8>)>,
++    // Written by us, and the compositor hasn't sent the offer for it yet
++    awaiting_own_offer: bool,
++    // Bumped on every change of the clipboard's content
++    change_count: u32,
+ 
+     // External clipboard
+     cached_read: Option<ClipboardItem>,
+@@ -144,6 +150,9 @@ impl Clipboard {
+ 
+             contents: None,
+             primary_contents: None,
++            mime_contents: Vec::new(),
++            awaiting_own_offer: false,
++            change_count: 0,
+ 
+             cached_read: None,
+             current_offer: None,
+@@ -154,6 +163,75 @@ impl Clipboard {
+ 
+     pub fn set(&mut self, item: ClipboardItem) {
+         self.contents = Some(item);
++        self.mime_contents.clear();
++        self.awaiting_own_offer = true;
++        self.change_count = self.change_count.wrapping_add(1);
++    }
++
++    /// Sets data in named MIME types; its text, if any, is also what [`Self::read`] returns.
++    pub fn set_mime_types(&mut self, data: Vec<(String, Vec<u8>)>) {
++        self.contents = data
++            .iter()
++            .find(|(mime_type, _)| ALLOWED_TEXT_MIME_TYPES.contains(&mime_type.as_str()))
++            .map(|(_, bytes)| {
++                ClipboardItem::new_string(String::from_utf8_lossy(bytes).into_owned())
++            });
++        self.mime_contents = data;
++        self.awaiting_own_offer = true;
++        self.change_count = self.change_count.wrapping_add(1);
++    }
++
++    /// Whether the clipboard holds what this program put there.
++    fn holds_own(&self) -> bool {
++        self.awaiting_own_offer
++            || self
++                .current_offer
++                .as_ref()
++                .is_some_and(|offer| offer.has_mime_type(&self.self_mime))
++    }
++
++    /// The MIME types the clipboard's content is offered in.
++    pub fn mime_types(&self) -> Vec<String> {
++        if self.awaiting_own_offer {
++            if self.mime_contents.is_empty() {
++                return TEXT_MIME_TYPES.iter().map(|t| t.to_string()).collect();
++            }
++            return self.mime_contents.iter().map(|(t, _)| t.clone()).collect();
++        }
++        let Some(offer) = self.current_offer.as_ref() else {
++            return Vec::new();
++        };
++        offer
++            .mime_types
++            .iter()
++            .filter(|mime_type| **mime_type != self.self_mime)
++            .cloned()
++            .collect()
++    }
++
++    /// The clipboard's content as `mime_type`. Ours is answered from memory: a read through the
++    /// compositor would wait on this very thread.
++    pub fn read_mime_type(&self, mime_type: &str) -> Option<Vec<u8>> {
++        if self.holds_own() {
++            if self.mime_contents.is_empty() && TEXT_MIME_TYPES.contains(&mime_type) {
++                let text = self.contents.as_ref().and_then(|item| item.text())?;
++                return Some(text.into_bytes());
++            }
++            return self
++                .mime_contents
++                .iter()
++                .find(|(t, _)| t == mime_type)
++                .map(|(_, bytes)| bytes.clone());
++        }
++        let offer = self.current_offer.as_ref()?;
++        if !offer.has_mime_type(mime_type) {
++            return None;
++        }
++        offer.read_bytes(&self.connection, mime_type)
++    }
++
++    pub fn change_count(&self) -> u32 {
++        self.change_count
+     }
+ 
+     pub fn set_primary(&mut self, item: ClipboardItem) {
+@@ -161,6 +239,15 @@ impl Clipboard {
+     }
+ 
+     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
++        // Our own content coming back changes nothing: `set` already counted it. Any other offer
++        // is a change, also the same content offered again as a window gets the focus back.
++        let own = data_offer
++            .as_ref()
++            .is_some_and(|offer| offer.has_mime_type(&self.self_mime));
++        if !own {
++            self.change_count = self.change_count.wrapping_add(1);
++        }
++        self.awaiting_own_offer = false;
+         self.cached_read = None;
+         self.current_offer = data_offer;
+     }
+@@ -174,8 +261,10 @@ impl Clipboard {
+         self.self_mime.clone()
+     }
+ 
+-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
+-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
++    pub fn send(&self, mime_type: String, fd: OwnedFd) {
++        if let Some((_, bytes)) = self.mime_contents.iter().find(|(t, _)| *t == mime_type) {
++            self.send_bytes(fd, bytes.clone());
++        } else if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+             self.send_bytes(fd, text.as_bytes().to_owned());
+         }
+     }
+diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+index d533e740568c0340af2ea93105dbb7b939390840..28f17ea58124dcd7ceb347616b269ebc964b7994 100644
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -2080,6 +2080,14 @@ impl PlatformWindow for WaylandWindow {
+             return;
+         }
+         let state = self.borrow();
++        // Arke: a token another process passed on (`App::set_activation_token`) comes from a
++        // user action, so it lets the window take focus where one requested now wouldn't.
++        if let Some(activation) = &state.globals.activation
++            && let Some(token) = state.client.take_activation_token()
++        {
++            activation.activate(token, &state.surface);
++            return;
++        }
+         if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+         {
+             let token = activation.get_activation_token(
+diff --git a/src/linux/x11/client.rs b/src/linux/x11/client.rs
+index 7bdb2f0bc635117a4d9599369275c0dd0799b856..8b3899765d470f533b4f04666b15ef1f947bfe9e 100644
+--- a/src/linux/x11/client.rs
++++ b/src/linux/x11/client.rs
+@@ -649,6 +649,10 @@ impl X11Client {
+         self.0.borrow().graphical_environment.clone()
+     }
+ 
++    /// Arke: X11 has no activation tokens; its startup notification (`DESKTOP_STARTUP_ID`)
++    /// isn't implemented, so the token is dropped.
++    pub(crate) fn set_activation_token(&self, _token: String) {}
++
+     pub fn process_x11_events(
+         &self,
+         xcb_connection: &XCBConnection,
+@@ -1868,6 +1872,40 @@ impl X11Client {
+         state.clipboard_item.replace(item);
+     }
+ 
++    pub(crate) fn write_mime_types_to_clipboard(
++        &self,
++        data: Vec<(String, Vec<u8>)>,
++    ) -> anyhow::Result<()> {
++        let mut state = self.0.borrow_mut();
++        // What `read_from_clipboard` returns while the clipboard is ours.
++        let text = data
++            .iter()
++            .find(|(mime_type, _)| {
++                mime_type == "UTF8_STRING" || mime_type == "text/plain;charset=utf-8"
++            })
++            .map(|(_, bytes)| {
++                gpui::ClipboardItem::new_string(String::from_utf8_lossy(bytes).into_owned())
++            });
++        state
++            .clipboard
++            .set_mime_types(data)
++            .map_err(|err| anyhow::anyhow!("X11: Failed to write to clipboard: {err}"))?;
++        state.clipboard_item = text;
++        Ok(())
++    }
++
++    pub(crate) fn clipboard_mime_types(&self) -> Vec<String> {
++        self.0.borrow().clipboard.mime_types()
++    }
++
++    pub(crate) fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
++        self.0.borrow().clipboard.read_mime_type(mime_type)
++    }
++
++    pub(crate) fn clipboard_change_count(&self) -> u32 {
++        self.0.borrow().clipboard.change_count()
++    }
++
+     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
+         let state = self.0.borrow_mut();
+         state
+diff --git a/src/linux/x11/clipboard.rs b/src/linux/x11/clipboard.rs
+index 18b25ed3101b802b64f675a67ca6b950cc264979..99f45279414dabe44ad51c304d227e3d441d15bf 100644
+--- a/src/linux/x11/clipboard.rs
++++ b/src/linux/x11/clipboard.rs
+@@ -24,7 +24,7 @@ use std::{
+     collections::{HashMap, hash_map::Entry},
+     sync::{
+         Arc,
+-        atomic::{AtomicBool, Ordering},
++        atomic::{AtomicBool, AtomicU32, Ordering},
+     },
+     thread::JoinHandle,
+     thread_local,
+@@ -37,6 +37,7 @@ use x11rb::{
+     connection::Connection,
+     protocol::{
+         Event,
++        xfixes::{ConnectionExt as _, SelectionEventMask},
+         xproto::{
+             Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
+             PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+@@ -139,6 +140,15 @@ struct Inner {
+     handover_cv: Condvar,
+ 
+     serve_stopped: AtomicBool,
++
++    /// Bumped on every change of the CLIPBOARD selection's content (ours as we write it, other
++    /// programs' once their TARGETS are known).
++    clipboard_changes: AtomicU32,
++    /// Bumped on every new owner of the CLIPBOARD selection, so a slow TARGETS read that a newer
++    /// owner overtook is dropped.
++    clipboard_owners: AtomicU32,
++    /// The targets another program offers the CLIPBOARD selection in, by name.
++    clipboard_targets: Mutex<Vec<String>>,
+ }
+ 
+ impl XContext {
+@@ -217,6 +227,30 @@ impl Inner {
+             .reply()
+             .map_err(into_unknown)?;
+ 
++        // Told of every new owner of the clipboard, to know when its content changes. Without
++        // XFixes only our own writes count as changes.
++        let watched = server
++            .conn
++            .xfixes_query_version(5, 0)
++            .map_err(into_unknown)
++            .and_then(|cookie| cookie.reply().map_err(into_unknown))
++            .and_then(|_| {
++                server
++                    .conn
++                    .xfixes_select_selection_input(
++                        server.win_id,
++                        atoms.CLIPBOARD,
++                        SelectionEventMask::SET_SELECTION_OWNER
++                            | SelectionEventMask::SELECTION_WINDOW_DESTROY
++                            | SelectionEventMask::SELECTION_CLIENT_CLOSE,
++                    )
++                    .map_err(into_unknown)
++            })
++            .and_then(|_| server.conn.flush().map_err(into_unknown));
++        if let Err(error) = watched {
++            log::info!("Not watching the clipboard's owner: {error}");
++        }
++
+         Ok(Self {
+             display: display.to_owned(),
+             server,
+@@ -227,6 +261,9 @@ impl Inner {
+             handover_state: Mutex::new(ManagerHandoverState::Idle),
+             handover_cv: Condvar::new(),
+             serve_stopped: AtomicBool::new(false),
++            clipboard_changes: AtomicU32::new(0),
++            clipboard_owners: AtomicU32::new(0),
++            clipboard_targets: Mutex::new(Vec::new()),
+         })
+     }
+ 
+@@ -253,6 +290,10 @@ impl Inner {
+ 
+         self.server.conn.flush().map_err(into_unknown)?;
+ 
++        if matches!(selection, ClipboardKind::Clipboard) {
++            self.clipboard_changes.fetch_add(1, Ordering::AcqRel);
++        }
++
+         // Just setting the data, and the `serve_requests` will take care of the rest.
+         let selection = self.selection_of(selection);
+         let mut data_guard = selection.data.write();
+@@ -832,6 +873,62 @@ impl Inner {
+             "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
+         ))
+     }
++
++    /// The CLIPBOARD selection has a new owner (`NONE` when it has none). Another program's
++    /// targets are asked for on a thread of their own, as its answer may be slow, and the change
++    /// is counted once they are known.
++    fn clipboard_owner_changed(self: &Arc<Self>, owner: u32) {
++        let generation = self.clipboard_owners.fetch_add(1, Ordering::AcqRel) + 1;
++        if owner == self.server.win_id {
++            // Our own write, counted as it was made.
++            return;
++        }
++        if owner == NONE {
++            self.clipboard_targets.lock().clear();
++            self.clipboard_changes.fetch_add(1, Ordering::AcqRel);
++            return;
++        }
++        let inner = Arc::clone(self);
++        let spawned = std::thread::Builder::new()
++            .name("Clipboard targets".to_owned())
++            .spawn(move || {
++                let targets = XContext::new(&inner.display)
++                    .and_then(|reader| {
++                        inner.read_single(&reader, ClipboardKind::Clipboard, inner.atoms.TARGETS)
++                    })
++                    .map(|data| {
++                        Self::parse_formats(&data.bytes)
++                            .into_iter()
++                            .map(|atom| inner.atom_name(atom).to_owned())
++                            .collect::<Vec<_>>()
++                    })
++                    .unwrap_or_else(|err| {
++                        log::trace!("Clipboard TARGETS query failed with {err:?}");
++                        Vec::new()
++                    });
++                let mut cached = inner.clipboard_targets.lock();
++                if inner.clipboard_owners.load(Ordering::Acquire) == generation {
++                    *cached = targets;
++                    inner.clipboard_changes.fetch_add(1, Ordering::AcqRel);
++                }
++            });
++        if let Err(error) = spawned {
++            log::error!("Failed to read the clipboard's targets: {error}");
++        }
++    }
++
++    /// The names of the targets the CLIPBOARD selection is offered in.
++    fn clipboard_target_names(&self) -> Vec<String> {
++        if !self.is_owner(ClipboardKind::Clipboard).unwrap_or(false) {
++            return self.clipboard_targets.lock().clone();
++        }
++        let data_list = self.clipboard.data.read();
++        data_list
++            .iter()
++            .flatten()
++            .map(|data| self.atom_name(data.format).to_owned())
++            .collect()
++    }
+ }
+ 
+ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
+@@ -940,6 +1037,11 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
+                     }
+                 }
+             }
++            Event::XfixesSelectionNotify(event) => {
++                if event.selection == context.atoms.CLIPBOARD {
++                    context.clipboard_owner_changed(event.owner);
++                }
++            }
+             _event => {
+                 // May be useful for debugging but nothing else really.
+                 //log::trace!("Received unwanted event: {:?}", event);
+@@ -978,6 +1080,16 @@ impl Clipboard {
+             inner: Arc::clone(&ctx),
+             server_handle: join_handle,
+         });
++        // What another program put on the clipboard before it was watched.
++        if let Some(owner) = ctx
++            .server
++            .conn
++            .get_selection_owner(ctx.atoms.CLIPBOARD)
++            .ok()
++            .and_then(|cookie| cookie.reply().ok())
++        {
++            ctx.clipboard_owner_changed(owner.owner);
++        }
+         Ok(Self { inner: ctx })
+     }
+ 
+@@ -1075,6 +1187,57 @@ impl Clipboard {
+     pub fn is_owner(&self, selection: ClipboardKind) -> bool {
+         self.inner.is_owner(selection).unwrap_or(false)
+     }
++
++    /// The atom named `name`; `None` when it can't be had, or with `only_if_exists` when no
++    /// program has made it yet (so none offers data under it).
++    fn atom(&self, name: &str, only_if_exists: bool) -> Option<Atom> {
++        let atom = self
++            .inner
++            .server
++            .conn
++            .intern_atom(only_if_exists, name.as_bytes())
++            .ok()?
++            .reply()
++            .ok()?
++            .atom;
++        (atom != NONE).then_some(atom)
++    }
++
++    /// Takes the CLIPBOARD selection with data in named MIME types (also target names, like
++    /// `UTF8_STRING`).
++    pub(crate) fn set_mime_types(&self, data: Vec<(String, Vec<u8>)>) -> Result<()> {
++        let mut entries = Vec::with_capacity(data.len());
++        for (mime_type, bytes) in data {
++            let format = self
++                .atom(&mime_type, false)
++                .ok_or_else(|| Error::unknown(format!("no atom for {mime_type}")))?;
++            entries.push(ClipboardData { bytes, format });
++        }
++        self.inner
++            .write(entries, ClipboardKind::Clipboard, WaitConfig::None)
++    }
++
++    /// The MIME types (target names) the CLIPBOARD selection is offered in.
++    pub(crate) fn mime_types(&self) -> Vec<String> {
++        self.inner.clipboard_target_names()
++    }
++
++    /// The CLIPBOARD selection's content as `mime_type`.
++    pub(crate) fn read_mime_type(&self, mime_type: &str) -> Option<Vec<u8>> {
++        let format = self.atom(mime_type, true)?;
++        match self.inner.read(&[format], ClipboardKind::Clipboard) {
++            Ok(data) => Some(data.bytes),
++            Err(err) => {
++                log::debug!("X11: Failed to read {mime_type} from the clipboard: {err}");
++                None
++            }
++        }
++    }
++
++    /// A number that changes whenever the CLIPBOARD selection's content does.
++    pub(crate) fn change_count(&self) -> u32 {
++        self.inner.clipboard_changes.load(Ordering::Acquire)
++    }
+ }
+ 
+ impl Drop for Clipboard {

@@ -10,6 +10,7 @@ I'm not accepting pull requests right now; they are closed automatically. Arke i
 project, and I want to be able to stand behind every line in it: understand it, test it on my own
 machine, and keep the same standard everywhere. Reviewing outside code properly takes me longer
 than writing it, and it's hard to tell whether a contributor understands the code they're sending.
+I plan to open them around 1.0.
 
 What helps most is an issue: a bug with the steps to reproduce it (Settings › About › Report a
 problem copies the version and the recent log for you), or an idea with what you are trying to do.
@@ -47,14 +48,18 @@ Ground rules for the code:
   threads and report back.
 - The registry is only written by the opt-in "Open folders in Arke" setting, only under
   `HKEY_CURRENT_USER\Software\Classes`, through `arke_core::folder_handler` (previous values
-  backed up and restored exactly when the setting is turned off). Tests use the in-memory
+  backed up and restored exactly when the setting is turned off). The one exception is Arke's
+  COM class for programs running as administrator, under `HKEY_LOCAL_MACHINE\Software\Classes`
+  (`arke_core::folder_handler::machine`), written and removed only by a short elevated run of the
+  exe the user approved (`--register-elevated`, `--unregister-elevated`). Tests use the in-memory
   registry, never the real one. The optional index service is installed only when the user asks,
   with administrator approval (the Service Control Manager then records it under
   `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services`).
 - Third-party shell extensions are never loaded into the Arke process; the Windows context
   menu is read in a separate `--shell-host` process.
-- UI text lives in `crates/app/locales/app.yml` and `crates/core/locales/core.yml`
-  (English, Traditional Chinese and Simplified Chinese).
+- UI text lives in `crates/app/locales/*.yml` (split by topic: settings, menus, operations,
+  browse, workspace, first_run, network), `crates/core/locales/core.yml` and
+  `crates/remote/locales/remote.yml`, every key in every language Arke ships.
 - Anything Arke leaves on the system outside its own folders (a shortcut, a Credential Manager
   entry, the jump list, the search service) must also be undone by "Remove Arke from this PC"
   (`crates/app/src/uninstall.rs`). Try `arke --uninstall` only on a copy of the exe with
@@ -63,7 +68,7 @@ Ground rules for the code:
 - "Report a problem" passes the log through `arke_core::scrub`, which hides the profile folder,
   account, computer and server names. Still never log passwords or file contents.
 - Tests must not touch real user files; use `FakeFs` or a temp directory made with the `tempfile` crate (`tempfile::tempdir()`, deleted on drop, also when a test panics), not a name of your own under `%TEMP%`.
-- Files under `%APPDATA%\Arke` and `%LOCALAPPDATA%\Arke` are located only through `crates/platform/src/paths.rs`.
+- Files under `%APPDATA%\Arke` and `%LOCALAPPDATA%\Arke` (and their XDG counterparts) are located only through `crates/platform/src/paths.rs`.
 - Calls into the operating system go in `crates/platform` (arke-platform), one module per system
   (`windows` so far). It never depends on arke-app or GPUI: what it needs of the app (settings,
   translated words, the version) is passed in, and the text users see for its errors is the app's
@@ -131,4 +136,8 @@ allowlist); the exe embeds it for Settings › About › Licenses. `cargo xtask 
 that step; commit the file when dependencies change.
 ARM64 needs the MSVC ARM64 build tools; `--arch x64` builds only x64. `cargo xtask publish <channel>` uploads to the repo in
 `release.toml` and needs `GITHUB_TOKEN`; with `--prebuilt` it uploads what is already in `dist/`
-instead of building.
+instead of building. Each published file has a `.sha256` and a minisign `.minisig` (signed with
+`MINISIGN_SECRET_KEY`; the public key is in `crates/app/src/update_sig.rs`), and a stable release's
+copies under names without the version (`arke.exe`, `arke-arm64.exe`, `arke-setup.exe`,
+`arke-arm64-setup.exe`, the README's download links) have their own `.sha256` and `.minisig`, so a
+download through those links can be verified too (`minisign -Vm arke.exe -P <public key>`).

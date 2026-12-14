@@ -24,7 +24,9 @@
 //!   (Quick Look switches sheets), PowerPoint's embedded thumbnail and every slide's text in the
 //!   pane, slide text cards in Quick Look (page keys turn slides). Parsed by Arke itself; no
 //!   Office or preview handlers.
-//! - Anything else: large icon and details.
+//! - Anything else: large icon and details. The icon is the list's for it, as in File Explorer
+//!   (#1138): a program's own, or Windows' for a type Arke has no icon for, asked of the shared
+//!   media cache at the preview's size.
 //!
 //! Quick Look is a card over the dimmed window, sized from the window: a title bar (name, details,
 //! Open, Open with, Close), the content on a stage (images and PDF pages edge to edge, text like an
@@ -33,13 +35,17 @@
 //! Reading and decoding run on background threads. Fast cursor movement is debounced and stale
 //! results dropped.
 //!
+//! The text of text files, Markdown, Word documents and slides can be selected with the mouse and
+//! copied with Ctrl+C or a right click (`preview/select.rs`, #273). The pane's details can be
+//! folded away so the preview takes their room (#180).
+//!
 //! The preview is an entity of its own (`preview/pane.rs`), which each pane (`Explorer`) holds:
 //! it keeps the item on screen and its reads (`preview/load.rs`), draws the side pane and Quick
 //! Look (`preview/quick_look.rs`, zoom in `preview/zoom.rs`), and redraws on its own when a read
 //! lands. This file is the pane's side: which item to show, Quick Look opening and closing, the
 //! pane's edge, and a multiple selection's summary.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,19 +65,22 @@ use rust_i18n::t;
 use super::{AppEvent, Explorer, kind_icon, spawn_thread};
 use office::{SlidesView, WorkbookView};
 
+mod folder_total;
 mod load;
 mod office;
 mod pane;
 mod pdf_pane;
 mod quick_look;
+mod select;
 mod text;
 mod video;
 mod zoom;
 use crate::splitter::{DragEnd, Splitter};
 use crate::theme;
 pub(super) use pane::preview_frame;
-pub(crate) use pane::{PreviewEvent, PreviewPane, PreviewProps};
+pub(crate) use pane::{PreviewEvent, PreviewIcon, PreviewPane, PreviewProps};
 pub(crate) use pdf_pane::RenderedPage;
+pub(super) use select::{TextSelect, select_runs, text_piece};
 use text::TextHead;
 #[cfg(test)]
 pub(crate) use text::take_built_rows_for_test;
@@ -202,8 +211,9 @@ pub(crate) enum PreviewBody {
     Gzip(GzipInner),
     /// A rendered PDF page
     Pdf(PdfView),
-    /// Markdown, parsed
-    Markdown(Arc<arke_core::markdown::Doc>),
+    /// Markdown, parsed, and the pictures in it that were read from its folder (#554), keyed by
+    /// the source as written; they arrive after the text.
+    Markdown(Arc<arke_core::markdown::Doc>, MdImages),
     /// Archive contents
     Archive(Arc<ArchiveListing>),
     /// Folder contents (folders first, natural name order) and total count
@@ -225,6 +235,18 @@ pub(crate) enum PreviewBody {
     /// a RAR reader), so it doesn't look like an empty preview
     Unreadable(SharedString),
 }
+
+/// A picture a Markdown file shows from its own folder, decoded.
+#[derive(Clone)]
+pub(crate) struct MdImage {
+    pub(crate) image: Arc<RenderImage>,
+    /// Size shown at most (the decoded picture's, which is the file's unless it was shrunk)
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// The pictures of a Markdown preview by source; one that isn't here shows its description.
+pub(crate) type MdImages = Arc<std::collections::HashMap<String, MdImage>>;
 
 /// What a plain `.gz` file holds.
 #[derive(Clone, Debug)]
@@ -363,6 +385,36 @@ pub(crate) struct QuickLook {
     pub(crate) closing: Option<crate::motion::Leaving<()>>,
 }
 
+/// How long the selection rests before the external preview program is told about it, so that
+/// arrowing through a folder sends one message, not one per item.
+const EXTERNAL_SWITCH_DELAY: Duration = Duration::from_millis(120);
+
+/// The external preview program's preview, as Arke believes it to be: it can't ask the program,
+/// and the program closes its own preview by Esc, so this is only what Arke sent (Space toggles).
+#[derive(Default)]
+pub(crate) struct ExternalLook {
+    /// Open: the item Arke last told the program about.
+    pub(crate) told: Option<PathBuf>,
+    /// The item the selection rests on now, once the pause is over (the timer sends it).
+    wanted: Option<PathBuf>,
+    /// Counts the selection changes, so that only the last pause sends.
+    changes: u64,
+}
+
+impl ExternalLook {
+    /// Space went to the program: the toggle opens its preview, or closes the one it showed.
+    fn toggled(&mut self, item: PathBuf) {
+        *self = if self.told.is_some() {
+            Self::default()
+        } else {
+            Self {
+                told: Some(item),
+                ..Self::default()
+            }
+        };
+    }
+}
+
 /// The preview pane's left edge, which the pane drags (in the column view it is the current
 /// folder column's divider; in a split tab, the shared preview's edge).
 #[derive(Default)]
@@ -426,19 +478,77 @@ impl Explorer {
             show_hidden: self.display.show_hidden,
             sort: self.sort,
             position: (self.current_cursor(), self.list_len()),
+            icon: PreviewIcon::default(),
         }
     }
 
-    /// Hands the preview this pane's state; it redraws only if that changed.
+    /// Hands the preview this pane's state; it redraws only if that changed. The item's icon is
+    /// asked for while drawing ([`Self::sync_preview`]): here the one handed over last stays.
     pub(super) fn push_preview_props(&mut self, cx: &mut Context<Self>) {
-        let props = self.preview_props();
+        let mut props = self.preview_props();
+        props.icon = self.preview.read(cx).props.icon.clone();
         self.preview.update(cx, |p, cx| p.set_props(props, cx));
+    }
+
+    /// The icon the side preview shows for an item it has nothing to preview of (#1138): what the
+    /// list draws for it, at the preview's size. A program shows its own icon as in File
+    /// Explorer, a file Arke's icon for its type, which wears the default app's. Asked of the
+    /// shared media cache after the list's own pictures (read on the icon thread, kept by size),
+    /// only while such an item is shown.
+    fn preview_icon(&mut self, cx: &mut Context<Self>) -> PreviewIcon {
+        if self.quick_look.open || !(self.preview_shown() || self.hosts_shared_preview()) {
+            return PreviewIcon::default();
+        }
+        let Some((path, entry)) = self
+            .preview
+            .read(cx)
+            .preview
+            .as_ref()
+            .filter(|p| matches!(p.body, PreviewBody::Nothing) && !p.entry.is_dir_like())
+            .map(|p| (p.path.clone(), p.entry.clone()))
+        else {
+            return PreviewIcon::default();
+        };
+        let Some(dir) = path.parent().map(Path::to_path_buf) else {
+            return PreviewIcon::default();
+        };
+        let px = crate::media::icon_source_px(
+            f32::from(pane::preview_icon_size()),
+            self.measured.ui_scale,
+        );
+        let key = if self.media_ok(&dir, cx) {
+            crate::media::MediaKey::at(path.clone(), &entry, None)
+        } else {
+            crate::media::MediaKey::unread(&dir, &entry, false)
+        };
+        let key = key.map(|k| k.with_icon_px(px));
+        let badge_px = super::view::cells::app_badge_side(pane::nothing_icon_size())
+            .map(|side| crate::media::icon_source_px(f32::from(side), self.measured.ui_scale));
+        let badge = badge_px
+            .filter(|_| key.is_none())
+            .and_then(|px| crate::media::MediaKey::app_badge(&entry, px));
+        let wanted: Vec<crate::media::MediaKey> = key.iter().chain(&badge).cloned().collect();
+        if wanted.is_empty() {
+            return PreviewIcon::default();
+        }
+        let view = cx.entity_id();
+        self.media.update(cx, |m, cx| m.want_side(view, wanted, cx));
+        let media = self.media.read(cx);
+        PreviewIcon {
+            image: key.as_ref().and_then(|k| media.get(k)),
+            badge: badge.as_ref().and_then(|k| media.get(k)),
+            path: Some(path),
+        }
     }
 
     /// Called on every render: when the preview is open and the cursor moved to another item,
     /// the preview reads it.
     pub(super) fn sync_preview(&mut self, cx: &mut Context<Self>) {
-        self.push_preview_props(cx);
+        let mut props = self.preview_props();
+        // Asked of the media cache while drawing, with the list's own pictures.
+        props.icon = self.preview_icon(cx);
+        self.preview.update(cx, |p, cx| p.set_props(props, cx));
+        self.follow_external_preview(cx);
         if !(self.quick_look.open || self.preview_shown() || self.hosts_shared_preview()) {
             return;
         }
@@ -477,12 +587,14 @@ impl Explorer {
             }
             PreviewEvent::OpenWith(path) => self.choose_app(path.clone(), window),
             PreviewEvent::CopyPath { path, is_dir } => {
-                self.copy_paths(&[(path.clone(), *is_dir)]);
+                self.copy_paths(&[(path.clone(), *is_dir)], cx);
             }
             PreviewEvent::Properties { path, is_dir } => {
                 self.open_properties(vec![(path.clone(), *is_dir)], cx);
             }
             PreviewEvent::EnterSelecting { dir, name } => {
+                // From Quick Look's folder list: it closes, the pane shows the folder.
+                self.close_quick_look(cx);
                 self.navigate_selecting(
                     dir.clone(),
                     arke_core::NavKind::New,
@@ -494,7 +606,30 @@ impl Explorer {
             PreviewEvent::CloseLook => self.close_quick_look(cx),
             PreviewEvent::Pressed => self.pressed_preview(window, cx),
             PreviewEvent::SplitMoved => Self::save_preview_split(cx),
+            PreviewEvent::TextMenu { position } => {
+                self.open_preview_text_menu(*position, window, cx);
+            }
         }
+    }
+
+    /// Ctrl+C: the text selected in the preview, while there is some (#273); `false` leaves the
+    /// key to the files.
+    pub(super) fn copy_preview_text(&self, cx: &gpui::App) -> bool {
+        self.preview.read(cx).copy_text()
+    }
+
+    /// The "Show or hide the preview's details" command (#180).
+    #[expect(
+        clippy::unused_self,
+        reason = "an action handler; the choice is the window's, not this pane's"
+    )]
+    pub(super) fn toggle_preview_details(
+        &mut self,
+        _: &super::TogglePreviewDetails,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        pane::toggle_info(cx);
     }
 
     /// Quick Look's previous / next buttons: the item before or after the cursor, as ↑ and ↓ do
@@ -518,6 +653,7 @@ impl Explorer {
     /// Results of the preview's background reads, which come to this pane's channel: handed on
     /// to the preview, which redraws on its own (this pane doesn't).
     pub(super) fn preview_result(&mut self, event: AppEvent, cx: &mut Context<Self>) {
+        let folder_total = matches!(event, AppEvent::PreviewFolderTotal { .. });
         self.preview.update(cx, |p, cx| match event {
             AppEvent::Preview { generation, data } => p.handle_preview(generation, data, cx),
             AppEvent::PanePdfPage(page) => p.handle_pane_pdf_page(page, cx),
@@ -532,11 +668,20 @@ impl Explorer {
                 generation,
                 details,
             } => p.handle_preview_media(generation, details, cx),
+            AppEvent::PreviewImages { generation, images } => {
+                p.handle_preview_images(generation, images, cx);
+            }
             AppEvent::ZoomImage { generation, image } => {
                 p.handle_zoom_image(generation, image, cx);
             }
+            AppEvent::PreviewFolderTotal { generation, total } => {
+                p.handle_folder_total(generation, total, cx);
+            }
             _ => {}
         });
+        if folder_total && let Some((path, bytes)) = self.preview.read(cx).known_folder_total() {
+            self.keep_asked_size(&path, bytes, cx);
+        }
     }
 
     /// Tests: a read of the preview lands with `data`, as one from its thread would.
@@ -561,6 +706,11 @@ impl Explorer {
     ) {
         self.preview
             .update(cx, |p, cx| p.look_zoom_key(steps, window, cx));
+    }
+
+    /// Ctrl+Shift+Enter in Quick Look (see [`PreviewPane::look_open_with_key`]).
+    pub(super) fn look_open_with_key(&mut self, cx: &mut Context<Self>) {
+        self.preview.update(cx, PreviewPane::look_open_with_key);
     }
 
     /// Starts or closes the video Quick Look shows (see [`PreviewPane::sync_video`]).
@@ -619,6 +769,7 @@ impl Explorer {
                 return;
             }
         };
+        self.external_look.toggled(item.clone());
         let shell = Arc::clone(&self.services.shell);
         let (tx, rx) = flume::bounded(1);
         spawn_thread("external-preview", move || {
@@ -630,12 +781,72 @@ impl Explorer {
             };
             log::info!("the external preview program did not start, Quick Look: {err}");
             let _ = this.update(cx, |this, cx| {
+                this.external_look = ExternalLook::default();
                 if !this.quick_look.open {
                     this.toggle_quick_look(cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// While the external preview is open, a selection that moved to another item is told to the
+    /// program, once it rests (the "message on selection change" setting; empty: nothing is
+    /// sent). Called on every render, so it costs nothing while the preview is closed.
+    fn follow_external_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(told) = self.external_look.told.as_ref() else {
+            return;
+        };
+        let store = crate::settings::SettingsStore::global(cx).read(cx);
+        if store.settings.external_preview_switch.trim().is_empty() {
+            return;
+        }
+        let Some((path, _)) = self
+            .item_target(true)
+            .filter(|(path, _)| !arke_core::remote::is_remote(path))
+        else {
+            return;
+        };
+        let look = &self.external_look;
+        if look.wanted.as_ref().unwrap_or(told) == &path {
+            return;
+        }
+        let look = &mut self.external_look;
+        look.wanted = Some(path);
+        look.changes += 1;
+        let change = look.changes;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EXTERNAL_SWITCH_DELAY).await;
+            let _ = this.update(cx, |this, cx| this.send_external_switch(change, cx));
+        })
+        .detach();
+    }
+
+    /// The pause after selection change number `change` is over: tells the external preview
+    /// program, unless the selection moved again (a later pause sends) or the preview closed.
+    fn send_external_switch(&mut self, change: u64, cx: &mut Context<Self>) {
+        let look = &mut self.external_look;
+        if look.changes != change || look.told.is_none() {
+            return;
+        }
+        let Some(path) = look.wanted.take() else {
+            return;
+        };
+        if look.told.as_ref() == Some(&path) {
+            return;
+        }
+        look.told = Some(path.clone());
+        let settings = &crate::settings::SettingsStore::global(cx).read(cx).settings;
+        let message = settings.external_preview_switch.clone();
+        let Some(Ok(program)) = crate::external::Preview::parse(&settings.external_preview) else {
+            return;
+        };
+        let shell = Arc::clone(&self.services.shell);
+        spawn_thread("external-preview-switch", move || {
+            if let Err(err) = program.switch(&*shell, &message, &path) {
+                log::debug!("the external preview program wasn't told of the selection: {err}");
+            }
+        });
     }
 
     /// Space: toggle Quick Look. Closing fades the card out; the item (and zoom) stay until the
@@ -927,16 +1138,13 @@ impl Explorer {
         };
         let (files, dirs) = (totals.files, totals.dirs);
         let mut rows: Vec<(String, String)> = Vec::new();
-        if files > 0 {
-            let size = format_size(totals.size.unwrap_or(0));
-            rows.push((
-                t!("preview.total_size").into_owned(),
-                if dirs > 0 {
-                    t!("preview.total_size_files", size = size).into_owned()
-                } else {
-                    size
-                },
-            ));
+        if let Some(size) = totals.size {
+            let mut size = format_size(size);
+            // Folders count once their size is known: how many aren't in it.
+            if totals.uncounted_dirs > 0 {
+                size.push_str(&tn!("sel.left_out", totals.uncounted_dirs));
+            }
+            rows.push((t!("preview.total_size").into_owned(), size));
         }
         if let Some(range) = self.modified_range(totals.modified) {
             rows.push((t!("preview.modified_range").into_owned(), range));
@@ -1003,6 +1211,8 @@ impl PreviewBody {
 
 #[cfg(test)]
 mod code_tests {
+    use std::path::Path;
+
     use super::pane::wrappable_path;
     use super::*;
 
@@ -1056,6 +1266,68 @@ mod code_tests {
         assert_eq!(markdown_lines("a\u{c}b\u{c}c"), "a\nb\nc");
         let long = "line\r".repeat(TEXT_LINES + 10);
         assert_eq!(markdown_lines(&long).lines().count(), TEXT_LINES);
+    }
+
+    /// A PNG of one color.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(width, height, image::Rgba([10, 120, 200, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        bytes
+    }
+
+    /// Markdown pictures (#554): the ones in the folder are decoded; one that is missing, too big
+    /// or not a picture, and any path out of the folder, is left out (it shows its description).
+    #[test]
+    fn markdown_pictures_come_from_the_folder_and_are_limited() {
+        let fs = arke_core::fake::FakeFs::new();
+        // Joined with this system's separator, as the preview joins what the document names.
+        let docs = Path::new("docs");
+        fs.set_content(docs.join("img").join("a.png"), png(8, 6));
+        fs.set_content(docs.join("b.png"), png(4, 4));
+        fs.set_content("up.png", png(4, 4));
+        fs.set_content(r"C:\abs.png", png(4, 4));
+        fs.set_content(docs.join("broken.png"), b"not a picture".to_vec());
+        fs.set_content(
+            docs.join("huge.png"),
+            vec![0; arke_core::filetype::MAX_THUMBNAIL_SOURCE as usize + 1],
+        );
+        let sources: Vec<String> = [
+            "img/a.png",
+            "../up.png",
+            r"C:\abs.png",
+            "//srv/share/n.png",
+            "https://example.com/w.png",
+            "gone.png",
+            "broken.png",
+            "huge.png",
+            "b.png",
+        ]
+        .map(String::from)
+        .to_vec();
+        let found = load::load_markdown_images(&*fs, docs, &sources);
+        let names: Vec<&str> = found.iter().map(|(src, _)| src.as_str()).collect();
+        assert_eq!(names, ["img/a.png", "b.png"]);
+        assert_eq!((found[0].1.width, found[0].1.height), (8, 6));
+    }
+
+    /// A long document reads only so many pictures.
+    #[test]
+    fn markdown_pictures_are_capped() {
+        let fs = arke_core::fake::FakeFs::new();
+        let docs = Path::new("docs");
+        let sources: Vec<String> = (0..load::MD_IMAGES_MAX + 10)
+            .map(|i| {
+                fs.set_content(docs.join(format!("{i}.png")), png(2, 2));
+                format!("{i}.png")
+            })
+            .collect();
+        let found = load::load_markdown_images(&*fs, docs, &sources);
+        assert_eq!(found.len(), load::MD_IMAGES_MAX);
     }
 
     /// A CSV saved with lone CRs (old Mac Excel), or with CRs, VTs, FFs or NELs inside its fields,

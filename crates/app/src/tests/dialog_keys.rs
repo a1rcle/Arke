@@ -39,7 +39,7 @@ fn quick_look_open(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> bool 
 
 fn purged_a() -> [FileOp; 1] {
     [FileOp::Delete {
-        paths: vec![PathBuf::from(r"C:\d\a.txt")],
+        paths: vec![Path::new(r"C:\d").join("a.txt")],
         recycle: false,
     }]
 }

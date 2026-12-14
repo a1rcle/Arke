@@ -1,9 +1,9 @@
 //! Embedded UI icons (simple SVGs drawn for this project).
 //!
 //! Each SVG is a single-color shape; GPUI draws it as a mask and `theme` picks the color.
-//! Multi-color icons are stacked layers: folders and file pages (see `explorer::kind_icon`) and
-//! colored place icons, a tinted fill under the line (see [`Icon::tint_layer`]; the app's
-//! `assets::tinted` draws them).
+//! Multi-color icons are stacked layers: folders (see `explorer::kind_icon`) and colored place
+//! icons, a tinted fill under the line (see [`Icon::tint_layer`]; the app's `assets::tinted` draws
+//! them). File type icons are pictures in full color instead ([`crate::file_art`]).
 
 use std::borrow::Cow;
 
@@ -61,6 +61,9 @@ icons![
     ViewList => "view-list",
     ViewGrid => "view-grid",
     ViewColumns => "view-columns",
+    ViewPhotos => "view-photos",
+    // The List view (#364): names running down a column and on into the next
+    ViewFlow => "view-flow",
     Split => "split",
     Density => "density",
     Preview => "preview",
@@ -87,23 +90,11 @@ icons![
     // File icon layers
     FolderBack => "folder-back",
     FolderFront => "folder-front",
-    PageFill => "page-fill",
     PageLine => "page-line",
-    // Type glyphs on the file page
-    FtImage => "ft-image",
-    FtVideo => "ft-video",
-    FtAudio => "ft-audio",
+    // Glyphs of the preview's details (files' own icons are in `file_art`)
     FtArchive => "ft-archive",
-    FtCode => "ft-code",
-    FtText => "ft-text",
-    FtPdf => "ft-pdf",
-    FtDoc => "ft-doc",
     FtSheet => "ft-sheet",
     FtSlides => "ft-slides",
-    FtApp => "ft-app",
-    FtShortcut => "ft-shortcut",
-    FtFont => "ft-font",
-    FtDisk => "ft-disk",
     // Known folders (favorites tiles)
     KfHome => "kf-home",
     KfUser => "kf-user",
@@ -128,6 +119,14 @@ icons![
     NetDriveFill => "net-drive-fill",
     TerminalFill => "terminal-fill",
     PhoneFill => "phone-fill",
+    // Known folders' glyphs on the folder's front in the file list (#915), solid so they read at
+    // 16 px (`theme::folder_glyph_color`)
+    KfGlyphDesktop => "kf-glyph-desktop",
+    KfGlyphDownload => "kf-glyph-download",
+    KfGlyphDocuments => "kf-glyph-documents",
+    KfGlyphPictures => "kf-glyph-pictures",
+    KfGlyphMusic => "kf-glyph-music",
+    KfGlyphVideos => "kf-glyph-videos",
     // Large folder art (grid, preview): back panel, paper, front flap, lit edge
     FolderLgBack => "folder-lg-back",
     FolderLgPaper => "folder-lg-paper",
@@ -152,8 +151,7 @@ icons![
     Pin => "pin",
     External => "external",
     Open => "open",
-    // "Open with" / "Open with <editor>" when the app's own icon can't be read. Not `FtApp`: that
-    // is a glyph drawn small inside a file page and shrinks to a dot on its own.
+    // "Open with" / "Open with <editor>" when the app's own icon can't be read
     OpenWith => "open-with",
     Zip => "zip",
     EyeOff => "eye-off",
@@ -163,6 +161,13 @@ icons![
     Globe => "globe",
     Power => "power",
     Info => "info",
+    // What only administrators may change (#586)
+    Lock => "lock",
+    // The UAC shield on what runs as administrator, as Windows marks it (#586): a light edge,
+    // then its blue and gold quarters (see `components::uac_shield`)
+    UacShieldBase => "uac-shield-base",
+    UacShieldBlue => "uac-shield-blue",
+    UacShieldGold => "uac-shield-gold",
     History => "history",
     Clock => "clock",
     Calendar => "calendar",
@@ -206,6 +211,20 @@ impl Icon {
             Self::NetDrive => Self::NetDriveFill,
             Self::Terminal => Self::TerminalFill,
             Self::Phone => Self::PhoneFill,
+            _ => return None,
+        })
+    }
+
+    /// The glyph a known folder's place icon wears on the folder's front in the file list
+    /// (#915), if it has one.
+    pub const fn folder_glyph(self) -> Option<Self> {
+        Some(match self {
+            Self::KfDesktop => Self::KfGlyphDesktop,
+            Self::KfDownload => Self::KfGlyphDownload,
+            Self::KfDocuments => Self::KfGlyphDocuments,
+            Self::KfPictures => Self::KfGlyphPictures,
+            Self::KfMusic => Self::KfGlyphMusic,
+            Self::KfVideos => Self::KfGlyphVideos,
             _ => return None,
         })
     }

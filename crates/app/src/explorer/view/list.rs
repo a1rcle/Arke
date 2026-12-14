@@ -9,13 +9,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arke_core::filetype::{FileKind, file_kind};
+use arke_core::filetype::{FileKind, file_kind, maybe_transport_stream};
 use arke_core::format::format_size;
 use arke_core::path::NameError;
 use arke_core::{Entry, NavKind};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, MouseButton, MouseDownEvent, Pixels, RenderImage,
-    SharedString, Window, div, prelude::*, px, svg, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, KeyBinding, MouseButton,
+    MouseDownEvent, Pixels, RenderImage, SharedString, Window, div, prelude::*, px, svg,
+    uniform_list,
 };
 
 use super::super::drop_policy::Role;
@@ -25,14 +26,15 @@ use super::super::{
 };
 use super::accept_drops_into;
 use super::cells::{
-    NamePress, cloud_badge, date_cell, entry_visual, hit_location, kind_icon, listed_visual,
-    lists_shares, location_box, name_cell, names_in, rename_box_h, row_wash, size_cell,
-    video_badge,
+    KnownHere, NamePress, RenamePlace, cloud_badge, copy_flash, date_cell, entry_visual,
+    folder_with_pictures, hit_location, kind_icon, listed_visual, lists_shares, location_box,
+    name_cell, names_in, rename_box_h, row_wash, size_cell, video_badge, with_app_badge,
 };
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::media::MediaKey;
 use crate::press_guard::is_double_click;
+use crate::shell::KnownFolder;
 use crate::text_input::TextInput;
 use crate::theme;
 
@@ -42,7 +44,7 @@ use crate::theme;
 /// It's added as blank trailing list items (see [`tail_items`]), not as bottom padding:
 /// `uniform_list` only draws rows inside its padded area, so padding would leave a blank band at
 /// the bottom of the list at every scroll position, not just after the last row.
-fn list_tail() -> gpui::Pixels {
+pub(super) fn list_tail() -> gpui::Pixels {
     crate::theme::scaled_px(96.)
 }
 
@@ -56,14 +58,156 @@ fn tail_items(item: Pixels) -> usize {
     (list_tail() / item).ceil() as usize
 }
 
-/// Scrollbar width (subtracted when computing grid columns)
-fn scrollbar_gutter() -> gpui::Pixels {
+/// Scrollbar width (subtracted when computing grid columns, and kept under the List view's rows)
+pub(super) fn scrollbar_gutter() -> gpui::Pixels {
     crate::theme::scaled_px(12.)
 }
 
+/// The icon grid across a list `width` wide, for tiles `tile` wide: how many columns, the space
+/// left of the first one, and the extra space between two columns. The sides stay the same
+/// (#854). As many columns fit as with a scrollbar's width each side (so the overlay scrollbar
+/// never covers a tile); what they leave over first widens the sides to the list's inset, where
+/// Details rows start (#448), then goes between the columns, up to a quarter tile each, rather
+/// than to the sides, where it made the margins up to half a tile wider than File Explorer's.
+/// Only what is left beyond that is shared by the sides.
+pub(crate) fn grid_columns(
+    width: gpui::Pixels,
+    tile: gpui::Pixels,
+) -> (usize, gpui::Pixels, gpui::Pixels) {
+    let side = scrollbar_gutter();
+    let room = (width - side * 2.).max(px(0.));
+    let cols = ((room / tile).floor() as usize).max(1);
+    let spare = (room - tile * cols as f32).max(px(0.));
+    // Whole pixels throughout, so columns don't land between device pixels.
+    let pad = (spare / 2.)
+        .min((theme::list_inset() - side).max(px(0.)))
+        .floor();
+    let spare = spare - pad * 2.;
+    let gap = if cols > 1 {
+        (spare / (cols - 1) as f32).min(tile / 4.).floor()
+    } else {
+        px(0.)
+    };
+    let rest = spare - gap * (cols - 1) as f32;
+    (cols, side + pad + (rest / 2.).floor(), gap)
+}
+
+gpui::actions!(
+    explorer,
+    [
+        /// Tab or Right on the page of a folder that can't be opened: its next button.
+        FailedNext,
+        /// Shift+Tab or Left there: its previous button.
+        FailedPrev,
+        /// Enter or Space there: presses the button the keyboard is on (the list's own Enter
+        /// would open its selection instead).
+        FailedPress
+    ]
+);
+
+/// The key context of that page's buttons while the keyboard is on them.
+const FAILED_CONTEXT: &str = "FailedPage";
+
+pub(in crate::explorer) fn bind_failed_keys(cx: &mut App) {
+    let page = Some(FAILED_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("tab", FailedNext, page),
+        KeyBinding::new("right", FailedNext, page),
+        KeyBinding::new("shift-tab", FailedPrev, page),
+        KeyBinding::new("left", FailedPrev, page),
+        KeyBinding::new("enter", FailedPress, page),
+        KeyBinding::new("space", FailedPress, page),
+    ]);
+}
+
 impl Explorer {
-    /// Screen reader name of an item: name, type, size and date modified.
-    fn item_a11y_label(&self, entry: &Entry) -> String {
+    /// The buttons of the page of a folder that can't be opened, in the order drawn; none while
+    /// it isn't shown.
+    fn failed_buttons(&self) -> Vec<FocusHandle> {
+        let Some(failed) = &self.failed else {
+            return Vec::new();
+        };
+        let [action, up, edit, retry] = &self.failed_keys;
+        // Asking for access (#1085): Continue and Retry only.
+        if matches!(self.error_action, Some(ErrorAction::GetAccess { .. })) {
+            return vec![action.clone(), retry.clone()];
+        }
+        let mut out = vec![action.clone()];
+        if arke_core::path::parent(&failed.path).is_some() {
+            out.push(up.clone());
+        }
+        out.push(edit.clone());
+        out
+    }
+
+    /// What that page's button `ix` does (0 Retry, Sign in or Get access, 1 Up, 2 Edit path, 3
+    /// Retry beside Get access), clicked or pressed from the keyboard.
+    fn press_failed(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match ix {
+            0 if self.error_action.is_some() => self.run_error_action(window, cx),
+            0 | 3 => {
+                if let Some(path) = self.failed.as_ref().map(|f| f.path.clone()) {
+                    self.navigate(path, NavKind::New, cx);
+                }
+            }
+            1 => self.go_up(&GoUp, window, cx),
+            _ => self.start_edit_path(window, cx),
+        }
+    }
+
+    /// Enter or Space on that page: the button the keyboard is on.
+    fn press_focused_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.failed_keys.iter().position(|h| h.is_focused(window)) {
+            self.press_failed(ix, window, cx);
+        }
+    }
+
+    /// Tab, Shift+Tab and the arrows on that page: round its buttons.
+    fn step_failed_page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let buttons = self.failed_buttons();
+        let count = buttons.len();
+        if count == 0 {
+            return;
+        }
+        let next = match buttons.iter().position(|b| b.is_focused(window)) {
+            Some(at) if forward => (at + 1) % count,
+            Some(at) => (at + count - 1) % count,
+            None => 0,
+        };
+        window.focus(&buttons[next], cx);
+        cx.notify();
+    }
+
+    /// Each frame: the page of a folder that can't be opened takes the place of the list, so the
+    /// keyboard on the list goes to its first button (Retry, or Sign in), where a screen reader
+    /// reads it (#795); a button that is gone (the folder opened, another one is shown) gives the
+    /// keyboard back to the list.
+    pub(super) fn sync_failed_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let buttons = self.failed_buttons();
+        let held = self
+            .failed_keys
+            .iter()
+            .find(|h| h.is_focused(window))
+            .cloned();
+        if let Some(held) = held {
+            if !buttons.contains(&held) {
+                window.focus(&self.list_focus, cx);
+            }
+            return;
+        }
+        if let Some(first) = buttons.first()
+            && self.list_focus.is_focused(window)
+        {
+            window.focus(first, cx);
+            cx.notify();
+        }
+    }
+}
+
+impl Explorer {
+    /// Screen reader name of an item: name, type, size and date modified, and where a link
+    /// points while the Link target column shows it.
+    pub(super) fn item_a11y_label(&self, entry: &Entry) -> String {
         use super::super::sizes::FolderSize;
         let size = if entry.is_dir_like() {
             match self.folder_size(&entry.name) {
@@ -76,15 +220,24 @@ impl Explorer {
         let modified = entry
             .modified
             .map_or_default(|t| self.services.shell.format_time(t));
-        // Nested tree rows are named by relative path; read the file name. A folder's localized
-        // name is read as it is shown (#370).
-        let name = entry
-            .shown
-            .as_deref()
-            .unwrap_or_else(|| arke_core::tree::leaf(&entry.name));
+        // As it is shown: a folder's localized name (#370), no extension while they are hidden
+        // (#880).
+        let name = self.shown_name_of(entry);
+        let target = self
+            .link_target_text(entry)
+            .map_or_default(|target| target.to_string());
+        let dimensions = self
+            .dimensions_read(entry)
+            .map_or_default(|text| text.to_string());
         crate::a11y::item_label(
-            name,
-            &[&arke_core::format::type_label(entry), &size, &modified],
+            &name,
+            &[
+                &arke_core::format::type_label(entry),
+                &size,
+                &modified,
+                &target,
+                &dimensions,
+            ],
         )
     }
 
@@ -153,7 +306,8 @@ impl Explorer {
                 DropPlace::folder(dir, Role::ListRow, Self::drop_tab(cx)).look(look)
             }),
         };
-        Self::item_events(ix, place, cx)
+        // While a marquee drawn from this row's blank space is under way, the row drags nothing.
+        Self::item_events_dragging(ix, place, self.row_drags(ix), cx)
             .debug_selector(move || format!("row-{ix}"))
             .group(group)
             .relative()
@@ -208,31 +362,46 @@ impl Explorer {
 
     /// Shared by rows and tiles: mouse events, dragging and drops. `place` is the folder the item
     /// takes drops into, if any.
-    fn item_events(
+    pub(super) fn item_events(
         ix: usize,
         place: Option<DropPlace>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        Self::item_events_dragging(ix, place, true, cx)
+    }
+
+    /// [`Self::item_events`], dragging the item on a press and move only if `drags`.
+    fn item_events_dragging(
+        ix: usize,
+        place: Option<DropPlace>,
+        drags: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let source = cx.entity().downgrade();
         div()
             .id(ix)
             // Drag: the selected items (or just this one)
-            .on_drag(
-                DraggedFiles::from_list(source, ix),
-                |dragged, grab, _, cx| {
-                    let preview = DragPreview::start(dragged, grab, cx);
-                    cx.new(|_| preview)
-                },
-            )
-            // Click without drag: in a multi-selection, select only this item.
+            .when(drags, |d| {
+                d.on_drag(
+                    DraggedFiles::from_list(source, ix),
+                    |dragged, grab, _, cx| {
+                        let preview = DragPreview::start(dragged, grab, cx);
+                        cx.new(|_| preview)
+                    },
+                )
+            })
+            // Click without drag: in a multi-selection, select only this item (with Ctrl, take it
+            // out).
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // The release that ended a marquee drawn from this row (#917).
+                if std::mem::take(&mut this.press.after_marquee) {
+                    return;
+                }
                 if this.on_row_click(ix, event, cx) {
                     return;
                 }
                 this.on_row_released(ix, event, window, cx);
-                if this.press.narrow_to == Some(ix) && event.click_count() == 1 {
-                    this.press.narrow_to = None;
-                    this.narrow_selection_to(ix);
+                if this.release_selection(ix, event.click_count()) {
                     cx.notify();
                 }
             }))
@@ -305,7 +474,7 @@ impl Explorer {
                 entry,
                 rename_input,
                 self.shown_name_of(entry),
-                true,
+                RenamePlace::Row,
                 Some(press),
                 rename_box_h(self.row_height()),
             ))
@@ -328,7 +497,8 @@ impl Explorer {
             })
     }
 
-    /// `tips`: which of the rows get a tooltip with their whole name (column view names cut off).
+    /// `tips`: which of the rows get a tooltip with their whole name (names cut off in the column
+    /// view and the List view).
     pub(in crate::explorer) fn render_rows(
         &mut self,
         range: Range<usize>,
@@ -349,18 +519,24 @@ impl Explorer {
         let single = self.selection.len() <= 1;
         let visible = names_in(&entries, range.clone());
         let cut = self.cut_flags(&visible, cx);
+        let flash = self.copy_flash_flags(&visible, cx);
         let images = self.media_for(&entries, range.clone(), false, cx);
+        let badges = self.badges_for(&entries, range.clone(), &images, theme::icon(), cx);
+        let known = self.known_folders(self.current_path(), &entries, range.clone(), cx);
         let renaming = self
             .renaming
             .as_ref()
             .map(|r| (Arc::clone(&r.name), (r.input.clone(), r.problem)));
         let columns = self.columns_active();
+        // The List view's rows are the name alone.
+        let cells = !columns && !self.flow_active();
         let rows = range
             .filter_map(|ix| entries.get(ix).map(|entry| (ix, entry)))
             .enumerate()
             .map(|(k, (ix, entry))| {
                 let image = images.get(k).cloned().flatten();
                 let is_cut = cut.get(k).copied().unwrap_or(false);
+                let copied = flash_at(flash.as_ref(), k);
                 let rename_input = renaming
                     .as_ref()
                     .filter(|(name, _)| *name == entry.name)
@@ -371,6 +547,8 @@ impl Explorer {
                     .display
                     .show_checkboxes
                     .then(|| self.item_checkbox(ix, is_selected, cx));
+                // Where an input method's composition shows (`list_ime.rs`).
+                let ime_anchor = (focused && cursor == Some(ix)).then(|| self.ime_anchor_probe());
                 self.row_shell(ix, is_selected, is_cursor, focused, cx)
                     .when(tips.get(k).copied().unwrap_or(false), |d| {
                         d.tooltip(crate::workspace::tooltip(SharedString::from(&*entry.name)))
@@ -386,13 +564,27 @@ impl Explorer {
                     })
                     // Cut items pending paste are drawn semi-transparent, like Explorer.
                     .when(is_cut, |d| d.opacity(0.5))
+                    // Just copied: a flash over the row's wash, under its content.
+                    .children(copied.map(|serial| copy_flash(serial, false)))
                     .child(
                         self.name_block()
                             .children(check)
                             .child(self.tree_lead(
                                 ix,
                                 entry,
-                                listed_visual(shares, entry, image, theme::icon(), theme::icon()),
+                                with_app_badge(
+                                    listed_visual(
+                                        shares,
+                                        entry,
+                                        known.get(k).copied().flatten(),
+                                        image,
+                                        theme::icon(),
+                                        theme::icon(),
+                                        self.measured.ui_scale,
+                                    ),
+                                    badges.get(k).cloned().flatten(),
+                                    theme::icon(),
+                                ),
                                 cx,
                             ))
                             .child(self.name_column(
@@ -404,9 +596,8 @@ impl Explorer {
                             )),
                     )
                     .when(columns, |d| d.children(Self::column_row_tail(entry)))
-                    .when(!columns, |d| {
-                        d.children(self.detail_cells(entry))
-                    })
+                    .when(cells, |d| d.children(self.detail_cells(entry)))
+                    .children(ime_anchor)
                     .into_any_element()
             })
             .collect();
@@ -433,6 +624,15 @@ impl Explorer {
         // Elsewhere (network shares) only type icons: they read no file.
         let allowed = self.media_ok(&dir, cx);
         let thumb_px = (thumbnails && self.display.show_thumbnails).then(|| self.thumbnail_px());
+        // A folder shows the pictures it holds (#324) in the icons view from medium icons up, with
+        // thumbnails on, and only on local disks: it reads the folder, which a network share or a
+        // cloud folder must not be made to do for every subfolder shown.
+        let folder_px = thumb_px
+            .filter(|_| self.icons.size >= crate::explorer::IconSize::MEDIUM)
+            .filter(|_| self.media_is_local(&dir, cx));
+        // Known folders (Desktop, Downloads...) show their own icon instead (#915). Those found by
+        // their desktop.ini are marked folders, which show none anyway.
+        let known = folder_px.map(|_| KnownHere::new(&dir, &self.places));
         // System icons come at the size they are drawn at, so they map 1:1 onto screen pixels.
         let icon_px = crate::media::icon_source_px(
             f32::from(if thumbnails {
@@ -444,12 +644,15 @@ impl Explorer {
         );
         let key = |ix: usize| {
             entries.get(ix).and_then(|e| {
-                if allowed {
-                    MediaKey::sized(&dir, e, thumb_px)
+                let key = if allowed {
+                    folder_px
+                        .filter(|_| known.as_ref().is_none_or(|here| here.of(e).is_none()))
+                        .and_then(|px| MediaKey::folder_pictures(&dir, e, px))
+                        .or_else(|| MediaKey::sized(&dir, e, thumb_px))
                 } else {
-                    MediaKey::type_icon(e)
-                }
-                .map(|k| k.with_icon_px(icon_px))
+                    MediaKey::unread(&dir, e, thumb_px.is_some())
+                };
+                key.map(|k| k.with_icon_px(icon_px))
             })
         };
         let keys: Vec<Option<MediaKey>> = range.clone().map(key).collect();
@@ -472,6 +675,88 @@ impl Explorer {
             .collect()
     }
 
+    /// The default app's icon each item in `range` wears on Arke's own type icon (#280), once
+    /// loaded: only for items drawn with that icon (`images`, what [`Self::media_for`] gave for
+    /// the same range, has no picture for them), `icon` wide.
+    /// One badge per type and size is asked of the media cache, from Windows' associations alone,
+    /// so network shares get them too.
+    pub(crate) fn badges_for(
+        &mut self,
+        entries: &[Entry],
+        range: Range<usize>,
+        images: &[Option<Arc<RenderImage>>],
+        icon: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<Arc<RenderImage>>> {
+        let Some(side) = super::cells::app_badge_side(icon) else {
+            return Vec::new();
+        };
+        let px = crate::media::icon_source_px(f32::from(side), self.measured.ui_scale);
+        let keys: Vec<Option<MediaKey>> = range
+            .enumerate()
+            .map(|(k, ix)| {
+                if images.get(k).is_some_and(Option::is_some) {
+                    return None;
+                }
+                entries.get(ix).and_then(|e| MediaKey::app_badge(e, px))
+            })
+            .collect();
+        // Most items on screen share a few types: each is asked once.
+        let mut wanted: Vec<MediaKey> = Vec::new();
+        for key in keys.iter().flatten() {
+            if !wanted.contains(key) {
+                wanted.push(key.clone());
+            }
+        }
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let view = cx.entity_id();
+        self.media.update(cx, |m, cx| m.want(view, wanted, cx));
+        let media = self.media.read(cx);
+        keys.iter()
+            .map(|k| k.as_ref().and_then(|k| media.get(k)))
+            .collect()
+    }
+
+    /// Which of the items in `range` of `dir`'s listing are known folders (Desktop, Downloads...),
+    /// drawn with Arke's icon for them (#915): the current user's, by path wherever they are
+    /// ([`KnownHere`]), and others (another profile's, an old install's) by what their
+    /// `desktop.ini` says, which the media cache read when it looked for their custom icon.
+    /// Reads nothing itself; empty when none is known.
+    pub(in crate::explorer) fn known_folders(
+        &self,
+        dir: Option<&Path>,
+        entries: &[Entry],
+        range: Range<usize>,
+        cx: &App,
+    ) -> Vec<Option<KnownFolder>> {
+        let Some(dir) = dir else {
+            return Vec::new();
+        };
+        let here = KnownHere::new(dir, &self.places);
+        let media = self.media.read(cx);
+        let by_ini = media.knows_folders();
+        if here.is_empty() && !by_ini {
+            return Vec::new();
+        }
+        range
+            .map(|ix| {
+                let entry = entries.get(ix)?;
+                if let Some(kind) = here.of(entry) {
+                    return Some(kind);
+                }
+                // Only a folder Windows reads a desktop.ini for was looked at.
+                let marked =
+                    entry.is_dir_like() && crate::localized::may_have_name(entry.attributes);
+                if !(by_ini && marked) {
+                    return None;
+                }
+                media.known_folder(&dir.join(&*entry.name))
+            })
+            .collect()
+    }
+
     /// Grid view: each uniform_list item is one row of tiles.
     fn render_grid_rows(
         &mut self,
@@ -484,12 +769,12 @@ impl Explorer {
         let rows: Vec<Range<usize>> = rows
             .map(|r| (r * cols).min(len)..((r + 1) * cols).min(len))
             .collect();
-        self.render_tile_rows(rows, focused, cx)
+        let row_h = self.tile().h;
+        self.render_tile_rows(rows, row_h, focused, cx)
     }
 
-    /// Rows of grid tiles: each row is a contiguous run of items (when grouped, a group's last row
-    /// may be partial).
-    /// A tile's name (two lines at most), or its rename box.
+    /// A tile's name (two lines at most), or its rename box: the whole name on as many lines as
+    /// it takes, over the tiles below (#982).
     fn tile_label(
         &self,
         ix: usize,
@@ -502,7 +787,7 @@ impl Explorer {
                 entry,
                 Some(rename),
                 SharedString::default(),
-                false,
+                RenamePlace::Tile,
                 None,
                 theme::s_24(),
             ),
@@ -529,9 +814,67 @@ impl Explorer {
         }
     }
 
+    /// The check box in a tile's top-left, when check boxes are on.
+    pub(super) fn tile_check(
+        &self,
+        ix: usize,
+        is_selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        self.display.show_checkboxes.then(|| {
+            div()
+                .absolute()
+                .top(theme::s_6())
+                .left(theme::s_6())
+                .child(self.item_checkbox(ix, is_selected, cx))
+        })
+    }
+
+    /// The play mark on a video's frame, so it isn't taken for a photo (#481).
+    fn play_mark(
+        &self,
+        entry: &Entry,
+        image: Option<&RenderImage>,
+        shares: bool,
+        tile: theme::Tile,
+    ) -> Option<AnyElement> {
+        // A `.ts` file has a frame only if it is a recording (D703).
+        let video = file_kind(entry) == FileKind::Video || maybe_transport_stream(entry);
+        image
+            .filter(|_| !shares && video)
+            .and_then(|frame| video_badge(frame, tile.image, tile.icon, self.measured.ui_scale))
+    }
+
+    /// Rows of grid tiles: each row is a contiguous run of items (when grouped, a group's last row
+    /// may be partial). `row_h` is how tall each tile is drawn: the tile's height, or in the
+    /// grouped grid what its row's whole-pixel slots add up to (up to a few pixels less), so no
+    /// tile reaches into the row below, where a click would land on it and a marquee on the row
+    /// below.
     pub(in crate::explorer) fn render_tile_rows(
         &mut self,
         rows: Vec<Range<usize>>,
+        row_h: Pixels,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::with_capacity(rows.len());
+        // A collapsed group between two rows leaves a gap: its items, maybe thousands, aren't
+        // drawn and must not be looked up (#1420).
+        for run in rows.chunk_by(|row, next| row.end == next.start) {
+            out.extend(self.render_tile_run(run, row_h, focused, cx));
+        }
+        out
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one tile's parts in order: picture, check box, badges, name, rename box"
+    )]
+    /// [`Self::render_tile_rows`] for rows that follow one another without a gap.
+    fn render_tile_run(
+        &mut self,
+        rows: &[Range<usize>],
+        row_h: Pixels,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -546,7 +889,11 @@ impl Explorer {
             .max(start);
         let names = names_in(&entries, start..end);
         let cut = self.cut_flags(&names, cx);
+        let flash = self.copy_flash_flags(&names, cx);
         let images = self.media_for(&entries, start..end, true, cx);
+        let tile = self.tile();
+        let app_badges = self.badges_for(&entries, start..end, &images, tile.icon, cx);
+        let known_folders = self.known_folders(self.current_path(), &entries, start..end, cx);
         let cursor = self.cursor;
         let shares = lists_shares(self.current_path());
         let single = self.selection.len() <= 1;
@@ -554,8 +901,8 @@ impl Explorer {
             .renaming
             .as_ref()
             .map(|r| (Arc::clone(&r.name), (r.input.clone(), r.problem)));
-        let tile = self.tile();
-        rows.into_iter()
+        let (left, gap) = (self.measured.grid_left, self.measured.grid_gap);
+        rows.iter()
             .map(|row| {
                 let tiles: Vec<AnyElement> = (row.start..row.end.min(entries.len()))
                     .map(|ix| {
@@ -568,13 +915,10 @@ impl Explorer {
                             .filter(|(name, _)| *name == entry.name)
                             .map(|(_, rename)| rename.clone());
                         let image = images.get(k).cloned().flatten();
-                        // A video's frame wears a play mark, so it isn't taken for a photo (#481).
-                        let play = image
-                            .as_deref()
-                            .filter(|_| !shares && file_kind(entry) == FileKind::Video)
-                            .and_then(|frame| video_badge(frame, tile.image));
+                        let known = known_folders.get(k).copied().flatten();
+                        let play = self.play_mark(entry, image.as_deref(), shares, tile);
                         let label = self.tile_label(ix, entry, rename_input, cx);
-                        // Folder compare badge in the tile's top-right
+                        // Folder compare badge (top-right) and check box (top-left)
                         let badge =
                             super::super::compare::compare_badge(self.compare_mark(&entry.name))
                                 .map(|badge| {
@@ -584,25 +928,19 @@ impl Explorer {
                                         .right(theme::s_4())
                                         .child(badge)
                                 });
-                        // Checkbox in the tile's top-left
-                        let check = self.display.show_checkboxes.then(|| {
-                            div()
-                                .absolute()
-                                .top(theme::s_6())
-                                .left(theme::s_6())
-                                .child(self.item_checkbox(ix, is_selected, cx))
-                        });
+                        let check = self.tile_check(ix, is_selected, cx);
                         let drops = (self.drop_dir(ix), self.drop_program(ix));
+                        // Where an input method's composition shows (`list_ime.rs`).
+                        let ime_anchor =
+                            (focused && cursor == Some(ix)).then(|| self.ime_anchor_probe());
                         Self::item_shell(ix, is_selected, is_cursor, focused, drops, cx)
                             .a11y_item(ix, is_selected, cursor == Some(ix), || {
                                 self.item_a11y_label(entry)
                             })
                             .relative()
                             .group(Self::check_group(ix))
-                            .children(check)
-                            .children(badge)
                             .w(tile.w)
-                            .h(tile.h)
+                            .h(row_h)
                             .flex_none()
                             .flex()
                             .flex_col()
@@ -612,26 +950,56 @@ impl Explorer {
                             .gap(theme::s_4())
                             .when(entry.is_hidden(), |d| d.text_color(theme::text_subtle()))
                             .when(cut.get(k).copied().unwrap_or(false), |d| d.opacity(0.5))
+                            // Just copied: a flash under the tile's content.
+                            .children(flash_at(flash.as_ref(), k).map(|s| copy_flash(s, true)))
                             .child(
                                 div()
+                                    .debug_selector(move || format!("tile-visual-{ix}"))
                                     .relative()
                                     .size(tile.image)
                                     .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(listed_visual(
-                                        shares, entry, image, tile.image, tile.icon,
-                                    ))
+                                    .child(match image {
+                                        // A plain folder only gets an image for its pictures
+                                        // (a custom icon makes it another kind of folder, and a
+                                        // known folder shows its own icon, #915).
+                                        Some(pictures)
+                                            if !shares
+                                                && known.is_none()
+                                                && MediaKey::shows_pictures(entry) =>
+                                        {
+                                            folder_with_pictures(pictures, tile.icon)
+                                        }
+                                        image => with_app_badge(
+                                            listed_visual(
+                                                shares,
+                                                entry,
+                                                known,
+                                                image,
+                                                tile.image,
+                                                tile.icon,
+                                                self.measured.ui_scale,
+                                            ),
+                                            app_badges.get(k).cloned().flatten(),
+                                            tile.icon,
+                                        ),
+                                    })
                                     .children(play),
                             )
                             .child(label)
+                            // Last: GPUI paints in order, so they cover the thumbnail (#746).
+                            .children(check)
+                            .children(badge)
+                            .children(ime_anchor)
                             .into_any_element()
                     })
                     .collect();
                 div()
                     .flex()
-                    .px(theme::s_8())
+                    .pl(left)
+                    .gap(gap)
                     .children(tiles)
                     .into_any_element()
             })
@@ -639,15 +1007,19 @@ impl Explorer {
     }
 
     fn grid_list(&mut self, len: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        // Pane width (preview pane already excluded) minus paper margin, list padding and
-        // scrollbar.
-        let avail = self.measured.pane_width
-            - layout::paper_margin()
-            - theme::s_32()
-            - scrollbar_gutter()
-            - layout::list_gutter();
+        // The list's width as it was laid out last (the preview pane and the paper's margin left
+        // out; the pane's width less the margin before the first layout).
+        let laid_out = self.list_bounds.get().size.width;
+        let width = if laid_out > px(0.) {
+            laid_out
+        } else {
+            self.measured.pane_width - layout::paper_margin()
+        };
         let tile = self.tile();
-        self.measured.grid_cols = ((avail / tile.w).floor() as usize).max(1);
+        let (cols, left, gap) = grid_columns(width, tile.w);
+        self.measured.grid_cols = cols;
+        self.measured.grid_left = left;
+        self.measured.grid_gap = gap;
         if std::mem::take(&mut self.icons.recenter)
             && let Some(ix) = self.cursor
         {
@@ -657,16 +1029,13 @@ impl Explorer {
         // explorer/groups.rs.
         let (count, item_h) = self.grid_groups().map_or_else(
             || (len.div_ceil(self.measured.grid_cols), tile.h),
-            |g| {
-                (
-                    g.slots.len(),
-                    tile.h / super::super::groups::TILE_SLOTS as f32,
-                )
-            },
+            |g| (g.slots.len(), super::super::groups::slot_height(tile.h)),
         );
+        let items = count + tail_items(item_h);
+        self.measured.laid_items = items;
         let list = uniform_list(
             "grid",
-            count + tail_items(item_h),
+            items,
             cx.processor(
                 move |this, range: Range<usize>, _window, cx| match this.grid_groups() {
                     Some(groups) => this.render_grouped_grid(&groups, range, focused, cx),
@@ -685,9 +1054,11 @@ impl Explorer {
     /// Details list (also the last column of the column view); when grouped, headers and items are
     /// laid out together.
     fn details_list(&mut self, len: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let items = self.display_len(len) + tail_items(self.row_height());
+        self.measured.laid_items = items;
         let list = uniform_list(
             "files",
-            self.display_len(len) + tail_items(self.row_height()),
+            items,
             cx.processor(
                 move |this, range: Range<usize>, window, cx| {
                     if let Some(groups) = this.groups() {
@@ -739,7 +1110,7 @@ impl Explorer {
     }
 
     /// List with an overlay scrollbar (drawn only when content exceeds one page).
-    fn with_scrollbar(
+    pub(super) fn with_scrollbar(
         &self,
         list: impl IntoElement,
         handle: &gpui::UniformListScrollHandle,
@@ -829,6 +1200,7 @@ impl Explorer {
                     .mt(theme::s_8())
                     .child(outline_button(
                         "blank-disc-burn",
+                        None,
                         t!("list.burn_in_explorer"),
                         cx.listener(|this, _: &ClickEvent, _, _| this.burn_in_file_explorer()),
                     ))
@@ -847,8 +1219,28 @@ impl Explorer {
             || failed.path.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
+        // A folder the user may get into (#1085) isn't a failure: a page of its own.
+        if let Some(ErrorAction::GetAccess { asking, .. }) = &self.error_action {
+            return self.render_access_page(&name, *asking, cx);
+        }
         let has_parent = arke_core::path::parent(&failed.path).is_some();
         let login = matches!(self.error_action, Some(ErrorAction::Login(_)));
+        let unlock = matches!(self.error_action, Some(ErrorAction::Unlock(_)));
+        let first = outline_button(
+            "failed-retry",
+            Some(&self.failed_keys[0]),
+            if login {
+                t!("toast.login")
+            } else if unlock {
+                t!("toast.unlock")
+            } else {
+                t!("toast.retry")
+            },
+            cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.press_failed(0, window, cx);
+            }),
+        )
+        .into_any_element();
         div()
             .flex_1()
             .flex()
@@ -885,42 +1277,146 @@ impl Explorer {
                     .text_ellipsis_start()
                     .child(failed.path.display().to_string()),
             )
+            .child(self.failed_actions(first, has_parent, cx))
+            .into_any_element()
+    }
+
+    /// The page of a folder the user may get into (#1085), as File Explorer asks: not an error
+    /// but a permission to ask for. A lock on a tile, what is needed, what Continue does, and
+    /// two buttons: Continue (with the UAC shield; greyed out while the system's prompt is up)
+    /// and Retry. Up and Edit path are on the bar above already.
+    fn render_access_page(&self, name: &str, asking: bool, cx: &mut Context<Self>) -> AnyElement {
+        let tile = div()
+            .size(theme::scaled_px(56.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::r_12())
+            .bg(theme::card())
+            .border_1()
+            .border_color(theme::line())
+            .shadow(theme::elev_1())
+            .child(
+                svg()
+                    .path(Icon::Lock.path())
+                    .size(theme::s_24())
+                    .text_color(theme::text_muted()),
+            );
+        let continue_button =
+            crate::components::Button::new("failed-retry", t!("list.access_continue").into_owned())
+                .variant(crate::components::ButtonVariant::Primary)
+                .uac_shield()
+                .disabled(asking)
+                .track_focus(&self.failed_keys[0])
+                .key_stop()
+                .selector("failed-get-access")
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.press_failed(0, window, cx);
+                }));
+        // Retry: the folder may open without it (its permissions changed elsewhere).
+        let retry = div()
+            .debug_selector(|| "failed-reload".to_owned())
+            .child(outline_button(
+                "failed-reload",
+                Some(&self.failed_keys[3]),
+                t!("toast.retry"),
+                cx.listener(|this, _: &ClickEvent, w, cx| this.press_failed(3, w, cx)),
+            ));
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .px(theme::s_32())
+            .child(tile)
             .child(
                 div()
-                    .flex()
-                    .gap(theme::s_8())
-                    .mt(theme::s_8())
-                    .child(outline_button(
-                        "failed-retry",
-                        if login {
-                            t!("toast.login")
-                        } else {
-                            t!("toast.retry")
-                        },
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            if this.error_action.is_some() {
-                                this.run_error_action(window, cx);
-                            } else if let Some(path) = this.failed.as_ref().map(|f| f.path.clone())
-                            {
-                                this.navigate(path, NavKind::New, cx);
-                            }
-                        }),
-                    ))
-                    .when(has_parent, |d| {
-                        d.child(outline_button(
-                            "failed-up",
-                            t!("nav.up"),
-                            cx.listener(|this, _: &ClickEvent, w, cx| this.go_up(&GoUp, w, cx)),
-                        ))
-                    })
-                    .child(outline_button(
-                        "failed-edit",
-                        t!("list.failed_edit"),
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.start_edit_path(window, cx);
-                        }),
-                    )),
+                    .mt(theme::s_16())
+                    .text_size(theme::fs_15())
+                    .font_weight(theme::FW_STRONG)
+                    .text_center()
+                    .child(t!("list.access_title", name = name).into_owned()),
             )
+            .child(
+                div()
+                    .debug_selector(|| "failed-access-note".to_owned())
+                    .mt(theme::s_8())
+                    .max_w(theme::scaled_px(400.))
+                    .text_center()
+                    .text_color(theme::text_muted())
+                    .child(t!("list.access_body").into_owned()),
+            )
+            .child(
+                div()
+                    .mt(theme::s_20())
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(theme::s_8())
+                    .key_context(FAILED_CONTEXT)
+                    .on_action(cx.listener(|this, _: &FailedNext, window, cx| {
+                        this.step_failed_page(true, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FailedPrev, window, cx| {
+                        this.step_failed_page(false, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &FailedPress, window, cx| {
+                        this.press_focused_failed(window, cx);
+                    }))
+                    .child(continue_button)
+                    .child(retry),
+            )
+            .into_any_element()
+    }
+
+    /// The buttons of the page of a folder that can't be opened, in one row: Retry (or Sign in,
+    /// Unlock), Up, Edit path.
+    fn failed_actions(
+        &self,
+        first: AnyElement,
+        has_parent: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut others: Vec<AnyElement> = Vec::new();
+        if has_parent {
+            others.push(
+                outline_button(
+                    "failed-up",
+                    Some(&self.failed_keys[1]),
+                    t!("nav.up"),
+                    cx.listener(|this, _: &ClickEvent, w, cx| this.press_failed(1, w, cx)),
+                )
+                .into_any_element(),
+            );
+        }
+        others.push(
+            outline_button(
+                "failed-edit",
+                Some(&self.failed_keys[2]),
+                t!("list.failed_edit"),
+                cx.listener(|this, _: &ClickEvent, w, cx| this.press_failed(2, w, cx)),
+            )
+            .into_any_element(),
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(theme::s_8())
+            .mt(theme::s_8())
+            .key_context(FAILED_CONTEXT)
+            .on_action(cx.listener(|this, _: &FailedNext, window, cx| {
+                this.step_failed_page(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FailedPrev, window, cx| {
+                this.step_failed_page(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FailedPress, window, cx| {
+                this.press_focused_failed(window, cx);
+            }))
+            .child(first)
+            .children(others)
             .into_any_element()
     }
 
@@ -1010,7 +1506,13 @@ impl Explorer {
             // after the name.
             .child(
                 self.name_block()
-                    .child(entry_visual(entry, None, theme::icon(), theme::icon()))
+                    .child(entry_visual(
+                        entry,
+                        None,
+                        theme::icon(),
+                        theme::icon(),
+                        self.measured.ui_scale,
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -1053,7 +1555,11 @@ impl Explorer {
                     move || format!("date:{rel}")
                 }),
             )
-            .child(size_cell(entry, super::super::sizes::FolderSize::Unknown))
+            .child(size_cell(
+                entry,
+                super::super::sizes::FolderSize::Unknown,
+                crate::prefs::size_width(),
+            ))
             .into_any_element()
     }
 
@@ -1081,7 +1587,7 @@ impl Explorer {
 
     /// List content: rows, tiles, search results, or the empty/loading state.
     #[expect(clippy::too_many_lines, reason = "one match over every list state")]
-    fn list_body(&mut self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn list_body(&mut self, focused: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let message = |text: SharedString| {
             div()
                 .flex_1()
@@ -1104,9 +1610,11 @@ impl Explorer {
                     self.no_match_state(t!("list.no_match").into_owned(), None, cx)
                 }
                 Some(_) => {
+                    let items = self.search_row_count();
+                    self.measured.laid_items = items;
                     let list = uniform_list(
                         "search-results",
-                        self.search_row_count(),
+                        items,
                         cx.processor(move |this, range: Range<usize>, _window, cx| {
                             this.render_search_rows(range, focused, cx)
                         }),
@@ -1156,8 +1664,12 @@ impl Explorer {
                     Some(t!("list.empty_hint").into_owned()),
                 ),
                 Some(_) if view_len == Some(0) => message(t!("info.loading").to_string().into()),
+                Some(_) if self.view_mode == ViewMode::Photos => self.photos_list(focused, cx),
                 Some(_) if self.view_mode == ViewMode::Icons => {
                     self.grid_list(view_len.unwrap_or(0), focused, cx)
+                }
+                Some(_) if self.view_mode == ViewMode::List => {
+                    self.flow_list(view_len.unwrap_or(0), focused, window, cx)
                 }
                 Some(_) => {
                     let list = self.details_list(view_len.unwrap_or(0), focused, cx);
@@ -1193,6 +1705,10 @@ impl Explorer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the list's key actions, one line each, then its parts"
+    )]
     pub(super) fn render_list(
         &mut self,
         window: &mut Window,
@@ -1200,7 +1716,7 @@ impl Explorer {
     ) -> impl IntoElement {
         let focused = self.list_focus.is_focused(window);
         self.measured.ui_scale = window.scale_factor();
-        let body = self.list_body(focused, cx);
+        let body = self.list_body(focused, window, cx);
         let count = if self.search.mode {
             self.search.results.as_ref().map_or(0, |r| r.hits.len())
         } else {
@@ -1241,10 +1757,16 @@ impl Explorer {
                 }),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_list_right_down))
-            .when_some(self.current_path().map(Path::to_path_buf), |d, here| {
-                accept_drops_into(d, here, cx)
-            })
+            // Not among search results, as in File Explorer: they come from many folders, and a
+            // drop on one went to the folder that was searched.
+            .when_some(
+                self.current_path()
+                    .filter(|_| !self.search.mode)
+                    .map(Path::to_path_buf),
+                |d, here| accept_drops_into(d, here, cx),
+            )
             .on_action(cx.listener(Self::open_context_menu_action))
+            .on_action(cx.listener(Self::open_extended_context_menu_action))
             .on_key_down(cx.listener(Self::on_list_key_down))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))
@@ -1254,15 +1776,26 @@ impl Explorer {
             .on_action(cx.listener(Self::select_last))
             .on_action(cx.listener(Self::extend_prev))
             .on_action(cx.listener(Self::extend_next))
+            .on_action(cx.listener(Self::extend_left))
+            .on_action(cx.listener(Self::extend_right))
             .on_action(cx.listener(Self::extend_page_up))
             .on_action(cx.listener(Self::extend_page_down))
             .on_action(cx.listener(Self::extend_first))
             .on_action(cx.listener(Self::extend_last))
+            .on_action(cx.listener(Self::cursor_prev))
+            .on_action(cx.listener(Self::cursor_next))
+            .on_action(cx.listener(Self::cursor_left))
+            .on_action(cx.listener(Self::cursor_right))
+            .on_action(cx.listener(Self::cursor_first))
+            .on_action(cx.listener(Self::cursor_last))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::invert_selection))
             .on_action(cx.listener(Self::toggle_cursor))
+            .on_action(cx.listener(Self::space_preview_action))
             .on_action(cx.listener(Self::escape))
             .on_action(cx.listener(Self::open_selected))
             .on_action(cx.listener(Self::open_in_new_tab))
+            .on_action(cx.listener(Self::open_in_split))
             .on_action(cx.listener(Self::show_properties))
             .on_action(cx.listener(Self::open_location))
             .on_action(cx.listener(Self::move_left))
@@ -1276,33 +1809,56 @@ impl Explorer {
             .on_action(cx.listener(|this, _: &super::super::LookZoomReset, window, cx| {
                 this.look_zoom_key(None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &super::super::LookOpenWith, _, cx| {
+                this.look_open_with_key(cx);
+            }))
             .child(body)
             .children(self.render_marquee(cx))
-            // A drag resting near the top or bottom scrolls the list.
+            // A drag resting near the top or bottom scrolls the list; near either side in the
+            // List view, which scrolls sideways.
             .children(super::super::dnd::edge_scroller(
                 self.marquee_list().0.borrow().base_handle.clone(),
-                super::super::dnd::ScrollAxis::Vertical,
+                if self.flow_active() {
+                    super::super::dnd::ScrollAxis::Horizontal
+                } else {
+                    super::super::dnd::ScrollAxis::Vertical
+                },
                 cx,
             ))
             .child(Self::render_zoom_capture(cx))
+            // Input method text for the type-ahead, and what is being composed.
+            .children(self.render_list_ime(focused, cx))
     }
 }
 
-/// Outlined button ("Retry", "Up" on the error screen).
+/// Outlined button ("Retry", "Up" on the error screen). With `focus` the keyboard can be put on
+/// it; Space and Enter press it.
 fn outline_button(
     id: &'static str,
+    focus: Option<&FocusHandle>,
     label: impl std::fmt::Display,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    crate::components::Button::new(id, label.to_string())
-        .into_div()
-        .on_click(on_click)
+    let button = crate::components::Button::new(id, label.to_string());
+    match focus {
+        Some(focus) => button.track_focus(focus).key_stop(),
+        None => button,
+    }
+    .into_div()
+    .on_click(on_click)
 }
 
 /// Scrolls the list only along the axis of the gesture: a sideways swipe on a touchpad is back
 /// or forward (#70), and without this GPUI turns it into a scroll down a list that only scrolls
 /// vertically.
-fn sideways_is_not_down(mut list: gpui::UniformList) -> gpui::UniformList {
+pub(super) fn sideways_is_not_down(mut list: gpui::UniformList) -> gpui::UniformList {
     list.style().restrict_scroll_to_axis = Some(true);
     list
+}
+
+/// The copy flash's serial for the `k`th item drawn, if it is one of the items just copied
+/// ([`Explorer::copy_flash_flags`]).
+pub(super) fn flash_at(flash: Option<&(u64, Vec<bool>)>, k: usize) -> Option<u64> {
+    let (serial, flags) = flash?;
+    flags.get(k).copied().unwrap_or(false).then_some(*serial)
 }

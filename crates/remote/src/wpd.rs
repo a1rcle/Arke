@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::wide;
 use windows::Win32::Devices::PortableDevices::{
@@ -18,8 +18,8 @@ use windows::Win32::Devices::PortableDevices::{
     PortableDeviceKeyCollection, PortableDeviceManager, PortableDeviceValues, WPD_CLIENT_NAME,
     WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_DEVICE_OBJECT_ID,
     WPD_FUNCTIONAL_CATEGORY_STORAGE, WPD_FUNCTIONAL_OBJECT_CATEGORY, WPD_OBJECT_CONTENT_TYPE,
-    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE,
-    WPD_RESOURCE_DEFAULT,
+    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_ID, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME,
+    WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT, WPD_RESOURCE_THUMBNAIL,
 };
 use windows::Win32::Foundation::{E_ACCESSDENIED, FILETIME, PROPERTYKEY, SYSTEMTIME};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -34,12 +34,26 @@ use crate::error::{RemoteError, RemoteResult};
 use crate::hub::TransferSink;
 use crate::mtp::{Device, DeviceInfo, Object, Portable, device_key, is_portable, segments};
 
-/// One request to a device (listing a big folder over MTP can take a while).
-const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// One request to a device: listing a big folder over MTP can take a minute, after
+/// [`bulk::SILENCE`] on a device that doesn't answer when asked for all of it at once.
+const STEP_TIMEOUT: Duration = Duration::from_secs(60 + bulk::SILENCE.as_secs());
 /// One chunk of a file.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Children asked for at a time while listing.
 const BATCH: usize = 64;
+/// The most read of the thumbnail a device has for a file; they are some tens of KB.
+const MAX_THUMBNAIL: u64 = 4 * 1024 * 1024;
+
+mod bulk;
+
+/// MTP response 0x2009 (invalid object handle) as WPD hands it over. Some devices answer it for an
+/// object they listed, when asked for its file name or id; they do answer for the rest.
+const INVALID_OBJECT_HANDLE: HRESULT = HRESULT(0x8004_2009_u32.cast_signed());
+
+/// Whether a failed property read is worth asking again with fewer properties.
+fn retry_plainer(code: HRESULT) -> bool {
+    code == INVALID_OBJECT_HANDLE
+}
 
 /// Devices that went away: unplugged, or the phone left "File transfer".
 const GONE: [HRESULT; 4] = [
@@ -151,6 +165,31 @@ impl Portable for Wpd {
         })
     }
 
+    fn thumbnail(&self, device: &str, path: &str) -> RemoteResult<Option<Vec<u8>>> {
+        let (device, path) = (device.to_owned(), path.to_owned());
+        self.run(move |state| {
+            state.on(&device, |open| {
+                let id = open.resolve(&path)?;
+                let mut picture = Vec::new();
+                let read = open.stream(
+                    &id,
+                    &WPD_RESOURCE_THUMBNAIL,
+                    MAX_THUMBNAIL,
+                    &mut |mut chunk| {
+                        picture.append(&mut chunk);
+                        true
+                    },
+                );
+                match read {
+                    Ok(()) => Ok((!picture.is_empty()).then_some(picture)),
+                    // The device says in its own ways that a file has none.
+                    Err(RemoteError::Server(_) | RemoteError::NotFound) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            })
+        })
+    }
+
     fn read(
         &self,
         device: &str,
@@ -166,7 +205,9 @@ impl Portable for Wpd {
         let sent = self.jobs.send(Box::new(move |state| {
             let streamed = state.on(&device, |open| {
                 let id = open.resolve(&path)?;
-                open.stream(&id, max, &mut |chunk| tx.send(Ok(chunk)).is_ok())
+                open.stream(&id, &WPD_RESOURCE_DEFAULT, max, &mut |chunk| {
+                    tx.send(Ok(chunk)).is_ok()
+                })
             });
             if let Err(err) = streamed {
                 let _ = tx.send(Err(err));
@@ -311,6 +352,10 @@ struct Open {
     content: IPortableDeviceContent,
     properties: IPortableDeviceProperties,
     keys: IPortableDeviceKeyCollection,
+    /// `keys` without the file name and id, for the objects a device fails to answer `keys` for.
+    plain_keys: IPortableDeviceKeyCollection,
+    /// Whether a folder's properties are asked for at once ([`bulk`]); not once that failed.
+    bulk: bool,
     /// Object ids by path, learnt while listing.
     ids: HashMap<String, String>,
 }
@@ -339,7 +384,12 @@ impl Open {
         let keys: IPortableDeviceKeyCollection =
             unsafe { CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER) }
                 .map_err(wpd_error)?;
+        // SAFETY: plain COM activation on the WPD thread.
+        let plain_keys: IPortableDeviceKeyCollection =
+            unsafe { CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER) }
+                .map_err(wpd_error)?;
         for key in [
+            WPD_OBJECT_ID,
             WPD_OBJECT_ORIGINAL_FILE_NAME,
             WPD_OBJECT_NAME,
             WPD_OBJECT_CONTENT_TYPE,
@@ -349,6 +399,10 @@ impl Open {
         ] {
             // SAFETY: a COM call on the WPD thread; key outlives it.
             unsafe { keys.Add(&raw const key) }.map_err(wpd_error)?;
+            if key != WPD_OBJECT_ID && key != WPD_OBJECT_ORIGINAL_FILE_NAME {
+                // SAFETY: a COM call on the WPD thread; key outlives it.
+                unsafe { plain_keys.Add(&raw const key) }.map_err(wpd_error)?;
+            }
         }
         // SAFETY: a static NUL-terminated string.
         let root = unsafe { WPD_DEVICE_OBJECT_ID.to_string() }.unwrap_or_default();
@@ -358,6 +412,8 @@ impl Open {
             content,
             properties,
             keys,
+            plain_keys,
+            bulk: true,
             ids: HashMap::from([("/".to_owned(), root)]),
         })
     }
@@ -384,6 +440,7 @@ impl Open {
 
     /// The children of the object `parent` (at `path`), remembering their ids.
     fn children(&mut self, parent: &str, path: &str) -> RemoteResult<Vec<Child>> {
+        let started = Instant::now();
         let parent_w = wide(parent);
         let mut ids = Vec::new();
         // SAFETY: a COM call on the WPD thread; parent_w is NUL-terminated and outlives it.
@@ -408,10 +465,25 @@ impl Open {
                 break;
             }
         }
-        let mut out = Vec::with_capacity(ids.len());
+        let enumerated = started.elapsed();
+        let mut bulk = if self.bulk && ids.len() >= bulk::WORTH_IT {
+            bulk::children(&self.properties, &self.keys, parent).unwrap_or_else(|| {
+                // Not asked again on this device.
+                self.bulk = false;
+                HashMap::new()
+            })
+        } else {
+            HashMap::new()
+        };
+        let (count, at_once) = (ids.len(), bulk.len());
+        let mut out = Vec::with_capacity(count);
         for id in ids {
-            let Some(child) = self.child(&id)? else {
-                continue;
+            let child = match bulk.remove(&id) {
+                Some(child) => child,
+                None => match self.child(&id)? {
+                    Some(child) => child,
+                    None => continue,
+                },
             };
             let full = if path == "/" {
                 format!("/{}", child.object.name)
@@ -422,80 +494,42 @@ impl Open {
             self.ids.entry(full).or_insert_with(|| child.id.clone());
             out.push(child);
         }
+        if count >= bulk::WORTH_IT {
+            // Timings and counts only, so a report of a slow phone says which part was slow.
+            log::info!(
+                "portable device: {count} objects listed in {} ms (ids {} ms, {at_once} at once)",
+                started.elapsed().as_millis(),
+                enumerated.as_millis()
+            );
+        }
         Ok(out)
     }
 
     /// One object's properties; `None` for what isn't a file, folder or storage.
     fn child(&self, id: &str) -> RemoteResult<Option<Child>> {
         let id_w = wide(id);
+        let id_ptr = PCWSTR(id_w.as_ptr());
         // SAFETY: a COM call on the WPD thread; id_w is NUL-terminated and outlives it.
-        let values = unsafe { self.properties.GetValues(PCWSTR(id_w.as_ptr()), &self.keys) }
+        let values = unsafe { self.properties.GetValues(id_ptr, &self.keys) }
+            .or_else(|err| {
+                if !retry_plainer(err.code()) {
+                    return Err(err);
+                }
+                // The id came from the device's own listing, and child_from falls back to the
+                // object's name, so both keys can go. Only asked after the failure.
+                // SAFETY: a COM call on the WPD thread; id_w outlives it.
+                unsafe { self.properties.GetValues(id_ptr, &self.plain_keys) }
+            })
             .map_err(wpd_error)?;
-        let text = |key: &PROPERTYKEY| -> Option<String> {
-            // SAFETY: a COM call on the WPD thread.
-            let raw = unsafe { values.GetStringValue(key) }.ok()?;
-            // SAFETY: a NUL-terminated string the call allocated.
-            let text = unsafe { raw.to_string() }.ok();
-            // SAFETY: the string was allocated with CoTaskMemAlloc for this caller and is not
-            // used after this.
-            unsafe { CoTaskMemFree(Some(raw.0.cast_const().cast())) };
-            text.filter(|t| !t.is_empty())
-        };
-        // SAFETY: a COM call on the WPD thread.
-        let kind: GUID =
-            unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }.unwrap_or_default();
-        let functional = kind == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
-        let storage = functional && {
-            // SAFETY: a COM call on the WPD thread.
-            let category = unsafe { values.GetGuidValue(&WPD_FUNCTIONAL_OBJECT_CATEGORY) };
-            category.is_ok_and(|c| c == WPD_FUNCTIONAL_CATEGORY_STORAGE)
-        };
-        if functional && !storage {
-            return Ok(None);
-        }
-        let Some(name) = text(&WPD_OBJECT_ORIGINAL_FILE_NAME).or_else(|| text(&WPD_OBJECT_NAME))
-        else {
-            return Ok(None);
-        };
-        let is_folder = storage || kind == WPD_CONTENT_TYPE_FOLDER;
-        let size = if is_folder {
-            0
-        } else {
-            // SAFETY: a COM call on the WPD thread.
-            unsafe { values.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE) }.unwrap_or(0)
-        };
-        // SAFETY: a COM call on the WPD thread.
-        let modified = unsafe { values.GetValue(&WPD_OBJECT_DATE_MODIFIED) }
-            .ok()
-            .and_then(|mut value| {
-                // SAFETY: every PROPVARIANT the call returns is the tagged variant.
-                let tagged = unsafe { &value.Anonymous.Anonymous };
-                let date = (tagged.vt == VT_DATE).then(|| {
-                    // SAFETY: a VT_DATE value holds a date.
-                    unsafe { tagged.Anonymous.date }
-                });
-                // Ignored: the date is copied out already, and nothing is left to do.
-                // SAFETY: value is the PROPVARIANT the call filled in, cleared once.
-                let _ = unsafe { PropVariantClear(&raw mut value) };
-                date.and_then(ole_date)
-            });
-        Ok(Some(Child {
-            id: id.to_owned(),
-            object: Object {
-                name,
-                is_folder,
-                size,
-                modified,
-            },
-            storage,
-        }))
+        Ok(child_from(id, &values))
     }
 
-    /// Reads the object `id` and hands it to `chunk` piece by piece, at most `max` bytes; stops
-    /// when `chunk` returns `false`.
+    /// Reads the object `id` (or another `resource` of it, its thumbnail) and hands it to `chunk`
+    /// piece by piece, at most `max` bytes; stops when `chunk` returns `false`.
     fn stream(
         &self,
         id: &str,
+        resource: &PROPERTYKEY,
         max: u64,
         chunk: &mut dyn FnMut(Vec<u8>) -> bool,
     ) -> RemoteResult<()> {
@@ -509,7 +543,7 @@ impl Open {
         unsafe {
             resources.GetStream(
                 PCWSTR(id_w.as_ptr()),
-                &WPD_RESOURCE_DEFAULT,
+                resource,
                 STGM_READ.0,
                 &raw mut optimal,
                 &raw mut stream,
@@ -546,6 +580,67 @@ impl Drop for Open {
         // SAFETY: closes the device this struct opened.
         let _ = unsafe { self.device.Close() };
     }
+}
+
+/// A string among an object's properties, `None` when missing or empty.
+fn text_value(values: &IPortableDeviceValues, key: &PROPERTYKEY) -> Option<String> {
+    // SAFETY: a COM call on the thread that got the values.
+    let raw = unsafe { values.GetStringValue(key) }.ok()?;
+    // SAFETY: a NUL-terminated string the call allocated.
+    let text = unsafe { raw.to_string() }.ok();
+    // SAFETY: the string was allocated with CoTaskMemAlloc for this caller and is not used after
+    // this.
+    unsafe { CoTaskMemFree(Some(raw.0.cast_const().cast())) };
+    text.filter(|t| !t.is_empty())
+}
+
+/// The object `id` with these properties; `None` for what isn't a file, folder or storage.
+fn child_from(id: &str, values: &IPortableDeviceValues) -> Option<Child> {
+    // SAFETY: a COM call on the thread that got the values.
+    let kind: GUID = unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }.unwrap_or_default();
+    let functional = kind == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
+    let storage = functional && {
+        // SAFETY: a COM call on the thread that got the values.
+        let category = unsafe { values.GetGuidValue(&WPD_FUNCTIONAL_OBJECT_CATEGORY) };
+        category.is_ok_and(|c| c == WPD_FUNCTIONAL_CATEGORY_STORAGE)
+    };
+    if functional && !storage {
+        return None;
+    }
+    let name = text_value(values, &WPD_OBJECT_ORIGINAL_FILE_NAME)
+        .or_else(|| text_value(values, &WPD_OBJECT_NAME))?;
+    let is_folder = storage || kind == WPD_CONTENT_TYPE_FOLDER;
+    let size = if is_folder {
+        0
+    } else {
+        // SAFETY: a COM call on the thread that got the values.
+        unsafe { values.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE) }.unwrap_or(0)
+    };
+    // SAFETY: a COM call on the thread that got the values.
+    let modified = unsafe { values.GetValue(&WPD_OBJECT_DATE_MODIFIED) }
+        .ok()
+        .and_then(|mut value| {
+            // SAFETY: every PROPVARIANT the call returns is the tagged variant.
+            let tagged = unsafe { &value.Anonymous.Anonymous };
+            let date = (tagged.vt == VT_DATE).then(|| {
+                // SAFETY: a VT_DATE value holds a date.
+                unsafe { tagged.Anonymous.date }
+            });
+            // Ignored: the date is copied out already, and nothing is left to do.
+            // SAFETY: value is the PROPVARIANT the call filled in, cleared once.
+            let _ = unsafe { PropVariantClear(&raw mut value) };
+            date.and_then(ole_date)
+        });
+    Some(Child {
+        id: id.to_owned(),
+        object: Object {
+            name,
+            is_folder,
+            size,
+            modified,
+        },
+        storage,
+    })
 }
 
 /// A WPD failure as what the user should know.
@@ -637,6 +732,13 @@ mod tests {
             wpd_error(windows::core::Error::from(E_WPD_DEVICE_NOT_OPEN)),
             RemoteError::DeviceGone
         ));
+    }
+
+    #[test]
+    fn only_an_invalid_object_handle_is_asked_again() {
+        assert!(retry_plainer(HRESULT(0x8004_2009_u32.cast_signed())));
+        assert!(!retry_plainer(E_ACCESSDENIED));
+        assert!(!retry_plainer(E_WPD_DEVICE_NOT_OPEN));
     }
 
     /// Lists whatever devices this PC has (none on CI); only checks the calls don't fail.

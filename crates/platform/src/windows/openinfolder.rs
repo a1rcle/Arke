@@ -506,6 +506,8 @@ impl Linger {
 
 /// Registers the stand-in window for `folder` and, once the caller selected items in it, calls
 /// `deliver(folder, items)` from the window's thread. `None` when no thread could be started.
+/// A file (a `.7z` someone opens with Arke) is no folder a caller selects in: no window is
+/// registered for it, which would tell the shell that file is open as a folder (#913).
 pub fn start(
     folder: PathBuf,
     deliver: impl FnOnce(PathBuf, Vec<PathBuf>) + Send + 'static,
@@ -513,6 +515,11 @@ pub fn start(
     std::thread::Builder::new()
         .name("shell-window".into())
         .spawn(move || {
+            // On this thread, so the request it comes with isn't held up by the look.
+            if std::fs::metadata(&folder).is_ok_and(|meta| !meta.is_dir()) {
+                log::info!("shell window: none for a file, {}", folder.display());
+                return;
+            }
             let items = run(&folder);
             if !items.is_empty() {
                 deliver(folder, items);

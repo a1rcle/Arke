@@ -1,7 +1,7 @@
 Arke's changes to src/window.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
 
 diff --git a/src/window.rs b/src/window.rs
-index 775021f3d0d9834ee8363d7e7a317af0f8535ddc..1eead965ad8d2642419d0c03259db9c414023ad3 100644
+index 775021f3d0d9834ee8363d7e7a317af0f8535ddc..1ee693c930ca1665ad86d23024e0acb15cdc0b6f 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -3081,6 +3081,16 @@ impl Window {
@@ -21,7 +21,24 @@ index 775021f3d0d9834ee8363d7e7a317af0f8535ddc..1eead965ad8d2642419d0c03259db9c4
      /// Schedule a frame to be drawn on the next animation frame.
      ///
      /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
-@@ -5665,6 +5675,26 @@ impl Window {
+@@ -4087,6 +4097,16 @@ impl Window {
+         self.a11y.sync_active_flag();
+         if self.a11y.is_active() {
+             self.a11y.begin_frame();
++            // Arke: the root node covers the window's client area, so a client asking where the
++            // window is (NVDA looks for the status bar at its bottom-left corner) gets it rather
++            // than an empty rectangle.
++            let scale = self.scale_factor();
++            self.a11y.set_root_bounds(accesskit::Rect {
++                x0: 0.,
++                y0: 0.,
++                x1: f64::from(self.viewport_size.width.0 * scale),
++                y1: f64::from(self.viewport_size.height.0 * scale),
++            });
+         }
+ 
+         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
+@@ -5665,6 +5685,26 @@ impl Window {
          });
      }
  

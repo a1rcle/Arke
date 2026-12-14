@@ -289,6 +289,32 @@ fn target_of(path: &Path) -> Target {
     }
 }
 
+/// How long the list of blocked extensions is kept before it is read again.
+const BLOCKED_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The class ids of the shell extensions and commands blocked for File Explorer
+/// (`Shell Extensions\Blocked`, the machine's and the user's): their items are left out of
+/// "More options" too (#731). Kept for a few minutes, read again after that. Background thread.
+pub fn blocked_extensions() -> std::sync::Arc<[String]> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    type Kept = Option<(std::time::Instant, std::sync::Arc<[String]>)>;
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
+    static KEPT: parking_lot::Mutex<Kept> = parking_lot::Mutex::new(None);
+    let kept = KEPT.lock().clone();
+    if let Some((read, list)) = kept
+        && read.elapsed() < BLOCKED_FOR
+    {
+        return list;
+    }
+    let list: std::sync::Arc<[String]> = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+        .into_iter()
+        .flat_map(|root| crate::windows::reg_value_names(root, KEY))
+        .filter(|name| !name.trim().is_empty())
+        .collect();
+    *KEPT.lock() = Some((std::time::Instant::now(), std::sync::Arc::clone(&list)));
+    list
+}
+
 mod reg {
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW,

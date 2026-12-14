@@ -29,6 +29,26 @@ fn ctrl_wheel(cx: &mut VisualTestContext, view: &Entity<Explorer>, notches: f32)
     cx.run_until_parked();
 }
 
+/// #990: in the icon view Shift+Right and Shift+Left extend the selection an item at a time; in
+/// Details they do nothing.
+#[gpui::test]
+fn shift_left_and_right_extend_the_selection_in_icons(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\i",
+        vec![file("a.txt", 1), file("b.txt", 1), file("c.txt", 1)],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\i");
+    wait_until(cx, &view, "load", loaded(r"C:\i"));
+    let names = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+    cx.simulate_keystrokes("home shift-right");
+    assert_eq!(names(cx), ["a.txt"]);
+    cx.simulate_keystrokes("ctrl-shift-2 home shift-right shift-right");
+    assert_eq!(names(cx), ["a.txt", "b.txt", "c.txt"]);
+    cx.simulate_keystrokes("shift-left");
+    assert_eq!(names(cx), ["a.txt", "b.txt"]);
+}
+
 /// Ctrl+Shift+1..4 pick Explorer's four sizes, Ctrl+wheel steps through them and on into Details
 /// (and back), and the size is remembered for the folder.
 #[gpui::test]
@@ -115,6 +135,51 @@ fn icon_sizes_by_keys_and_ctrl_wheel(cx: &mut TestAppContext) {
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, between));
 }
 
+fn pinch(cx: &mut VisualTestContext, view: &Entity<Explorer>, phase: gpui::TouchPhase, delta: f32) {
+    let list = view.update(cx, |v, _| v.list_bounds_for_test());
+    cx.simulate_event(gpui::PinchEvent {
+        position: list.origin + point(px(80.), px(60.)),
+        delta,
+        modifiers: Modifiers::default(),
+        phase,
+    });
+    cx.run_until_parked();
+}
+
+/// A touchpad pinch (Direct Manipulation's `PinchEvent`, no Ctrl key) sizes the icons: small
+/// changes add up to a step, spreading the fingers grows them, pinching in shrinks them, and the
+/// list doesn't scroll (#825).
+#[gpui::test]
+fn touchpad_pinch_sizes_the_icons(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\many", 300);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\many");
+    wait_until(cx, &view, "load", loaded(r"C:\many"));
+    cx.simulate_keystrokes("ctrl-shift-3");
+    assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::MEDIUM));
+
+    pinch(cx, &view, Started, 0.);
+    // Each update alone is under a step.
+    pinch(cx, &view, Moved, 0.12);
+    assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::MEDIUM));
+    pinch(cx, &view, Moved, 0.12);
+    pinch(cx, &view, Ended, 0.);
+    let (mode, grown) = icons_of(&view, cx);
+    assert_eq!(mode, ViewMode::Icons);
+    assert!(grown > IconSize::MEDIUM, "spreading the fingers grows them");
+    assert_eq!(view.update(cx, |v, _| v.list_scroll_for_test().y), px(0.));
+
+    pinch(cx, &view, Started, 0.);
+    pinch(cx, &view, Moved, -0.45);
+    pinch(cx, &view, Ended, 0.);
+    let (mode, shrunk) = icons_of(&view, cx);
+    assert!(
+        mode == ViewMode::Details || shrunk < grown,
+        "pinching in shrinks them"
+    );
+}
+
 /// The view options flyout: opens from the view switcher, switches the layout, its slider sets any
 /// icon size (remembered for the folder), its switches change the settings, and Esc closes it.
 #[gpui::test]
@@ -144,7 +209,8 @@ fn view_options_flyout(cx: &mut TestAppContext) {
         view.update(cx, |v, _| v.view_options.is_open()),
         "stays open"
     );
-    view.update(cx, |v, cx| v.slide_icon_size_for_test(0.5, cx));
+    // A press at the slider's middle.
+    click(cx, "vo-icon-slider");
     let half = IconSize::from_fraction(0.5);
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, half));
     assert_eq!(half, IconSize::from_px(152.));
@@ -165,6 +231,7 @@ fn view_options_flyout(cx: &mut TestAppContext) {
 
 /// Thumbnails are decoded at a size that matches the icon size.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn thumbnails_follow_the_icon_size(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\pics", vec![file("wide.png", 100)]);
@@ -221,9 +288,22 @@ fn setup_tree(
     (view, cx)
 }
 
+/// Clicks the chevron of the folder row `name`, where it is drawn.
+fn click_chevron(cx: &mut VisualTestContext, name: &str) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let id: &'static str = Box::leak(format!("tree-chevron {name}").into_boxed_str());
+    let chevron = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("{name}'s chevron should be drawn"));
+    cx.simulate_click(chevron.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
 /// → expands the cursor folder (listed off the UI thread), → again steps into it, ← goes back to
 /// the folder and collapses it. Nested rows carry their path relative to the folder shown.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_expands_and_collapses_with_arrows(cx: &mut TestAppContext) {
     let (view, cx) = setup_tree(cx, tree_fs(), Arc::default());
     assert_eq!(
@@ -270,7 +350,7 @@ fn tree_expands_and_collapses_with_arrows(cx: &mut TestAppContext) {
     );
     // Collapsing alpha with a child selected moves the selection to alpha.
     cx.simulate_keystrokes("down");
-    view.update(cx, |v, cx| v.collapse_for_test("alpha", cx));
+    click_chevron(cx, "alpha");
     assert_eq!(view.update(cx, |v, _| selected_names(v)), ["alpha"]);
     assert_eq!(
         view.update(cx, |v, _| view_names(v)),
@@ -279,10 +359,79 @@ fn tree_expands_and_collapses_with_arrows(cx: &mut TestAppContext) {
     assert!(view.update(cx, |v, _| v.tree_expanded().is_empty()));
 }
 
+/// #1193: folders inside an expanded folder show their own size, not a blank or the size of the
+/// folder shown's subfolder of the same name. Deeper than the walk of the folder above keeps,
+/// they are walked once they are on screen.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn folders_in_expanded_folders_show_their_sizes(cx: &mut TestAppContext) {
+    use crate::explorer::FolderSize;
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\t",
+        vec![dir("alpha"), dir("inner"), file("top.txt", 1)],
+    );
+    fs.insert_dir(r"C:\t\alpha", vec![dir("inner"), file("a1.txt", 1)]);
+    fs.insert_dir(
+        r"C:\t\alpha\inner",
+        vec![dir("deeper"), file("deep.md", 30)],
+    );
+    fs.insert_dir(
+        r"C:\t\alpha\inner\deeper",
+        vec![dir("deepest"), file("d.bin", 200)],
+    );
+    fs.insert_dir(
+        r"C:\t\alpha\inner\deeper\deepest",
+        vec![file("e.bin", 4000)],
+    );
+    fs.insert_dir(r"C:\t\inner", vec![file("other", 7)]);
+    let (view, cx) = setup_tree(cx, fs, Arc::default());
+    let known = |name: String, bytes: u64| {
+        move |v: &Explorer| v.folder_size(&name) == FolderSize::Known { bytes, fresh: true }
+    };
+    wait_until(cx, &view, "alpha's size", known("alpha".into(), 4231));
+
+    cx.simulate_keystrokes("home right");
+    wait_until(
+        cx,
+        &view,
+        "alpha\\inner's size",
+        known(sep(&["alpha", "inner"]), 4230),
+    );
+    assert_eq!(
+        view.update(cx, |v, _| v.folder_size("inner")),
+        FolderSize::Known {
+            bytes: 7,
+            fresh: true
+        },
+        "the subfolder of the same name keeps its own"
+    );
+
+    // Onto alpha\inner and open it, then onto its first row (deeper) and open that.
+    cx.simulate_keystrokes("right right");
+    wait_until(cx, &view, "alpha\\inner listed", |v| {
+        view_names(v).contains(&sep(&["alpha", "inner", "deeper"]))
+    });
+    wait_until(
+        cx,
+        &view,
+        "deeper's size",
+        known(sep(&["alpha", "inner", "deeper"]), 4200),
+    );
+    cx.simulate_keystrokes("right right");
+    wait_until(
+        cx,
+        &view,
+        "deepest's size, walked",
+        known(sep(&["alpha", "inner", "deeper", "deepest"]), 4000),
+    );
+}
+
 /// #260: a file inside an expanded folder passes drops to that folder (where it sits), not to the
 /// folder shown; only folders draw themselves as the target. A file of the folder shown takes no
 /// drop of its own (the list's folder does).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn files_in_an_expanded_folder_drop_into_it(cx: &mut TestAppContext) {
     let (view, cx) = setup_tree(cx, tree_fs(), Arc::default());
     cx.simulate_keystrokes("home right");
@@ -298,6 +447,7 @@ fn files_in_an_expanded_folder_drop_into_it(cx: &mut TestAppContext) {
 /// Expanded folders follow the sort and stay current through their own watcher; a folder that
 /// disappears takes its expansion with it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_follows_sort_and_watcher(cx: &mut TestAppContext) {
     let fs = tree_fs();
     let (view, cx) = setup_tree(cx, Arc::clone(&fs), Arc::default());
@@ -378,6 +528,7 @@ fn tree_follows_sort_and_watcher(cx: &mut TestAppContext) {
 /// Rename, selection and the context menu work on nested rows; turning the setting off brings
 /// back the flat list.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_rows_rename_and_setting_off(cx: &mut TestAppContext) {
     let fs = tree_fs();
     let shell = Arc::new(FakeShell::default());
@@ -453,6 +604,7 @@ fn tree_folder_that_cannot_be_listed(cx: &mut TestAppContext) {
 /// Nested tree rows are full paths everywhere a path is built from the folder shown plus a row
 /// name: the shelf (Ctrl+Shift+A), drags onto it, and redo of an operation on a nested item.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_rows_feed_the_shelf_drags_and_redo(cx: &mut TestAppContext) {
     let fs = tree_fs();
     let shell = Arc::new(FakeShell::default());
@@ -502,6 +654,7 @@ fn tree_rows_feed_the_shelf_drags_and_redo(cx: &mut TestAppContext) {
 /// instead of jumping to the cursor, and rows added above the screen by the watcher don't push
 /// the view down. Only keyboard moves scroll to the cursor.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_keeps_rows_in_place_while_expanding_and_collapsing(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     let folders: Vec<String> = (0..6).map(|n| format!("f{n}")).collect();
@@ -523,8 +676,9 @@ fn tree_keeps_rows_in_place_while_expanding_and_collapsing(cx: &mut TestAppConte
     // Cursor on the last item, at the very bottom.
     cx.simulate_keystrokes("end");
     paint(cx);
-    for f in ["f0", "f1", "f2"] {
-        view.update(cx, |v, cx| v.click_chevron_for_test(f, cx));
+    // Bottom up, so the rows above the one clicked stay on screen for the next click.
+    for f in ["f2", "f1", "f0"] {
+        click_chevron(cx, f);
         wait_until(cx, &view, "listed", |v| {
             view_names(v).contains(&sep(&[f, "item59.txt"]))
         });
@@ -548,7 +702,7 @@ fn tree_keeps_rows_in_place_while_expanding_and_collapsing(cx: &mut TestAppConte
     assert_eq!(before, row_h * 3.);
 
     // Collapsing f1 by its chevron: f1 stays put, the list doesn't jump to the cursor at the end.
-    view.update(cx, |v, cx| v.click_chevron_for_test("f1", cx));
+    click_chevron(cx, "f1");
     paint(cx);
     assert_eq!(
         screen_y(&view, cx, "f1"),
@@ -556,7 +710,7 @@ fn tree_keeps_rows_in_place_while_expanding_and_collapsing(cx: &mut TestAppConte
         "collapsed row stays in place"
     );
     // Expanding it again: same.
-    view.update(cx, |v, cx| v.click_chevron_for_test("f1", cx));
+    click_chevron(cx, "f1");
     wait_until(cx, &view, "f1 again", |v| {
         view_names(v).contains(&sep(&["f1", "item59.txt"]))
     });
@@ -605,6 +759,7 @@ fn tr(key: &str) -> String {
 /// renamed where it appears. "New file…" selects the whole name, so a typed extension needs no
 /// confirmation. Both are undoable like the background menu's.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_folder_menu_creates_inside_nested_folders(cx: &mut TestAppContext) {
     let new_folder = tr("ops.new_folder_name");
     let fs = FakeFs::new();
@@ -689,6 +844,7 @@ fn tree_folder_menu_creates_inside_nested_folders(cx: &mut TestAppContext) {
 /// shown, unquoted, one per line; the plain list doesn't offer it. The context menu setting
 /// hides it.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn tree_copy_relative_path(cx: &mut TestAppContext) {
     let shell = Arc::new(FakeShell::default());
     let (view, cx) = setup_tree(cx, tree_fs(), Arc::clone(&shell));
@@ -769,6 +925,7 @@ fn tree_copy_relative_path(cx: &mut TestAppContext) {
 /// box, and the folder shown stays. "Subfolders" again widens it to the whole folder shown; leaving
 /// search forgets the folder.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn search_in_this_folder_from_the_menu(cx: &mut TestAppContext) {
     use crate::explorer::scope::Scope;
     let (view, cx) = setup_tree(cx, tree_fs(), Arc::default());
@@ -815,6 +972,7 @@ fn search_in_this_folder_from_the_menu(cx: &mut TestAppContext) {
 /// In the plain list, "New folder…" on a folder opens it and renames the new folder there, like
 /// Explorer's new items; Back returns to where it was.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn folder_menu_new_folder_in_the_plain_list_opens_the_folder(cx: &mut TestAppContext) {
     let fs = tree_fs();
     let shell = Arc::new(FakeShell::default());
@@ -837,8 +995,9 @@ fn folder_menu_new_folder_in_the_plain_list_opens_the_folder(cx: &mut TestAppCon
     );
 }
 
-/// The rename box shows the name in every view: as wide as the name column in Details, and as
-/// wide as the tile at every icon size (it once shrank to its border there, #38).
+/// The rename box shows the name in every view: as wide as the name column in Details, on one
+/// line, and as wide as the tile at every icon size (it once shrank to its border there, #38),
+/// the name wrapped onto the lines it takes (#982).
 #[gpui::test]
 fn rename_box_shows_the_name_in_every_view(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -876,14 +1035,134 @@ fn rename_box_shows_the_name_in_every_view(cx: &mut TestAppContext) {
             "{mode:?}: box {:?}, wanted at least {least:?}",
             shown.size
         );
-        assert_eq!(
-            shown.size.height,
-            crate::theme::s_24(),
-            "{mode:?}: one line"
-        );
+        let rows = view.update(cx, |v, cx| {
+            v.renaming.as_ref().map(|r| r.input.read(cx).rows_drawn())
+        });
+        if mode.0 == ViewMode::Details {
+            assert_eq!(
+                shown.size.height,
+                crate::theme::s_24(),
+                "{mode:?}: one line"
+            );
+            assert_eq!(rows, Some(1), "{mode:?}: one line");
+        } else {
+            // Wider than any tile's line at the test's text widths: on more than one.
+            assert!(
+                rows.is_some_and(|rows| rows > 1) && shown.size.height > crate::theme::s_24(),
+                "{mode:?}: the name wrapped, {rows:?} rows in a box {:?}",
+                shown.size
+            );
+        }
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
     }
+}
+
+/// Under an icon the rename box shows a long name whole, on as many lines as it takes, and grows
+/// down as more is typed, up to its cap (then it scrolls inside), as in File Explorer (#982).
+/// Enter still commits, the whole name; Details keeps the box on one line.
+#[gpui::test]
+fn the_rename_box_under_an_icon_wraps_and_grows(cx: &mut TestAppContext) {
+    // 118 characters with spaces where a line can break.
+    let long = format!("{}.txt", "quarterly report draft ".repeat(5).trim_end());
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\w", vec![file(&long, 1), file("zz.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    apply_to_fake_fs(&fs, &shell);
+    let (view, cx) = setup(cx, fs, Arc::clone(&shell), r"C:\w");
+    wait_until(cx, &view, "load", loaded(r"C:\w"));
+    let rows = |cx: &mut gpui::VisualTestContext| {
+        view.update(cx, |v, cx| {
+            v.renaming
+                .as_ref()
+                .map_or(0, |r| r.input.read(cx).rows_drawn())
+        })
+    };
+    let box_h = |cx: &mut gpui::VisualTestContext| {
+        cx.debug_bounds("rename-box")
+            .expect("rename box drawn")
+            .size
+            .height
+    };
+
+    // Details: one line, as before.
+    cx.simulate_keystrokes("home f2");
+    cx.run_until_parked();
+    assert_eq!(rows(cx), 1, "Details keeps one line");
+    assert_eq!(box_h(cx), crate::theme::s_24());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Medium icons: the whole name, on several lines, the box as wide as the tile.
+    cx.simulate_keystrokes("ctrl-shift-3");
+    cx.run_until_parked();
+    assert_eq!(icons_of(&view, cx).0, ViewMode::Icons);
+    cx.simulate_keystrokes("home f2");
+    cx.run_until_parked();
+    let first = rows(cx);
+    let tall = box_h(cx);
+    assert!(first > 2, "a 118-character name on {first} rows");
+    assert!(
+        tall > crate::theme::s_24() * 2.,
+        "the box grew down: {tall:?}"
+    );
+    let tile = view.update(cx, |v, _| v.tile().w);
+    let wide = cx.debug_bounds("rename-box").expect("drawn").size.width;
+    assert!(wide >= tile - px(16.), "as wide as the tile: {wide:?}");
+    // The name without its extension is selected, as on one line.
+    let selected = view.update(cx, |v, cx| {
+        v.renaming.as_ref().map(|r| {
+            let input = r.input.read(cx);
+            input.text()[input.selection()].to_owned()
+        })
+    });
+    assert_eq!(selected.as_deref(), long.strip_suffix(".txt"));
+
+    // A short name: one line, the box back to its usual height.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert_eq!(rows(cx), 1);
+    assert_eq!(box_h(cx), crate::theme::s_24());
+    // Typing on: the box grows with the name, line by line.
+    let mut last = (1, crate::theme::s_24());
+    for _ in 0..6 {
+        cx.simulate_input(" more words here");
+        cx.run_until_parked();
+        let now = (rows(cx), box_h(cx));
+        assert!(now.0 >= last.0 && now.1 >= last.1, "{now:?} after {last:?}");
+        last = now;
+    }
+    assert!(last.0 > 2, "{last:?}");
+    // Past the cap the rows go on but the box stops growing (the text scrolls inside it).
+    cx.simulate_input(&" and more".repeat(20));
+    cx.run_until_parked();
+    let capped = box_h(cx);
+    assert!(rows(cx) > crate::explorer::RENAME_MAX_LINES);
+    cx.simulate_input(" end");
+    cx.run_until_parked();
+    assert_eq!(box_h(cx), capped, "no taller past the cap");
+
+    // Enter commits the whole name typed, not just what one line shows.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(&long.replace("draft", "final"));
+    cx.simulate_keystrokes("enter");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while shell.ops().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rename never reached the shell"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        shell.ops(),
+        [FileOp::Rename {
+            path: PathBuf::from(r"C:\w").join(&long),
+            new_name: long.replace("draft", "final"),
+        }]
+    );
 }
 
 /// Clicking inside the rename box moves the caret and keeps renaming. The press used to reach the
@@ -929,6 +1208,7 @@ fn clicking_inside_the_rename_box_keeps_renaming(cx: &mut TestAppContext) {
 /// Grouped Details with a folder expanded in the list (#279): the sections stay, the folder's
 /// items sit under it in its section, and its header selects them too.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn expanding_a_folder_keeps_the_sections(cx: &mut TestAppContext) {
     use crate::explorer::groups::Row;
     let fs = FakeFs::new();
@@ -945,7 +1225,7 @@ fn expanding_a_folder_keeps_the_sections(cx: &mut TestAppContext) {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.group_rows = true, cx));
     });
     cx.run_until_parked();
-    view.update(cx, |v, cx| v.click_chevron_for_test("docs", cx));
+    click_chevron(cx, "docs");
     wait_until(cx, &view, "listed", |v| {
         view_names(v).contains(&sep(&["docs", "zeta.txt"]))
     });
@@ -1057,6 +1337,45 @@ fn collapsed_groups_hide_their_items(cx: &mut TestAppContext) {
     assert_eq!(rows(cx), Some(9));
 }
 
+/// #1420: the items of a collapsed group with others drawn above and below it were looked up in
+/// every frame as if they were on screen: with tens of thousands of them the window froze.
+#[gpui::test]
+fn a_collapsed_group_costs_nothing_to_draw(cx: &mut TestAppContext) {
+    use gpui::SharedString;
+    let fs = FakeFs::new();
+    let names = ["a1.jpg".to_owned(), "a2.jpg".to_owned()]
+        .into_iter()
+        .chain((0..3000).map(|i| format!("m{i}.jpg")))
+        .chain(["z1.jpg".to_owned(), "z2.jpg".to_owned()]);
+    fs.insert_dir(r"C:\g", names.map(|n| file(&n, 1)).collect());
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
+    wait_until(cx, &view, "load", loaded(r"C:\g"));
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.group_rows = true, cx));
+    });
+    view.update(cx, |v, cx| {
+        v.toggle_group(&SharedString::from("M".to_owned()), cx);
+    });
+    for keys in ["ctrl-shift-6", "ctrl-shift-2", "ctrl-shift-4"] {
+        cx.simulate_keystrokes(keys);
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        assert!(
+            cx.debug_bounds("name:a1.jpg").is_some() || keys == "ctrl-shift-6",
+            "{keys}: above it"
+        );
+        assert!(
+            cx.debug_bounds("name:z2.jpg").is_some() || keys == "ctrl-shift-6",
+            "{keys}: below it"
+        );
+        // What is drawn, and at most a page before and after each group.
+        let wanted = view.update(cx, |v, cx| v.media.read(cx).wanted_count());
+        assert!(wanted <= 40, "{keys}: {wanted} items asked for");
+    }
+}
+
 /// The chevron in a group header collapses it without selecting the section (#287).
 #[gpui::test]
 fn the_group_chevron_collapses_without_selecting(cx: &mut TestAppContext) {
@@ -1094,6 +1413,7 @@ fn the_group_chevron_collapses_without_selecting(cx: &mut TestAppContext) {
 /// Search results (here the subfolder search; the whole-computer one shares the view) sort by a
 /// clicked header without searching again, and a third click goes back to relevance (#55).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn search_results_sort_by_header_clicks(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(
@@ -1300,6 +1620,8 @@ fn sections_follow_a_rename(cx: &mut TestAppContext) {
     assert_eq!(headers(cx), names(&[("A", 1), ("B", 1), ("Z", 1)]));
     // A download finishing: "zebra.part" becomes "banana2.zip".
     let dir = std::path::Path::new(r"C:\g");
+    // The watch starts on a thread after the listing: a change sent before then is lost.
+    wait_watcher(&fs, dir);
     fs.remove(dir, "zebra.part");
     fs.add_file(dir, "banana2.zip", 1);
     fs.emit_changed(dir, &["zebra.part", "banana2.zip"]);
@@ -1307,4 +1629,178 @@ fn sections_follow_a_rename(cx: &mut TestAppContext) {
         view_names(v).iter().any(|n| n == "banana2.zip")
     });
     assert_eq!(headers(cx), names(&[("A", 1), ("B", 2)]));
+}
+
+/// #1403: grouped by name, Chinese names go under their pinyin initial, Simplified and
+/// Traditional alike, in the same section as the Latin names of that letter, each section once.
+#[gpui::test]
+fn chinese_names_group_by_pinyin_initial(cx: &mut TestAppContext) {
+    use crate::explorer::groups::Row;
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\zh",
+        vec![
+            file("zebra.txt", 1),
+            file("报告.docx", 1),
+            file("apple.txt", 1),
+            file("中文.md", 1),
+            file("報表.xlsx", 1),
+            file("ファイル.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\zh");
+    wait_until(cx, &view, "load", loaded(r"C:\zh"));
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.group_rows = true, cx));
+    });
+    cx.run_until_parked();
+    let (headers, labels) = view.update(cx, |v, _| {
+        let groups = v.groups().expect("grouped");
+        let headers: Vec<(String, usize)> = groups
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Header { label, count, .. } => Some((label.to_string(), *count)),
+                Row::Item(_) => None,
+            })
+            .collect();
+        (headers, view_names(v))
+    });
+    let other = t!("group.other").into_owned();
+    assert_eq!(
+        headers,
+        [
+            ("A".to_owned(), 1),
+            ("B".to_owned(), 2),
+            ("Z".to_owned(), 2),
+            (other, 1)
+        ],
+        "{labels:?}"
+    );
+}
+
+/// The grid sits centered in the list: the space left of the first column of icons equals the
+/// space right of the last, at several pane widths and icon sizes, and a click on a tile selects
+/// that tile (#854).
+#[gpui::test]
+fn the_icon_grid_has_equal_margins_and_clicks_still_hit_tiles(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\many", 60);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\many");
+    wait_until(cx, &view, "load", loaded(r"C:\many"));
+    for width in [700., 913., 1100., 1337.] {
+        cx.simulate_resize(gpui::size(px(width), px(800.)));
+        for keys in [
+            "ctrl-shift-4",
+            "ctrl-shift-3",
+            "ctrl-shift-2",
+            "ctrl-shift-1",
+        ] {
+            // From the top: a new icon size centers the item the keyboard is on (the last click's).
+            view.update(cx, |v, _| v.cursor = None);
+            cx.simulate_keystrokes(keys);
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let (list, cols) =
+                view.update(cx, |v, _| (v.list_bounds_for_test(), v.measured.grid_cols));
+            let start_tile = cx
+                .debug_bounds("tile-visual-0")
+                .unwrap_or_else(|| panic!("{width} px, {keys}: the first tile is drawn"));
+            let end_id: &'static str = format!("tile-visual-{}", cols - 1).leak();
+            let end_tile = cx
+                .debug_bounds(end_id)
+                .expect("last tile of the first row drawn");
+            let (left, right) = (
+                start_tile.left() - list.left(),
+                list.right() - end_tile.right(),
+            );
+            assert!(
+                (f32::from(left) - f32::from(right)).abs() <= 1.,
+                "{width} px, {keys}: {cols} columns, left margin {left:?}, right margin {right:?}"
+            );
+            // Room for the scrollbar on the right, and no more than what the columns can't
+            // share between them: the margins stay near File Explorer's, whatever the width.
+            let (tile_w, gap) = view.update(cx, |v, _| (v.tile().w, v.measured.grid_gap));
+            assert!(
+                right >= px(12.),
+                "{width} px, {keys}: right margin {right:?}"
+            );
+            // The margins are measured to the picture, centered in its tile.
+            let inset = (tile_w - start_tile.size.width) / 2.;
+            if gap < (tile_w / 4.).floor() {
+                assert!(
+                    right <= crate::theme::list_inset() + inset + px(cols as f32),
+                    "{width} px, {keys}: {cols} columns, gap {gap:?}, right margin {right:?}, \
+                     tile {tile_w:?}, picture {:?}",
+                    start_tile.size.width
+                );
+            }
+            // The columns are evenly spaced, the spare room between them.
+            if cols > 1 {
+                let second = cx.debug_bounds("tile-visual-1").expect("second tile drawn");
+                let between = second.left() - start_tile.right();
+                assert!(
+                    (f32::from(between) - f32::from(gap + inset * 2.)).abs() <= 1.,
+                    "{width} px, {keys}: space between pictures {between:?}, gap {gap:?}"
+                );
+            }
+            // A click in the middle of a tile in the last column selects exactly that item.
+            cx.simulate_click(end_tile.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                view.update(cx, |v, _| (v.cursor, selected_names(v).len())),
+                (Some(cols - 1), 1),
+                "{width} px, {keys}: the click hit the last tile of the row"
+            );
+        }
+    }
+}
+
+/// As many columns as with a scrollbar's width each side (12 px at 100%); what they leave over
+/// widens the sides to the list's inset (16 px at standard spacing, where Details rows start),
+/// then goes between the columns, up to a quarter tile each, and only the rest to the sides.
+#[test]
+fn the_icon_grid_spreads_its_spare_room_between_columns() {
+    use crate::explorer::grid_columns;
+    assert_eq!(crate::theme::list_inset(), px(16.), "standard spacing");
+    // The ARM measurement: 8 large tiles in 1030 px. Before, 39 px went to each side.
+    assert_eq!(grid_columns(px(1030.), px(116.)), (8, px(16.), px(10.)));
+    // Just room for 4: still 4 columns (the inset never costs one), on the scrollbar's width.
+    assert_eq!(grid_columns(px(24. + 4. * 116. + 1.), px(116.)).0, 4);
+    // Exactly full: no gap, the scrollbar's width each side.
+    assert_eq!(
+        grid_columns(px(24. + 3. * 100.), px(100.)),
+        (3, px(12.), px(0.))
+    );
+    // Two columns nearly a third wide over: the inset, a quarter tile between them, the rest to
+    // the sides.
+    assert_eq!(
+        grid_columns(px(24. + 298.), px(100.)),
+        (2, px(16. + 32.), px(25.))
+    );
+    // One column: centered.
+    assert_eq!(
+        grid_columns(px(24. + 168.), px(100.)),
+        (1, px(16. + 30.), px(0.))
+    );
+    // Narrower than a tile: still one column, from the scrollbar's width.
+    assert_eq!(grid_columns(px(60.), px(100.)), (1, px(12.), px(0.)));
+}
+
+/// A pane too narrow for two columns keeps one column, still reachable by a click.
+#[gpui::test]
+fn a_narrow_icon_grid_keeps_one_clickable_column(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\many", 10);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\many");
+    wait_until(cx, &view, "load", loaded(r"C:\many"));
+    cx.simulate_keystrokes("ctrl-shift-1");
+    cx.simulate_resize(gpui::size(px(300.), px(800.)));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.measured.grid_cols), 1);
+    let second = cx.debug_bounds("tile-visual-1").expect("second tile drawn");
+    cx.simulate_click(second.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(view.update(cx, |v, _| v.cursor), Some(1));
 }

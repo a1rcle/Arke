@@ -8,16 +8,19 @@ use std::path::{Path, PathBuf};
 use arke_core::wide;
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{
+    BIND_OPTS, BIND_OPTS3, CLSCTX_ALL, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoGetObject,
+    IClassFactory,
+};
 use windows::Win32::UI::Shell::{
     FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NO_UI, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
     FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_REQUIREELEVATION,
     FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
     SHCreateItemFromParsingName,
 };
-use windows::core::PCWSTR;
+use windows::core::{Interface as _, PCWSTR};
 
-use super::recorder::{Done, Recorder};
+use super::recorder::{CancelWindow, Done, Recorder};
 use super::{
     COPYENGINE_E_USER_CANCELLED, Com, Guard, HIDE_PROGRESS, TopItems, explain, failures, message,
     shell_item,
@@ -25,7 +28,8 @@ use super::{
 use crate::error::PlatformError;
 use crate::types::WindowRef;
 use crate::types::{FileOp, ItemFailure, Landing, OpOutcome, PutBack, SettledOp, Undo};
-use crate::windows::long_path;
+use crate::windows::stuck_io::{Cutter, IoThreads};
+use crate::windows::{long_path, shell_notify};
 
 /// Turns completed items into undo steps.
 fn undo_from(done: Vec<Done>) -> Option<Undo> {
@@ -146,6 +150,13 @@ pub(super) fn perform_recorded(
         _ if elevate && !settled.renames_on_collision() => Some(Guard::new(Vec::new())),
         _ => None,
     });
+    if let Some(progress) = &progress {
+        progress.log.ran(if elevate {
+            "copy engine (admin)"
+        } else {
+            "copy engine"
+        });
+    }
     let cancel = progress.clone();
     let recorder: IFileOperationProgressSink = Recorder {
         done: std::cell::RefCell::new(Vec::new()),
@@ -158,7 +169,7 @@ pub(super) fn perform_recorded(
     let mut failed = Vec::new();
     let mut unrecorded = false;
     let mut direct = Vec::new();
-    // Run as administrator, everything goes through the engine: only it can ask for that.
+    // Run as administrator, everything goes through the engine: only it runs elevated.
     let engine_part = if elevate {
         Some(std::borrow::Cow::Borrowed(op))
     } else {
@@ -207,18 +218,91 @@ pub(super) fn perform_recorded(
     (result, EngineUndo::Recorded(undo_from(done)))
 }
 
-/// A recycled item's key for [`long_names_back`]: its folder in long form plus its own name, both
-/// lowercased. The folder still exists after the item is gone, so it can be expanded, and any mix of
-/// short and long folder names (a temp folder like `RUNNER~1`) compares equal.
+/// Copies the items of `data`, the clipboard's data object, into `dest` through the copy engine,
+/// with the [`Recorder`] as its progress sink, as File Explorer's paste does (#678).
+///
+/// For the files a virtual machine's tools put on the clipboard: they list paths that aren't
+/// there (just a name, or a folder of theirs that is still empty), and bring the files over only
+/// once the copy engine takes the data object itself. Nothing else does it: reading the list,
+/// asking for the data, saying the paste happened or copying the listed paths (fast copy, or the
+/// engine given the paths). Handed the data object, the engine gets them, and runs as any copy
+/// here does: Arke's progress, no window of its own. A name already taken gets a new one, as
+/// Arke can't settle names it only learns as they land.
+pub(super) fn perform_data_object(
+    data: &windows::Win32::System::Com::IDataObject,
+    dest: &Path,
+    owner: Option<WindowRef>,
+    progress: std::sync::Arc<crate::types::OpProgress>,
+) -> (Result<OpOutcome, PlatformError>, EngineUndo) {
+    let recorder: IFileOperationProgressSink = Recorder {
+        done: std::cell::RefCell::new(Vec::new()),
+        progress: Some(progress),
+        failed: std::cell::RefCell::new(Vec::new()),
+        top: None,
+        guard: None,
+    }
+    .into();
+    let mut unrecorded = false;
+    let result = (|| {
+        let _com = Com::init()?;
+        // SAFETY: COM is initialized on this thread.
+        let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
+        let items: windows::core::IUnknown = data.cast()?;
+        // SAFETY: valid interfaces that outlive the call.
+        unsafe { fo.CopyItems(&items, &shell_item(dest)?) }?;
+        // SAFETY: valid interfaces; the sink stays registered until Unadvise below.
+        let cookie = unsafe { fo.Advise(&recorder) }
+            .inspect_err(|e| {
+                log::warn!("copy engine didn't take the progress sink: {e}");
+                unrecorded = true;
+            })
+            .ok();
+        // SAFETY: the sink is a Recorder of this process.
+        unsafe { cancel_anytime(&fo, &recorder) };
+        // SAFETY: COM is initialized on this thread and fo was created on it.
+        let result = unsafe {
+            finish(
+                &fo,
+                FOF_RENAMEONCOLLISION | FOF_NOCONFIRMMKDIR,
+                owner,
+                false,
+                false,
+            )
+        };
+        if let Some(cookie) = cookie {
+            // SAFETY: the cookie came from Advise on this operation.
+            let _ = unsafe { fo.Unadvise(cookie) };
+        }
+        result
+    })();
+    // SAFETY: recorder wraps the Recorder created above on this thread; as_impl returns it.
+    let sink = unsafe { windows::core::AsImpl::<Recorder>::as_impl(&recorder) };
+    let done = sink.done.take();
+    let mut failed = failures(sink.failed.take());
+    explain(&mut failed);
+    let result = match result {
+        Ok(_) if !failed.is_empty() => Err(PlatformError::Items { failed }),
+        other => other,
+    };
+    if unrecorded {
+        return (result, EngineUndo::Unrecorded);
+    }
+    (result, EngineUndo::Recorded(undo_from(done)))
+}
+
+/// A recycled item's key for [`long_names_back`]: its folder in long form ([`arke_core::path::key`])
+/// plus its own name, lowercased. The folder still exists after the item is gone, so it can be
+/// expanded, and any mix of short and long folder names (a temp folder like `RUNNER~1`) compares
+/// equal.
 pub(super) fn recycled_key(folder: &Path, name: &std::ffi::OsStr) -> (String, String) {
     (
-        long_form(folder).to_string_lossy().to_lowercase(),
+        arke_core::path::key(&long_form(folder)),
         name.to_string_lossy().to_lowercase(),
     )
 }
 
 /// `path` with every 8.3 component expanded, or as given when that fails.
-pub(super) fn long_form(path: &Path) -> PathBuf {
+pub(crate) fn long_form(path: &Path) -> PathBuf {
     use windows::Win32::Storage::FileSystem::GetLongPathNameW;
     let wide = windows::core::HSTRING::from(arke_core::path::verbatim(path).as_os_str());
     let mut buf = vec![0u16; 32_768];
@@ -268,8 +352,9 @@ fn long_names_back(shorts: &[((String, String), PathBuf)], done: &mut [Done]) {
 /// path is past `MAX_PATH` (#645). The shell can't take such a path on a share at all, and on a
 /// drive the engine works by 8.3 names and reports the item by them, so its undo would bring back
 /// the 8.3 name. Done here by the file system with `\\?\` paths ([`long_path`]), each as the
-/// engine would do it: nothing is replaced, and what fails is reported with the rest. Returns what
-/// is left for the engine, `None` when nothing is; for an operation with no such path, all of it.
+/// engine would do it: nothing is replaced, and what fails is reported with the rest, and the shell
+/// is told what was done ([`shell_notify`]). Returns what is left for the engine, `None` when
+/// nothing is; for an operation with no such path, all of it.
 fn direct_part<'a>(
     op: &'a FileOp,
     progress: Option<&crate::types::OpProgress>,
@@ -281,16 +366,17 @@ fn direct_part<'a>(
     let long = |path: &Path, name: &str| {
         over_max_path(path) || path.parent().is_some_and(|p| over_max_path(&p.join(name)))
     };
-    match op {
+    let mut changes = Vec::new();
+    let rest = match op {
         FileOp::Rename { path, new_name } if long(path, new_name) => {
-            direct_rename(path, new_name, progress, done, failed);
+            direct_rename(path, new_name, progress, done, failed, &mut changes);
             None
         }
         FileOp::RenameMany { items } if items.iter().any(|(p, n)| long(p, n)) => {
             let mut rest = Vec::new();
             for (path, new_name) in items {
                 if long(path, new_name) {
-                    direct_rename(path, new_name, progress, done, failed);
+                    direct_rename(path, new_name, progress, done, failed, &mut changes);
                 } else {
                     rest.push((path.clone(), new_name.clone()));
                 }
@@ -303,7 +389,8 @@ fn direct_part<'a>(
             let path = parent.join(name);
             let folder = matches!(op, FileOp::NewFolder { .. });
             match long_path::create(&path, folder) {
-                Ok(()) => {
+                Ok(change) => {
+                    changes.push(change);
                     done.push(Done::Created(path));
                     if let Some(p) = progress {
                         p.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -318,23 +405,28 @@ fn direct_part<'a>(
             None
         }
         _ => Some(Cow::Borrowed(op)),
-    }
+    };
+    shell_notify::tell(&changes);
+    rest
 }
 
-/// Renames `path` to `new_name` in its folder with `\\?\` paths ([`direct_part`]).
+/// Renames `path` to `new_name` in its folder with `\\?\` paths ([`direct_part`]); what it did
+/// goes to `changes`, for the shell.
 fn direct_rename(
     path: &Path,
     new_name: &str,
     progress: Option<&crate::types::OpProgress>,
     done: &mut Vec<Done>,
     failed: &mut Vec<ItemFailure>,
+    changes: &mut Vec<shell_notify::Change>,
 ) {
     let Some(folder) = path.parent() else {
         return;
     };
     let target = folder.join(new_name);
     match long_path::rename(path, &target) {
-        Ok(()) => {
+        Ok(change) => {
+            changes.push(change);
             done.push(Done::Relocated {
                 from: path.to_path_buf(),
                 now: target.to_string_lossy().into_owned(),
@@ -343,11 +435,14 @@ fn direct_rename(
                 p.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        Err(error) => failed.push(ItemFailure::new(
-            path.to_path_buf(),
-            arke_core::failure::from_hresult(error.code().0),
-            message(&error),
-        )),
+        Err(error) => failed.push(
+            ItemFailure::new(
+                path.to_path_buf(),
+                arke_core::failure::from_hresult(error.code().0),
+                message(&error),
+            )
+            .with_code(error.code().0.cast_unsigned()),
+        ),
     }
 }
 
@@ -424,15 +519,18 @@ fn unqueued(path: &Path, error: &windows::core::Error) -> Option<ItemFailure> {
         || reason == FailReason::Gone
         || error.code() == windows::Win32::Foundation::ERROR_BAD_DEVICE.to_hresult()
         || error.code() == windows::Win32::Foundation::ERROR_INVALID_NAME.to_hresult();
-    Some(ItemFailure::new(
-        path.to_path_buf(),
-        if bad_name {
-            FailReason::BadName
-        } else {
-            reason
-        },
-        message(error),
-    ))
+    Some(
+        ItemFailure::new(
+            path.to_path_buf(),
+            if bad_name {
+                FailReason::BadName
+            } else {
+                reason
+            },
+            message(error),
+        )
+        .with_code(error.code().0.cast_unsigned()),
+    )
 }
 
 /// Runs `op` through the copy engine. Items to delete that the engine can't even take (their
@@ -455,8 +553,13 @@ pub(super) fn run(
     elevate: bool,
 ) -> Result<OpOutcome, PlatformError> {
     let _com = Com::init()?;
-    // SAFETY: COM is initialized on this thread.
-    let fo: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?;
+    let fo: IFileOperation = if elevate {
+        // SAFETY: COM is initialized on this thread.
+        unsafe { elevated_engine(owner) }?
+    } else {
+        // SAFETY: COM is initialized on this thread.
+        unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }?
+    };
     let mut flags = if silent {
         FOF_NO_UI
     } else {
@@ -599,6 +702,10 @@ pub(super) fn run(
             })
             .ok()
     });
+    if let Some(sink) = sink {
+        // SAFETY: every sink given here is a Recorder of this process.
+        unsafe { cancel_anytime(&fo, sink) };
+    }
     // SAFETY: COM is initialized on this thread and fo was created on it.
     let result = unsafe { finish(&fo, flags, owner, silent, elevate) };
     if let Some(cookie) = cookie {
@@ -608,6 +715,86 @@ pub(super) fn run(
         let _ = unsafe { fo.Unadvise(cookie) };
     }
     result
+}
+
+thread_local! {
+    /// The copy engine's class object in its elevated server while [`Elevated`] lives on this
+    /// thread: every part of an operation run as administrator comes from it, so the user is
+    /// asked once.
+    static ELEVATED: std::cell::RefCell<Option<IClassFactory>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The copy engine's elevated server for one operation run as administrator (#586). The engine
+/// in Arke's own process can't elevate with no window of its own (`FOF_NO_UI`): it fails with
+/// "access denied" and never asks. So the engine itself runs elevated, in a COM surrogate
+/// started through the elevation moniker, which is when the system asks the user (UAC). Each
+/// [`run`] on this thread with `elevate` gets its engine from it until this drops. Create it
+/// once COM is initialized on the thread and drop it before COM is uninitialized.
+pub(super) struct Elevated(());
+
+impl Elevated {
+    /// Starts the elevated server; the prompt is owned by `owner`. Fails with `ERROR_CANCELLED`
+    /// when the user says no.
+    ///
+    /// # Safety
+    /// COM must be initialized on this thread.
+    pub(super) unsafe fn begin(owner: Option<WindowRef>) -> windows::core::Result<Self> {
+        // SAFETY: guaranteed by the caller.
+        let factory = unsafe { elevated_class(owner) }?;
+        ELEVATED.with_borrow_mut(|slot| *slot = Some(factory));
+        Ok(Self(()))
+    }
+}
+
+impl Drop for Elevated {
+    fn drop(&mut self) {
+        // Releases the server, which then exits.
+        ELEVATED.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+/// The copy engine's class object in a new elevated server. The class object rather than
+/// `new:`, so the parts of one operation share one server and one prompt.
+///
+/// # Safety
+/// COM must be initialized on this thread.
+unsafe fn elevated_class(owner: Option<WindowRef>) -> windows::core::Result<IClassFactory> {
+    let mut options = BIND_OPTS3::default();
+    options.Base.Base.cbStruct = size_of::<BIND_OPTS3>() as u32;
+    options.Base.dwClassContext = CLSCTX_LOCAL_SERVER.0;
+    if let Some(owner) = owner {
+        // Owns the prompt, so it comes up in front of Arke.
+        options.hwnd = HWND(owner.raw() as *mut _);
+    }
+    // SAFETY: COM is initialized (the caller); options is a BIND_OPTS3 whose cbStruct says so,
+    // alive for the call.
+    unsafe {
+        CoGetObject(
+            ELEVATED_ENGINE,
+            Some(std::ptr::from_ref(&options).cast::<BIND_OPTS>()),
+        )
+    }
+}
+
+/// The class object of `CLSID_FileOperation`, the copy engine, in an elevated server. Windows
+/// registers the class for elevation (its `Elevation\Enabled` key).
+const ELEVATED_ENGINE: PCWSTR =
+    windows::core::w!("Elevation:Administrator!clsid:{3AD05575-8857-4850-9277-11B85BDB8E09}");
+
+/// A copy engine in the elevated server of [`Elevated`]; outside one, in a server of its own,
+/// which asks the user again.
+///
+/// # Safety
+/// COM must be initialized on this thread.
+unsafe fn elevated_engine(owner: Option<WindowRef>) -> windows::core::Result<IFileOperation> {
+    let factory = match ELEVATED.with_borrow(Clone::clone) {
+        Some(factory) => factory,
+        // SAFETY: guaranteed by the caller.
+        None => unsafe { elevated_class(owner) }?,
+    };
+    // SAFETY: COM is initialized (the caller); no aggregation.
+    unsafe { factory.CreateInstance(None) }
 }
 
 /// The item's own name when [`shell_item`] hands it to the engine by its 8.3 name, which the
@@ -651,9 +838,88 @@ fn settled_flags(settled: &SettledOp) -> FILEOPERATION_FLAGS {
     }
 }
 
-/// Sets flags and owner window, performs the operations and maps the result. `elevate`: run them
-/// as administrator, with the system's permission prompt (UAC) as the only window; the owner
-/// window keeps that prompt in front of Arke.
+/// Logs while the copy engine is still in `PerformOperations` after [`EngineWatch::FIRST`] and
+/// then every [`EngineWatch::EVERY`], so an operation that hangs inside it (a lock, a shell
+/// extension, a dialog nobody sees) shows in the log while it hangs, not only once it ends. Once
+/// the operation is cancelled (`progress`), cuts short the I/O the engine's thread (`io`) is stuck
+/// in (`stuck_io.rs`): the engine looks at a cancel only between two reads or writes. Dropping it
+/// stops the watch.
+struct EngineWatch(Option<std::sync::mpsc::Sender<()>>);
+
+impl EngineWatch {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(10);
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn start(
+        flags: FILEOPERATION_FLAGS,
+        progress: Option<std::sync::Arc<crate::types::OpProgress>>,
+        io: std::sync::Arc<IoThreads>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("copy engine watch".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let mut log_at = Self::FIRST;
+                let mut cutter = Cutter::default();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Cutter::EVERY)
+                {
+                    if let Some(progress) = &progress {
+                        cutter.look(&progress.cancel, &io);
+                    }
+                    if started.elapsed() >= log_at {
+                        log::info!(
+                            "copy engine: still running after {:?} (flags {:#x})",
+                            started.elapsed(),
+                            flags.0
+                        );
+                        log_at += Self::EVERY;
+                    }
+                }
+            });
+        Self(spawned.is_ok().then_some(tx))
+    }
+}
+
+thread_local! {
+    /// The progress of the operation about to run on this thread, from its sink
+    /// ([`cancel_anytime`]), for [`finish`]'s watch.
+    static WATCHED: std::cell::RefCell<Option<std::sync::Arc<crate::types::OpProgress>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl Drop for EngineWatch {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// With Arke's progress, lets a cancel stop the engine in the middle of an item ([`CancelWindow`]).
+///
+/// # Safety
+/// `fo` must be valid on this thread and `sink` wrap a [`Recorder`] of this process.
+pub(super) unsafe fn cancel_anytime(fo: &IFileOperation, sink: &IFileOperationProgressSink) {
+    // SAFETY: guaranteed by the caller.
+    let progress = unsafe { CancelWindow::progress_of(sink) };
+    WATCHED.with(|watched| *watched.borrow_mut() = progress);
+    if !HIDE_PROGRESS.get() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    if let Some(window) = unsafe { CancelWindow::of(sink) } {
+        // Without it a cancel still stops the engine after the item.
+        // SAFETY: both are valid interfaces; the engine keeps its own reference.
+        if let Err(err) = unsafe { fo.SetProgressDialog(&window) } {
+            log::info!("copy engine didn't take the progress window: {err}");
+        }
+    }
+}
+
+/// Sets flags and owner window, performs the operations and maps the result. `elevate`: `fo` runs
+/// in an elevated server ([`Elevated`]) and shows no window of its own; progress goes to the sink.
 ///
 /// # Safety
 /// COM must be initialized on this thread and `fo` created on it.
@@ -689,10 +955,27 @@ pub(super) unsafe fn finish(
         // SAFETY: guaranteed by the caller; the window handle is only a parent for dialogs.
         let _ = unsafe { fo.SetOwnerWindow(HWND(hwnd.raw() as *mut _)) };
     }
+    let started = std::time::Instant::now();
+    let io = std::sync::Arc::new(IoThreads::default());
+    let entered = io.enter();
+    let progress = WATCHED.with(|watched| watched.borrow_mut().take());
+    let watch = EngineWatch::start(flags, progress, std::sync::Arc::clone(&io));
     // SAFETY: guaranteed by the caller, see `# Safety`.
     let result = unsafe { fo.PerformOperations() };
+    drop(watch);
+    drop(entered);
     // SAFETY: guaranteed by the caller, see `# Safety`.
     let aborted = unsafe { fo.GetAnyOperationsAborted() }.is_ok_and(windows::core::BOOL::as_bool);
+    log::info!(
+        "copy engine: {} in {:?} (flags {:#x})",
+        match &result {
+            Ok(()) if aborted => "aborted".to_owned(),
+            Ok(()) => "done".to_owned(),
+            Err(e) => format!("failed {:#010x}", e.code().0),
+        },
+        started.elapsed(),
+        flags.0
+    );
     match result {
         Ok(()) if aborted => Ok(OpOutcome::Cancelled),
         Ok(()) => Ok(OpOutcome::Done),
@@ -709,6 +992,18 @@ pub(super) unsafe fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run as administrator, the engine comes from the elevation moniker for the copy engine's
+    /// own class, asked for its class object so one prompt serves every part (#586).
+    #[test]
+    fn elevated_engine_is_the_copy_engine() {
+        // SAFETY: a static NUL-terminated wide string.
+        let moniker = unsafe { ELEVATED_ENGINE.to_string() }.unwrap();
+        let (prefix, clsid) = moniker.split_once("!clsid:").unwrap();
+        assert_eq!(prefix, "Elevation:Administrator");
+        let clsid = clsid.strip_prefix('{').unwrap().strip_suffix('}').unwrap();
+        assert_eq!(windows::core::GUID::try_from(clsid).unwrap(), FileOperation);
+    }
 
     /// No copy or move lets the engine ask about a name: a run of files to replace writes over
     /// them, and any other run renames what turns out to be taken (which also names a copy beside

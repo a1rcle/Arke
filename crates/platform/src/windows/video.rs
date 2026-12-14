@@ -77,7 +77,7 @@ pub struct OpenRequest<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
     /// The textures' size: the picture's display size (its pixel aspect ratio applied), fitted
-    /// within the request's maximum.
+    /// within the request's maximum. 0 (with `height` and no handles) for an audio file.
     pub width: u32,
     /// See `width`.
     pub height: u32,
@@ -218,6 +218,8 @@ pub struct Player {
     max: (u32, u32),
     /// Events found while ticking (a size change), handed out with the engine's own.
     pending: Vec<PlayerEvent>,
+    /// Whether a failed frame copy was logged already (once per video, not once per frame).
+    copy_failure_logged: bool,
     // Kept alive while the engine uses them, dropped after it in this order.
     device: ID3D11Device,
     _manager: IMFDXGIDeviceManager,
@@ -302,21 +304,40 @@ impl Player {
             arke_pid: request.arke_pid,
             max: (request.max_width, request.max_height),
             pending: Vec::new(),
+            copy_failure_logged: false,
             device,
             _manager: manager,
             _mf: mf,
             _com: com,
         };
-        player.wait_for_metadata()?;
-        player.native = player.native_size()?;
-        let (width, height) = player.display_size()?;
-        player.width = width;
-        player.height = height;
-        let handles = player.make_ring()?;
+        // A failed open names the file's size and how long it took, to tell a slow read (a big
+        // file on a slow or scanned disk) from a codec the engine doesn't have (#1383).
+        let began = Instant::now();
+        player.wait_for_metadata().map_err(|err| match err {
+            VideoError::Media(text) => {
+                let bytes = std::fs::metadata(request.path).map_or(0, |m| m.len());
+                VideoError::Media(format!(
+                    "{text} (file {bytes} bytes, after {} ms)",
+                    began.elapsed().as_millis()
+                ))
+            }
+            other @ VideoError::Adapter(_) => other,
+        })?;
         // SAFETY: plain getters on the engine.
         let duration = unsafe { player.engine.GetDuration() };
         // SAFETY: as above.
         let has_audio = unsafe { player.engine.HasAudio() }.as_bool();
+        // An audio file has no picture: the engine reports no size (or fails to). It plays all the
+        // same, with no textures; the sizes in the answer are 0 to tell Arke so.
+        player.native = player.native_size().unwrap_or((0, 0));
+        let (width, height, handles) = if has_audio && player.native == (0, 0) {
+            (0, 0, Vec::new())
+        } else {
+            let (width, height) = player.display_size()?;
+            player.width = width;
+            player.height = height;
+            (width, height, player.make_ring()?)
+        };
         let opened = Opened {
             width,
             height,
@@ -611,6 +632,10 @@ impl Player {
         if hr.0 != 0 {
             return None;
         }
+        // Audio only: nothing to copy, the host reports the position instead.
+        if self.ring.is_empty() && self.native == (0, 0) {
+            return None;
+        }
         self.follow_size();
         let index = self.next;
         let slot = self.ring.get(index)?;
@@ -644,7 +669,14 @@ impl Player {
             log::debug!("video: releasing a texture: {err}");
         }
         if let Err(err) = copied {
-            log::debug!("video: frame copy: {err}");
+            // The first one is in the log at the default level: a video that opens but never
+            // shows a picture (sound only) is otherwise silent there.
+            if self.copy_failure_logged {
+                log::debug!("video: frame copy: {err}");
+            } else {
+                self.copy_failure_logged = true;
+                log::info!("video: frame copy failed: {err}");
+            }
             return None;
         }
         self.next = (index + 1) % self.ring.len();
@@ -765,6 +797,20 @@ fn device_on(luid: u64) -> Result<(ID3D11Device, u64), VideoError> {
     Ok((device, used))
 }
 
+/// Whether `aspect` (`x:y`), as the engine reports it, is a pixel aspect ratio worth applying.
+/// The engine may report the picture's aspect ratio instead (2.39:1 for a 3840x1608 video):
+/// applying that as a pixel ratio makes the textures several times too wide, and the engine
+/// letterboxes the picture inside them, so it plays small. A ratio equal to the picture's own
+/// shape, or beyond what any real pixel shape is, is therefore left out.
+fn is_pixel_aspect(native: (u32, u32), (x, y): (u32, u32)) -> bool {
+    if x == 0 || y == 0 || x == y || native.0 == 0 || native.1 == 0 {
+        return false;
+    }
+    let ratio = f64::from(x) / f64::from(y);
+    let shape = f64::from(native.0) / f64::from(native.1);
+    (0.4..=2.5).contains(&ratio) && (ratio / shape - 1.).abs() > 0.03
+}
+
 /// The size to show a picture of `native` pixels with pixel aspect ratio `aspect` (`x:y`) at,
 /// fitted within `max` and never scaled up; `None` when there's no picture.
 fn display_size(
@@ -778,7 +824,7 @@ fn display_size(
     }
     let mut w = f64::from(width);
     let h = f64::from(height);
-    if let Some((x, y)) = aspect.filter(|&(x, y)| x > 0 && y > 0 && x != y) {
+    if let Some((x, y)) = aspect.filter(|&(x, y)| is_pixel_aspect(native, (x, y))) {
         w = w * f64::from(x) / f64::from(y);
     }
     let (room_width, room_height) = (f64::from(max.0.max(1)), f64::from(max.1.max(1)));
@@ -811,6 +857,20 @@ mod tests {
         );
         assert_eq!(
             display_size((3840, 2160), Some((1, 1)), (1920, 1200)),
+            Some((1920, 1080))
+        );
+        // A picture aspect ratio (2.39:1, 16:9) is no pixel aspect ratio: the textures keep the
+        // picture's own shape, so the engine doesn't letterbox it inside them.
+        assert_eq!(
+            display_size((3840, 1608), Some((239, 100)), (3840, 2160)),
+            Some((3840, 1608))
+        );
+        assert_eq!(
+            display_size((3840, 1608), Some((160, 67)), (1920, 1080)),
+            Some((1920, 804))
+        );
+        assert_eq!(
+            display_size((1920, 1080), Some((16, 9)), (3840, 2160)),
             Some((1920, 1080))
         );
         assert_eq!(display_size((0, 1080), None, (1920, 1080)), None);

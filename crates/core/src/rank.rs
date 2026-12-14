@@ -22,9 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::frecency::{FrecencySnapshot, path_key};
+use crate::frecency::FrecencySnapshot;
 use crate::index::{IndexHit, PathMatcher, split_query};
 use crate::index_query::Query;
+use crate::path::key as path_key;
 
 /// How well a name matches the typed text, best last (so `Ord` sorts by quality).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -136,11 +137,9 @@ impl RankSignals {
     }
 }
 
-/// `key` is inside the folder `dir` (both [`path_key`]s).
+/// `key` is inside the folder `dir` (both [`path_key`]s), not `dir` itself.
 fn is_under(key: &str, dir: &str) -> bool {
-    key.len() > dir.len()
-        && key.starts_with(dir)
-        && (dir.ends_with('\\') || key.as_bytes()[dir.len()] == b'\\')
+    key != dir && crate::path::key_within(key, dir)
 }
 
 /// Path bonus for a [`path_key`]: profile up, system and program folders down (they win over
@@ -360,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn path_bonus_prefers_the_profile_and_shallow_paths() {
         let s = signals(&[]);
         assert_eq!(path_bonus(r"c:\users\me\documents\a.txt", &s), HOME_BONUS);
@@ -400,6 +400,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn use_never_lifts_a_worse_match_above_a_better_one() {
         let mut hits = vec![
             hit(r"C:\x\report.docx", 150),
@@ -437,6 +438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn profile_beats_system_folders_on_equal_matches() {
         let mut hits = vec![
             hit(r"C:\Windows\System32\notes.txt", 100),
@@ -491,6 +493,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn frecent_hits_match_filter_and_check_the_disk() {
         let mut f = Frecency::default();
         for path in [

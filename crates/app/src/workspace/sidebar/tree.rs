@@ -21,7 +21,7 @@ use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::components::{IconButton, IconButtonSize};
 use crate::explorer::drop_policy::Role;
-use crate::explorer::{DropPlace, kind_icon};
+use crate::explorer::{DropPlace, kind_icon, path_icon};
 use crate::place_names::share_label;
 use crate::settings::{SettingsStore, SidebarSection};
 use crate::shell::{KnownFolder, Place, PlaceKind};
@@ -33,9 +33,32 @@ use crate::workspace::{Tooltip, TooltipBelowExt as _, Workspace};
 fn tree_indent() -> gpui::Pixels {
     crate::theme::scaled_px(16.)
 }
-/// Drive usage bar: thin, under the label, inside the row (the row keeps its height).
+/// Drive usage bar: a hairline under the label, inside the row (a drive's row is a little taller,
+/// so the bar doesn't sit against the next row's label).
 fn usage_bar_h() -> gpui::Pixels {
-    crate::theme::scaled_px(3.)
+    crate::theme::scaled_px(2.)
+}
+
+/// How much taller a drive's row is than a folder's: room for the usage bar under its name.
+fn drive_row_extra() -> gpui::Pixels {
+    theme::s_6()
+}
+
+/// What a tree row shows before its name.
+pub(super) enum TreeIcon {
+    /// A folder, in its colors.
+    Folder,
+    /// A place's glyph (a drive, a known folder, a network place), in the muted text color.
+    Place(Icon),
+    /// The folder's own icon from its desktop.ini (#274), in its own colors: a favorite's row
+    /// shows it as its tile does (#1162).
+    Custom(Arc<gpui::RenderImage>),
+}
+
+impl From<Option<Icon>> for TreeIcon {
+    fn from(icon: Option<Icon>) -> Self {
+        icon.map_or(Self::Folder, Self::Place)
+    }
 }
 
 /// Free space shown on a drive row: the text on the right and the used share for the bar.
@@ -149,6 +172,55 @@ impl Tree {
         self.leaf.extend(leaves);
         self.children.insert(dir, Some(dirs.into()));
     }
+
+    /// `path` is gone (deleted, or moved or renamed away): it leaves its parent's subfolders, and
+    /// nothing is remembered of it or of what was under it. Returns whether the tree changed.
+    fn forget(&mut self, path: &Path) -> bool {
+        let mut changed = false;
+        if let Some(Some(list)) = path
+            .parent()
+            .and_then(|parent| self.children.get_mut(parent))
+            && list.iter().any(|d| d == path)
+        {
+            *list = list.iter().filter(|d| *d != path).cloned().collect();
+            changed = true;
+        }
+        let before = self.open.len() + self.fav_open.len() + self.children.len() + self.leaf.len();
+        self.open.retain(|p| !p.starts_with(path));
+        self.fav_open.retain(|p| !p.starts_with(path));
+        self.children.retain(|p, _| !p.starts_with(path));
+        self.leaf.retain(|p| !p.starts_with(path));
+        if self.cue.0.as_deref().is_some_and(|p| p.starts_with(path)) {
+            self.cue.0 = None;
+        }
+        changed
+            || before
+                != self.open.len() + self.fav_open.len() + self.children.len() + self.leaf.len()
+    }
+
+    /// A folder `path` appeared in `dir`: it joins the subfolders listed for `dir`, in the tree's
+    /// order, and `dir` gets its chevron if it had none. Returns whether the tree changed.
+    fn appeared(&mut self, dir: &Path, path: PathBuf) -> bool {
+        let mut changed = self.leaf.remove(dir);
+        if let Some(Some(list)) = self.children.get_mut(dir)
+            && list.len() < TREE_MAX_CHILDREN
+            && !list.contains(&path)
+        {
+            let key = |p: &Path| display_name(p).to_lowercase();
+            let name = key(&path);
+            let at = list
+                .iter()
+                .position(|d| {
+                    arke_core::sort::natural_cmp(&key(d), &name) == std::cmp::Ordering::Greater
+                })
+                .unwrap_or(list.len());
+            let mut next: Vec<PathBuf> = list.to_vec();
+            next.insert(at, path);
+            *list = next.into();
+            changed = true;
+        }
+        changed
+    }
 }
 
 impl Sidebar {
@@ -160,6 +232,44 @@ impl Sidebar {
             self.tree_auto.remove(path);
         }
         self.tree.toggle(path, favorite)
+    }
+
+    /// These folders are gone and these have appeared (`new`, each with its parent's path
+    /// listed): the tree drops and adds their nodes without reading anything. A folder that was
+    /// open or under the keyboard cursor is forgotten with what was under it, and the cursor
+    /// moves to its parent's row (#914). Returns whether anything changed.
+    pub(crate) fn folders_changed(&mut self, gone: &[PathBuf], new: &[PathBuf]) -> bool {
+        let mut changed = false;
+        for path in gone {
+            if self.tree.forget(path) {
+                changed = true;
+                self.tree_auto.retain(|p| !p.starts_with(path));
+            }
+            self.cursor_leaves(path);
+        }
+        for path in new {
+            if let Some(parent) = path.parent() {
+                changed |= self.tree.appeared(parent, path.clone());
+            }
+        }
+        changed
+    }
+
+    /// The keyboard cursor was on a tree row of `gone` or under it: it goes to the row of the
+    /// folder's parent, or nowhere for a favorite on the list's top level.
+    fn cursor_leaves(&self, gone: &Path) {
+        let mut cursor = self.keys.cursor.borrow_mut();
+        let Some((favorite, depth, at)) = cursor.as_deref().and_then(parse_tree_key) else {
+            return;
+        };
+        if !at.starts_with(gone) {
+            return;
+        }
+        let below = at.components().count() - gone.components().count();
+        *cursor = depth
+            .checked_sub(below + 1)
+            .zip(gone.parent())
+            .map(|(depth, parent)| tree_key(favorite, depth, parent));
     }
 
     /// Opens the tree under This PC down to `here` and closes what an earlier folder opened that
@@ -229,7 +339,7 @@ impl Sidebar {
         path: &Path,
         label: String,
         space: Option<DriveSpace>,
-        icon: Option<Icon>,
+        icon: TreeIcon,
         depth: usize,
         parent: Option<&SharedString>,
         current: Option<&Path>,
@@ -270,8 +380,7 @@ impl Sidebar {
         // A drive: what the number on the right is, as File Explorer's navigation pane tells.
         let space_tip = space.as_ref().map(|s| s.bytes);
         let indent = tree_indent() * depth as f32;
-        let side = if favorite { "f" } else { "" };
-        let key = SharedString::from(format!("{side}tree-{depth}-{}", path.display()));
+        let key = tree_key(favorite, depth, path);
         if !here
             && let Some(current) = current
             && current.starts_with(path)
@@ -291,7 +400,11 @@ impl Sidebar {
                 .when(here, |d| d.aria_selected(true))
                 .when(!leaf, |d| d.aria_expanded(expanded))
                 .relative()
-                .h(theme::h_row_side())
+                .h(if space.is_some() {
+                    theme::h_row_side() + drive_row_extra()
+                } else {
+                    theme::h_row_side()
+                })
                 .flex()
                 .flex_none()
                 .items_center()
@@ -318,8 +431,21 @@ impl Sidebar {
                     cx,
                 ))
                 .child(match icon {
-                    Some(icon) => crate::assets::tinted(icon, theme::icon(), theme::text_muted()),
-                    None => kind_icon(FileKind::Folder, theme::icon()),
+                    TreeIcon::Place(Icon::Drive) => crate::assets::drive_icon(
+                        Icon::Drive,
+                        theme::icon(),
+                        theme::text_muted(),
+                        path,
+                    ),
+                    TreeIcon::Place(icon) => {
+                        crate::assets::tinted(icon, theme::icon(), theme::text_muted())
+                    }
+                    TreeIcon::Folder => kind_icon(FileKind::Folder, theme::icon()),
+                    TreeIcon::Custom(image) => gpui::img(image)
+                        .size(theme::icon())
+                        .flex_none()
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .into_any_element(),
                 })
                 .child(match renaming {
                     Some(input) => crate::place_names::rename_box(input),
@@ -389,6 +515,7 @@ impl Sidebar {
                 });
         // Only made while the keyboard is in the sidebar or a screen reader is attached.
         let at = shared;
+        let row_menu = Rc::clone(&at);
         let row = self.nav_row(
             row,
             key.clone(),
@@ -413,6 +540,20 @@ impl Sidebar {
                             }
                         })
                     }),
+                    menu: Some(Rc::new({
+                        let path = Rc::clone(&row_menu);
+                        move |this, cx| {
+                            if favorite && depth == 0 {
+                                this.favorite_menu(&path, cx)
+                            } else {
+                                this.tree_menu(&path, depth, cx)
+                            }
+                        }
+                    })),
+                    // A favorite's row is given its place in the list where the list is drawn
+                    // (`SidebarKeys::set_pin`).
+                    pin: None,
+                    section: None,
                 }
             },
             self.workspace.clone(),
@@ -427,9 +568,9 @@ impl Sidebar {
                 for child in list.iter() {
                     self.render_tree(
                         child,
-                        display_name(child),
+                        child_name(child),
                         None,
-                        None,
+                        TreeIcon::Folder,
                         depth + 1,
                         Some(&key),
                         current,
@@ -448,6 +589,99 @@ impl Sidebar {
             let rows: Vec<AnyElement> = out.drain(start..).collect();
             out.extend(crate::motion::drop_in(rows, t));
         }
+    }
+
+    /// A favorite that is a file (#348), a row of the list: its type's icon and its name, with
+    /// the room of a chevron left empty so it lines up with the folders, as nothing is under it.
+    /// A click (or Enter) opens it with its program (`Workspace::open_favorite_file`); its menu
+    /// is a file's.
+    pub(super) fn render_favorite_file(
+        &self,
+        path: &Path,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = tree_key(true, 0, path);
+        let renaming = self.favorite_rename_box(path);
+        let shared: Rc<Path> = Rc::from(path);
+        let (open, middle, menu_path) =
+            (Rc::clone(&shared), Rc::clone(&shared), Rc::clone(&shared));
+        let row = div()
+            .id(key.clone())
+            .a11y_lazy(gpui::Role::TreeItem, || label.clone())
+            .debug_selector(|| format!("sidebar {label}"))
+            .aria_level(0)
+            .relative()
+            .h(theme::h_row_side())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(theme::s_4())
+            .pl(theme::s_4())
+            .pr(theme::s_8())
+            .rounded(theme::r_8())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::wash()))
+            .child(div().size(theme::s_20()).flex_none())
+            .child(path_icon(path, theme::icon()))
+            .child(match renaming {
+                Some(input) => crate::place_names::rename_box(input),
+                None => tree_label(label, None).into_any_element(),
+            })
+            .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                // One open per click, however many clicks: a double-click doesn't open it twice.
+                if e.click_count() <= 1 {
+                    cx.emit(SidebarEvent::Open {
+                        path: open.to_path_buf(),
+                        modifiers: e.modifiers(),
+                    });
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                    cx.emit(SidebarEvent::OpenMiddle {
+                        path: middle.to_path_buf(),
+                        modifiers: e.modifiers,
+                    });
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(SidebarEvent::FolderMenu {
+                        path: menu_path.to_path_buf(),
+                        depth: 0,
+                        favorite: true,
+                        position: e.position,
+                    });
+                }),
+            );
+        let at = shared;
+        self.nav_row(
+            row,
+            key,
+            false,
+            move || {
+                let open = Rc::clone(&at);
+                let menu = Rc::clone(&at);
+                NavRow {
+                    depth: 1,
+                    expanded: None,
+                    open: Rc::new(move |this, _, cx| {
+                        this.open_favorite_file(&open, cx);
+                    }),
+                    expand: None,
+                    menu: Some(Rc::new(move |this, cx| this.favorite_menu(&menu, cx))),
+                    // Given its place in the list where the list is drawn (`SidebarKeys::set_pin`).
+                    pin: None,
+                    section: None,
+                }
+            },
+            self.workspace.clone(),
+        )
+        .into_any_element()
     }
 
     /// Expand chevron: right when collapsed, down when expanded. `cue`: just toggled, so it turns.
@@ -483,12 +717,14 @@ impl Sidebar {
                 .into_any_element(),
             None => glyph.with_transformation(turn(1.)).into_any_element(),
         };
+        let id = format!(
+            "{}chev-{depth}-{}",
+            if favorite { "f" } else { "" },
+            path.display()
+        );
         div()
-            .id(SharedString::from(format!(
-                "{}chev-{depth}-{}",
-                if favorite { "f" } else { "" },
-                path.display()
-            )))
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id)
             .size(theme::s_20())
             .flex()
             .flex_none()
@@ -520,13 +756,17 @@ impl Sidebar {
     ) {
         self.here_row.set(None);
         for place in places.iter().filter(|p| in_this_pc(p.kind, mapped)) {
+            // Taken off the sidebar on its own (#670).
+            if place_hidden(&place.path, cx) {
+                continue;
+            }
             self.render_device(place, current, items, cx);
         }
         // The tree just opened to the current folder: scroll its row into view if needed.
         if self.reveal.replace(false)
             && let Some(ix) = self.here_row.get()
         {
-            self.places_scroll.scroll_to_item(ix);
+            self.this_pc_scroll().scroll_to_item(ix);
             // Once it has scrolled: not leaving the tiles cut in half at the top.
             self.snap_tiles.set(true);
             self.frame_wanted.set(true);
@@ -534,16 +774,17 @@ impl Sidebar {
     }
 
     /// Network section: header (with map drive button), network drives, and recently opened shares.
-    /// Shares are not contacted until clicked.
+    /// Shares are not contacted until clicked. `rule`: something is drawn above the heading.
     pub(super) fn render_network(
         &self,
         places: &[Place],
         current: Option<&Path>,
         collapsed: bool,
+        rule: bool,
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        if !out.is_empty() {
+        if rule {
             out.push(section_rule(section_id(SidebarSection::Network).0));
         }
         out.push(
@@ -564,6 +805,9 @@ impl Sidebar {
             .iter()
             .filter(|p| matches!(p.kind, PlaceKind::Drive { remote: true, .. }))
         {
+            if place_hidden(&place.path, cx) {
+                continue;
+            }
             self.render_device(place, current, out, cx);
         }
         // Named first, with the names borrowed rather than copied on every frame: drawing the rows
@@ -573,7 +817,12 @@ impl Sidebar {
             let names = &settings.place_names;
             // Stored newest first (for eviction) but listed by name, so rows don't jump around as
             // shares are visited.
-            let mut shares = settings.net_places.clone();
+            let mut shares: Vec<PathBuf> = settings
+                .net_places
+                .iter()
+                .filter(|s| !crate::place_names::listed_among(places, s))
+                .cloned()
+                .collect();
             shares.sort_by_cached_key(|s| s.to_string_lossy().to_lowercase());
             let shares: Vec<(PathBuf, String)> = shares
                 .into_iter()
@@ -600,7 +849,7 @@ impl Sidebar {
                 &share,
                 label,
                 None,
-                Some(Icon::NetDrive),
+                TreeIcon::Place(Icon::NetDrive),
                 0,
                 None,
                 current,
@@ -614,7 +863,7 @@ impl Sidebar {
                 &url,
                 label,
                 None,
-                Some(Icon::NetDrive),
+                TreeIcon::Place(Icon::NetDrive),
                 0,
                 None,
                 current,
@@ -659,7 +908,7 @@ impl Sidebar {
             &place.path,
             label,
             space,
-            Some(icon),
+            TreeIcon::Place(icon),
             0,
             None,
             current,
@@ -671,6 +920,23 @@ impl Sidebar {
 }
 
 /// Whether `dir` has at least one non-hidden subfolder. Stops at the first one.
+/// The key of a tree row for the keyboard (`sidebar_keys`): a folder at `depth`, under a favorite
+/// in the list (`favorite`) or under This PC.
+pub(super) fn tree_key(favorite: bool, depth: usize, path: &Path) -> SharedString {
+    let side = if favorite { "f" } else { "" };
+    SharedString::from(format!("{side}tree-{depth}-{}", path.display()))
+}
+
+/// What [`tree_key`] made a key of: whether it is under the favorites, its depth and the path.
+fn parse_tree_key(key: &str) -> Option<(bool, usize, PathBuf)> {
+    let (favorite, rest) = match key.strip_prefix("ftree-") {
+        Some(rest) => (true, rest),
+        None => (false, key.strip_prefix("tree-")?),
+    };
+    let (depth, path) = rest.split_once('-')?;
+    Some((favorite, depth.parse().ok()?, PathBuf::from(path)))
+}
+
 fn has_subfolder(fs: &dyn arke_core::Fs, dir: &Path) -> bool {
     fs.read_dir(dir).is_ok_and(|iter| {
         iter.filter_map(Result::ok)
@@ -678,22 +944,40 @@ fn has_subfolder(fs: &dyn arke_core::Fs, dir: &Path) -> bool {
     })
 }
 
+/// What a folder is called under its parent: its name, also a share's under its server
+/// (`\\nas\docs` is a root, so [`display_name`] gives all of it).
+fn child_name(path: &Path) -> String {
+    let name = display_name(path);
+    match name.strip_prefix(r"\\").map(|s| s.trim_end_matches('\\')) {
+        Some(share) => share.rsplit('\\').next().unwrap_or(share).to_owned(),
+        None => name,
+    }
+}
+
 /// Subfolders of `dir` in the tree's order, and which of them have no subfolder of their own (only
-/// checked when `local`: network paths can be slow). Runs on a background thread.
+/// checked when `local`: network paths can be slow). A server (`\\nas`) has no folder to list:
+/// `probe` says what it shares (#938). Runs on a background thread.
 fn list_subfolders(
     fs: &dyn arke_core::Fs,
+    probe: Option<&dyn arke_core::net::NetProbe>,
     dir: &Path,
     local: bool,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut dirs: Vec<PathBuf> = match fs.read_dir(dir) {
-        Ok(iter) => iter
-            .filter_map(Result::ok)
-            .filter(|e| e.is_dir_like() && !e.is_hidden())
-            .map(|e| arke_core::remote::canonical(dir.join(&*e.name)))
-            .take(TREE_MAX_CHILDREN)
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+    let entries: Vec<arke_core::Entry> =
+        if let Some((probe, server)) = probe.zip(arke_core::net::share_server(dir)) {
+            probe
+                .shares(server)
+                .map_or_default(|shares| arke_core::net::share_entries(&shares))
+        } else {
+            fs.read_dir(dir)
+                .map_or_default(|iter| iter.filter_map(Result::ok).collect())
+        };
+    let mut dirs: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|e| e.is_dir_like() && !e.is_hidden())
+        .map(|e| arke_core::remote::canonical(dir.join(&*e.name)))
+        .take(TREE_MAX_CHILDREN)
+        .collect();
     // Same case-insensitive natural order as the file list.
     dirs.sort_by(|a, b| {
         arke_core::sort::natural_cmp(
@@ -727,6 +1011,11 @@ const fn in_this_pc(kind: PlaceKind, mapped: bool) -> bool {
                 | PlaceKind::Phone
         ),
     }
+}
+
+/// Whether the place at `path` was taken off the sidebar on its own (#670).
+fn place_hidden(path: &Path, cx: &App) -> bool {
+    SettingsStore::try_global(cx).is_some_and(|s| s.read(cx).settings.is_place_hidden(path))
 }
 
 /// How many places This PC lists.
@@ -874,6 +1163,80 @@ impl Workspace {
             cx.notify();
             return;
         }
+        self.list_tree_node(path, cx);
+    }
+
+    /// An operation took `gone` away: every pane showing one of them, or a folder inside one, in
+    /// any tab, lists its folder again and so goes up to the nearest folder still there.
+    pub(crate) fn relist_gone_folders(&mut self, gone: &[PathBuf], cx: &mut Context<Self>) {
+        let views: Vec<_> = self
+            .tabs
+            .iter()
+            .flat_map(|t| t.panes.iter().map(|p| p.view.clone()))
+            .collect();
+        for view in views {
+            view.update(cx, |v, cx| v.relist_if_gone(gone, cx));
+        }
+    }
+
+    /// Folders came or went in the folder a pane shows, or an operation took paths away: the
+    /// sidebar's tree follows at once (#914), without listing anything.
+    pub(crate) fn tree_folders_changed(
+        &mut self,
+        gone: &[PathBuf],
+        new: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar.update(cx, |s, _| s.folders_changed(gone, new)) {
+            cx.notify();
+        }
+    }
+
+    /// A pane's watcher reported that the entries `gone` left `dir` and the folders `new` arrived
+    /// or changed in it (#914). Only what the tree draws is looked at: nothing happens for a
+    /// folder it doesn't list, and a big batch of removals is matched against the listed
+    /// subfolders, not walked one by one.
+    pub(crate) fn tree_names_changed(
+        &mut self,
+        dir: &Path,
+        gone: &[Arc<str>],
+        new: &[Arc<str>],
+        cx: &mut Context<Self>,
+    ) {
+        let tree = &self.sidebar.read(cx).tree;
+        let list = match tree.children(dir) {
+            Some(Some(list)) => Some(Rc::clone(list)),
+            _ if tree.is_leaf(dir) => None,
+            _ => return,
+        };
+        let names: HashSet<&str> = gone.iter().map(|n| &**n).collect();
+        let gone: Vec<PathBuf> = list
+            .iter()
+            .flat_map(|list| list.iter())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|n| names.contains(n))
+            })
+            .cloned()
+            .collect();
+        let new: Vec<PathBuf> = new
+            .iter()
+            .map(|n| arke_core::remote::canonical(dir.join(&**n)))
+            .collect();
+        self.tree_folders_changed(&gone, &new, cx);
+    }
+
+    /// A pane lost changes to `dir` (the watcher overflowed): if the tree lists it, it lists it
+    /// again in the background.
+    pub(crate) fn tree_folder_rescanned(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if matches!(self.sidebar.read(cx).tree.children(dir), Some(Some(_))) {
+            self.list_tree_node(dir.to_path_buf(), cx);
+        }
+    }
+
+    /// Lists the subfolders of the node `path` on a background thread.
+    fn list_tree_node(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let fs = Arc::clone(&self.services.fs);
         let shell = Arc::clone(&self.services.shell);
         let (tx, rx) = flume::bounded::<(Vec<PathBuf>, Vec<PathBuf>)>(1);
@@ -882,7 +1245,8 @@ impl Workspace {
             .name("tree".into())
             .spawn(move || {
                 let local = shell.is_local_disk(&dir);
-                let _ = tx.send(list_subfolders(fs.as_ref(), &dir, local));
+                let probe = shell.net_probe();
+                let _ = tx.send(list_subfolders(fs.as_ref(), probe.as_deref(), &dir, local));
             });
         if spawned.is_err() {
             return;
@@ -943,12 +1307,14 @@ impl Workspace {
         let spawned = std::thread::Builder::new()
             .name("tree-follow".into())
             .spawn(move || {
+                let probe = shell.net_probe();
                 for dir in to_list {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     let local = shell.is_local_disk(&dir);
-                    let (dirs, leaves) = list_subfolders(fs.as_ref(), &dir, local);
+                    let (dirs, leaves) =
+                        list_subfolders(fs.as_ref(), probe.as_deref(), &dir, local);
                     if tx.send((dir, dirs, leaves)).is_err() {
                         return;
                     }
@@ -1029,28 +1395,15 @@ impl Sidebar {
     }
 }
 
-#[cfg(test)]
-impl Workspace {
-    pub(crate) fn toggle_expand_for_test(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.toggle_expand(path, false, cx);
-    }
-
-    /// A click on the chevron of a row under the favorites list.
-    pub(crate) fn toggle_favorite_expand_for_test(
-        &mut self,
-        path: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_expand(path, true, cx);
-    }
-
-    pub(crate) fn sidebar_here_for_test(&self, cx: &App) -> Option<PathBuf> {
-        self.sidebar_here(cx)
-    }
-}
-
 /// Tree row label. Drives add their free space on the right and a usage bar under both, which
-/// starts at the label's left edge and fits inside the row (its height matches the other rows).
+/// starts at the label's left edge and fits inside the row (a drive's row is [`drive_row_extra`]
+/// taller than the others, so the bar has room above the next row; the bar of the last drive hung
+/// out of the places and was cut off when it didn't, #673).
+///
+/// The name's line stays centered in the row, on the icon and the chevron as a folder's is, and
+/// the bar hangs just under it: with the name and the bar centered together, the name sat above
+/// the icon's middle and the drives looked out of step with the folders above them. The line is
+/// the tight one, so the bar sits close under the name, and the bar is a hairline (2 px).
 fn tree_label(label: String, space: Option<DriveSpace>) -> impl IntoElement {
     let Some(space) = space else {
         // Most rows are folders: one text box, as before. A drive keeps its letter in view.
@@ -1073,25 +1426,26 @@ fn tree_label(label: String, space: Option<DriveSpace>) -> impl IntoElement {
         .flex_1()
         .min_w_0()
         .pl(theme::s_4())
+        .relative()
+        .line_height(gpui::relative(theme::LH_TIGHT))
         .flex()
-        .flex_col()
-        .gap(theme::s_2())
+        .items_center()
+        .gap(theme::s_8())
+        .child(crate::place_names::drive_name(label).flex_1())
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(theme::s_8())
-                .child(crate::place_names::drive_name(label).flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(theme::fs_12())
-                        .text_color(theme::text_subtle())
-                        .child(space.free),
-                ),
+                .flex_none()
+                .text_size(theme::fs_12())
+                .text_color(theme::text_subtle())
+                .child(space.free),
         )
         .child(
             div()
+                .debug_selector(|| "drive usage bar".to_owned())
+                .absolute()
+                .left(theme::s_4())
+                .right_0()
+                .bottom(-(theme::s_2() + usage_bar_h()))
                 .h(usage_bar_h())
                 .rounded(theme::R_FULL)
                 .bg(theme::line())
@@ -1137,7 +1491,47 @@ mod tests {
         )
     }
 
+    /// A server has no folder to list: its shares are what it holds (#938), without the hidden
+    /// and the printer ones.
     #[test]
+    #[cfg_attr(not(windows), ignore = "UNC paths")]
+    fn a_server_opens_to_its_shares() {
+        use arke_core::net::{NetProbe, Share};
+        struct Nas;
+        impl NetProbe for Nas {
+            fn unc(&self, _: &Path) -> Option<PathBuf> {
+                None
+            }
+            fn reach(&self, _: &str) -> arke_core::net::Reach {
+                arke_core::net::Reach::Up
+            }
+            fn shares(&self, server: &str) -> std::io::Result<Vec<Share>> {
+                assert_eq!(server, "nas");
+                let share = |name: &str, kind| Share {
+                    name: name.to_owned(),
+                    kind,
+                };
+                Ok(vec![
+                    share("video", 0),
+                    share("docs", 0),
+                    share("C$", 0),
+                    share("printer", 1),
+                ])
+            }
+        }
+        let fs = arke_core::fake::FakeFs::new();
+        let list = |dir: &str| list_subfolders(fs.as_ref(), Some(&Nas), Path::new(dir), false).0;
+        assert_eq!(
+            list(r"\\nas"),
+            [PathBuf::from(r"\\nas\docs"), PathBuf::from(r"\\nas\video")]
+        );
+        assert!(list(r"C:\gone").is_empty());
+        let names = [r"\\nas\docs", r"\\nas\docs\2026", r"C:\a"].map(|p| child_name(Path::new(p)));
+        assert_eq!(names, ["docs", "2026", "a"]);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows drive letters")]
     fn the_tree_opens_from_the_innermost_root_down_to_the_parent() {
         let places = [
             drive(r"C:\", false),
@@ -1182,5 +1576,65 @@ mod tests {
             [r"Z:\", r"Z:\docs"]
         );
         assert!(follow_chain(&places, Path::new(r"\nas\docs\a"), false).is_empty());
+    }
+
+    fn listed_tree() -> Tree {
+        let mut tree = Tree::default();
+        let p = PathBuf::from;
+        tree.listed(
+            p(r"C:\w"),
+            vec![p(r"C:\w\a"), p(r"C:\w\r")],
+            vec![p(r"C:\w\a")],
+        );
+        tree.listed(p(r"C:\w\r"), vec![p(r"C:\w\r\y")], Vec::new());
+        tree.open.insert(p(r"C:\w\r"));
+        tree.fav_open.insert(p(r"C:\w\r\y"));
+        tree
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn a_forgotten_folder_leaves_its_parent_and_takes_what_was_under_it() {
+        let mut tree = listed_tree();
+        assert!(tree.forget(Path::new(r"C:\w\r")));
+        let listed = tree.children(Path::new(r"C:\w")).cloned().flatten();
+        assert_eq!(listed.as_deref(), Some(&[PathBuf::from(r"C:\w\a")][..]));
+        assert!(tree.children(Path::new(r"C:\w\r")).is_none());
+        assert!(!tree.is_open(Path::new(r"C:\w\r"), false));
+        assert!(!tree.is_open(Path::new(r"C:\w\r\y"), true));
+        assert!(!tree.forget(Path::new(r"C:\w\r")), "nothing left to forget");
+        assert!(!tree.forget(Path::new(r"C:\w\a.txt")), "a file isn't in it");
+    }
+
+    #[test]
+    fn a_new_folder_joins_the_listed_ones_in_order() {
+        let mut tree = listed_tree();
+        assert!(tree.appeared(Path::new(r"C:\w"), PathBuf::from(r"C:\w\B")));
+        let listed = tree
+            .children(Path::new(r"C:\w"))
+            .cloned()
+            .flatten()
+            .unwrap();
+        assert_eq!(
+            *listed,
+            [r"C:\w\a", r"C:\w\B", r"C:\w\r"].map(PathBuf::from)
+        );
+        assert!(!tree.appeared(Path::new(r"C:\w"), PathBuf::from(r"C:\w\B")));
+        // A folder that was a leaf has a subfolder now, so it gets its chevron.
+        assert!(tree.is_leaf(Path::new(r"C:\w\a")));
+        assert!(tree.appeared(Path::new(r"C:\w\a"), PathBuf::from(r"C:\w\a\n")));
+        assert!(!tree.is_leaf(Path::new(r"C:\w\a")));
+    }
+
+    #[test]
+    fn tree_keys_read_back() {
+        for (favorite, depth, path) in [(false, 2, r"C:\a-b\c"), (true, 0, r"C:\x")] {
+            let key = tree_key(favorite, depth, Path::new(path));
+            assert_eq!(
+                parse_tree_key(&key),
+                Some((favorite, depth, PathBuf::from(path)))
+            );
+        }
+        assert_eq!(parse_tree_key("sidebar-home"), None);
     }
 }

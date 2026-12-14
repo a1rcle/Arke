@@ -1,14 +1,27 @@
 //! What's new page, like Home and the Recycle Bin a page owned by one tab. It opens by itself
-//! the first time Arke runs after an update (`whats_new.rs` decides when), from Settings › About,
-//! and for an update that isn't installed yet (from its notice, the Updates card or the tray).
+//! the first time Arke runs after an update to a version with highlights (`whats_new.rs` decides
+//! when; after other updates a notice in the corner opens it), from Settings › About, and for an
+//! update that isn't installed yet (from its notice, the Updates card or the tray).
+//!
+//! The first version on the page leads with its highlights as cards, one large and up to three
+//! under it, each with its picture (`media.rs`) when this build has it; the rest of its notes
+//! ("other new features and fixes") are folded under them, their counts in the header. Without
+//! highlights its list starts folded too, the counts beside its version. After an update past a
+//! feature release to a fix release, that feature release's cards lead instead, above every
+//! version's whole list. Older versions are listed as before.
 
 use std::collections::BTreeSet;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    ScrollHandle, StyledText, Subscription, Window, div, prelude::*, svg,
+    AnimationExt as _, AnyElement, App, ClickEvent, Context, Corners, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, Global, Pixels, ScrollHandle, Stateful, StyledText, Subscription,
+    Window, canvas, div, prelude::*, svg,
 };
 use rust_i18n::t;
+
+mod media;
+
+use media::CardMedia;
 
 use super::Workspace;
 use crate::a11y::A11yExt as _;
@@ -18,7 +31,7 @@ use crate::keynav::KeyStop as _;
 use crate::settings::SettingsStore;
 use crate::theme;
 use crate::update::{self, UpdateState};
-use crate::whats_new::{self, Block, Release, Startup};
+use crate::whats_new::{self, Block, Highlight, Release, Startup};
 
 /// Why the page is open, which decides its heading.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,11 +44,58 @@ pub(crate) enum Mode {
     Available(update::Release),
 }
 
+/// An update that showed its notice instead of the page (see
+/// [`Workspace::render_updated_notice`]).
+pub(super) struct UpdatedNotice {
+    /// The version Arke was updated to.
+    version: String,
+    /// The version before it, for the page the notice opens.
+    seen: Option<String>,
+}
+
 /// One version on the page.
 struct Section {
     release: Release,
     /// This RC or nightly build's own changes, not in a release yet.
     testing: bool,
+    /// Its highlights, drawn as cards: one version's only (see [`Cards`]).
+    highlights: Vec<Highlight>,
+    /// What its list shows: its notes without the highlights' section, and under the cards
+    /// without what they already say.
+    blocks: Vec<Block>,
+}
+
+/// Whether a version's highlights are drawn as cards, and where.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cards {
+    /// No cards: its highlights are in its list.
+    No,
+    /// It is the first version: its cards, then its other changes, folded.
+    Lead,
+    /// An update went past it to a fix release (0.11 to 0.12.1, past 0.12.0): its cards lead
+    /// the page, and its own list stays whole, under the newer version's.
+    Above,
+}
+
+impl Section {
+    /// `release` as the page shows it, with its highlights as `cards`.
+    fn new(release: Release, testing: bool, cards: Cards) -> Self {
+        let (highlights, rest) = whats_new::split(&release.blocks);
+        let (highlights, blocks) = match cards {
+            Cards::Lead if !highlights.is_empty() => {
+                let others = whats_new::others(&rest, &highlights);
+                (highlights, others)
+            }
+            Cards::Above => (highlights, rest),
+            Cards::Lead | Cards::No => (Vec::new(), rest),
+        };
+        Self {
+            release,
+            testing,
+            highlights,
+            blocks,
+        }
+    }
 }
 
 pub(crate) struct WhatsNewPage {
@@ -43,9 +103,15 @@ pub(crate) struct WhatsNewPage {
     /// This build's version.
     version: String,
     sections: Vec<Section>,
-    /// Sections shown open; the first one is.
+    /// The first version's highlights' pictures, by card (`None`: none in this build).
+    pictures: Vec<Option<Entity<CardMedia>>>,
+    /// How wide the page's column was last drawn, which decides how the cards are laid out; zero
+    /// before the first frame.
+    width: Pixels,
+    /// Sections shown open: the first one, or under its cards, its other changes once clicked.
     expanded: BTreeSet<usize>,
-    /// The setup guide's entry is on the page (once, after the first update that has it).
+    /// The welcome page's entry is on the page (once, after the first update that has it, for
+    /// someone who never went through it).
     guide: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -69,38 +135,63 @@ impl WhatsNewPage {
     fn new(mode: Mode, version: String, cx: &mut Context<Self>) -> Self {
         let lang = whats_new::notes_lang();
         let all = whats_new::releases(lang);
-        let released = |releases: Vec<Release>| {
-            releases.into_iter().map(|release| Section {
-                release,
-                testing: false,
-            })
-        };
-        let mut sections: Vec<Section> = Vec::new();
+        let released = |releases: Vec<Release>| releases.into_iter().map(|r| (r, false));
+        // Each version, and whether it is this build's own changes.
+        let mut versions: Vec<(Release, bool)> = Vec::new();
         match &mode {
             Mode::Available(release) => {
-                sections.push(Section {
-                    release: whats_new::available(&release.version, &release.notes),
-                    testing: false,
-                });
-                sections.extend(released(whats_new::since(&all, None, &version)));
+                versions.push((
+                    whats_new::available(&release.version, &release.notes),
+                    false,
+                ));
+                versions.extend(released(whats_new::since(&all, None, &version)));
             }
             Mode::Updated { seen } => {
-                sections.extend(whats_new::this_build(lang).map(|release| Section {
-                    release,
-                    testing: true,
-                }));
-                sections.extend(released(whats_new::since(&all, seen.as_deref(), &version)));
+                versions.extend(whats_new::this_build(lang).map(|r| (r, true)));
+                versions.extend(released(whats_new::since(&all, seen.as_deref(), &version)));
             }
             Mode::Browse => {
-                sections.extend(whats_new::this_build(lang).map(|release| Section {
-                    release,
-                    testing: true,
-                }));
-                sections.extend(released(all));
+                versions.extend(whats_new::this_build(lang).map(|r| (r, true)));
+                versions.extend(released(all));
             }
         }
-        // An update's own notes, or the newest version: open; the rest folded.
-        let expanded = (!sections.is_empty()).then_some(0).into_iter().collect();
+        // The version whose highlights are cards: the first, or after an update the newest
+        // since the last run that has any, so an update past a feature release to a fix
+        // release still shows that release's cards.
+        let featured = match &mode {
+            Mode::Updated { .. } => whats_new::first_highlighted(versions.iter().map(|(r, _)| r)),
+            Mode::Browse | Mode::Available(_) => versions
+                .first()
+                .filter(|(r, _)| whats_new::highlighted(r))
+                .map(|_| 0),
+        };
+        let sections: Vec<Section> = versions
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (release, testing))| {
+                let cards = match featured {
+                    Some(0) if ix == 0 => Cards::Lead,
+                    Some(at) if at == ix => Cards::Above,
+                    _ => Cards::No,
+                };
+                Section::new(release, testing, cards)
+            })
+            .collect();
+        // The pictures built in are those of the last version with highlights: never an update's
+        // not installed yet.
+        let pictures = if matches!(mode, Mode::Available(_)) {
+            Vec::new()
+        } else {
+            Self::pictures(sections.iter().find(|s| !s.highlights.is_empty()), cx)
+        };
+        // An update not installed yet: its notes, open (asked for from its notice). Otherwise
+        // every list starts folded, the newest with how many changes of each kind it has.
+        let expanded = sections
+            .first()
+            .filter(|s| s.highlights.is_empty() && matches!(mode, Mode::Available(_)))
+            .map(|_| 0)
+            .into_iter()
+            .collect();
         let guide = matches!(mode, Mode::Updated { .. }) && super::welcome::offer_once(cx);
         if let Mode::Available(release) = &mode
             && lang != "en"
@@ -111,6 +202,8 @@ impl WhatsNewPage {
             mode,
             version,
             sections,
+            pictures,
+            width: Pixels::ZERO,
             expanded,
             guide,
             focus: cx.focus_handle(),
@@ -142,7 +235,15 @@ impl WhatsNewPage {
                 if let Some(first) = page.sections.first_mut()
                     && first.release.version == version
                 {
-                    first.release = localized;
+                    let cards = if whats_new::highlighted(&localized) {
+                        Cards::Lead
+                    } else {
+                        Cards::No
+                    };
+                    *first = Section::new(localized, first.testing, cards);
+                    if !first.highlights.is_empty() {
+                        page.expanded.remove(&0);
+                    }
                     cx.notify();
                 }
             });
@@ -150,25 +251,26 @@ impl WhatsNewPage {
         .detach();
     }
 
-    #[cfg(test)]
-    pub(crate) fn first_notes_for_test(&self) -> Vec<Block> {
-        self.sections
-            .first()
-            .map_or_default(|s| s.release.blocks.clone())
-    }
-
-    /// Scrolls to the end of the page, where the star line is, as a reader would.
-    #[cfg(test)]
-    pub(crate) fn scroll_to_end_for_test(&self) {
-        self.scroll.scroll_to_bottom();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn versions_for_test(&self) -> Vec<(String, bool)> {
-        self.sections
+    /// The pictures of `featured`'s highlights that the build has (the last version with
+    /// highlights up to this one: `cargo xtask version` keeps them until the next). Nothing is
+    /// decoded until a card is on screen.
+    fn pictures(
+        featured: Option<&Section>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<Entity<CardMedia>>> {
+        let Some(featured) = featured else {
+            return Vec::new();
+        };
+        featured
+            .highlights
             .iter()
-            .enumerate()
-            .map(|(ix, s)| (s.release.version.clone(), self.expanded.contains(&ix)))
+            .map(|h| {
+                let media = whats_new::media(h.media.as_deref()?)?;
+                let media = cx.new(|cx| CardMedia::new(media, cx));
+                // Decoded: the page draws it.
+                cx.observe(&media, |_, _, cx| cx.notify()).detach();
+                Some(media)
+            })
             .collect()
     }
 
@@ -236,32 +338,26 @@ impl WhatsNewPage {
         cx.notify();
     }
 
-    fn section(&self, ix: usize, section: &Section, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.expanded.contains(&ix);
-        let release = &section.release;
-        let tag = if section.testing {
-            Some(t!("whats_new.testing"))
+    /// The tag after a version: this build's own changes, or an update not installed yet.
+    fn tag(&self, ix: usize, section: &Section) -> Option<String> {
+        if section.testing {
+            Some(t!("whats_new.testing").into_owned())
         } else if ix == 0 && matches!(self.mode, Mode::Available(_)) {
-            Some(t!("whats_new.not_installed_tag"))
+            Some(t!("whats_new.not_installed_tag").into_owned())
         } else {
             None
-        };
-        // Read as "0.10.2 · What's new, date, tag": the version alone didn't say what the button
-        // is for (#322).
-        let spoken = || {
-            let mut name = format!("{} · {}", release.version, t!("whats_new.title"));
-            for part in release
-                .date
-                .iter()
-                .map(String::as_str)
-                .chain(tag.as_deref())
-            {
-                name.push_str(", ");
-                name.push_str(part);
-            }
-            name
-        };
-        let header = div()
+        }
+    }
+
+    /// The button that opens or folds the notes of version `ix`, read as `spoken`; the caller
+    /// adds what it shows after the chevron.
+    fn fold_header(
+        ix: usize,
+        open: bool,
+        spoken: impl FnOnce() -> String,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
             .id(("whats-new-section", ix))
             .debug_selector(move || format!("whats-new-section-{ix}"))
             .a11y_lazy(gpui::Role::Button, spoken)
@@ -289,6 +385,40 @@ impl WhatsNewPage {
                         )))
                     }),
             )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.toggle_section(ix, cx);
+            }))
+    }
+
+    fn section(&self, ix: usize, section: &Section, cx: &mut Context<Self>) -> AnyElement {
+        if ix == 0 && !section.highlights.is_empty() {
+            return self.featured(ix, section, cx);
+        }
+        let open = self.expanded.contains(&ix);
+        let release = &section.release;
+        let tag = self.tag(ix, section);
+        // The newest version says how many changes of each kind it has, as its list starts
+        // folded.
+        let counts = (ix == 0)
+            .then(|| counts_text(&section.blocks))
+            .filter(|c| !c.is_empty());
+        // Read as "0.10.2 · What's new, date, counts, tag": the version alone didn't say what the
+        // button is for (#322).
+        let spoken = || {
+            let mut name = format!("{} · {}", release.version, t!("whats_new.title"));
+            for part in release
+                .date
+                .iter()
+                .map(String::as_str)
+                .chain(counts.as_deref())
+                .chain(tag.as_deref())
+            {
+                name.push_str(", ");
+                name.push_str(part);
+            }
+            name
+        };
+        let header = Self::fold_header(ix, open, spoken, cx)
             .child(
                 div()
                     .font_weight(theme::FW_STRONG)
@@ -300,44 +430,368 @@ impl WhatsNewPage {
                     .text_color(theme::text_muted())
                     .child(d)
             }))
-            .children(tag.map(|tag| {
+            .children(counts.map(|c| {
                 div()
-                    .px(theme::s_6())
-                    .rounded(theme::R_FULL)
-                    .bg(theme::signal_wash())
                     .text_size(theme::fs_12())
-                    .child(tag.into_owned())
+                    .text_color(theme::text_muted())
+                    .child(c)
             }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.toggle_section(ix, cx);
-            }));
+            .children(tag.map(tag_label));
+        fold_frame(
+            header,
+            open.then(|| notes(ix, &release.version, &section.blocks)),
+        )
+    }
+
+    /// The widest the page's column gets: wider with the cards' pictures than for text alone.
+    fn max_width(&self) -> Pixels {
+        if self.pictures.iter().any(Option::is_some) {
+            theme::scaled_px(952.)
+        } else {
+            gpui::px(760.)
+        }
+    }
+
+    /// `section`'s highlights as cards. Four with pictures on a wide page: the first across it,
+    /// its text on the picture; under it the second, tall, beside the third and fourth. Otherwise
+    /// the first large, the others side by side under it with their text under the picture, as
+    /// many to a row as fit at a readable width (three, wrapping when the page is narrow).
+    fn cards(&self, section: &Section, cx: &App) -> AnyElement {
+        /// The narrowest a small card is drawn before the row wraps.
+        const SMALL_CARD_MIN: f32 = 200.;
+        let gap = theme::s_12();
+        let highlights: Vec<&Highlight> = section
+            .highlights
+            .iter()
+            .take(usize::from(arke_notes::MAX_HIGHLIGHTS))
+            .collect();
+        let picture = |i: usize| self.pictures.get(i).and_then(Option::as_ref);
+        let card = |i: usize, look| highlight_view(i, highlights[i], picture(i), look, cx);
+        let first = if picture(0).is_some() && self.width >= theme::scaled_px(600.) {
+            Look::Beside {
+                share: 0.34,
+                height: self.width * (420. / 951.),
+            }
+        } else {
+            Look::Under
+        };
+        if highlights.len() == 4
+            && (0..4).all(|i| picture(i).is_some())
+            && self.width >= theme::scaled_px(860.)
+        {
+            let half = (self.width - gap) / 2.;
+            let beside = || Look::Beside {
+                share: 0.41,
+                height: half * (215. / 467.),
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .gap(gap)
+                .child(card(0, first))
+                .child(
+                    div()
+                        .flex()
+                        .gap(gap)
+                        .child(div().flex_1().min_w_0().flex().child(card(1, Look::Plate)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(gap)
+                                .child(card(2, beside()))
+                                .child(card(3, beside())),
+                        ),
+                )
+                .into_any_element();
+        }
+        let mut cards =
+            (0..highlights.len()).map(|i| card(i, if i == 0 { first } else { Look::Under }));
+        let large = cards.next();
+        let mut small: Vec<AnyElement> = cards
+            .map(|card| {
+                div()
+                    .flex_1()
+                    .min_w(gpui::px(SMALL_CARD_MIN))
+                    .child(card)
+                    .into_any_element()
+            })
+            .collect();
+        if small.len() == 1 {
+            // A second card alone keeps the size it has beside a third.
+            small.push(div().flex_1().into_any_element());
+        }
+        let min = gpui::px(SMALL_CARD_MIN);
+        if small.len() == 3 && self.width < min * 3. + gap * 2. {
+            // Two to a row: the last keeps the size of the two above it.
+            small.push(div().flex_1().min_w(min).into_any_element());
+        }
         div()
-            .rounded(theme::r_8())
-            .border_1()
-            .border_color(theme::line())
-            .overflow_hidden()
-            .child(header)
-            .children(open.then(|| notes(ix, release)))
+            .flex()
+            .flex_col()
+            .gap(theme::s_12())
+            .children(large)
+            .when(!small.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(theme::s_12())
+                        .children(small),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The first version when it has highlights: its cards, then its other changes, folded,
+    /// with how many there are of each kind.
+    fn featured(&self, ix: usize, section: &Section, cx: &mut Context<Self>) -> AnyElement {
+        let others = (!section.blocks.is_empty()).then(|| {
+            let open = self.expanded.contains(&ix);
+            let tag = self.tag(ix, section);
+            let label = t!("whats_new.others").into_owned();
+            let counts = counts_text(&section.blocks);
+            // Read as "Other new features and fixes, Features 6 · Fixes 24, tag".
+            let spoken = || {
+                let mut name = label.clone();
+                for part in [counts.as_str()]
+                    .into_iter()
+                    .chain(tag.as_deref())
+                    .filter(|p| !p.is_empty())
+                {
+                    name.push_str(", ");
+                    name.push_str(part);
+                }
+                name
+            };
+            let header = Self::fold_header(ix, open, spoken, cx)
+                .child(div().font_weight(theme::FW_STRONG).child(label.clone()))
+                .when(!counts.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(theme::fs_12())
+                            .text_color(theme::text_muted())
+                            .child(counts.clone()),
+                    )
+                })
+                .children(tag.map(tag_label));
+            fold_frame(
+                header,
+                open.then(|| notes(ix, &section.release.version, &section.blocks)),
+            )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::s_12())
+            .child(self.cards(section, cx))
+            .children(others)
             .into_any_element()
     }
 }
 
-/// An open version's notes. For a screen reader they are a group right after the version's
-/// button, which Tab stops at: it is read with the notes as its description, and each line is a
-/// text node of its own for reading line by line (#322).
-fn notes(ix: usize, release: &Release) -> AnyElement {
+/// How many items each heading of `blocks` has, as a fold's header shows it ("Features 6 ·
+/// Fixes 24"); empty without any.
+fn counts_text(blocks: &[Block]) -> String {
+    whats_new::counts(blocks)
+        .into_iter()
+        .map(|(heading, n)| {
+            t!(
+                "whats_new.group_count",
+                heading = heading,
+                count = arke_core::format::format_count(n)
+            )
+            .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The small rounded tag after a version ("In testing", "Available").
+fn tag_label(tag: String) -> Div {
+    div()
+        .px(theme::s_6())
+        .rounded(theme::R_FULL)
+        .bg(theme::signal_wash())
+        .text_size(theme::fs_12())
+        .child(tag)
+}
+
+/// A version's fold: its header, and its notes while open.
+fn fold_frame(header: Stateful<Div>, notes: Option<AnyElement>) -> AnyElement {
+    div()
+        .rounded(theme::r_8())
+        .border_1()
+        .border_color(theme::line())
+        .overflow_hidden()
+        .child(header)
+        .children(notes)
+        .into_any_element()
+}
+
+/// Where a card's text goes.
+#[derive(Clone, Copy)]
+enum Look {
+    /// On the left of the picture, in `share` of the card's width, the card at least `height`.
+    Beside { share: f32, height: Pixels },
+    /// On a plate along the bottom of the picture.
+    Plate,
+    /// Under the picture.
+    Under,
+}
+
+/// The button of the card whose picture is `media`: what to try right away.
+fn try_button(media: &str) -> Option<AnyElement> {
+    use crate::components::{Button, ButtonSize, ButtonVariant};
+    (media == "layout-editor").then(|| {
+        Button::new("whats-new-try", t!("layout.edit").into_owned())
+            .variant(ButtonVariant::Primary)
+            .size(ButtonSize::Regular)
+            .key_stop()
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::layout::EditLayout), cx);
+            })
+            .into_any_element()
+    })
+}
+
+/// Card `i`'s picture: the whole card's background, or its top with the text under it.
+fn highlight_picture(i: usize, media: &Entity<CardMedia>, look: Look, cx: &App) -> Div {
+    // Inside the card's border.
+    let round = theme::r_12() - gpui::px(1.);
+    let el = div().debug_selector(move || format!("whats-new-media-{i}"));
+    let (el, corners) = match look {
+        Look::Under => (
+            el.relative().w_full().aspect_ratio(1.5),
+            Corners {
+                top_left: round,
+                top_right: round,
+                ..Corners::default()
+            },
+        ),
+        Look::Beside { .. } | Look::Plate => (el.absolute().inset_0(), Corners::all(round)),
+    };
+    el.child(media::picture(media, corners, cx))
+}
+
+/// A highlight's card: its picture when this build has it, its title (a heading under the page's
+/// title) and its sentence. For a screen reader a group named by the title and described by the
+/// sentence, which Tab stops at; the picture says nothing more.
+fn highlight_view(
+    i: usize,
+    highlight: &Highlight,
+    media: Option<&Entity<CardMedia>>,
+    look: Look,
+    cx: &App,
+) -> AnyElement {
+    let large = i == 0;
+    let title = whats_new::plain(&highlight.title);
+    let text = whats_new::card_text(&highlight.text);
+    let described = text.clone();
+    let spoken_title = title.clone();
+    let spoken_text = text.clone();
+    let button = media
+        .and(highlight.media.as_deref())
+        .and_then(try_button)
+        .map(|button| div().flex().pt(theme::s_8()).child(button));
+    let picture = media.map(|media| highlight_picture(i, media, look, cx));
+    let words = div()
+        .flex()
+        .flex_col()
+        .gap(theme::s_4())
+        .when(!title.is_empty(), |d| {
+            d.child(
+                div()
+                    .id(("whats-new-highlight-title", i))
+                    .a11y(gpui::Role::Heading, spoken_title)
+                    .aria_level(2)
+                    .map(theme::type_page_section)
+                    .when(large, |d| d.text_size(theme::scaled_px(20.)))
+                    .child(title),
+            )
+        })
+        .child(
+            div()
+                .id(("whats-new-highlight-text", i))
+                .a11y_text(|| spoken_text)
+                // On a picture's colors the muted text would be too faint.
+                .text_color(if matches!(look, Look::Beside { .. }) {
+                    theme::text()
+                } else {
+                    theme::text_muted()
+                })
+                .child(text),
+        );
+    let pad = if large { theme::s_24() } else { theme::s_16() };
+    div()
+        .id(("whats-new-highlight", i))
+        .debug_selector(move || format!("whats-new-highlight-{i}"))
+        .a11y(gpui::Role::Group, whats_new::plain(&highlight.title))
+        .a11y_node(move |node| node.set_description(described))
+        .key_stop()
+        .relative()
+        .w_full()
+        .flex()
+        .rounded(theme::r_12())
+        .border_1()
+        .border_color(theme::line())
+        .bg(theme::card())
+        .overflow_hidden()
+        .children(picture)
+        .map(|card| match look {
+            Look::Beside { share, height } => card.min_h(height).child(
+                div()
+                    .relative()
+                    .w(gpui::relative(share))
+                    .pl(pad)
+                    .py(pad)
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(words)
+                    .children(button),
+            ),
+            Look::Plate => card.flex_col().justify_end().p(theme::s_12()).child(
+                words
+                    .relative()
+                    .px(theme::s_16())
+                    .py(theme::s_12())
+                    .rounded(theme::r_8())
+                    .bg(gpui::Rgba {
+                        a: 0.92,
+                        ..theme::overlay()
+                    })
+                    .shadow(theme::elev_1())
+                    .children(button),
+            ),
+            Look::Under => card.flex_col().child(
+                words
+                    .p(if large { theme::s_16() } else { theme::s_12() })
+                    .children(button),
+            ),
+        })
+        .into_any_element()
+}
+
+/// An open version's notes (`blocks`, see [`Section::blocks`]). For a screen reader they are a
+/// group right after the version's button, which Tab stops at: it is read with the notes as its
+/// description, and each line is a text node of its own for reading line by line (#322).
+fn notes(ix: usize, version: &str, blocks: &[Block]) -> AnyElement {
     let spoken = crate::a11y::active().then(|| {
-        if release.blocks.is_empty() {
+        if blocks.is_empty() {
             t!("whats_new.no_notes").into_owned()
         } else {
-            let lines: Vec<String> = release.blocks.iter().map(block_text).collect();
+            let lines: Vec<String> = blocks.iter().map(block_text).collect();
             lines.join("\n")
         }
     });
     div()
         .id(("whats-new-notes", ix))
         .debug_selector(move || format!("whats-new-notes-{ix}"))
-        .a11y_lazy(gpui::Role::Group, || release.version.clone())
+        .a11y_lazy(gpui::Role::Group, || version.to_owned())
         .a11y_node(move |node| {
             if let Some(text) = spoken {
                 node.set_description(text);
@@ -350,13 +804,12 @@ fn notes(ix: usize, release: &Release) -> AnyElement {
         .flex_col()
         .gap(theme::s_4())
         .children(
-            release
-                .blocks
+            blocks
                 .iter()
                 .enumerate()
                 .map(|(line, block)| render_block(line, block)),
         )
-        .when(release.blocks.is_empty(), |d| {
+        .when(blocks.is_empty(), |d| {
             d.child(
                 div()
                     .id("whats-new-no-notes")
@@ -382,8 +835,17 @@ impl WhatsNewPage {
             .guide
             .then(|| super::welcome::whats_new_entry(self.focus.clone(), cx))
             .flatten();
+        // An update past a feature release to a fix release: that release's cards first, then
+        // every version's list (the first version's cards are drawn with it instead).
+        let above = self
+            .sections
+            .iter()
+            .skip(1)
+            .find(|s| !s.highlights.is_empty())
+            .map(|s| self.cards(s, cx));
         guide
             .into_iter()
+            .chain(above)
             .chain(
                 self.sections
                     .iter()
@@ -394,12 +856,16 @@ impl WhatsNewPage {
     }
 }
 
-/// One line of the notes, a text node for a screen reader (see [`notes`]).
+/// One line of the notes: a heading or a text node for a screen reader (see [`notes`]).
 fn render_block(line: usize, block: &Block) -> AnyElement {
     let spoken = || block_text(block);
-    let el = div().id(("whats-new-line", line)).a11y_text(spoken);
+    let el = div().id(("whats-new-line", line));
     match block {
+        // A heading under the page's title, so a screen reader can jump between "Features" and
+        // "Fixes" as the eye does.
         Block::Heading(text) => el
+            .a11y_lazy(gpui::Role::Heading, spoken)
+            .aria_level(2)
             .pt(theme::s_8())
             .text_size(theme::fs_12())
             .font_weight(theme::FW_STRONG)
@@ -407,12 +873,14 @@ fn render_block(line: usize, block: &Block) -> AnyElement {
             .child(whats_new::plain(text))
             .into_any_element(),
         Block::Item(text) => el
+            .a11y_text(spoken)
             .flex()
             .gap(theme::s_8())
             .child(div().flex_none().text_color(theme::text_muted()).child("•"))
             .child(div().flex_1().min_w_0().child(whats_new::plain(text)))
             .into_any_element(),
         Block::Text(text) => el
+            .a11y_text(spoken)
             .pt(theme::s_4())
             .text_color(theme::text_muted())
             .child(whats_new::plain(text))
@@ -425,8 +893,30 @@ impl Render for WhatsNewPage {
         clippy::too_many_lines,
         reason = "the page's layout, read top to bottom"
     )]
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::redraw::drawing(cx.entity_id());
+        if self.width == Pixels::ZERO {
+            // Not measured yet: about what it will be, so the cards don't change places.
+            let room = window.viewport_size().width - theme::sidebar_width() - theme::s_32() * 2.;
+            self.width = room.min(self.max_width());
+        }
+        let drawn = self.width;
+        let page = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                if bounds.size.width != drawn {
+                    cx.defer(move |cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.width = bounds.size.width;
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
         let (title, subtitle) = self.heading();
         let sections = self.sections_shown(cx);
         let changelog = format!(
@@ -469,16 +959,19 @@ impl Render for WhatsNewPage {
                     .justify_center()
                     .child(
                         div()
+                            .relative()
                             .w_full()
-                            .max_w(gpui::px(760.))
+                            .max_w(self.max_width())
                             .flex()
                             .flex_col()
                             .gap(theme::s_12())
+                            .child(measure)
                             .child(
                                 div()
                                     .flex()
-                                    .items_start()
+                                    .items_center()
                                     .gap(theme::s_12())
+                                    .child(crate::brand::about_mark())
                                     .child(
                                         div()
                                             .flex_1()
@@ -614,6 +1107,15 @@ impl Workspace {
     ) {
         let existing = self.pages.whats_new.as_ref().map(|p| p.owner.clone());
         let (version, _) = build(cx);
+        // The notice says the rest; the page itself is open now.
+        self.pages.updated_notice = None;
+        if let Mode::Available(release) = &mode {
+            // Read before installing: after restarting into it, only the notice says so.
+            let previewed = release.version.clone();
+            SettingsStore::global(cx).update(cx, |s, cx| {
+                s.update(|st| st.whats_new_previewed = Some(previewed), cx);
+            });
+        }
         let view = cx.new(|cx| WhatsNewPage::new(mode, version, cx));
         let events = cx.subscribe_in(&view, window, Self::on_whats_new_event);
         if !self.go_to_page(existing.as_ref(), window, cx) {
@@ -668,20 +1170,26 @@ impl Workspace {
         }
     }
 
-    /// Once per run, as soon as the settings are loaded: after an update, opens the page (and
-    /// remembers the version either way).
+    /// Once per run, as soon as the settings are loaded: after an update, opens the page for a
+    /// version with highlights and otherwise shows the notice that opens it (and remembers the
+    /// version either way).
     pub(super) fn whats_new_on_startup(window: &Window, cx: &mut Context<Self>) {
         if cx.try_global::<StartupDone>().is_some_and(|d| d.0) {
             return;
         }
         let store = SettingsStore::global(cx);
-        let (seen, first_run, auto) = {
+        let (seen, previewed, first_run, auto) = {
             let store = store.read(cx);
             if !store.loaded {
                 return;
             }
             let s = &store.settings;
-            (s.whats_new_seen.clone(), store.first_run, s.whats_new_auto)
+            (
+                s.whats_new_seen.clone(),
+                s.whats_new_previewed.clone(),
+                store.first_run,
+                s.whats_new_auto,
+            )
         };
         cx.set_global(StartupDone(true));
         let (version, channel) = build(cx);
@@ -689,15 +1197,109 @@ impl Workspace {
         if decision == Startup::Nothing {
             return;
         }
+        let recorded = version.clone();
         store.update(cx, |s, cx| {
-            s.update(|st| st.whats_new_seen = Some(version), cx);
+            s.update(|st| st.whats_new_seen = Some(recorded), cx);
         });
-        if decision == Startup::Show {
-            // After this frame, so the restored tabs are in place first.
-            cx.defer_in(window, move |this, window, cx| {
-                this.open_whats_new(Mode::Updated { seen }, window, cx);
-            });
+        if decision != Startup::Show {
+            return;
         }
+        // Only now, after an update: reads the changelog.
+        let how = whats_new::show_as(
+            whats_new::highlights_since(seen.as_deref(), &version),
+            previewed.as_deref() == Some(version.as_str()),
+        );
+        // After this frame, so the restored tabs are in place first.
+        cx.defer_in(window, move |this, window, cx| {
+            if how == Startup::Show {
+                this.open_whats_new(Mode::Updated { seen }, window, cx);
+            } else {
+                this.pages.updated_notice = Some(UpdatedNotice { version, seen });
+                cx.notify();
+            }
+        });
+    }
+
+    /// The corner notice after an update that didn't open the page ("Updated to 0.12.1 · See
+    /// what changed"): its button opens the page, its × closes it. Not over the welcome page's
+    /// note or a newer update's notice.
+    pub(super) fn render_updated_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.pages.updated_notice.as_ref()?;
+        if self.pages.welcome_tip || UpdateState::has_news(cx) {
+            return None;
+        }
+        let title = t!("whats_new.notice_title", version = notice.version).into_owned();
+        let seen = notice.seen.clone();
+        let workspace = cx.weak_entity();
+        let open = super::update_page::button(
+            "updated-notice-open",
+            t!("whats_new.notice_open"),
+            true,
+            move |_, window, cx| {
+                let seen = seen.clone();
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.open_whats_new(Mode::Updated { seen }, window, cx);
+                });
+            },
+        );
+        let workspace = cx.weak_entity();
+        let close = crate::components::IconButton::new(
+            "updated-notice-close",
+            Icon::Close,
+            t!("palette.hint_close"),
+        )
+        .size(crate::components::IconButtonSize::Medium)
+        .quiet()
+        .into_div()
+        .on_click(move |_, _, cx| {
+            let _ = workspace.update(cx, |ws, cx| {
+                ws.pages.updated_notice = None;
+                cx.notify();
+            });
+        });
+        Some(crate::motion::corner_card(
+            div()
+                .id("updated-notice")
+                .debug_selector(|| "updated-notice".to_owned())
+                .a11y(gpui::Role::Dialog, title.clone())
+                .occlude()
+                .w_full()
+                .p(theme::s_16())
+                .flex()
+                .flex_col()
+                .gap(theme::s_12())
+                .rounded(theme::r_12())
+                .bg(theme::overlay())
+                .shadow(theme::elev_float())
+                .text_size(theme::fs_13())
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(theme::s_12())
+                        .child(
+                            svg()
+                                .path(Icon::Bolt.path())
+                                .flex_none()
+                                .mt(theme::s_2())
+                                .size(theme::icon())
+                                .text_color(theme::signal()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme::fs_14())
+                                .font_weight(theme::FW_STRONG)
+                                .child(title),
+                        )
+                        .child(close),
+                )
+                .child(div().flex().justify_end().child(open))
+                .with_animation("updated-notice-appear", crate::motion::enter(), |el, t| {
+                    crate::motion::slide_in(el, t, 0., crate::motion::SLIDE)
+                }),
+        ))
     }
 
     /// Runs as a release build of `version` and lets startup decide again, as on a new run.
@@ -734,6 +1336,7 @@ impl Workspace {
             .items_center()
             .gap(theme::s_2())
             .pr(theme::s_8())
+            .children(Self::page_lead(cx))
             .child(
                 div()
                     .flex()
@@ -754,7 +1357,7 @@ impl Workspace {
                     ),
             )
             .child(super::drag_area("whats-new-drag", cx).flex_1().h_full())
-            .child(crate::explorer::caption_buttons(window));
+            .children(Self::page_caption(window, cx));
         Some(
             div()
                 .id("whats-new-page")

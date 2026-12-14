@@ -1,0 +1,80 @@
+Changes not in any patch yet: move each into the patch it belongs to (third_party/README.md).
+
+diff --git a/src/platform.rs b/src/platform.rs
+index 4533e08fc6546b3e63f4c1d5e7df6479ce184bbd..02508190a4bcbdad910f6f13995a2cb198f4c233 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1372,6 +1372,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn on_display_changed(&self, callback: Box<dyn FnMut()>);
+     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
+     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
++    /// Arke: the callback is asked which window control (if any) is at a point of the window
++    /// (logical, window coordinates), as the system asks for that point (#658). Beside upstream's
++    /// method rather than in its place, so the other systems' platform crates still build.
++    fn on_hit_test_window_control_at(
++        &self,
++        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
++    ) {
++    }
+     fn on_close(&self, callback: Box<dyn FnOnce()>);
+ 
+     /// Adds a platform view beneath the window's rendered content, hidden
+diff --git a/src/platform/test/window.rs b/src/platform/test/window.rs
+index 67948e6a60ac90f7849e5939bce1fc5440c4cb30..db9958d1c6f67399d5e57dc5a6774ff6eecde851 100644
+--- a/src/platform/test/window.rs
++++ b/src/platform/test/window.rs
+@@ -32,7 +32,7 @@ pub(crate) struct TestWindowState {
+     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
+     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
+     close_callback: Option<Box<dyn FnOnce()>>,
+-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
++    hit_test_window_control_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
+     attached_native_views: Rc<Cell<usize>>,
+     focused_native_view: Option<NativeViewId>,
+     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
+@@ -663,7 +663,9 @@ impl PlatformWindow for TestWindow {
+         self.0.lock().close_callback = Some(callback);
+     }
+ 
+-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
++    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {}
++
++    fn on_hit_test_window_control_at(&self, callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>) {
+         self.0.lock().hit_test_window_control_callback = Some(callback);
+     }
+ 
+diff --git a/src/window.rs b/src/window.rs
+index 1ee693c930ca1665ad86d23024e0acb15cdc0b6f..fd15daeb00586c7a622f79abd50a145e7852c55d 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2318,6 +2318,30 @@ impl Window {
+                     .unwrap_or(None)
+             })
+         });
++        platform_window.on_hit_test_window_control_at({
++            let mut cx = cx.to_async();
++            Box::new(move |position| {
++                handle
++                    .update(&mut cx, |_, window, _cx| {
++                        // Arke (#658): what is at the point asked about, in the frame on screen.
++                        let hit = window.rendered_frame.hit_test(position);
++                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
++                            if hit.ids.contains(&hitbox.id) {
++                                return Some(*area);
++                            }
++                        }
++                        None
++                    })
++                    .with_context(|| {
++                        format!(
++                            "hit-testing window controls for window {:?}",
++                            handle.window_id()
++                        )
++                    })
++                    .log_err()
++                    .unwrap_or(None)
++            })
++        });
+         platform_window.on_hit_test_native_view({
+             let mut cx = cx.to_async();
+             Box::new(move |position| {

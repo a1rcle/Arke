@@ -1,7 +1,8 @@
-# Setup guide presets
+# Welcome page presets
 
-The setup guide's first step ("Where are you coming from?") sets existing Arke settings to the
-out-of-the-box behavior of another file manager. The table for each preset lists every setting it
+The welcome page's first section ("Where are you coming from?") sets existing Arke settings to
+the out-of-the-box behavior of another file manager; on a first run File Explorer's is picked,
+and Get started applies it. The table for each preset lists every setting it
 sets, the value, and what the value is based on. The code is `crates/app/src/onboarding.rs`; a
 preset never sets anything Settings doesn't have.
 

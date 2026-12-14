@@ -1,0 +1,105 @@
+Arke: two Linux-only additions to `Platform` and `App`, with defaults that do nothing elsewhere. The clipboard in named MIME types: write several types at once, list the types on offer and read one, and a counter that changes with the clipboard's content (file managers exchange files as `x-special/gnome-copied-files` and `text/uri-list`, which `ClipboardItem` can't carry). And `set_activation_token`: the XDG activation token another process passed on, for the next window opened or activated to take focus with under Wayland (and the startup id under X11).
+
+diff --git a/src/app.rs b/src/app.rs
+index b3f405f87c6f51394038249f0add080455265793..4488b0631d78366abe6e9b5d774c10c6399c6ec7 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1385,6 +1385,16 @@ impl App {
+         self.platform.graphical_environment()
+     }
+ 
++    /// Arke: an activation token another process passed on (on Linux, the
++    /// `XDG_ACTIVATION_TOKEN` a launcher gave the process that asked this one for a window), for
++    /// the next window opened or activated to take focus with. On Wayland a window can't take
++    /// focus without one from a recent user action. On X11 it is the startup notification id
++    /// (`DESKTOP_STARTUP_ID`), whose time lets the next window activated take the focus. Replaces
++    /// a token not used yet; does nothing on other platforms.
++    pub fn set_activation_token(&self, token: String) {
++        self.platform.set_activation_token(token);
++    }
++
+     /// Arke: hides the mouse cursor until it moves over one of the app's windows again (a video
+     /// player's controls fading out in fullscreen take the pointer with them).
+     pub fn hide_cursor_until_mouse_moves(&self) {
+@@ -1993,6 +2003,34 @@ impl App {
+         self.platform.write_to_primary(item)
+     }
+ 
++    /// Puts data on the clipboard in several MIME types at once, each with its own bytes.
++    /// Only available on Linux.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    pub fn write_mime_types_to_clipboard(&self, data: Vec<(String, Vec<u8>)>) -> Result<()> {
++        self.platform.write_mime_types_to_clipboard(data)
++    }
++
++    /// The MIME types the clipboard's content is offered in, without reading it.
++    /// Only available on Linux.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    pub fn clipboard_mime_types(&self) -> Vec<String> {
++        self.platform.clipboard_mime_types()
++    }
++
++    /// Reads the clipboard's content as one MIME type.
++    /// Only available on Linux.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    pub fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
++        self.platform.read_mime_type_from_clipboard(mime_type)
++    }
++
++    /// A number that changes whenever the clipboard's content does.
++    /// Only available on Linux.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    pub fn clipboard_change_count(&self) -> u32 {
++        self.platform.clipboard_change_count()
++    }
++
+     /// Reads data from macOS's "Find" pasteboard.
+     ///
+     /// Used to share the current search string between apps.
+diff --git a/src/platform.rs b/src/platform.rs
+index 5e903a3d39d821d2427a02c11e39ea430afb4509..7db1e37c34a8ca98d6a7ad47ca2c2e77ec291843 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -607,6 +607,9 @@ pub trait Platform: 'static {
+     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
+         None
+     }
++    /// Arke: keeps an activation token another process passed on, for the next window opened or
++    /// activated to take focus with. See [`App::set_activation_token`].
++    fn set_activation_token(&self, _token: String) {}
+     fn app_path(&self) -> Result<PathBuf>;
+     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
+ 
+@@ -648,6 +651,32 @@ pub trait Platform: 'static {
+     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+     fn write_to_primary(&self, item: ClipboardItem);
+ 
++    /// Puts data on the clipboard in several MIME types at once, each with its own bytes (a
++    /// file list in the formats file managers read, say). Text among them
++    /// (`text/plain;charset=utf-8` or `UTF8_STRING`) is what [`Platform::read_from_clipboard`]
++    /// returns while it is there. Fails when the clipboard can't be taken.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    fn write_mime_types_to_clipboard(&self, data: Vec<(String, Vec<u8>)>) -> Result<()> {
++        let _ = data;
++        bail!("the clipboard takes no MIME types here")
++    }
++    /// The MIME types the clipboard's content is offered in. Nothing is read.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    fn clipboard_mime_types(&self) -> Vec<String> {
++        Vec::new()
++    }
++    /// The clipboard's content as `mime_type`; `None` when it isn't offered so or can't be read.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    fn read_mime_type_from_clipboard(&self, mime_type: &str) -> Option<Vec<u8>> {
++        let _ = mime_type;
++        None
++    }
++    /// A number that changes whenever the clipboard's content does, whoever changed it.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    fn clipboard_change_count(&self) -> u32 {
++        0
++    }
++
+     #[cfg(target_os = "macos")]
+     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
+     #[cfg(target_os = "macos")]

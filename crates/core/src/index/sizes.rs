@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     FLAG_DIR, FLAG_LINK, FLAG_PRUNED, Index, NO_PARENT, Overlay, SKIPPED_UNKNOWN, SKIPPED_WORDS,
-    eq_ignore_case, rel_components,
+    eq_ignore_case, is_cloud_file, rel_components,
 };
 
 /// One subfolder's size from [`Index::child_dir_sizes`].
@@ -50,8 +50,8 @@ impl Index {
     /// Everything below `dir` counted as [`crate::dirsize::usage`] counts a walk: the files
     /// directly in it and the folder count in the first value, each subfolder's
     /// [`IndexedDirSize::usage`] (categories, and space on disk for clusters of `cluster` bytes)
-    /// in the second. Index entries carry no cloud state, so a cloud file that isn't on this
-    /// device counts its rounded size on disk. Same `None` and unindexed folders as
+    /// in the second. A cloud file that isn't on this device takes no space on disk, as in a walk
+    /// ([`crate::dirsize::file_on_disk`]). Same `None` and unindexed folders as
     /// [`Self::child_dir_sizes`].
     pub fn usage_below(
         &self,
@@ -124,7 +124,8 @@ impl Index {
                     if let Some(cluster) = detail
                         && !replaced
                     {
-                        count_indexed(&mut direct, self.name(node), self.size(i), cluster);
+                        let cloud = is_cloud_file(flags);
+                        count_indexed(&mut direct, self.name(node), self.size(i), cluster, cloud);
                     }
                     continue;
                 }
@@ -154,7 +155,8 @@ impl Index {
                 child.size.bytes += self.size(i);
                 child.size.files += 1;
                 if let Some(cluster) = detail {
-                    count_indexed(&mut child.usage, self.name(node), self.size(i), cluster);
+                    let (name, size) = (self.name(node), self.size(i));
+                    count_indexed(&mut child.usage, name, size, cluster, is_cloud_file(flags));
                 }
             }
         }
@@ -207,7 +209,7 @@ impl Overlay {
             if rel.len() == 1 {
                 // Right in `dir`: the index's own copy (if any) was left out as replaced.
                 if let Some(cluster) = detail {
-                    count_indexed(direct, &rel[0], seen.size, cluster);
+                    count_indexed(direct, &rel[0], seen.size, cluster, seen.cloud);
                 }
                 continue;
             }
@@ -231,20 +233,29 @@ impl Overlay {
             child.size.files += 1;
             if let Some(cluster) = detail {
                 let name = path.file_name().map_or_default(|n| n.to_string_lossy());
-                count_indexed(&mut child.usage, &name, seen.size, cluster);
+                count_indexed(&mut child.usage, &name, seen.size, cluster, seen.cloud);
             }
         }
     }
 }
 
 /// Counts a file the index knows of (`name`, `size` bytes) into `usage`, as
-/// [`crate::dirsize::count_file`] counts a listed one.
-fn count_indexed(usage: &mut crate::dirsize::Usage, name: &str, size: u64, cluster: u64) {
+/// [`crate::dirsize::count_file`] counts a listed one: a cloud file that isn't on this device
+/// (`cloud`) takes no space on disk.
+fn count_indexed(
+    usage: &mut crate::dirsize::Usage,
+    name: &str,
+    size: u64,
+    cluster: u64,
+    cloud: bool,
+) {
     let ext = name.rsplit_once('.').map_or_default(|(_, e)| e);
     let mut buf = [0; crate::filetype::EXT_MAX];
     let ext = crate::filetype::ext_lowercase(ext, &mut buf);
     usage.bytes += size;
-    usage.on_disk += crate::dirsize::round_to_clusters(size, cluster);
+    if !cloud {
+        usage.on_disk += crate::dirsize::round_to_clusters(size, cluster);
+    }
     usage.files += 1;
     usage.categories[crate::dirsize::Category::of_extension(ext).index()] += size;
 }

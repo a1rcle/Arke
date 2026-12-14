@@ -1,7 +1,7 @@
 //! Drawing the window: the title bar, the item at the top with its quick actions, the cards
 //! in one or two columns, and the footer.
 
-use arke_core::filetype::{FileKind, file_kind};
+use arke_core::filetype::FileKind;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FocusHandle, Focusable, IntoElement, ObjectFit, Render,
     Window, WindowControlArea, div, img, prelude::*, px, svg,
@@ -11,12 +11,13 @@ use rust_i18n::t;
 use super::cards::button;
 use super::window::window_title;
 use super::{
-    CONTEXT, EST_ACTIONS, EST_FOOTER, EST_GAP, EST_LINE, EST_NAME, EST_TITLE, HERO_H, Properties,
-    is_drive_root, sc,
+    CONTEXT, EST_ACTIONS, EST_FOOTER, EST_GAP, EST_LINE, EST_NAME, EST_TITLE, HERO_H, NextControl,
+    PrevControl, Properties, is_drive_root, sc,
 };
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::explorer::{caption_buttons, kind_icon};
+use crate::chrome::ChromeExt as _;
+use crate::explorer::{caption_buttons, entry_icon, kind_icon};
 use crate::theme::{self, UiFont as _};
 
 /// From this width on the cards sit in two columns, below it in one.
@@ -30,7 +31,43 @@ impl Focusable for Properties {
     }
 }
 
-/// A small action under the name: icon and label.
+/// How much shorter the sides' difference must get before a card leaves its usual side, so a
+/// near tie doesn't move the cards around from one item to the next.
+const MIN_GAIN: f32 = 40.;
+
+/// In two columns the General card stands on the left and the Times card on the right; this says
+/// where the attributes and the space card go, as `(attributes on the left, space on the left)`.
+/// The usual place (the space card on the right, the attributes on the left with it, else on the
+/// right under the times) stays unless another gets the sides' heights at least [`MIN_GAIN`]
+/// closer, so the shorter side doesn't leave a blank below it. A card that isn't there doesn't
+/// count.
+fn balanced_sides(
+    general: f32,
+    time: f32,
+    security: Option<f32>,
+    space: Option<f32>,
+) -> (bool, bool) {
+    let apart = |(security_left, space_left): (bool, bool)| {
+        let (mut left, mut right) = (general, time);
+        for (height, on_left) in [(security, security_left), (space, space_left)] {
+            let height = height.unwrap_or(0.);
+            if on_left {
+                left += height;
+            } else {
+                right += height;
+            }
+        }
+        (left - right).abs()
+    };
+    let mut best = (space.is_some(), false);
+    for candidate in [(true, false), (false, false), (true, true), (false, true)] {
+        if apart(candidate) + MIN_GAIN <= apart(best) {
+            best = candidate;
+        }
+    }
+    best
+}
+
 fn action(
     id: &'static str,
     icon: Icon,
@@ -40,6 +77,7 @@ fn action(
     crate::components::Button::new(id, label.to_string())
         .icon(icon)
         .in_row()
+        .key_stop()
         .on_click(on_click)
         .into_any_element()
 }
@@ -57,16 +95,20 @@ impl Properties {
         let picture = loaded.is_some_and(|l| l.picture);
         let inner: AnyElement = match (loaded.and_then(|l| l.icon.clone()), single) {
             (Some(image), _) if picture => img(image)
+                .debug_selector(|| "props-picture".to_owned())
                 .size_full()
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
-            (Some(image), _) => img(image).size(px(56.)).into_any_element(),
+            (Some(image), _) => img(image)
+                .debug_selector(|| "props-icon".to_owned())
+                .size(px(56.))
+                .into_any_element(),
             (None, Some(_)) if drive => svg()
                 .path(Icon::Drive.path())
                 .size(px(56.))
                 .text_color(theme::text_muted())
                 .into_any_element(),
-            (None, Some(row)) => kind_icon(file_kind(&row.entry), px(60.)),
+            (None, Some(row)) => entry_icon(&row.entry, px(60.)),
             (None, None) => kind_icon(
                 if !self.rows().is_empty() && self.rows().iter().all(|r| r.entry.is_dir_like()) {
                     FileKind::Folder
@@ -126,7 +168,10 @@ impl Properties {
                 (Some(_), _) => self.name.clone(),
                 _ => tn!("props.items", self.targets.len()).into_owned(),
             };
+            // Read out as the window's heading: the name has no field to be read from here.
             div()
+                .id("props-title")
+                .a11y(gpui::Role::Heading, text.clone())
                 .w_full()
                 .min_w_0()
                 .text_size(theme::fs_20())
@@ -166,8 +211,11 @@ impl Properties {
                                 .child(e.clone()),
                         )
                     })
-                    .children(lines.into_iter().map(|line| {
+                    .children(lines.into_iter().enumerate().map(|(ix, line)| {
+                        let spoken = line.clone();
                         div()
+                            .id(("props-summary", ix))
+                            .a11y_text(move || spoken)
                             .text_size(theme::fs_13())
                             .text_color(theme::text_muted())
                             .child(line)
@@ -239,6 +287,7 @@ impl Properties {
             div()
                 .id("props-action-error")
                 .debug_selector(|| "props-action-error".to_owned())
+                .a11y_live(gpui::Role::Alert, e.clone())
                 .text_size(theme::fs_12())
                 .text_color(theme::danger())
                 .child(e.clone())
@@ -266,7 +315,7 @@ impl Properties {
             .child(
                 div()
                     .id("props-titlebar")
-                    .window_control_area(WindowControlArea::Drag)
+                    .caption_area(WindowControlArea::Drag)
                     .flex_1()
                     .h_full()
                     .px(theme::s_16())
@@ -306,6 +355,7 @@ impl Properties {
                     div()
                         .id("props-native-error")
                         .debug_selector(|| "props-native-error".to_owned())
+                        .a11y_live(gpui::Role::Alert, e.clone())
                         .text_size(theme::fs_12())
                         .text_color(theme::danger())
                         .child(e.clone()),
@@ -316,13 +366,21 @@ impl Properties {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(button(
-                        "props-native",
-                        t!("props.windows_properties"),
-                        cx.listener(|this, _: &ClickEvent, window, _| {
-                            this.windows_properties(window);
-                        }),
-                    ))
+                    // Windows' own Properties dialog; other systems have no dialog of their own
+                    // to hand over to (the desktop's file manager may be Arke), so the space stays
+                    // and Close keeps its corner.
+                    .child(if cfg!(windows) {
+                        button(
+                            "props-native",
+                            t!("props.windows_properties"),
+                            cx.listener(|this, _: &ClickEvent, window, _| {
+                                this.windows_properties(window);
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .child(button(
                         "props-close",
                         t!("props.close"),
@@ -339,25 +397,49 @@ impl Render for Properties {
         reason = "one layout: hero, the two columns of cards, footer"
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window's own frame: whether it builds names for a screen reader is its own state,
+        // not that of the window drawn before it.
+        crate::a11y::sync(window);
         crate::redraw::drawing(cx.entity_id());
+        // Screen readers (and the taskbar) name the window by its title: it follows a rename, as
+        // the title bar drawn below does.
+        let title = window_title(&self.targets);
+        if title != self.shown_title {
+            window.set_window_title(&title);
+            self.shown_title = title;
+        }
         let columns = f32::from(window.bounds().size.width) >= sc(TWO_COLUMNS_FROM);
         self.columns.set(if columns { 2 } else { 1 });
         let mut estimate = EST_TITLE + EST_FOOTER + 8. + 32.;
         let body = if self.loaded.is_some() {
             let (hero, hero_h) = self.hero(cx);
             estimate += hero_h + EST_GAP;
-            let mut left: Vec<(AnyElement, f32)> = vec![self.general_card(cx)];
-            let mut right: Vec<(AnyElement, f32)> = Vec::new();
-            right.extend(self.time_card());
+            let general = self.general_card(cx);
+            let time = self.time_card();
             // A drive has no attributes to set here.
             let security = (!self.is_drive()).then(|| self.security_card(cx));
             let space = self.space_card();
-            if columns && space.is_none() {
-                // No space card: the attributes go under the times, so the two sides stay level.
-                right.extend(security);
+            // Where the attributes and the space card go: in two columns, wherever the sides end
+            // up closest in height, so the shorter one doesn't leave a blank below it.
+            let (security_left, space_left) = if columns {
+                balanced_sides(
+                    general.1,
+                    time.as_ref().map_or(0., |t| t.1),
+                    security.as_ref().map(|s| s.1),
+                    space.as_ref().map(|s| s.1),
+                )
             } else {
-                left.extend(security);
-                right.extend(space);
+                (true, false)
+            };
+            let mut left: Vec<(AnyElement, f32)> = vec![general];
+            let mut right: Vec<(AnyElement, f32)> = Vec::new();
+            right.extend(time);
+            for (card, to_left) in [(space, space_left), (security, security_left)] {
+                if to_left {
+                    left.extend(card);
+                } else {
+                    right.extend(card);
+                }
             }
             let stack = |cards: Vec<(AnyElement, f32)>| {
                 let height = cards.iter().map(|(_, h)| h).sum::<f32>();
@@ -423,9 +505,19 @@ impl Render for Properties {
         self.fit_window(window, cx);
         div()
             .id("properties")
+            // The window's keys are here from the start: a screen reader is told it is in the
+            // Properties of the item, not just in a window with nothing focused (#795).
+            .a11y_lazy(gpui::Role::Dialog, || window_title(&self.targets))
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::close))
+            // Tab and Shift+Tab go round the window's controls: the name, the actions, the
+            // links, the check boxes and the buttons (#795). Not `keynav::next`: its scrolling
+            // into view follows the page that set it last, which may be in another window, and
+            // this window is sized to show its content.
+            .on_action(|_: &NextControl, window, cx| window.focus_next(cx))
+            .on_action(|_: &PrevControl, window, cx| window.focus_prev(cx))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -452,5 +544,40 @@ impl Render for Properties {
                     ),
             )
             .child(self.footer(cx))
+            // Over everything: the edges that resize the window where the system doesn't.
+            .children(crate::chrome::resize_frame(window))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::balanced_sides;
+
+    #[test]
+    fn the_usual_sides_stay_when_they_are_level_enough() {
+        // A file: no space card, the attributes under the times.
+        assert_eq!(balanced_sides(250., 180., Some(180.), None), (false, false));
+        // A folder: the space card on the right, the attributes under General.
+        assert_eq!(
+            balanced_sides(250., 180., Some(180.), Some(300.)),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn a_much_taller_side_gives_a_card_to_the_other() {
+        // Tall attributes under General leave the right side short: the attributes go under the
+        // times and the space card to the left, which brings the sides within 40 of each other.
+        assert_eq!(
+            balanced_sides(200., 180., Some(400.), Some(100.)),
+            (false, true)
+        );
+        // A space card too tall for either side to match stays where it is.
+        assert_eq!(
+            balanced_sides(250., 180., Some(180.), Some(900.)),
+            (true, false)
+        );
+        // No cards to place: nothing moves.
+        assert_eq!(balanced_sides(200., 180., None, None), (false, false));
     }
 }

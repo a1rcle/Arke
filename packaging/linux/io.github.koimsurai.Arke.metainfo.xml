@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What software centers (GNOME Software, KDE Discover) show for Arke. bundle.sh fills in
+     the release (@VERSION@, @DATE@) and puts it in /usr/share/metainfo of the packages. -->
+<component type="desktop-application">
+  <id>io.github.koimsurai.Arke</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+
+  <name>Arke</name>
+  <summary>A file manager that never freezes</summary>
+  <developer id="io.github.koimsurai">
+    <name>Koimsurai</name>
+  </developer>
+
+  <description>
+    <p>
+      Arke is a GPU-rendered file manager written in Rust. Listing, sorting, thumbnails, search
+      and file operations all run off the window's thread, so an offline network share or a
+      folder with 100,000 files never stops you from scrolling, typing or switching tabs.
+    </p>
+    <ul>
+      <li>Tabs in a vertical sidebar, workspaces, and two panes that browse in sync</li>
+      <li>A preview pane and Quick Look for pictures, videos, documents and archives</li>
+      <li>Search across the whole computer, current the moment you open it</li>
+      <li>Remote locations over SFTP and WebDAV, with passwords in the desktop's keyring</li>
+      <li>No telemetry, no accounts and no ads</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.koimsurai.Arke.desktop</launchable>
+  <provides>
+    <binary>arke</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/Koimsurai/Arke</url>
+  <url type="bugtracker">https://github.com/Koimsurai/Arke/issues</url>
+  <url type="vcs-browser">https://github.com/Koimsurai/Arke</url>
+
+  <categories>
+    <category>System</category>
+    <category>FileTools</category>
+    <category>FileManager</category>
+  </categories>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

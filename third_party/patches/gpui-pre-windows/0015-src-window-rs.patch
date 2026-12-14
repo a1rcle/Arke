@@ -1,7 +1,7 @@
 Arke's changes to src/window.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
 
 diff --git a/src/window.rs b/src/window.rs
-index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901853aac84 100644
+index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..f7256ce2ba0f26d602f4ca93b74e6c1ddc510d2e 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -50,11 +50,17 @@ pub struct WindowsWindowState {
@@ -49,7 +49,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      initial_placement: Cell<Option<WindowOpenStatus>>,
      hwnd: HWND,
      pub(crate) a11y: RefCell<Option<A11yState>>,
-@@ -109,6 +128,11 @@ pub(crate) struct WindowsWindowInner {
+@@ -109,6 +128,14 @@ pub(crate) struct WindowsWindowInner {
      pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
      pub(crate) platform_window_handle: HWND,
      pub(crate) parent_hwnd: Option<HWND>,
@@ -58,10 +58,13 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
 +    pub(crate) popup: bool,
 +    /// Arke: mouse input goes to the window below this popup (see `set_popup_mouse_passthrough`).
 +    pub(crate) mouse_passthrough: Cell<bool>,
++    /// Arke: the part of this popup that takes the mouse, in client pixels; elsewhere it goes to
++    /// the window below (see `set_popup_hit_area`). `None`: all of it.
++    pub(crate) hit_area: Cell<Option<RECT>>,
  }
  
  impl WindowsWindowState {
-@@ -124,6 +148,7 @@ impl WindowsWindowState {
+@@ -124,6 +151,7 @@ impl WindowsWindowState {
          disable_direct_composition: bool,
          invalidate_devices: Arc<AtomicBool>,
          draw_coordinator: Rc<DrawCoordinator>,
@@ -69,7 +72,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      ) -> Result<Self> {
          let scale_factor = {
              let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
-@@ -166,11 +191,14 @@ impl WindowsWindowState {
+@@ -166,11 +194,14 @@ impl WindowsWindowState {
              border_offset,
              appearance: Cell::new(appearance),
              background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
@@ -84,7 +87,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              input_handler: Cell::new(input_handler),
              ime_enabled: Cell::new(true),
              pending_surrogate: Cell::new(pending_surrogate),
-@@ -184,8 +212,12 @@ impl WindowsWindowState {
+@@ -184,8 +215,12 @@ impl WindowsWindowState {
              current_cursor: Cell::new(current_cursor),
              cursor_visible,
              nc_button_pressed: Cell::new(nc_button_pressed),
@@ -97,7 +100,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              initial_placement: Cell::new(initial_placement),
              hwnd,
              invalidate_devices,
-@@ -219,9 +251,13 @@ impl WindowsWindowState {
+@@ -219,9 +254,13 @@ impl WindowsWindowState {
                  length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                  ..Default::default()
              };
@@ -114,7 +117,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              placement
          };
          (
-@@ -282,6 +318,7 @@ impl WindowsWindowInner {
+@@ -282,6 +321,7 @@ impl WindowsWindowInner {
              context.disable_direct_composition,
              context.invalidate_devices.clone(),
              context.draw_coordinator.clone(),
@@ -122,16 +125,17 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
          )?;
  
          Ok(Rc::new(Self {
-@@ -300,6 +337,8 @@ impl WindowsWindowInner {
+@@ -300,6 +340,9 @@ impl WindowsWindowInner {
              platform_window_handle: context.platform_window_handle,
              system_settings: WindowsSystemSettings::new(),
              parent_hwnd: context.parent_hwnd,
 +            popup: context.popup,
 +            mouse_passthrough: Cell::new(false),
++            hit_area: Cell::new(None),
          }))
      }
  
-@@ -318,6 +357,16 @@ impl WindowsWindowInner {
+@@ -318,6 +361,16 @@ impl WindowsWindowInner {
                      None => {
                          let (window_bounds, _) = this.state.calculate_window_bounds();
                          this.state.fullscreen_restore_bounds.set(window_bounds);
@@ -148,7 +152,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
                          let style =
                              WINDOW_STYLE(unsafe { get_window_long(this.hwnd, GWL_STYLE) } as _);
-@@ -362,6 +411,15 @@ impl WindowsWindowInner {
+@@ -362,6 +415,15 @@ impl WindowsWindowInner {
                      )
                  }
                  .log_err();
@@ -164,7 +168,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              })
              .detach();
      }
-@@ -433,20 +491,30 @@ struct WindowCreateContext {
+@@ -433,20 +495,30 @@ struct WindowCreateContext {
      directx_devices: DirectXDevices,
      invalidate_devices: Arc<AtomicBool>,
      draw_coordinator: Rc<DrawCoordinator>,
@@ -200,7 +204,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
          let WindowCreationInfo {
              icon,
-@@ -461,6 +529,7 @@ impl WindowsWindow {
+@@ -461,6 +533,7 @@ impl WindowsWindow {
              directx_devices,
              invalidate_devices,
              draw_coordinator,
@@ -208,7 +212,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
          } = creation_info;
          register_window_class(icon);
          let parent_hwnd = if params.kind == WindowKind::Dialog {
-@@ -491,7 +560,11 @@ impl WindowsWindow {
+@@ -491,7 +564,11 @@ impl WindowsWindow {
                  .unwrap_or(""),
          );
  
@@ -221,7 +225,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
          } else {
              let mut dwstyle = WS_SYSMENU;
-@@ -517,7 +590,15 @@ impl WindowsWindow {
+@@ -517,7 +594,15 @@ impl WindowsWindow {
          }
  
          let hinstance = get_module_handle();
@@ -238,7 +242,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              WindowsDisplay::new(display_id)
          } else {
              None
-@@ -530,9 +611,9 @@ impl WindowsWindow {
+@@ -530,9 +615,9 @@ impl WindowsWindow {
              handle,
              hide_title_bar,
              display,
@@ -251,7 +255,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              min_size: params.window_min_size,
              executor,
              current_cursor,
-@@ -546,19 +627,50 @@ impl WindowsWindow {
+@@ -546,19 +631,50 @@ impl WindowsWindow {
              directx_devices,
              invalidate_devices,
              draw_coordinator,
@@ -308,7 +312,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
                  None,
                  Some(hinstance.into()),
                  Some(&context as *const _ as *const _),
-@@ -571,9 +683,22 @@ impl WindowsWindow {
+@@ -571,9 +687,22 @@ impl WindowsWindow {
          let hwnd = creation_result?;
          let this = this.unwrap();
  
@@ -332,7 +336,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
          this.state.border_offset.update(hwnd)?;
          let placement =
              retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
-@@ -613,7 +738,11 @@ impl rwh::HasDisplayHandle for WindowsWindow {
+@@ -613,7 +742,11 @@ impl rwh::HasDisplayHandle for WindowsWindow {
  impl Drop for WindowsWindow {
      fn drop(&mut self) {
          self.0.dialog_owner.close();
@@ -345,7 +349,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
          // `DestroyWindow` below sends `WM_SHOWWINDOW`; without a callback the
          // resulting visibility report has nothing to notify.
          self.0.state.callbacks.visibility_change.take();
-@@ -624,8 +753,14 @@ impl Drop for WindowsWindow {
+@@ -624,8 +757,14 @@ impl Drop for WindowsWindow {
              .spawn(async move {
                  this.dialog_owner.when_idle().await;
                  let handle = this.hwnd;
@@ -361,7 +365,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
                      DestroyWindow(handle).log_err();
                  }
              })
-@@ -695,9 +830,11 @@ impl PlatformWindow for WindowsWindow {
+@@ -695,9 +834,11 @@ impl PlatformWindow for WindowsWindow {
          let scale_factor = self.scale_factor();
          let point = unsafe {
              let mut point: POINT = std::mem::zeroed();
@@ -376,7 +380,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              ScreenToClient(self.0.hwnd, &mut point).ok().log_err();
              point
          };
-@@ -816,6 +953,11 @@ impl PlatformWindow for WindowsWindow {
+@@ -816,6 +957,11 @@ impl PlatformWindow for WindowsWindow {
  
      fn activate(&self) {
          let hwnd = self.0.hwnd;
@@ -388,7 +392,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
          let this = self.0.clone();
          self.0
              .executor
-@@ -939,6 +1081,11 @@ impl PlatformWindow for WindowsWindow {
+@@ -939,6 +1085,11 @@ impl PlatformWindow for WindowsWindow {
                  // DWMSBT_TABBEDWINDOW => MicaAlt
                  dwm_set_window_composition_attribute(hwnd, 4);
              }
@@ -400,7 +404,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
          }
      }
  
-@@ -957,6 +1104,32 @@ impl PlatformWindow for WindowsWindow {
+@@ -957,6 +1108,32 @@ impl PlatformWindow for WindowsWindow {
          }
      }
  
@@ -433,7 +437,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      fn toggle_fullscreen(&self) {
          if unsafe { IsWindowVisible(self.0.hwnd).as_bool() } {
              self.0.toggle_fullscreen();
-@@ -974,8 +1147,29 @@ impl PlatformWindow for WindowsWindow {
+@@ -974,8 +1151,29 @@ impl PlatformWindow for WindowsWindow {
          self.state.callbacks.request_frame.set(Some(callback));
      }
  
@@ -465,7 +469,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      }
  
      fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-@@ -1036,11 +1230,20 @@ impl PlatformWindow for WindowsWindow {
+@@ -1036,11 +1234,20 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn draw(&self, scene: &Scene) {
@@ -487,7 +491,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      }
  
      #[cfg(feature = "test-support")]
-@@ -1080,8 +1283,34 @@ impl PlatformWindow for WindowsWindow {
+@@ -1080,8 +1287,34 @@ impl PlatformWindow for WindowsWindow {
      }
  
      fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
@@ -523,7 +527,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
          let adapter = accesskit_windows::Adapter::new(
              accesskit_windows::HWND(self.0.hwnd.0),
-@@ -1144,7 +1373,13 @@ impl accesskit::ActionHandler for A11yActionHandler {
+@@ -1144,7 +1377,13 @@ impl accesskit::ActionHandler for A11yActionHandler {
  }
  
  #[implement(IDropTarget)]
@@ -538,7 +542,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
  impl WindowsDragDropHandler {
      fn handle_drag_drop(&self, input: PlatformInput) {
-@@ -1153,6 +1388,84 @@ impl WindowsDragDropHandler {
+@@ -1153,6 +1392,84 @@ impl WindowsDragDropHandler {
              self.0.state.callbacks.input.set(Some(func));
          }
      }
@@ -623,7 +627,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  }
  
  #[allow(non_snake_case)]
-@@ -1160,36 +1473,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1160,36 +1477,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
      fn DragEnter(
          &self,
          pdataobj: windows::core::Ref<IDataObject>,
@@ -666,7 +670,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
                  let mut cursor_position = cursor_position;
                  ScreenToClient(self.0.hwnd, &mut cursor_position)
                      .ok()
-@@ -1203,9 +1498,14 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1203,9 +1502,14 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                      ),
                      paths: ExternalPaths(paths),
                  });
@@ -682,7 +686,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              }
              self.0
                  .drop_target_helper
-@@ -1217,17 +1517,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1217,17 +1521,13 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
  
      fn DragOver(
          &self,
@@ -703,7 +707,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              ScreenToClient(self.0.hwnd, &mut cursor_position)
                  .ok()
                  .log_err();
-@@ -1240,7 +1536,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1240,7 +1540,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                  scale_factor,
              ),
          });
@@ -723,7 +727,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
          Ok(())
      }
-@@ -1251,6 +1558,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1251,6 +1562,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
          }
          let input = PlatformInput::FileDrop(FileDropEvent::Exited);
          self.handle_drag_drop(input);
@@ -732,7 +736,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
          Ok(())
      }
-@@ -1258,13 +1567,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1258,13 +1571,18 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
      fn Drop(
          &self,
          pdataobj: windows::core::Ref<IDataObject>,
@@ -752,7 +756,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
              *pdweffect = DROPEFFECT_COPY;
              self.0
                  .drop_target_helper
-@@ -1275,14 +1589,42 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+@@ -1275,14 +1593,42 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                  .log_err();
          }
          let scale_factor = self.0.state.scale_factor.get();
@@ -802,7 +806,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  
          Ok(())
      }
-@@ -1423,24 +1765,132 @@ enum WindowOpenState {
+@@ -1423,24 +1769,132 @@ enum WindowOpenState {
      Windowed,
  }
  
@@ -946,7 +950,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  unsafe extern "system" fn window_procedure(
      hwnd: HWND,
      msg: u32,
-@@ -1465,6 +1915,21 @@ unsafe extern "system" fn window_procedure(
+@@ -1465,6 +1919,21 @@ unsafe extern "system" fn window_procedure(
          };
      }
  
@@ -968,7 +972,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      let ptr = unsafe { get_window_long(hwnd, GWLP_USERDATA) } as *mut Weak<WindowsWindowInner>;
      if ptr.is_null() {
          return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-@@ -1487,6 +1952,72 @@ unsafe extern "system" fn window_procedure(
+@@ -1487,6 +1956,90 @@ unsafe extern "system" fn window_procedure(
      result
  }
  
@@ -980,6 +984,24 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
 +        && window.popup
 +    {
 +        window.mouse_passthrough.set(passthrough);
++    }
++}
++
++/// Arke: where popup `hwnd` (`WindowKind::AnchoredPopup`) takes the mouse: `(left, top, right,
++/// bottom)` in its client area's physical pixels, right and bottom exclusive. Elsewhere (the room
++/// left around a menu's panel for its shadow) presses and moves go to the window below in this
++/// thread, as if the popup weren't there. `None` makes all of it take the mouse again. Other
++/// windows are left alone.
++pub fn set_popup_hit_area(hwnd: isize, area: Option<(i32, i32, i32, i32)>) {
++    if let Some(window) = window_from_hwnd(HWND(hwnd as _))
++        && window.popup
++    {
++        window.hit_area.set(area.map(|(left, top, right, bottom)| RECT {
++            left,
++            top,
++            right,
++            bottom,
++        }));
 +    }
 +}
 +
@@ -1041,7 +1063,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
  pub(crate) fn window_from_hwnd(hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
      if hwnd.is_invalid() {
          return None;
-@@ -1517,7 +2048,7 @@ fn get_module_handle() -> HMODULE {
+@@ -1517,7 +2070,7 @@ fn get_module_handle() -> HMODULE {
  
  fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
      let window_handle = window.hwnd;
@@ -1050,7 +1072,7 @@ index 5d8415af72d0a36a35606c6a5c65f1cc0f16751a..390d53340efd16efed6fa6b1e4e48901
      // The lifetime of `IDropTarget` is handled by Windows, it won't release until
      // we call `RevokeDragDrop`.
      // So, it's safe to drop it here.
-@@ -1574,6 +2105,56 @@ fn calculate_client_rect(
+@@ -1574,6 +2127,56 @@ fn calculate_client_rect(
      }
  }
  

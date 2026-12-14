@@ -1,24 +1,419 @@
-//! Settings › Search: the whole-PC search, its index, ranking, which drives and folders it
-//! covers, and network locations.
+//! Settings › Search: the whole-PC search and where the search box starts, the index, which drives,
+//! folders and network locations it covers, and the ranking. Everything after the first group
+//! only matters while the whole-PC search is on (`registry.rs` dims it otherwise).
 
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
+use arke_core::index_service::{HOT_FOLDER_THRESHOLD, HOT_FOLDERS_MAX, IndexStatus, RootStatus};
 use gpui::{AnyElement, App, ClickEvent, Context, SharedString, div, prelude::*};
 use rust_i18n::t;
 
+use super::exclude_box::exclude;
 use super::rows::{
-    Ui, card, card_min_h, choice, group, group_with, needs, row, row_desc, row_icon, row_text, set,
-    sub_row, switch, text_button,
+    card, card_min_h, choice, needs, row, row_desc, row_icon, row_text, set, sub_row_with, switch,
+    text_button,
 };
 use super::{Page, SettingsPanel};
 use crate::assets::Icon;
 use crate::settings::Settings;
 use crate::theme;
 
-pub(super) fn draw(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> Vec<AnyElement> {
-    search_page(p.s, p.ui, cx)
+pub(super) fn global_search(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Search,
+        t!("settings.global_search"),
+        Some(t!("settings.global_search_desc")),
+        switch("global-search", p.s.global_search, |st| {
+            st.global_search = !st.global_search;
+        }),
+    )
+}
+
+/// Where an empty search box starts: Ctrl+F, a click into it, its magnifier (#513, #896).
+pub(super) fn search_default(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::explorer::scope::Scope;
+    sub_row_with(
+        t!("settings.search_default"),
+        Some(t!("settings.search_default_desc")),
+        choice(
+            "search-default",
+            &[
+                (Scope::Here, Scope::Here.label()),
+                (Scope::Subfolders, Scope::Subfolders.label()),
+                (Scope::Computer, Scope::Computer.label()),
+            ],
+            p.s.search_default,
+            |st, v| st.search_default = v,
+            p.ui,
+        ),
+    )
+}
+
+pub(super) fn skip_build(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Subfolders,
+        t!("settings.skip_build_dirs"),
+        Some(t!("settings.skip_build_dirs_desc")),
+        switch("search-skip-build", p.s.search_skip_build_dirs, |st| {
+            st.search_skip_build_dirs = !st.search_skip_build_dirs;
+        }),
+    )
+}
+
+/// How often the index status is read again while its page is open. Reading it takes two small
+/// locks and no disk access.
+pub(super) const INDEX_STATUS_REFRESH: Duration = Duration::from_secs(2);
+
+/// What the index is doing and how big it is (#884), read-only: whether it is built, the items
+/// and last change per drive, and the folders that changed the most in the last hour, each with
+/// a way to leave it out of the search. It always shows, drawn from what the index service
+/// already holds (`IndexService::root_status`, `hot_folders`): no disk access.
+pub(super) fn index_status(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let title = SharedString::from(t!("settings.index_status").into_owned());
+    if !p.s.global_search {
+        return card(
+            Icon::Search,
+            title,
+            Some(t!("settings.index_status_off")),
+            div().into_any_element(),
+        );
+    }
+    let status =
+        crate::global_search::GlobalSearch::global(cx).map_or_default(|g| g.read(cx).status);
+    let service = crate::global_search::GlobalSearch::local_service(cx);
+    let roots = service
+        .as_ref()
+        .map_or_default(|service| service.root_status());
+    let hot = service
+        .as_ref()
+        .map_or_default(|service| service.hot_folders(HOT_FOLDER_THRESHOLD, HOT_FOLDERS_MAX));
+    let now = SystemTime::now();
+    let last = roots.iter().filter_map(|r| r.changed_at).max();
+    let mut rows = vec![card(
+        Icon::Search,
+        title,
+        Some(Cow::Owned(summary(status, last, now))),
+        div().into_any_element(),
+    )];
+    for root in &roots {
+        rows.push(row(
+            Icon::Drive,
+            SharedString::from(root.root.display().to_string()),
+            Some(row_desc(Cow::Owned(root_line(root, now)))),
+            div().into_any_element(),
+        ));
+    }
+    let mut shown = p.panel.hot_shown.borrow_mut();
+    keep_in_place(&mut shown, hot);
+    let hot = hot_entries(shown.clone(), &p.s.search_excluded);
+    drop(shown);
+    if !hot.is_empty() {
+        rows.push(hot_heading());
+        for (ix, entry) in hot.into_iter().enumerate() {
+            rows.push(hot_row(ix, entry));
+        }
+    }
+    lines(rows)
+}
+
+/// Brings the busiest folders `shown` up to date with those `now`. While the page is open a row
+/// keeps its place, whatever its count does, so the button under the pointer stays the same
+/// folder's; folders that got busy since come after it, as far as there is room.
+fn keep_in_place(shown: &mut Vec<(PathBuf, u32)>, now: Vec<(PathBuf, u32)>) {
+    for (folder, changes) in now {
+        if let Some(row) = shown.iter_mut().find(|(f, _)| *f == folder) {
+            row.1 = changes;
+        } else if shown.len() < HOT_FOLDERS_MAX {
+            shown.push((folder, changes));
+        }
+    }
+}
+
+/// The first line: built or not, how many items, and when the index last changed.
+fn summary(status: IndexStatus, last: Option<SystemTime>, now: SystemTime) -> String {
+    let sep = t!("ops.separator");
+    let mut parts: Vec<String> = Vec::new();
+    match (status.count, status.scanning) {
+        (None, None) => parts.push(t!("settings.index_status_starting").into_owned()),
+        (None, Some(found)) => parts.push(
+            t!(
+                "search.index_building",
+                count = arke_core::format::format_count(found)
+            )
+            .into_owned(),
+        ),
+        (Some(count), scanning) => {
+            parts.push(tn!("settings.index_status_items", count).into_owned());
+            if scanning.is_some() {
+                parts.push(t!("settings.index_status_updating").into_owned());
+            }
+        }
+    }
+    parts.extend(last.and_then(|at| changed_text(at, now)));
+    parts.join(sep.as_ref())
+}
+
+/// One drive: its items and when the index last changed under it.
+fn root_line(root: &RootStatus, now: SystemTime) -> String {
+    let sep = t!("ops.separator");
+    let items = root.items.map_or_else(
+        || t!("settings.index_status_counting").into_owned(),
+        |n| tn!("settings.index_status_items", n).into_owned(),
+    );
+    std::iter::once(items)
+        .chain(root.changed_at.and_then(|at| changed_text(at, now)))
+        .collect::<Vec<_>>()
+        .join(sep.as_ref())
+}
+
+/// "Last change: 2 minutes ago"; nothing for a week or more, or for a clock that went back.
+fn changed_text(at: SystemTime, now: SystemTime) -> Option<String> {
+    use crate::home::Ago;
+    let when = match crate::home::ago(now, at) {
+        Ago::JustNow => t!("home.just_now").into_owned(),
+        Ago::Minutes(n) => tn!("home.minutes_ago", n).into_owned(),
+        Ago::Hours(n) => tn!("home.hours_ago", n).into_owned(),
+        Ago::Yesterday => t!("home.yesterday").into_owned(),
+        Ago::Days(n) => tn!("home.days_ago", n).into_owned(),
+        Ago::Date => return None,
+    };
+    Some(t!("settings.index_status_changed", when = when).into_owned())
+}
+
+/// A folder in the busiest list.
+#[derive(Debug, PartialEq, Eq)]
+struct HotEntry {
+    folder: PathBuf,
+    changes: u32,
+    /// Already on the exclusion list: shown as such, with a way back, so the button under the
+    /// pointer (or the keyboard) stays put when it is pressed.
+    excluded: bool,
+}
+
+/// The busiest folders as rows: a folder inside an excluded one is left out (excluding that one
+/// already covers it), one that is excluded itself stays with its way back.
+fn hot_entries(hot: Vec<(PathBuf, u32)>, excluded: &[PathBuf]) -> Vec<HotEntry> {
+    hot.into_iter()
+        .filter_map(|(folder, changes)| {
+            let itself = excluded.iter().any(|e| arke_core::path::same(e, &folder));
+            let inside = excluded
+                .iter()
+                .any(|e| arke_core::path::is_within(&folder, e));
+            (itself || !inside).then_some(HotEntry {
+                folder,
+                changes,
+                excluded: itself,
+            })
+        })
+        .collect()
+}
+
+/// Over the busiest folders: what the list is, and what leaving one out does.
+fn hot_heading() -> AnyElement {
+    div()
+        .px(theme::s_16())
+        .pt(theme::s_12())
+        .pb(theme::s_4())
+        .flex()
+        .flex_col()
+        .gap(theme::s_2())
+        .child(
+            div()
+                .text_size(theme::fs_13())
+                .font_weight(theme::FW_STRONG)
+                .child(t!("settings.index_hot").into_owned()),
+        )
+        .child(row_desc(t!(
+            "settings.index_hot_desc",
+            count = HOT_FOLDER_THRESHOLD.to_string()
+        )))
+        .into_any_element()
+}
+
+/// A busy folder with its changes and the button that leaves it out of the search (or puts it
+/// back).
+fn hot_row(ix: usize, entry: HotEntry) -> AnyElement {
+    let HotEntry {
+        folder,
+        changes,
+        excluded,
+    } = entry;
+    let target = folder.clone();
+    if excluded {
+        return network_row(
+            ("index-hot-readd", ix),
+            Icon::Folder,
+            &folder,
+            Some(t!("settings.search_network_excluded").into_owned()),
+            true,
+            t!("settings.search_network_readd").into_owned(),
+            move |st| {
+                st.search_excluded
+                    .retain(|p| !arke_core::path::same(p, &target));
+            },
+        );
+    }
+    let count = tn!(
+        "settings.index_hot_changes",
+        usize::try_from(changes).unwrap_or(usize::MAX)
+    )
+    .into_owned();
+    network_row(
+        ("index-hot-exclude", ix),
+        Icon::Folder,
+        &folder,
+        Some(count),
+        false,
+        t!("settings.index_hot_exclude").into_owned(),
+        move |st| exclude(st, &target),
+    )
+}
+
+/// Everything engine status description and action button for Settings › Search.
+pub(super) fn everything_engine(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    use crate::platform::everything::EverythingState;
+
+    let state = crate::global_search::GlobalSearch::global(cx)
+        .map_or(EverythingState::Idle, |g| g.read(cx).everything_state);
+    let desc = match state {
+        EverythingState::Ready => t!("search.everything_ready"),
+        EverythingState::Starting => t!("search.everything_starting"),
+        EverythingState::DllMissing => t!("search.everything_dll_missing"),
+        EverythingState::NotInstalled => t!("search.everything_not_installed"),
+        EverythingState::Idle | EverythingState::NotRunning => t!("search.everything_not_running"),
+    };
+    let control = match state {
+        EverythingState::Starting => div()
+            .text_size(theme::fs_12())
+            .text_color(theme::text_muted())
+            .child(t!("search.everything_starting").to_string())
+            .into_any_element(),
+        EverythingState::Ready => text_button(
+            "search-everything-rebuild",
+            t!("settings.everything_rebuild"),
+            |_: &ClickEvent, _, cx: &mut App| {
+                if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
+                    global.read(cx).rebuild();
+                }
+            },
+        ),
+        EverythingState::Idle
+        | EverythingState::DllMissing
+        | EverythingState::NotInstalled
+        | EverythingState::NotRunning => text_button(
+            "search-everything-reconnect",
+            t!("search.everything_reconnect"),
+            |_: &ClickEvent, _, cx: &mut App| {
+                if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
+                    global.update(cx, crate::global_search::GlobalSearch::ensure_everything);
+                }
+            },
+        ),
+    };
+    card(
+        Icon::Bolt,
+        t!("settings.everything_engine"),
+        Some(desc),
+        control,
+    )
+}
+
+/// The background service, which a portable copy can't install (#345).
+pub(super) fn service(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    needs(
+        !crate::paths::is_portable(),
+        card(
+            Icon::Bolt,
+            t!("settings.service"),
+            Some(service_desc(cx)),
+            service_control(cx),
+        ),
+    )
+}
+
+/// A switch per local disk, the box that finds a folder to leave out (`exclude_box.rs`) with what
+/// it found, and the folders left out, which can be put back.
+pub(super) fn drives(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let mut rows = drive_rows(p.s, crate::platform::sys::fixed_drive_roots());
+    let finder = &p.panel.exclude_box;
+    rows.push(finder.row(p.window, cx));
+    rows.extend(finder.found().iter().enumerate().map(|(ix, folder)| {
+        let target = folder.clone();
+        // Its name, as it was looked for, and where it is: a long path wraps otherwise.
+        let name = folder.file_name().unwrap_or(folder.as_os_str());
+        let place = folder.parent().map(|parent| parent.display().to_string());
+        network_row(
+            ("search-exclude-found", ix),
+            Icon::Folder,
+            std::path::Path::new(name),
+            place,
+            false,
+            t!("settings.index_hot_exclude").into_owned(),
+            move |st| exclude(st, &target),
+        )
+    }));
+    rows.extend(excluded_rows(p.s));
+    lines(rows)
+}
+
+pub(super) fn network_auto(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::NetDrive,
+        t!("settings.search_network_auto"),
+        None,
+        switch("search-net-auto", p.s.search_network_auto, |st| {
+            st.search_network_auto = !st.search_network_auto;
+        }),
+    )
+}
+
+/// Each network location searched or taken out, with its state. Locations are added from the
+/// sidebar's network menu.
+pub(super) fn network_places(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    lines(network_search_rows(p.s, cx))
+}
+
+pub(super) fn history(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    search_history_card(p.s, cx)
+}
+
+/// "Remember folders": the path bar's list, the palette and the jump list (#977). A line of the
+/// history card, so each kind of history has its switch where the first one is.
+pub(super) fn remember_folders(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("settings.remember_folders"),
+        Some(t!("settings.remember_folders_desc")),
+        switch("remember-folders", p.s.remember_folders, |st| {
+            st.remember_folders = !st.remember_folders;
+        }),
+    )
+}
+
+/// "Remember commands": the ones the palette lists first (#977).
+pub(super) fn remember_commands(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("settings.remember_commands"),
+        Some(t!("settings.remember_commands_desc")),
+        switch("remember-commands", p.s.remember_commands, |st| {
+            st.remember_commands = !st.remember_commands;
+        }),
+    )
+}
+
+/// Rows of one group drawn as one, with the group's hairlines between them.
+fn lines(rows: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .children(rows.into_iter().enumerate().map(|(ix, row)| {
+            div()
+                .when(ix > 0, |d| d.border_t_1().border_color(theme::line()))
+                .child(row)
+        }))
+        .into_any_element()
 }
 
 /// "Rank by what you open": the switch, and a way to forget the history (only while there is
@@ -34,8 +429,6 @@ fn search_history_card(s: &Settings, cx: &mut App) -> AnyElement {
             |_: &ClickEvent, _, cx: &mut App| {
                 let store = crate::search_history::SearchHistory::global(cx);
                 store.update(cx, crate::search_history::SearchHistory::clear);
-                // The settings page doesn't observe the history; redraw so the button goes away
-                cx.refresh_windows();
             },
         )
     } else {
@@ -73,6 +466,14 @@ fn service_control(cx: &App) -> AnyElement {
                 g.service_busy,
             )
         });
+    // NixOS: the description says how to turn it on.
+    if crate::global_search::service_from_config() {
+        return div()
+            .text_size(theme::fs_12())
+            .text_color(theme::text_muted())
+            .child(t!("settings.service_by_config").to_string())
+            .into_any_element();
+    }
     if busy {
         return div()
             .text_size(theme::fs_12())
@@ -90,7 +491,6 @@ fn service_control(cx: &App) -> AnyElement {
         move |_: &ClickEvent, _, cx: &mut App| {
             if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
                 global.update(cx, |g, cx| g.set_service(!installed, cx));
-                cx.refresh_windows();
             }
         },
     );
@@ -104,7 +504,6 @@ fn service_control(cx: &App) -> AnyElement {
         |_: &ClickEvent, _, cx: &mut App| {
             if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
                 global.update(cx, |g, cx| g.set_service(true, cx));
-                cx.refresh_windows();
             }
         },
     );
@@ -116,15 +515,21 @@ fn service_control(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The service row's description: what it does, or that it's from another version of Arke.
+/// The service row's description: what it does, that it's from another version of Arke, or (on
+/// NixOS, until it's on) how the system's configuration turns it on.
 fn service_desc(cx: &App) -> Cow<'static, str> {
-    let outdated = crate::global_search::GlobalSearch::global(cx).and_then(|g| {
-        let g = g.read(cx);
-        (g.service_installed == Some(true))
-            .then(|| g.service_outdated.clone())
-            .flatten()
-    });
-    if outdated.is_some() {
+    let (installed, outdated) =
+        crate::global_search::GlobalSearch::global(cx).map_or_default(|g| {
+            let g = g.read(cx);
+            (
+                g.service_installed == Some(true),
+                g.service_outdated.is_some(),
+            )
+        });
+    let from_config = crate::global_search::service_from_config();
+    if from_config && !installed {
+        t!("settings.service_from_config")
+    } else if installed && outdated && !from_config {
         t!("settings.service_outdated")
     } else {
         t!("settings.service_desc")
@@ -134,145 +539,7 @@ fn service_desc(cx: &App) -> Cow<'static, str> {
 /// Above this many indexed items, suggest adding only frequently used subfolders.
 const LARGE_NETWORK_INDEX: usize = 1_000_000;
 
-/// Everything engine status description and action button for Settings › Search.
-fn everything_card(cx: &App) -> AnyElement {
-    use crate::platform::everything::EverythingState;
-
-    let state = crate::global_search::GlobalSearch::global(cx)
-        .map_or(EverythingState::Idle, |g| g.read(cx).everything_state);
-    let desc = match state {
-        EverythingState::Ready => t!("search.everything_ready"),
-        EverythingState::Starting => t!("search.everything_starting"),
-        EverythingState::DllMissing => t!("search.everything_dll_missing"),
-        EverythingState::NotInstalled => t!("search.everything_not_installed"),
-        EverythingState::Idle | EverythingState::NotRunning => t!("search.everything_not_running"),
-    };
-    let control = match state {
-        EverythingState::Starting => div()
-            .text_size(theme::fs_12())
-            .text_color(theme::text_muted())
-            .child(t!("search.everything_starting").to_string())
-            .into_any_element(),
-        EverythingState::Ready => text_button(
-            "search-everything-rebuild",
-            t!("settings.everything_rebuild"),
-            |_: &ClickEvent, _, cx: &mut App| {
-                if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
-                    global.read(cx).rebuild();
-                }
-            },
-        ),
-        EverythingState::Idle
-        | EverythingState::DllMissing
-        | EverythingState::NotInstalled
-        | EverythingState::NotRunning => text_button(
-            "search-everything-reconnect",
-            t!("search.everything_reconnect"),
-            |_: &ClickEvent, _, cx: &mut App| {
-                if let Some(global) = crate::global_search::GlobalSearch::global(cx) {
-                    global.update(cx, crate::global_search::GlobalSearch::ensure_everything);
-                    cx.refresh_windows();
-                }
-            },
-        ),
-    };
-    card(
-        Icon::Bolt,
-        t!("settings.everything_engine"),
-        Some(desc),
-        control,
-    )
-}
-
-/// Settings › Search. The whole-PC switch comes first; everything else only matters while it is
-/// on, so it is dimmed and can't be clicked otherwise.
-fn search_page(s: &Settings, ui: &Ui, cx: &mut Context<SettingsPanel>) -> Vec<AnyElement> {
-    use crate::explorer::scope::Scope;
-    let on = s.global_search;
-    let uses_everything = crate::global_search::GlobalSearch::global(cx)
-        .is_some_and(|g| g.read(cx).uses_everything());
-    let main = group(
-        None,
-        vec![
-            div()
-                .flex()
-                .flex_col()
-                .child(card(
-                    Icon::Search,
-                    t!("settings.global_search"),
-                    Some(t!("settings.global_search_desc")),
-                    switch("global-search", on, |st| {
-                        st.global_search = !st.global_search;
-                    }),
-                ))
-                // Where Ctrl+F searches (#513).
-                .child(sub_row(
-                    t!("settings.search_default"),
-                    choice(
-                        "search-default",
-                        &[
-                            (Scope::Here, Scope::Here.label()),
-                            (Scope::Subfolders, Scope::Subfolders.label()),
-                            (Scope::Computer, Scope::Computer.label()),
-                        ],
-                        s.search_default,
-                        |st, v| st.search_default = v,
-                        ui,
-                    ),
-                ))
-                .into_any_element(),
-        ],
-    );
-    let engine_card = if uses_everything {
-        everything_card(cx)
-    } else {
-        needs(
-            !crate::paths::is_portable(),
-            card(
-                Icon::Bolt,
-                t!("settings.service"),
-                Some(service_desc(cx)),
-                service_control(cx),
-            ),
-        )
-    };
-    let index = group(
-        Some(t!("settings.search_index")),
-        vec![
-            card(
-                Icon::Subfolders,
-                t!("settings.skip_build_dirs"),
-                Some(t!("settings.skip_build_dirs_desc")),
-                switch("search-skip-build", s.search_skip_build_dirs, |st| {
-                    st.search_skip_build_dirs = !st.search_skip_build_dirs;
-                }),
-            ),
-            engine_card,
-        ],
-    );
-    let ranking = group(
-        Some(t!("settings.search_ranking")),
-        vec![search_history_card(s, cx)],
-    );
-    let scope = group_with(
-        Some(t!("settings.search_scope")),
-        Some(t!("settings.search_scope_desc")),
-        search_scope_rows(s, crate::platform::sys::fixed_drive_roots()),
-    );
-    let mut sections = vec![index, ranking, scope];
-    if !uses_everything {
-        sections.push(group_with(
-            Some(t!("settings.search_network")),
-            Some(t!("settings.search_network_desc")),
-            network_search_rows(s, cx),
-        ));
-    }
-    let mut out = vec![main];
-    out.extend(sections.into_iter().map(|section| needs(on, section)));
-    out
-}
-
-/// Network locations: auto-add, then each searched or excluded location with its status.
+/// Each searched or excluded network location with its status, or a line saying there are none.
 /// Locations are added from the sidebar network context menu.
 fn network_search_rows(s: &crate::settings::Settings, cx: &App) -> Vec<AnyElement> {
     let global = crate::global_search::GlobalSearch::global(cx);
@@ -313,14 +580,7 @@ fn network_search_rows(s: &crate::settings::Settings, cx: &App) -> Vec<AnyElemen
             }
         })
     };
-    let mut rows: Vec<AnyElement> = vec![card(
-        Icon::NetDrive,
-        t!("settings.search_network_auto"),
-        None,
-        switch("search-net-auto", s.search_network_auto, |st| {
-            st.search_network_auto = !st.search_network_auto;
-        }),
-    )];
+    let mut rows: Vec<AnyElement> = Vec::new();
     for (ix, root) in searched.iter().enumerate() {
         let target = root.clone();
         rows.push(network_row(
@@ -356,7 +616,7 @@ fn network_search_rows(s: &crate::settings::Settings, cx: &App) -> Vec<AnyElemen
             },
         ));
     }
-    if rows.len() == 1 {
+    if rows.is_empty() {
         rows.push(row(
             Icon::NetDrive,
             SharedString::from(t!("settings.search_network_empty").into_owned()),
@@ -412,15 +672,17 @@ fn drive_id(ids: &[&'static str; 26], root: &std::path::Path) -> Option<&'static
         .then(|| ids[(letter as u8 - b'A') as usize])
 }
 
-/// Search scope: a switch per local disk, plus excluded folders (added via the context menu) that can be restored.
-fn search_scope_rows(s: &crate::settings::Settings, drives: Vec<PathBuf>) -> Vec<AnyElement> {
-    use crate::global_search::same_path;
+/// Search scope: a switch per local disk.
+fn drive_rows(s: &Settings, drives: Vec<PathBuf>) -> Vec<AnyElement> {
     let mut rows: Vec<AnyElement> = Vec::new();
     for root in drives {
         let Some(id) = drive_id(&DRIVE_SWITCH_IDS, &root) else {
             continue;
         };
-        let on = !s.search_skipped_drives.iter().any(|d| same_path(d, &root));
+        let on = !s
+            .search_skipped_drives
+            .iter()
+            .any(|d| arke_core::path::same(d, &root));
         let target = root.clone();
         rows.push(row(
             Icon::Drive,
@@ -428,26 +690,34 @@ fn search_scope_rows(s: &crate::settings::Settings, drives: Vec<PathBuf>) -> Vec
             None,
             switch(id, on, move |st| {
                 let before = st.search_skipped_drives.len();
-                st.search_skipped_drives.retain(|d| !same_path(d, &target));
+                st.search_skipped_drives
+                    .retain(|d| !arke_core::path::same(d, &target));
                 if st.search_skipped_drives.len() == before {
                     st.search_skipped_drives.push(target.clone());
                 }
             }),
         ));
     }
-    for (ix, folder) in s.search_excluded.iter().enumerate() {
+    rows
+}
+
+/// The folders left out of the search, each with a way back.
+fn excluded_rows(s: &Settings) -> impl Iterator<Item = AnyElement> {
+    s.search_excluded.iter().enumerate().map(|(ix, folder)| {
         let target = folder.clone();
-        rows.push(network_row(
+        network_row(
             ("search-excluded-readd", ix),
             Icon::Folder,
             folder,
             Some(t!("settings.search_network_excluded").into_owned()),
             true,
             t!("settings.search_network_readd").into_owned(),
-            move |st| st.search_excluded.retain(|p| !same_path(p, &target)),
-        ));
-    }
-    rows
+            move |st| {
+                st.search_excluded
+                    .retain(|p| !arke_core::path::same(p, &target));
+            },
+        )
+    })
 }
 
 /// Location row in the settings row format: icon, path and status, and an action button (stop
@@ -471,6 +741,9 @@ fn network_row(
             let apply = Rc::clone(&apply);
             set(cx, move |st| apply(st));
         });
+    let a11y = crate::a11y::active();
+    let title = SharedString::from(root.display().to_string());
+    let spoken = state.clone().map(SharedString::from);
     div()
         .min_h(card_min_h())
         .px(theme::s_16())
@@ -478,6 +751,9 @@ fn network_row(
         .flex()
         .items_center()
         .gap(theme::s_16())
+        .when(a11y, |d| {
+            d.child(crate::a11y::described_scope(title.clone(), spoken))
+        })
         .child(row_icon(
             icon,
             if dimmed {
@@ -487,12 +763,65 @@ fn network_row(
             },
         ))
         .child(
-            row_text(
-                SharedString::from(root.display().to_string()),
-                state.map(|text| row_desc(Cow::Owned(text))),
-            )
-            .when(dimmed, |d| d.text_color(theme::text_muted())),
+            row_text(title, state.map(|text| row_desc(Cow::Owned(text))))
+                .when(dimmed, |d| d.text_color(theme::text_muted())),
         )
         .child(div().flex_none().child(button))
+        .when(a11y, |d| d.child(crate::a11y::end_label_scope()))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{HotEntry, hot_entries};
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// A folder inside an excluded one is left out, an excluded one stays with its way back, and
+    /// the order (busiest first) is kept.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn hot_entries_follow_the_exclusions() {
+        let hot = vec![
+            (p(r"C:\a\cache"), 900),
+            (p(r"C:\b\logs"), 500),
+            (p(r"C:\b"), 300),
+            (p(r"D:\work\tmp"), 250),
+        ];
+        let excluded = [p(r"C:\b"), p(r"C:\a\cache")];
+        let entry = |folder: &str, changes, excluded| HotEntry {
+            folder: p(folder),
+            changes,
+            excluded,
+        };
+        assert_eq!(
+            hot_entries(hot, &excluded),
+            [
+                entry(r"C:\a\cache", 900, true),
+                entry(r"C:\b", 300, true),
+                entry(r"D:\work\tmp", 250, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn busy_folders_keep_their_place_while_shown() {
+        let mut shown = Vec::new();
+        super::keep_in_place(&mut shown, vec![(p(r"C:\a"), 900), (p(r"C:\b"), 500)]);
+        // `b` overtook, `c` is new, and `a` (left out of the search) isn't counted anymore.
+        super::keep_in_place(&mut shown, vec![(p(r"C:\c"), 990), (p(r"C:\b"), 950)]);
+        assert_eq!(
+            shown,
+            [(p(r"C:\a"), 900), (p(r"C:\b"), 950), (p(r"C:\c"), 990)]
+        );
+    }
+
+    #[test]
+    fn no_hot_folders_no_entries() {
+        assert!(hot_entries(Vec::new(), &[p(r"C:\x")]).is_empty());
+    }
 }

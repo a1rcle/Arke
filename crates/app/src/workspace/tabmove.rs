@@ -31,6 +31,8 @@ pub(crate) struct MovedTab {
     active_pane: usize,
     ratio: f32,
     pinned: bool,
+    /// The name a pinned tab was given.
+    name: Option<String>,
     synced: bool,
     home: bool,
 }
@@ -58,13 +60,30 @@ pub(super) enum AreaPart {
 pub(super) struct TabLayoutCache {
     slots: HashMap<u64, Bounds<Pixels>>,
     area: HashMap<AreaPart, Bounds<Pixels>>,
+    /// [`Self::list_room`] of the last frame that drew the vertical list, kept past [`Self::clear`]:
+    /// the sidebar decides on it while the frame being drawn hasn't recorded anything yet.
+    room: Option<Pixels>,
 }
 
 impl TabLayoutCache {
     /// Forgets the last frame; the next one records what it draws.
     pub(super) fn clear(&mut self) {
+        self.room = self.drawn_room().or(self.room);
         self.slots.clear();
         self.area.clear();
+    }
+
+    /// The vertical list's room as last drawn: from under its heading to the bottom of the space
+    /// under its last tab. The same whether the tabs are listed or stacked, so the choice between
+    /// the two doesn't change what it is decided on.
+    pub(super) fn list_room(&self) -> Option<Pixels> {
+        self.drawn_room().or(self.room)
+    }
+
+    fn drawn_room(&self) -> Option<Pixels> {
+        let head = self.area.get(&AreaPart::ListHead)?;
+        let end = self.area.get(&AreaPart::ListEnd)?;
+        Some(end.bottom() - head.bottom())
     }
 
     /// The tab area: the strip, or the vertical list from its heading to the bottom.
@@ -317,7 +336,7 @@ impl Workspace {
             .iter()
             .find(|d| d.bounds().contains(&screen))
             .map(|d| d.visible_bounds())
-            .or_else(|| cx.primary_display().map(|d| d.visible_bounds()));
+            .or_else(|| crate::window_place::main_display(cx).map(|d| d.visible_bounds()));
         Bounds::new(torn_window_origin(screen, grab, size, screen_bounds), size)
     }
 
@@ -354,6 +373,7 @@ impl Workspace {
             active_pane: tab.active_pane.min(panes.len() - 1),
             ratio: tab.ratio,
             pinned: tab.pinned,
+            name: tab.name.clone().filter(|_| tab.pinned),
             synced: tab.synced && panes.len() > 1,
             home: self.tab_has_home(ix),
             panes,
@@ -381,6 +401,7 @@ impl Workspace {
         let id = self.tabs[ix].id;
         if moved.pinned {
             self.tabs[ix].pinned = true;
+            self.tabs[ix].name.clone_from(&moved.name);
             self.keep_pins_first();
         }
         if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
@@ -397,6 +418,7 @@ impl Workspace {
     ) {
         if let Some(tab) = self.tabs.first_mut() {
             tab.pinned = moved.pinned;
+            tab.name.clone_from(&moved.name);
         }
         self.apply_moved(0, moved, window, cx);
     }
@@ -458,15 +480,6 @@ impl Workspace {
         }
         self.focus_active(window, cx);
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-impl Workspace {
-    /// Where tab `ix` was drawn in the last frame.
-    pub(crate) fn tab_slot_for_test(&self, ix: usize) -> Option<Bounds<Pixels>> {
-        let id = self.tabs.get(ix)?.id;
-        self.tab_layout.borrow().slots.get(&id).copied()
     }
 }
 

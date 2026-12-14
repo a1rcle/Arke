@@ -18,7 +18,9 @@ use gpui::{
     Window, actions,
 };
 
+use super::dnd::Writable;
 use super::{AppEvent, Explorer, spawn_thread};
+use crate::finish_first::deliver;
 use crate::shell::WindowRef;
 use crate::shell::{
     ClipboardFiles, FileOp, Landing, OpOutcome, OpProgress, Placed, SettledOp, ShellError, Undo,
@@ -210,6 +212,34 @@ pub(crate) struct CutMarks {
 
 impl Global for CutMarks {}
 
+/// Items just copied to the clipboard, which flash once in the pane that copied them
+/// ([`crate::motion::FLASH`] long): a light sign the copy went through, since a copy changes
+/// nothing else to look at.
+pub(crate) struct CopyFlash {
+    /// Differs per copy, so a second copy of the same items flashes again.
+    serial: u64,
+    /// The pane that copied them: the other side of a split tab doesn't flash.
+    view: gpui::EntityId,
+    parent: PathBuf,
+    names: HashSet<Arc<str>>,
+    at: std::time::Instant,
+}
+
+impl Global for CopyFlash {}
+
+/// A rename sent to the copy engine and not finished yet. The list still shows the old name
+/// until the watcher reports the new one, so an item opened in that moment (Enter or a double
+/// click right after naming a new folder) would open a path that is about to be gone: it opens
+/// under its new name once the rename is done instead.
+pub(crate) struct RenameInFlight {
+    /// The item, by the name it had.
+    pub(crate) from: PathBuf,
+    /// Where it goes.
+    pub(crate) to: PathBuf,
+    /// Opened meanwhile: whether it is a folder (entered) or not (opened).
+    pub(crate) open: Option<bool>,
+}
+
 /// Item being renamed in place in the list.
 pub(crate) struct Renaming {
     pub(crate) name: Arc<str>,
@@ -223,6 +253,10 @@ pub(crate) struct Renaming {
     /// A file just made by "New file…": the whole name is typed over, so a new extension is what
     /// the user asked for and isn't confirmed.
     pub(crate) fresh: bool,
+    /// The extension left out of the box while "Show file extensions" is off (`.docx`, with its
+    /// dot), put back on the typed name when it is checked and committed. Empty when the box
+    /// holds the whole name (extensions shown, folders, items without an extension).
+    pub(crate) hidden_ext: String,
     _subscriptions: [Subscription; 2],
 }
 
@@ -248,11 +282,18 @@ pub(crate) fn commit_problem(text: &str) -> Option<NameError> {
 
 /// What to do after an operation finishes.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches for what follows an operation, each read on its own"
+)]
 pub(crate) struct OpFollowUp {
     /// Only apply the actions below if the current folder is still this one.
     dest: Option<PathBuf>,
     /// Names to select (pasted items, the new name after rename).
     select: Vec<Arc<str>>,
+    /// Select them only if the selection still points at them: another item clicked meanwhile
+    /// keeps the selection (a rename, #874).
+    select_if_still: bool,
     /// Start renaming once this item appears (new folder); `true`: a file from "New file…", whose
     /// whole name is selected.
     rename: Option<(Arc<str>, bool)>,
@@ -285,13 +326,33 @@ pub(crate) struct OpFollowUp {
     /// It ran as administrator (#586): a failure offers neither Retry nor running it as
     /// administrator again.
     elevated: bool,
+    /// It was to run as administrator, and the system's permission prompt was answered no: nothing
+    /// ran, and the card or the dialog asks again.
+    refused: bool,
     /// For a copy or move, the items that failed only because the destination can't keep some
     /// of their properties, placed to run again without them ([`lossy_rerun`]): Arke asks about
     /// them instead of reporting them.
     lossy: Option<Box<SettledOp>>,
+    /// A new file of a type from a folder's "New" (#735): what it is given once it is made,
+    /// before it is renamed (a template's or the registry's bytes, or the shortcut wizard).
+    fill: Option<crate::shell::NewFill>,
 }
 
 impl OpFollowUp {
+    /// A paste of `paths`: their names are what to select once it is done, the first (and how
+    /// many) what the job is called.
+    fn pasting(&mut self, paths: &[PathBuf]) {
+        self.select = paths
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| Arc::from(n.to_string_lossy().as_ref()))
+            .collect();
+        self.subject = paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| (n.to_string_lossy().into_owned(), paths.len()));
+    }
+
     /// Follow-up for the permanent half of a delete split by [`Explorer::ask_no_recycle_bin`]:
     /// same folder and reselect, no "moved to Recycle Bin" notice.
     pub(crate) fn purge_part(follow: &Self) -> Self {
@@ -425,7 +486,7 @@ pub(crate) struct JobEnv {
     /// Where a copy or move asks the user about those names (`AppEvent::ConflictAsk`).
     asks: flume::Sender<AppEvent>,
     owner: Option<WindowRef>,
-    /// Jobs on the same drive run one after another (setting).
+    /// Large transfers on the same drive run one after another (setting, see `op_queue.rs`).
     serialize: bool,
     /// Read copies back and compare them with their sources (setting).
     verify: bool,
@@ -464,27 +525,38 @@ type JobOutcome = (
 
 /// The names the top-level items of a settled copy or move land under in its destination: their
 /// own, a Keep both name, or for a folder that merged, the folder's. A copy beside itself is
-/// named by the system, so it isn't known.
-fn landed(settled: &SettledOp) -> Vec<Arc<str>> {
-    use arke_core::path::compare_key;
+/// named by the system: known once it is among `created`, what the copy reported making.
+fn landed(settled: &SettledOp, created: &[PathBuf]) -> Vec<Arc<str>> {
+    use arke_core::path::key as path_key;
     let (FileOp::Copy { sources, dest } | FileOp::Move { sources, dest }) = &settled.op else {
         return Vec::new();
     };
-    let home = compare_key(dest);
+    let home = path_key(dest);
     let tops: std::collections::HashMap<String, &Landing> = settled
         .items
         .iter()
-        .filter(|item| compare_key(&item.folder) == home)
-        .map(|item| (compare_key(&item.source), &item.landing))
+        .filter(|item| path_key(&item.folder) == home)
+        .map(|item| (path_key(&item.source), &item.landing))
         .collect();
+    let name_of = |path: &Path| {
+        path.file_name()
+            .map(|n| Arc::<str>::from(n.to_string_lossy().as_ref()))
+    };
+    let beside: std::collections::HashMap<String, Arc<str>> =
+        if tops.values().any(|l| **l == Landing::Duplicate) {
+            settled_copies(settled, created)
+                .into_iter()
+                .filter_map(|(source, copy)| Some((path_key(&source), name_of(&copy?)?)))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
     sources
         .iter()
-        .filter_map(|source| match tops.get(&compare_key(source)) {
+        .filter_map(|source| match tops.get(&path_key(source)) {
             Some(Landing::Renamed(name)) => Some(Arc::from(name.as_str())),
-            Some(Landing::Duplicate) => None,
-            _ => source
-                .file_name()
-                .map(|n| Arc::from(n.to_string_lossy().as_ref())),
+            Some(Landing::Duplicate) => beside.get(&path_key(source)).cloned(),
+            _ => name_of(source),
         })
         .collect()
 }
@@ -493,18 +565,18 @@ fn landed(settled: &SettledOp) -> Vec<Arc<str>> {
 /// copies beside themselves, which the system named, the copies it reported making that are
 /// nobody else's ([`pair_copies`]).
 fn settled_copies(settled: &SettledOp, created: &[PathBuf]) -> Vec<(PathBuf, Option<PathBuf>)> {
-    use arke_core::path::compare_key;
+    use arke_core::path::key as path_key;
     let FileOp::Copy { dest, .. } = &settled.op else {
         return Vec::new();
     };
     let known: HashSet<String> = settled
         .items
         .iter()
-        .filter_map(|item| item.target().map(|t| compare_key(&t)))
+        .filter_map(|item| item.target().map(|t| path_key(&t)))
         .collect();
     let others: Vec<PathBuf> = created
         .iter()
-        .filter(|c| !known.contains(&compare_key(c)))
+        .filter(|c| !known.contains(&path_key(c)))
         .cloned()
         .collect();
     let beside: Vec<PathBuf> = settled
@@ -525,15 +597,39 @@ fn settled_copies(settled: &SettledOp, created: &[PathBuf]) -> Vec<(PathBuf, Opt
 }
 
 impl JobEnv {
-    /// Waits for this job's turn in the queue; `Err` if cancelled while waiting. Background
-    /// thread.
+    /// Waits for this job's turn in the queue (see `op_queue.rs` for who waits for whom); `Err`
+    /// if cancelled while waiting. `sources`: what a copy or move reads, measured only if it would
+    /// wait. Background thread.
     fn turn(
         &self,
-        paths: &[PathBuf],
+        claim: crate::op_queue::Claim,
+        sources: &[PathBuf],
         progress: &OpProgress,
     ) -> Result<crate::op_queue::Turn<'static>, OpOutcome> {
-        let keys = crate::op_queue::drive_keys(&*self.shell, paths.iter().map(PathBuf::as_path));
-        crate::op_queue::enter(keys, self.serialize, progress).ok_or(OpOutcome::Cancelled)
+        let fs = &*self.fs;
+        crate::op_queue::enter(claim, self.serialize, progress, || {
+            crate::op_queue::transfer_is_small(fs, sources)
+        })
+        .ok_or(OpOutcome::Cancelled)
+    }
+
+    /// [`Self::turn`] for `op`, on the drives of its paths.
+    fn op_turn(
+        &self,
+        op: &FileOp,
+        progress: &OpProgress,
+    ) -> Result<crate::op_queue::Turn<'static>, OpOutcome> {
+        let drives = self.drives(&op_paths(op));
+        let sources: &[PathBuf] = match op {
+            FileOp::Copy { sources, .. } | FileOp::Move { sources, .. } => sources,
+            _ => &[],
+        };
+        self.turn(crate::op_queue::Claim::of_op(op, drives), sources, progress)
+    }
+
+    /// The physical drives `paths` are on ([`crate::op_queue::drive_keys`]).
+    fn drives(&self, paths: &[PathBuf]) -> Vec<String> {
+        crate::op_queue::drive_keys(&*self.shell, paths.iter().map(PathBuf::as_path))
     }
 
     /// Runs an operation: hands copies and moves to the external copy program when set, otherwise
@@ -546,11 +642,39 @@ impl JobEnv {
             .unwrap_or_else(|_| (Err(job_crashed()), None, false, None, None))
     }
 
+    /// A paste of files the clipboard lists that aren't there (#678): the clipboard's data object
+    /// itself goes to the copy engine, which is what makes a virtual machine's tools bring them
+    /// over. In the destination drive's turn, like any copy. Background thread with OLE
+    /// (`clipboard_thread`).
+    fn run_clipboard_object(
+        &self,
+        dest: &Path,
+        progress: &Arc<OpProgress>,
+    ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
+        // Its size is unknown until the files come: a large transfer into `dest`.
+        let dest = [dest.to_path_buf()];
+        let claim = crate::op_queue::Claim::new(
+            self.drives(&dest),
+            dest.iter().map(PathBuf::as_path),
+            crate::op_queue::Load::Heavy,
+        );
+        let _turn = match self.turn(claim, &[], progress) {
+            Ok(turn) => turn,
+            Err(outcome) => return (Ok(outcome), None),
+        };
+        crate::platform::sys::paste_clipboard_object(&dest[0], self.owner, progress)
+    }
+
     /// Settles the name conflicts of a copy or move with the user before it runs (see
-    /// `conflicts.rs`): `Err` with how the job ends when it was cancelled or nothing is left to
-    /// do. Background thread.
-    fn settle(&self, op: &FileOp, progress: &Arc<OpProgress>) -> Result<SettledOp, OpOutcome> {
-        super::conflicts::settle_with_user(op, &*self.fs, progress, &self.asks)?
+    /// `conflicts.rs`), as `earlier` answered them when they are the same: `Err` with how the job
+    /// ends when it was cancelled or nothing is left to do. Background thread.
+    fn settle(
+        &self,
+        op: &FileOp,
+        progress: &Arc<OpProgress>,
+        earlier: &[(super::conflicts::Conflict, super::conflicts::Choice)],
+    ) -> Result<SettledOp, OpOutcome> {
+        super::conflicts::settle_with_user(op, &*self.fs, progress, &self.asks, earlier)?
             .ok_or(OpOutcome::Done)
     }
 
@@ -575,7 +699,7 @@ impl JobEnv {
             }
         }
         let _turn = if op.listed() {
-            match self.turn(&op_paths(op), progress) {
+            match self.op_turn(op, progress) {
                 Ok(turn) => Some(turn),
                 Err(outcome) => return (Ok(outcome), None, false, None, None),
             }
@@ -587,7 +711,7 @@ impl JobEnv {
             return (result, undo, false, None, None);
         }
         // Once its turn has come, so what it reads is what the destination holds when it runs.
-        let settled = match self.settle(op, progress) {
+        let settled = match self.settle(op, progress, &[]) {
             Ok(settled) => settled,
             // Nothing is left to do (everything skipped): nothing landed.
             Err(OpOutcome::Done) => {
@@ -602,7 +726,12 @@ impl JobEnv {
             Err(ShellError::Items { failed }) => lossy_rerun(&settled, failed).map(Box::new),
             _ => None,
         };
-        (result, undo, false, Some(landed(&settled)), lossy)
+        let created = match &undo {
+            Some(Undo::Remove(created)) => created.as_slice(),
+            _ => &[],
+        };
+        let names = landed(&settled, created);
+        (result, undo, false, Some(names), lossy)
     }
 
     /// `result` of a settled copy, with the copies read back and compared with their sources
@@ -635,12 +764,13 @@ impl JobEnv {
         progress: &Arc<OpProgress>,
     ) -> (Result<OpOutcome, ShellError>, Option<Undo>) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let paths = op_paths(&settled.op);
-            let _turn = match self.turn(&paths, progress) {
+            let _turn = match self.op_turn(&settled.op, progress) {
                 Ok(turn) => turn,
                 Err(outcome) => return (Ok(outcome), None),
             };
-            let remote = paths.iter().any(|p| arke_core::remote::is_remote(p));
+            let remote = op_paths(&settled.op)
+                .iter()
+                .any(|p| arke_core::remote::is_remote(p));
             let (result, undo) = self.shell.file_op_settled(settled, self.owner, progress);
             let result = self.verified(settled, remote, result, undo.as_ref(), progress);
             (result, undo)
@@ -649,20 +779,22 @@ impl JobEnv {
     }
 
     /// Runs an operation as administrator after waiting for its turn on the drives it touches;
-    /// a copy or move settles its name conflicts with the user first. Also returns, for a copy or
-    /// move, the names its items landed under. Background thread.
+    /// a copy or move settles its name conflicts with the user first, without asking again about
+    /// those the user answered when it ran without permission (`earlier`). Also returns, for a
+    /// copy or move, the names its items landed under. Background thread.
     fn run_elevated(
         &self,
         op: &FileOp,
         progress: &Arc<OpProgress>,
+        earlier: &[(super::conflicts::Conflict, super::conflicts::Choice)],
     ) -> (Result<OpOutcome, ShellError>, Option<Vec<Arc<str>>>) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _turn = match self.turn(&op_paths(op), progress) {
+            let _turn = match self.op_turn(op, progress) {
                 Ok(turn) => turn,
                 Err(outcome) => return (Ok(outcome), None),
             };
             let settled = if matches!(op, FileOp::Copy { .. } | FileOp::Move { .. }) {
-                match self.settle(op, progress) {
+                match self.settle(op, progress, earlier) {
                     Ok(settled) => settled,
                     Err(outcome) => return (Ok(outcome), None),
                 }
@@ -670,7 +802,7 @@ impl JobEnv {
                 SettledOp::plain(op.clone())
             };
             let result = self.shell.file_op_elevated(&settled, self.owner, progress);
-            (result, Some(landed(&settled)))
+            (result, Some(landed(&settled, &[])))
         }))
         .unwrap_or_else(|_| (Err(job_crashed()), None))
     }
@@ -678,7 +810,14 @@ impl JobEnv {
     /// Runs an undo after waiting for its turn on the drives it touches. Background thread.
     fn undo(&self, undo: &Undo, progress: &Arc<OpProgress>) -> Result<OpOutcome, ShellError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _turn = match self.turn(&crate::op_queue::undo_paths(undo), progress) {
+            let drives = self.drives(&crate::op_queue::undo_paths(undo));
+            // Items going back to another volume are copied there: measured like a copy.
+            let sources: Vec<PathBuf> = match undo {
+                Undo::PutBack(items) => items.iter().map(|i| PathBuf::from(&i.now)).collect(),
+                Undo::Remove(_) => Vec::new(),
+            };
+            let claim = crate::op_queue::Claim::of_undo(undo, drives);
+            let _turn = match self.turn(claim, &sources, progress) {
                 Ok(turn) => turn,
                 Err(outcome) => return Ok(outcome),
             };
@@ -823,19 +962,24 @@ pub(crate) fn retry_of(op: &FileOp, error: &ShellError) -> Option<FileOp> {
     })
 }
 
-/// An item a recycle kept back because it is too big for the Recycle Bin.
-fn too_big(failure: &crate::shell::ItemFailure) -> bool {
-    failure.reason == arke_core::failure::FailReason::TooBigForBin
+/// Why a recycle kept `failure`'s item back for Arke to ask about deleting it permanently, if it
+/// did: too big for the Recycle Bin, or, off Windows, no usable trash on its file system (known
+/// only once it is tried; Windows tells drives without a Recycle Bin apart before,
+/// `Shell::has_recycle_bin`, and reports the rest as failures).
+fn kept_from_bin(failure: &crate::shell::ItemFailure) -> Option<super::confirm::NoBinWhy> {
+    use arke_core::failure::FailReason;
+    match failure.reason {
+        FailReason::TooBigForBin => Some(super::confirm::NoBinWhy::TooBig),
+        FailReason::NoRecycleBin if !cfg!(windows) => Some(super::confirm::NoBinWhy::NoBin),
+        _ => None,
+    }
 }
 
 /// Whether `failure` is one of the items `rerun` runs again, or inside one of them.
 fn reruns(rerun: &SettledOp, failure: &crate::shell::ItemFailure) -> bool {
     failure.reason == arke_core::failure::FailReason::PropertiesLost
         && rerun.items.iter().any(|item| {
-            arke_core::path::is_same_or_inside(
-                &arke_core::path::unverbatim(&failure.path),
-                &item.source,
-            )
+            arke_core::path::is_within(&arke_core::path::unverbatim(&failure.path), &item.source)
         })
 }
 
@@ -854,7 +998,7 @@ pub(crate) fn lossy_rerun(
     failed: &[crate::shell::ItemFailure],
 ) -> Option<SettledOp> {
     use arke_core::failure::FailReason;
-    use arke_core::path::{compare_key, is_same_or_inside, unverbatim};
+    use arke_core::path::{is_within, key as path_key, unverbatim};
     let (FileOp::Copy { dest, .. } | FileOp::Move { dest, .. }) = &settled.op else {
         return None;
     };
@@ -871,26 +1015,26 @@ pub(crate) fn lossy_rerun(
     let mut emptied: Vec<PathBuf> = Vec::new();
     let mut placed_keys = HashSet::new();
     for path in &lost {
-        let key = compare_key(path);
+        let key = path_key(path);
         // Reported twice, or inside another item that runs again (which brings it along).
         if !placed_keys.insert(key.clone())
             || lost
                 .iter()
-                .any(|other| compare_key(other) != key && is_same_or_inside(path, other))
+                .any(|other| path_key(other) != key && is_within(path, other))
         {
             continue;
         }
         let placed = if let Some(item) = settled
             .items
             .iter()
-            .find(|item| compare_key(&item.source) == key)
+            .find(|item| path_key(&item.source) == key)
         {
             item.clone()
         } else {
             let Some(item) = settled
                 .items
                 .iter()
-                .find(|item| is_same_or_inside(path, &item.source))
+                .find(|item| is_within(path, &item.source))
             else {
                 continue;
             };
@@ -907,7 +1051,7 @@ pub(crate) fn lossy_rerun(
                 emptied.extend(
                     path.ancestors()
                         .skip(1)
-                        .take_while(|dir| is_same_or_inside(dir, &item.source))
+                        .take_while(|dir| is_within(dir, &item.source))
                         .map(Path::to_path_buf),
                 );
             }
@@ -923,7 +1067,7 @@ pub(crate) fn lossy_rerun(
                 settled
                     .emptied
                     .iter()
-                    .filter(|dir| is_same_or_inside(path, dir))
+                    .filter(|dir| is_within(path, dir))
                     .cloned(),
             );
         }
@@ -935,7 +1079,7 @@ pub(crate) fn lossy_rerun(
     // Deepest first, each once.
     emptied.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     let mut seen = HashSet::new();
-    emptied.retain(|dir| seen.insert(compare_key(dir)));
+    emptied.retain(|dir| seen.insert(path_key(dir)));
     let sources: Vec<PathBuf> = items.iter().map(|item| item.source.clone()).collect();
     let dest = dest.clone();
     let op = if is_move {
@@ -964,6 +1108,45 @@ pub(crate) struct PropertiesAsk {
     dest: Option<PathBuf>,
 }
 
+/// How long after an operation of Arke's own changed the folder shown its watch has to report it
+/// before the folder is listed again ([`Explorer::expect_change_notice`]).
+const CHANGE_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Explorer {
+    /// An operation of Arke's own changed the folder shown: unless the list changes within
+    /// [`CHANGE_NOTICE_WAIT`] (its watch told of the change), the folder is listed again. On one
+    /// PC the watch told of nothing, and what Arke had just made only showed after F5 (#1130).
+    /// Where the watch works the list has changed by then, and nothing more is done.
+    fn expect_change_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.model.as_ref() else {
+            return;
+        };
+        let (generation, version) = (model.generation, model.version);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHANGE_NOTICE_WAIT).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(model) = this.model.as_ref() else {
+                    return;
+                };
+                if model.generation == generation && model.version == version {
+                    log::info!(
+                        "no change notice for {} after an operation there: listing it again",
+                        model.path.display()
+                    );
+                    this.reload(cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// Folders whose changes never reach the watcher: SFTP/WebDAV servers and WSL's 9P share. After
+/// an operation of Arke's own the list is read again (local disks and SMB deliver events).
+fn sends_no_changes(path: &Path) -> bool {
+    arke_core::remote::is_remote(path) || arke_core::net::is_wsl(path)
+}
+
 /// Top-level paths an operation removed from where they were: deleted or moved away, minus those
 /// that failed (or hold something that failed). Search results drop these.
 pub(crate) fn removed_paths(op: &FileOp, result: &Result<OpOutcome, ShellError>) -> Vec<PathBuf> {
@@ -977,7 +1160,7 @@ pub(crate) fn removed_paths(op: &FileOp, result: &Result<OpOutcome, ShellError>)
             .filter(|p| {
                 !failed
                     .iter()
-                    .any(|f| arke_core::path::is_same_or_inside(&f.path, p))
+                    .any(|f| arke_core::path::is_within(&f.path, p))
             })
             .cloned()
             .collect(),
@@ -1009,7 +1192,7 @@ pub(crate) fn pair_copies(
     dest: &Path,
     created: &[PathBuf],
 ) -> Vec<(PathBuf, Option<PathBuf>)> {
-    let folder = |p: &Path| p.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    let folder = arke_core::path::key;
     let dest = folder(dest);
     let top: Vec<&PathBuf> = created
         .iter()
@@ -1062,6 +1245,8 @@ fn verify_copies(
         };
         let found = arke_core::verify::compare(&source, &copy, &progress.cancel, &mut |n| {
             progress.work_done.fetch_add(n, Ordering::Relaxed);
+            // Between two blocks read: a paused job waits here.
+            progress.wait_if_paused();
         });
         for mismatch in found {
             let name = mismatch.path.display().to_string();
@@ -1143,7 +1328,11 @@ impl Explorer {
 
     // ───────────────────────── Clipboard ─────────────────────────
 
+    /// Ctrl+C: the text selected in the preview while there is some (#273), else the files.
     pub(super) fn copy_files(&mut self, _: &CopyFiles, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_preview_text(cx) {
+            return;
+        }
         self.put_on_clipboard(false, cx);
     }
 
@@ -1151,7 +1340,8 @@ impl Explorer {
         self.put_on_clipboard(true, cx);
     }
 
-    fn put_on_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
+    /// Puts the selected files on the clipboard, to be moved (`cut`) or copied.
+    pub(super) fn put_on_clipboard(&mut self, cut: bool, cx: &mut Context<Self>) {
         let targets = self.selected_targets();
         if targets.is_empty() {
             return;
@@ -1190,6 +1380,35 @@ impl Explorer {
         cx.notify();
     }
 
+    /// Puts `paths` on the clipboard to be copied, as Ctrl+C does for the selection: "Copy" in a
+    /// sidebar folder's menu (D#774). Copied items in the folder shown flash once.
+    pub(crate) fn put_paths_on_clipboard(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(parent) = paths.first().and_then(|p| p.parent()).map(PathBuf::from) else {
+            return;
+        };
+        let names: HashSet<Arc<str>> = paths
+            .iter()
+            .filter(|p| p.parent() == Some(parent.as_path()))
+            .filter_map(|p| p.file_name())
+            .map(|n| Arc::from(n.to_string_lossy().as_ref()))
+            .collect();
+        let count = paths.len();
+        let files = ClipboardFiles { paths, cut: false };
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        spawn_thread("clipboard", move || {
+            let result = shell.set_clipboard_files(&files);
+            let _ = tx.send(AppEvent::ClipboardSet {
+                result,
+                cut: false,
+                count,
+                parent,
+                names,
+            });
+        });
+        cx.notify();
+    }
+
     pub(super) fn handle_clipboard_set(
         &mut self,
         result: Result<u32, crate::shell::ShellError>,
@@ -1201,10 +1420,23 @@ impl Explorer {
     ) {
         match result {
             Ok(seq) => {
+                // No toast: cut items are drawn faded until they are pasted, and copied ones
+                // flash once.
                 if cut {
                     cx.set_global(CutMarks { seq, parent, names });
+                } else {
+                    static NEXT_FLASH: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let serial = NEXT_FLASH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let view = cx.entity_id();
+                    cx.set_global(CopyFlash {
+                        serial,
+                        view,
+                        parent,
+                        names,
+                        at: std::time::Instant::now(),
+                    });
                 }
-                // No toast: cut items are drawn faded, and copying changes nothing to look at.
             }
             Err(e) => self.error = Some(t!("clip.failed", error = e).into_owned()),
         }
@@ -1213,20 +1445,73 @@ impl Explorer {
 
     /// Which of these names are currently cut and pending paste (drawn translucent).
     pub(crate) fn cut_flags(&self, names: &[Arc<str>], cx: &App) -> Vec<bool> {
-        let marks = cx.try_global::<CutMarks>().filter(|m| {
-            m.seq == self.services.shell.clipboard_seq()
-                && self.current_path() == Some(m.parent.as_path())
-        });
+        match self.current_path() {
+            Some(dir) => self.cut_flags_in(dir, names, cx),
+            None => vec![false; names.len()],
+        }
+    }
+
+    /// Which of these names of the folder `dir` are cut and pending paste: the folder shown, or
+    /// the parent the column view lists beside it, so cut items stay faded there after going
+    /// into a folder next to them.
+    pub(crate) fn cut_flags_in(&self, dir: &Path, names: &[Arc<str>], cx: &App) -> Vec<bool> {
+        let marks = cx
+            .try_global::<CutMarks>()
+            .filter(|m| m.seq == self.services.shell.clipboard_seq() && m.parent.as_path() == dir);
         names
             .iter()
             .map(|n| marks.is_some_and(|m| m.names.contains(n)))
             .collect()
     }
 
+    /// The copy flash for these names of the folder shown, while it runs in this pane: its
+    /// serial, and which of the names flash.
+    pub(crate) fn copy_flash_flags(
+        &self,
+        names: &[Arc<str>],
+        cx: &Context<Self>,
+    ) -> Option<(u64, Vec<bool>)> {
+        let flash = cx.try_global::<CopyFlash>().filter(|f| {
+            f.view == cx.entity_id()
+                && f.at.elapsed() < crate::motion::FLASH
+                && self.current_path() == Some(f.parent.as_path())
+        })?;
+        Some((
+            flash.serial,
+            names.iter().map(|n| flash.names.contains(n)).collect(),
+        ))
+    }
+
     pub(super) fn paste_files(&mut self, _: &PasteFiles, _: &mut Window, cx: &mut Context<Self>) {
         let Some(dest) = self.current_path().map(PathBuf::from) else {
             return;
         };
+        self.paste_into(dest, cx);
+    }
+
+    /// Pastes the clipboard's files (or a picture or text, as a new file) into `dest`: the folder
+    /// shown, or one of its folders from that folder's menu (#1087).
+    pub(super) fn paste_into(&mut self, dest: PathBuf, cx: &mut Context<Self>) {
+        // Items cut on the Recycle Bin page, still what the clipboard holds: moved out of the
+        // bin into this folder, which restores them here (#739). A server's folder takes none.
+        let cut = cx
+            .try_global::<crate::recycle_bin::BinCut>()
+            .filter(|cut| cut.seq == self.services.shell.clipboard_seq())
+            .filter(|_| !arke_core::remote::is_remote(&dest))
+            .map(|cut| Arc::clone(&cut.items));
+        if let Some(items) = cut {
+            self.paste_recycled(items, dest, cx);
+            return;
+        }
+        // No files, but a picture or text: it becomes a new file here (#675). Only format checks
+        // decide it; a server's folder is left out (it can't be filled in).
+        if !self.services.shell.clipboard_has_files()
+            && self.services.shell.clipboard_has_data()
+            && !arke_core::remote::is_remote(&dest)
+        {
+            self.paste_data_as_file(&dest, cx);
+            return;
+        }
         let shell = Arc::clone(&self.services.shell);
         let env = self.job_env(true, cx);
         let tx = self.events_tx.clone();
@@ -1263,19 +1548,18 @@ impl Explorer {
                 {
                     Ok(OpOutcome::Done)
                 }
+                // Copied files not there, a virtual machine's (#678): see `paste_not_there`.
+                Ok(Some((files, _)))
+                    if !files.cut && files.paths.iter().any(|p| absent(&*env.fs, p)) =>
+                {
+                    verb = "op.copy";
+                    paste_not_there(&files.paths, &dest, &env, &progress, &mut follow)
+                }
                 Ok(Some((files, seq))) => {
-                    follow.select = files
-                        .paths
-                        .iter()
-                        .filter_map(|p| p.file_name())
-                        .map(|n| Arc::from(n.to_string_lossy().as_ref()))
-                        .collect();
+                    follow.pasting(&files.paths);
                     let cut = files.cut;
-                    follow.subject = files
-                        .paths
-                        .first()
-                        .and_then(|p| p.file_name())
-                        .map(|n| (n.to_string_lossy().into_owned(), files.paths.len()));
+                    // Kept until they are copied.
+                    let late = super::late_files::fetch(&files.paths, &progress.cancel);
                     let op = if cut {
                         FileOp::Move {
                             sources: files.paths,
@@ -1288,14 +1572,8 @@ impl Explorer {
                         }
                     };
                     verb = op.verb();
-                    let (result, undo, handed_off, landed, lossy) = env.run(&op, &progress);
-                    if let Some(names) = landed {
-                        follow.select = names;
-                    }
-                    follow.undo = undo;
-                    follow.lossy = lossy;
-                    follow.op = Some(Box::new(op));
-                    follow.handed_off = handed_off;
+                    let result = run_pasted(op, &env, &progress, &mut follow);
+                    drop(late);
                     // Like Explorer, cut items leave the clipboard once pasted.
                     if cut && matches!(result, Ok(OpOutcome::Done)) {
                         shell.clear_clipboard_if(seq);
@@ -1303,11 +1581,132 @@ impl Explorer {
                     result
                 }
             };
-            let _ = tx.send(AppEvent::OpFinished {
+            let finished = AppEvent::OpFinished {
                 verb,
                 result,
                 follow: Box::new(follow),
-            });
+            };
+            deliver(&tx, finished);
+        });
+        cx.notify();
+    }
+
+    /// Paste of items cut on the Recycle Bin page (#739): they are moved out of the bin into
+    /// `dest`, keeping their original names (Windows asks if a name is taken there), and leave
+    /// the clipboard once they are. Listed in the operation center like a paste.
+    fn paste_recycled(
+        &mut self,
+        items: Arc<Vec<crate::shell::RecycledItem>>,
+        dest: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.events_tx.clone();
+        let owner = self.owner;
+        let subject = items.first().map(|item| (item.name.clone(), items.len()));
+        self.running.start();
+        let (job, _progress) = self.track_op("recycle.restore", subject.clone(), true, cx);
+        spawn_thread("paste-recycled", move || {
+            let seq = shell.clipboard_seq();
+            let follow = OpFollowUp {
+                dest: Some(dest.clone()),
+                job,
+                select: items
+                    .iter()
+                    .map(|item| Arc::from(item.name.as_str()))
+                    .collect(),
+                subject,
+                ..OpFollowUp::default()
+            };
+            let result = shell.recycle_restore_to(&items, &dest, owner);
+            // Like Explorer, cut items leave the clipboard once pasted.
+            if matches!(result, Ok(OpOutcome::Done)) {
+                shell.clear_clipboard_if(seq);
+            }
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: "recycle.restore",
+                    result,
+                    follow: Box::new(follow),
+                },
+            );
+        });
+        cx.notify();
+    }
+
+    /// Paste with a picture or text on the clipboard and no files (#675): makes a `.png` or a
+    /// UTF-8 `.txt` in the folder shown, named after the date and time, and selects it once it
+    /// is there. Made like any new file, so Ctrl+Z removes it. The clipboard is read and the
+    /// picture encoded on a background thread.
+    fn paste_data_as_file(&mut self, dest: &Path, cx: &mut Context<Self>) {
+        let Some(listing) = self.model.as_ref() else {
+            return;
+        };
+        // Only checks listed items, as for a new text document.
+        let existing: HashSet<String> = listing
+            .entries
+            .iter()
+            .map(|e| e.name.to_lowercase())
+            .collect();
+        let parent = listing.path.clone();
+        let word = t!("ops.pasted_name").into_owned();
+        let shell = Arc::clone(&self.services.shell);
+        let env = self.job_env(false, cx);
+        let tx = self.events_tx.clone();
+        let dest = dest.to_path_buf();
+        self.running.start();
+        self.notice.text = None;
+        let verb = "op.new_file";
+        let (job, progress) = self.track_op(verb, None, false, cx);
+        spawn_thread("paste-data", move || {
+            let (name, bytes) = match super::paste_data::pasted_file(&*shell, &word, &existing) {
+                Ok(made) => made,
+                Err(error) => {
+                    deliver(
+                        &tx,
+                        AppEvent::OpFinished {
+                            verb,
+                            result: Err(error),
+                            follow: Box::new(OpFollowUp {
+                                dest: Some(dest),
+                                job,
+                                ..OpFollowUp::default()
+                            }),
+                        },
+                    );
+                    return;
+                }
+            };
+            let op = FileOp::NewFile {
+                parent,
+                name: name.clone(),
+            };
+            let (result, undo, _, _, lossy) = env.run(&op, &progress);
+            // The new file is empty until its bytes are in; if they can't be written, say so
+            // (the empty file stays, and Ctrl+Z still removes it).
+            let result = match result {
+                Ok(OpOutcome::Done) => shell
+                    .fill_new_file(&dest.join(&name), &crate::shell::NewFill::Data(bytes))
+                    .map(|()| OpOutcome::Done),
+                other => other,
+            };
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        dest: Some(dest),
+                        select: vec![Arc::from(name.as_str())],
+                        undo,
+                        job,
+                        op: Some(Box::new(op)),
+                        lossy,
+                        ..OpFollowUp::default()
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -1368,6 +1767,28 @@ impl Explorer {
         is_move: bool,
         cx: &mut Context<Self>,
     ) {
+        self.run_transfer_with(sources, dest, is_move, Writable::default(), cx);
+    }
+
+    /// Copies files another program dropped; those in `writable` stay writable (#482).
+    pub(super) fn run_dropped_copy(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        writable: Writable,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_transfer_with(sources, dest, false, writable, cx);
+    }
+
+    fn run_transfer_with(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        is_move: bool,
+        writable: Writable,
+        cx: &mut Context<Self>,
+    ) {
         let touched = Some(dest.clone());
         let names: Vec<Arc<str>> = sources
             .iter()
@@ -1387,24 +1808,33 @@ impl Explorer {
         spawn_thread("transfer", move || {
             let verb = op.verb();
             let (result, undo, handed_off, landed, lossy) = env.run(&op, &progress);
+            if !writable.is_empty()
+                && matches!(result, Ok(OpOutcome::Done))
+                && let (Some(names), Some((dest, _))) = (&landed, &arrive)
+            {
+                writable.unlock_copies(dest, names);
+            }
             let arrive = match (landed, arrive) {
                 (Some(names), Some((dir, _))) => Some((dir, names)),
                 (_, arrive) => arrive,
             };
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: Some(Box::new(op)),
-                    handed_off,
-                    touched,
-                    arrive,
-                    lossy,
-                    ..OpFollowUp::default()
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: Some(Box::new(op)),
+                        handed_off,
+                        touched,
+                        arrive,
+                        lossy,
+                        ..OpFollowUp::default()
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -1430,11 +1860,14 @@ impl Explorer {
                 ..OpFollowUp::default()
             };
             let result = stage_and_move_virtual(drop, dest, &env, &progress, &mut follow);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: "op.copy",
-                result,
-                follow: Box::new(follow),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: "op.copy",
+                    result,
+                    follow: Box::new(follow),
+                },
+            );
         });
         cx.notify();
     }
@@ -1553,7 +1986,13 @@ impl Explorer {
             let ix = ix.min(view.len() - 1);
             self.selection.select_only(&view, ix);
             self.cursor = Some(ix);
-            self.scroll_to_index(ix, ScrollStrategy::Nearest);
+            if self.photos_active() {
+                // On the wall the next picture may be in another column and tall: the wall
+                // stays put while it shows.
+                self.photo_keep_in_sight(ix);
+            } else {
+                self.scroll_to_index(ix, ScrollStrategy::Nearest);
+            }
         }
     }
 
@@ -1627,17 +2066,33 @@ impl Explorer {
             .shown
             .as_deref()
             .unwrap_or_else(|| arke_core::tree::leaf(&name));
-        let range = if fresh || entry.shown.is_some() {
-            0..leaf.len()
+        // With extensions hidden, the box holds only the stem, as in File Explorer, so the
+        // extension can't be edited by mistake; it is put back on commit. A shortcut's never
+        // shows, so it never is in the box either (#889).
+        let hide = (!self.display.show_extensions
+            || arke_core::filetype::never_shows_extension(&entry))
+            && !entry.is_dir_like()
+            && entry.shown.is_none();
+        let (stem, hidden_ext) = if hide {
+            arke_core::path::split_hidden_extension(leaf)
+        } else {
+            (leaf, "")
+        };
+        let range = if fresh || entry.shown.is_some() || hide {
+            0..stem.len()
         } else {
             arke_core::path::rename_selection(leaf, entry.is_dir_like())
         };
-        let text = leaf.to_string();
+        let text = stem.to_string();
+        let hidden_ext = hidden_ext.to_owned();
+        let max_len = arke_core::path::NAME_MAX.saturating_sub(hidden_ext.len());
+        let wrap = self.rename_wrap();
         let input = cx.new(|cx| {
             let mut input = TextInput::new("", cx);
             // No name can be longer, so typing or pasting stops there, as in File Explorer's
-            // rename box (#645).
-            input.set_max_len(arke_core::path::NAME_MAX);
+            // rename box (#645); the hidden extension counts.
+            input.set_max_len(max_len);
+            input.set_wrap(wrap, cx);
             input.set_text(text, cx);
             input.select_range(range, cx);
             input
@@ -1671,6 +2126,7 @@ impl Explorer {
             batch: Vec::new(),
             problem: None,
             fresh,
+            hidden_ext,
             _subscriptions: subscriptions,
         });
         self.error = None;
@@ -1678,12 +2134,32 @@ impl Explorer {
         cx.notify();
     }
 
+    /// How the rename box wraps in the view shown: under an icon, the whole name on as many lines
+    /// as it takes, as in File Explorer (#982); in a row or over a photo, one line.
+    pub(super) fn rename_wrap(&self) -> Option<usize> {
+        (self.view_mode == super::ViewMode::Icons).then_some(super::RENAME_MAX_LINES)
+    }
+
+    /// The view changed while renaming: the box takes the new view's shape.
+    pub(super) fn rename_view_changed(&self, cx: &mut Context<Self>) {
+        if let Some(renaming) = self.renaming.as_ref() {
+            let wrap = self.rename_wrap();
+            renaming
+                .input
+                .update(cx, |input, cx| input.set_wrap(wrap, cx));
+        }
+    }
+
     /// Live check while typing: shows or clears the message under the box.
     fn rename_edited(&mut self, cx: &mut Context<Self>) {
         let Some(renaming) = self.renaming.as_mut() else {
             return;
         };
-        let problem = typing_problem(renaming.input.read(cx).text());
+        let problem = typing_problem(&format!(
+            "{}{}",
+            renaming.input.read(cx).text(),
+            renaming.hidden_ext
+        ));
         if renaming.problem != problem {
             renaming.problem = problem;
             cx.notify();
@@ -1767,7 +2243,20 @@ impl Explorer {
                 window.focus(list, cx);
             }
         };
-        let typed = renaming.input.read(cx).text().to_owned();
+        let mut typed = renaming.input.read(cx).text().to_owned();
+        // An empty box cancels, whatever extension is hidden; otherwise the hidden extension goes
+        // back on, so every check below sees the final full name.
+        // Spaces typed at the end of the visible part would end up inside the name (#998); a name
+        // that had some and wasn't edited keeps them.
+        if !typed.trim().is_empty() {
+            let old = arke_core::tree::leaf(&renaming.name);
+            if !renaming.hidden_ext.is_empty()
+                && old.strip_suffix(&*renaming.hidden_ext) != Some(typed.as_str())
+            {
+                typed.truncate(typed.trim_end().len());
+            }
+            typed.push_str(&renaming.hidden_ext);
+        }
         let new_name = typed.trim().to_owned();
         if renaming.batch.len() <= 1
             && let Some(shown) = self.view().and_then(|v| {
@@ -1811,8 +2300,10 @@ impl Explorer {
         let new_name_arc =
             arke_core::tree::join(arke_core::tree::parent(&renaming.name), &new_name);
         // Point the selection at the new name first so it gets selected when the watcher reports
-        // it.
-        let select = if moving_on {
+        // it. Not when the rename ended because another item was clicked: the selection stays on
+        // that one, as in File Explorer (#874).
+        let clicked_away = !self.selection.contains(&renaming.name);
+        let select = if moving_on || clicked_away {
             Vec::new()
         } else {
             self.selection.select_name(Arc::clone(&new_name_arc));
@@ -1822,6 +2313,7 @@ impl Explorer {
         let follow = OpFollowUp {
             dest: Some(dir.clone()),
             select,
+            select_if_still: true,
             ..OpFollowUp::default()
         };
         let path = dir.join(&*renaming.name);
@@ -1844,14 +2336,53 @@ impl Explorer {
             self.ask_extension_change(path, new_name, follow, window, cx);
             return false;
         }
+        self.rename_in_flight = Some(RenameInFlight {
+            from: path.clone(),
+            to: dir.join(&new_name),
+            open: None,
+        });
         self.run_op(FileOp::Rename { path, new_name }, follow, cx);
         true
     }
 
-    /// Multi-item rename like Explorer: the typed name minus extension becomes the stem, and items
-    /// are
-    /// renamed in display order to "name (1)", "name (2)", ... keeping their own extensions.
-    /// Runs as one operation with a single undo.
+    /// Opening `path` while it is being renamed: it opens under its new name when the rename is
+    /// done (see [`RenameInFlight`]). Returns whether it was held.
+    pub(super) fn hold_open_for_rename(&mut self, path: &Path, is_dir: bool) -> bool {
+        match self.rename_in_flight.as_mut() {
+            Some(rename) if rename.from == path => {
+                rename.open = Some(is_dir);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A rename finished: opens the item under its new name if it was opened meanwhile. A
+    /// rename that failed or was cancelled opens nothing; its error says why.
+    fn finish_rename_in_flight(&mut self, op: Option<&FileOp>, done: bool, cx: &mut Context<Self>) {
+        let Some(FileOp::Rename { path, .. }) = op else {
+            return;
+        };
+        if self
+            .rename_in_flight
+            .as_ref()
+            .is_none_or(|rename| rename.from != *path)
+        {
+            return;
+        }
+        let Some(rename) = self.rename_in_flight.take() else {
+            return;
+        };
+        match rename.open.filter(|_| done) {
+            Some(true) => self.navigate(rename.to, arke_core::NavKind::New, cx),
+            Some(false) => self.open_file(rename.to, cx),
+            None => {}
+        }
+    }
+
+    /// Multi-item rename like Explorer: the typed name minus extension becomes the stem, and the
+    /// items keep their own extensions, named as [`batch_names`] says in display order. Runs as
+    /// one operation with a single undo.
     fn commit_batch_rename(
         &mut self,
         dir: &Path,
@@ -1871,18 +2402,24 @@ impl Explorer {
         } else {
             typed.to_owned()
         };
-        let items: Vec<(PathBuf, String)> = renaming
+        let picked: Vec<(&Arc<str>, String)> = renaming
             .batch
             .iter()
-            .enumerate()
-            .filter_map(|(ix, name)| {
+            .filter_map(|name| {
                 let entry = view.iter().find(|e| e.name == *name)?;
                 let ext = (!entry.is_dir_like())
                     .then(|| Path::new(&**name).extension())
                     .flatten()
                     .map_or_default(|e| format!(".{}", e.to_string_lossy()));
-                let new_name = format!("{stem} ({}){ext}", ix + 1);
-                (new_name != arke_core::tree::leaf(name)).then(|| (dir.join(&**name), new_name))
+                Some((name, ext))
+            })
+            .collect();
+        let exts: Vec<&str> = picked.iter().map(|(_, ext)| ext.as_str()).collect();
+        let items: Vec<(PathBuf, String)> = picked
+            .iter()
+            .zip(batch_names(&stem, &exts))
+            .filter_map(|((name, _), new_name)| {
+                (new_name != arke_core::tree::leaf(name)).then(|| (dir.join(&***name), new_name))
             })
             .collect();
         if items.is_empty() {
@@ -2098,28 +2635,34 @@ impl Explorer {
         spawn_thread("move-to-new-folder", move || {
             let (created, _) = shell.file_op_tracked(&create, owner, &progress);
             if let Err(error) = created {
-                let _ = tx.send(AppEvent::OpFinished {
-                    verb: create.verb(),
-                    result: Err(error),
-                    follow: Box::new(OpFollowUp {
-                        job,
-                        ..OpFollowUp::default()
-                    }),
-                });
+                deliver(
+                    &tx,
+                    AppEvent::OpFinished {
+                        verb: create.verb(),
+                        result: Err(error),
+                        follow: Box::new(OpFollowUp {
+                            job,
+                            ..OpFollowUp::default()
+                        }),
+                    },
+                );
                 return;
             }
             let (result, undo, _, _, lossy) = env.run(&mv, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: mv.verb(),
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: Some(Box::new(mv)),
-                    lossy,
-                    ..follow
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: mv.verb(),
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: Some(Box::new(mv)),
+                        lossy,
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2128,6 +2671,45 @@ impl Explorer {
     /// selected.
     pub(super) fn new_text_file(&mut self, cx: &mut Context<Self>) {
         self.create_new(NewItem::TextFile, None, cx);
+    }
+
+    /// A file of a type from a folder's "New" (#735): made like the text document in the folder
+    /// shown, as `stem` (numbered when taken there) with `ext` (`.docx`), given what its type
+    /// starts with once it is there (`fill`), then renamed with only the stem selected, unless
+    /// the type says not to (the shortcut, whose wizard names it).
+    pub(crate) fn create_new_of_type(
+        &mut self,
+        stem: &str,
+        ext: &str,
+        fill: crate::shell::NewFill,
+        rename: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shown) = self.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(listing) = self.model.as_ref() else {
+            return;
+        };
+        // Only checks listed items, as for the text document.
+        let existing: HashSet<String> = listing
+            .entries
+            .iter()
+            .map(|e| e.name.to_lowercase())
+            .collect();
+        let name = arke_core::path::unique_file_name(stem, ext.trim_start_matches('.'), |n| {
+            existing.contains(n)
+        });
+        let parent = listing.path.clone();
+        let name_arc: Arc<str> = Arc::from(name.as_str());
+        let follow = OpFollowUp {
+            dest: Some(shown),
+            select: vec![Arc::clone(&name_arc)],
+            rename: rename.then_some((name_arc, false)),
+            fill: (fill != crate::shell::NewFill::Empty).then_some(fill),
+            ..OpFollowUp::default()
+        };
+        self.run_op(FileOp::NewFile { parent, name }, follow, cx);
     }
 
     /// Starts renaming the new folder once it appears. Checked during render because moving focus
@@ -2245,11 +2827,14 @@ impl Explorer {
         let follow = OpFollowUp { job, ..follow };
         spawn_thread("undo", move || {
             let result = env.undo(&entry.undo, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: "op.undo",
-                result,
-                follow: Box::new(follow),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: "op.undo",
+                    result,
+                    follow: Box::new(follow),
+                },
+            );
         });
         cx.notify();
     }
@@ -2279,9 +2864,53 @@ impl Explorer {
         (job, progress)
     }
 
+    /// Shows the download of remote items for a program they were dropped on (#1433) like any copy
+    /// of this pane: its card here, a row in the operation center. `told` says when it starts and
+    /// ends; it hears nothing for a drop that needs none.
+    pub(crate) fn follow_drop_copies(
+        subject: Option<(String, usize)>,
+        told: flume::Receiver<crate::remote_shell::DropCopy>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::remote_shell::DropCopy;
+        const VERB: &str = "op.copy";
+        cx.spawn(async move |this, cx| {
+            let Ok(DropCopy::Started(progress)) = told.recv_async().await else {
+                return;
+            };
+            let Ok(job) = this.update(cx, |this, cx| {
+                let shown = Arc::clone(&progress);
+                let job = crate::op_center::OpCenter::begin_with(cx, VERB, subject, shown);
+                this.running.start();
+                this.running.progress = Some((progress, VERB));
+                cx.notify();
+                job
+            }) else {
+                return;
+            };
+            let Ok(DropCopy::Ended(result)) = told.recv_async().await else {
+                return;
+            };
+            let left = this.update(cx, |this, cx| {
+                this.running.finish();
+                crate::op_center::OpCenter::finish(cx, job, VERB, &result);
+                if let Err(err) = &result {
+                    this.show_op_failure(VERB, err, None, Some(job), cx);
+                }
+                cx.notify();
+            });
+            if left.is_err() {
+                log::debug!("the pane a drop was downloaded for is gone");
+            }
+        })
+        .detach();
+    }
+
     /// The error toast for a failed operation, with Retry (also in the operation center) when
-    /// trying again can help, or "Continue as administrator" when items were refused for lack of
-    /// permission and that permission can be asked for (#586).
+    /// trying again can help. Items refused for lack of permission, where that permission can be
+    /// asked for, are asked about instead (#586): on the operation's card (a copy, move or delete,
+    /// listed in the operation center) or in a dialog (a rename or a new item); the toast reports
+    /// only what else failed, if anything did.
     fn show_op_failure(
         &mut self,
         verb: &'static str,
@@ -2292,10 +2921,6 @@ impl Explorer {
     ) {
         // Nothing new to show: don't jump to the cursor later, when something else changes.
         self.scroll_to_cursor = None;
-        let retry = op.and_then(|op| retry_of(op, error));
-        if let (Some(job), Some(op)) = (job, retry.clone()) {
-            crate::op_center::OpCenter::set_retry(cx, job, op);
-        }
         // The toast gives a summary in the user's words; the log keeps every item and the
         // system's text for it.
         if let ShellError::Items { failed } | ShellError::Stopped { failed, .. } = error {
@@ -2308,6 +2933,39 @@ impl Explorer {
                 );
             }
         }
+        // The job keeps every item that failed, whatever the toast goes on to report.
+        let list = crate::shell::failure_list(error);
+        if let (Some(job), Some(list)) = (job, list.clone()) {
+            crate::op_center::OpCenter::set_failures(cx, job, list);
+        }
+        let elevate = op
+            .and_then(|op| super::elevate::elevation_of(op, error))
+            .filter(|op| self.services.shell.can_elevate(&op_paths(op)));
+        let rest;
+        let (error, list) = match elevate {
+            Some(elevate) => {
+                let pane = cx.entity_id();
+                match (job, op) {
+                    (Some(job), Some(op)) => {
+                        let done = crate::op_center::item_count(op)
+                            .saturating_sub(super::elevate::failed_items(op, error));
+                        crate::op_center::OpCenter::ask_admin(cx, job, elevate, done, pane);
+                    }
+                    _ => self.admin_ask = Some(elevate),
+                }
+                // Permission is all it lacked: nothing else to report.
+                let Some(other) = super::elevate::other_failures(error) else {
+                    return;
+                };
+                rest = other;
+                (&rest, crate::shell::failure_list(&rest))
+            }
+            None => (error, list),
+        };
+        let retry = op.and_then(|op| retry_of(op, error));
+        if let (Some(job), Some(op)) = (job, retry.clone()) {
+            crate::op_center::OpCenter::set_retry(cx, job, op);
+        }
         let summary = match (error, op) {
             (
                 ShellError::Items { failed },
@@ -2319,30 +2977,12 @@ impl Explorer {
             ) => crate::shell::items_failed_in(failed, roots),
             _ => error.to_string(),
         };
-        let elevate = op
-            .and_then(|op| super::elevate::elevation_of(op, error))
-            .filter(|op| self.services.shell.can_elevate(&op_paths(op)));
-        let mut text = t!("ops.failed", op = t!(verb), error = summary).into_owned();
-        if let Some(elevate) = &elevate {
-            let needed = t!("elevate.needed");
-            crate::shell::add_sentence(&mut text, &needed);
-            if let Some(job) = job {
-                crate::op_center::OpCenter::set_elevate(cx, job, elevate.clone(), &needed);
-            }
-        }
-        if let Some(list) = crate::shell::failure_list(error) {
-            if let Some(job) = job {
-                crate::op_center::OpCenter::set_failures(cx, job, list.clone());
-            }
-            self.error_failures = Some((text.clone(), list));
-        } else {
-            self.error_failures = None;
-        }
+        let text = t!("ops.failed", op = t!(verb), error = summary).into_owned();
+        self.error_failures = list.map(|list| (text.clone(), list));
         self.error = Some(text);
-        self.error_action = match elevate {
-            Some(op) => Some(super::ErrorAction::Elevate(Box::new(op))),
-            None => retry.map(|op| super::ErrorAction::RetryOp(Box::new(op))),
-        };
+        self.error_action = retry.map(|op| super::ErrorAction::RetryOp(Box::new(op)));
+        // The toast takes the keyboard if the list has it (`ErrorKeys`, #795).
+        self.error_keys.take();
     }
 
     /// Runs a failed operation again on the items that failed (the error toast's and the
@@ -2367,37 +3007,64 @@ impl Explorer {
 
     /// Runs an operation as administrator (#586): a copy or move settles its name conflicts with
     /// the user first, on the job's thread (`conflicts.rs`); the system's permission prompt is its
-    /// only window, it is listed in the operation center like a copy or delete (even a rename, so
-    /// something shows while the system asks), and there is nothing to undo (see
-    /// `Shell::file_op_elevated`).
-    pub(super) fn run_elevated(&mut self, op: FileOp, cx: &mut Context<Self>) {
+    /// only window, and there is nothing to undo (see `Shell::file_op_elevated`). `job` is the
+    /// card's job, which runs again with this progress handle; without one (a rename or a new
+    /// item, from its dialog) it isn't listed in the operation center: the dialog shows the wait.
+    /// `answers` are the job's answers about names taken, which it doesn't ask about again.
+    pub(super) fn run_elevated(
+        &mut self,
+        op: FileOp,
+        job: Option<(u64, Arc<crate::shell::OpProgress>)>,
+        answers: super::Answers,
+        cx: &mut Context<Self>,
+    ) {
         let env = self.job_env(false, cx);
         let tx = self.events_tx.clone();
         self.running.start();
         self.notice.text = None;
         let verb = op.verb();
-        let (job, progress) = self.track_op(verb, op.subject(), true, cx);
+        let (job, progress) = match job {
+            Some((id, progress)) => {
+                self.running.progress = Some((Arc::clone(&progress), verb));
+                (Some(id), progress)
+            }
+            None => self.track_op(verb, op.subject(), false, cx),
+        };
         let dest = match &op {
             FileOp::Copy { dest, .. } | FileOp::Move { dest, .. } => Some(dest.clone()),
             _ => None,
         };
+        // A renamed or new item is selected once it is there, as after any rename.
+        let select = match &op {
+            FileOp::Rename { new_name, .. } => vec![Arc::from(new_name.as_str())],
+            FileOp::NewFolder { name, .. } | FileOp::NewFile { name, .. } => {
+                vec![Arc::from(name.as_str())]
+            }
+            _ => Vec::new(),
+        };
         let follow = OpFollowUp {
             dest: self.current_path().map(PathBuf::from),
+            select,
             elevated: true,
             ..OpFollowUp::default()
         };
         spawn_thread("file-op-elevated", move || {
-            let (result, landed) = env.run_elevated(&op, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    job,
-                    arrive: dest.zip(landed),
-                    op: Some(Box::new(op)),
-                    ..follow
-                }),
-            });
+            let (result, landed) = env.run_elevated(&op, &progress, &answers);
+            let refused = progress.refused.load(std::sync::atomic::Ordering::Relaxed);
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        job,
+                        arrive: dest.zip(landed),
+                        op: Some(Box::new(op)),
+                        refused,
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2406,7 +3073,7 @@ impl Explorer {
     /// again, without those properties, into the same places. Recorded for Ctrl+Z like any
     /// operation.
     pub(super) fn run_without_properties(&mut self, ask: PropertiesAsk, cx: &mut Context<Self>) {
-        use arke_core::path::compare_key;
+        use arke_core::path::key as path_key;
         let PropertiesAsk { rerun, dest, .. } = ask;
         let env = self.job_env(false, cx);
         let tx = self.events_tx.clone();
@@ -2418,11 +3085,11 @@ impl Explorer {
         // destination under its own name (then it reads as one).
         let plain = match &rerun.op {
             FileOp::Copy { dest: into, .. } | FileOp::Move { dest: into, .. } => {
-                let into = compare_key(into);
+                let into = path_key(into);
                 rerun
                     .items
                     .iter()
-                    .all(|i| i.landing == Landing::Free && compare_key(&i.folder) == into)
+                    .all(|i| i.landing == Landing::Free && path_key(&i.folder) == into)
             }
             _ => false,
         };
@@ -2432,16 +3099,19 @@ impl Explorer {
         };
         spawn_thread("file-op-without-properties", move || {
             let (result, undo) = env.run_settled(&rerun, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb,
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: plain.then(|| Box::new(rerun.op)),
-                    ..follow
-                }),
-            });
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb,
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: plain.then(|| Box::new(rerun.op)),
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2472,7 +3142,7 @@ impl Explorer {
         cx.notify();
     }
 
-    pub(super) fn run_op(&mut self, op: FileOp, follow: OpFollowUp, cx: &mut Context<Self>) {
+    pub(crate) fn run_op(&mut self, op: FileOp, follow: OpFollowUp, cx: &mut Context<Self>) {
         let env = self.job_env(false, cx);
         let tx = self.events_tx.clone();
         self.running.start();
@@ -2480,17 +3150,27 @@ impl Explorer {
         let (job, progress) = self.track_op(op.verb(), op.subject(), op.listed(), cx);
         spawn_thread("file-op", move || {
             let (result, undo, _, _, lossy) = env.run(&op, &progress);
-            let _ = tx.send(AppEvent::OpFinished {
-                verb: op.verb(),
-                result,
-                follow: Box::new(OpFollowUp {
-                    undo,
-                    job,
-                    op: Some(Box::new(op)),
-                    lossy,
-                    ..follow
-                }),
-            });
+            // A new file of a type: given its start before it shows to be renamed (#735).
+            if let (Ok(OpOutcome::Done), Some(fill), FileOp::NewFile { parent, name }) =
+                (&result, &follow.fill, &op)
+                && let Err(e) = env.shell.fill_new_file(&parent.join(name), fill)
+            {
+                log::warn!("new {name}: not filled: {e}");
+            }
+            deliver(
+                &tx,
+                AppEvent::OpFinished {
+                    verb: op.verb(),
+                    result,
+                    follow: Box::new(OpFollowUp {
+                        undo,
+                        job,
+                        op: Some(Box::new(op)),
+                        lossy,
+                        ..follow
+                    }),
+                },
+            );
         });
         cx.notify();
     }
@@ -2505,6 +3185,49 @@ impl Explorer {
         cx.notify();
     }
 
+    /// Whether the user must see `event`, from an operation whose tab closed: a question or a
+    /// failure (not the user declining to run it as administrator).
+    pub(crate) fn needs_user(event: &AppEvent) -> bool {
+        match event {
+            AppEvent::ConflictAsk(_) => true,
+            AppEvent::OpFinished { result, follow, .. } => result.is_err() && !follow.refused,
+            AppEvent::ExtractDone { result, .. } => result.is_err(),
+            AppEvent::CompressDone { result, .. } => result.is_err(),
+            _ => false,
+        }
+    }
+
+    /// Takes over what an operation reports after its own tab closed (`finish_first.rs`).
+    /// `opened`: this window opened for it, so a failure also shows the operation list, which
+    /// the new window's first folder doesn't clear like a toast.
+    pub(crate) fn adopt(&mut self, event: AppEvent, opened: bool, cx: &mut Context<Self>) {
+        let failed = !matches!(event, AppEvent::ConflictAsk(_));
+        let archive = match &event {
+            AppEvent::ExtractDone { job, result, .. } => {
+                result.as_ref().err().map(|e| (*job, "op.extract", e))
+            }
+            AppEvent::CompressDone { job, result, .. } => {
+                result.as_ref().err().map(|e| (*job, "op.compress", e))
+            }
+            _ => None,
+        };
+        if let Some((job, verb, error)) = archive {
+            let failure: Result<OpOutcome, _> = Err(error);
+            crate::op_center::OpCenter::finish(cx, job, verb, &failure);
+            self.error = Some(error.to_string());
+            cx.notify();
+        } else {
+            if failed {
+                // It ends as if it had started here.
+                self.running.start();
+            }
+            self.handle_event(event, cx);
+        }
+        if failed && opened {
+            self.open_ops(cx);
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one place that settles every finished operation, outcome by outcome"
@@ -2517,8 +3240,23 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.running.finish();
+        if follow.refused {
+            match follow.job {
+                Some(id) => crate::op_center::OpCenter::admin_refused(cx, id),
+                None => self.admin_dialog_answered(true),
+            }
+            cx.notify();
+            return;
+        }
+        if follow.elevated && follow.job.is_none() {
+            self.admin_dialog_answered(false);
+        }
         // Delete, copy and move change free space, so refresh the sidebar capacity bars.
         self.refresh_disk_space();
+        if verb == "recycle.restore" {
+            // Items moved out of the bin by a paste: the Recycle Bin page lists it again.
+            crate::recycle_bin::bin_changed(cx);
+        }
         // Shelf items may have been moved or deleted.
         self.recheck_shelf(cx);
         if let Some(id) = follow.job {
@@ -2553,18 +3291,23 @@ impl Explorer {
             self.notice.undo = undo_id.map(|id| (text.clone(), id));
             self.notice.text = Some(text);
         }
+        self.finish_rename_in_flight(
+            follow.op.as_deref(),
+            matches!(result, Ok(OpOutcome::Done)),
+            cx,
+        );
         let here = follow.dest.is_none() || follow.dest.as_deref() == self.current_path();
-        // Servers send no change notifications: relist to show what the operation changed.
-        if self
-            .current_path()
-            .is_some_and(arke_core::remote::is_remote)
-        {
+        // Servers and WSL folders send no change notifications (#804): relist to show what the
+        // operation changed.
+        if self.current_path().is_some_and(sends_no_changes) {
             self.reload(cx);
+        } else if follow.dest.is_some() && here && matches!(result, Ok(OpOutcome::Done)) {
+            self.expect_change_notice(cx);
         }
         if let Some(other) = follow
             .touched
             .clone()
-            .filter(|p| arke_core::remote::is_remote(p) && Some(p.as_path()) != self.current_path())
+            .filter(|p| sends_no_changes(p) && Some(p.as_path()) != self.current_path())
         {
             cx.emit(super::ExplorerEvent::RemoteChanged(other));
         }
@@ -2580,7 +3323,12 @@ impl Explorer {
             }
         }
         if let Some(op) = follow.op.as_deref() {
-            self.forget_search_hits(&removed_paths(op, &result), cx);
+            let gone = removed_paths(op, &result);
+            self.forget_search_hits(&gone, cx);
+            // The sidebar's tree drops them now, not when a watcher gets round to it (#914).
+            if !gone.is_empty() {
+                cx.emit(super::ExplorerEvent::PathsGone(gone));
+            }
         }
         let recycled = matches!(
             follow.op.as_deref(),
@@ -2589,10 +3337,23 @@ impl Explorer {
         // What a failure offers to try again: nothing after running as administrator.
         let failed_op = follow.op.as_deref().filter(|_| !follow.elevated);
         match result {
-            // Too big for the Recycle Bin: kept, and Arke asks about deleting them permanently
-            // (instead of the error toast); other failures still show theirs.
-            Err(ShellError::Items { failed }) if recycled && failed.iter().any(too_big) => {
-                let (big, rest): (Vec<_>, Vec<_>) = failed.into_iter().partition(too_big);
+            // Too big for the Recycle Bin (or, off Windows, no trash where they are): kept, and
+            // Arke asks about deleting them permanently (instead of the error toast); other
+            // failures still show theirs.
+            Err(ShellError::Items { failed })
+                if recycled && failed.iter().any(|f| kept_from_bin(f).is_some()) =>
+            {
+                use super::confirm::NoBinWhy;
+                let why = if failed
+                    .iter()
+                    .any(|f| kept_from_bin(f) == Some(NoBinWhy::NoBin))
+                {
+                    NoBinWhy::NoBin
+                } else {
+                    NoBinWhy::TooBig
+                };
+                let (big, rest): (Vec<_>, Vec<_>) =
+                    failed.into_iter().partition(|f| kept_from_bin(f).is_some());
                 let purge_follow = OpFollowUp {
                     dest: follow.dest.clone(),
                     deleted: follow.deleted.clone(),
@@ -2600,9 +3361,15 @@ impl Explorer {
                 };
                 let big = big.into_iter().map(|f| f.path);
                 match &mut self.too_big_ask {
-                    // Another recycle's are still waiting: ask about all of them at once.
-                    Some((waiting, _)) => waiting.extend(big),
-                    None => self.too_big_ask = Some((big.collect(), purge_follow)),
+                    // Another recycle's are still waiting: ask about all of them at once, as
+                    // having no Recycle Bin when any of them has none.
+                    Some((waiting, _, asked)) => {
+                        waiting.extend(big);
+                        if why == NoBinWhy::NoBin {
+                            *asked = why;
+                        }
+                    }
+                    None => self.too_big_ask = Some((big.collect(), purge_follow, why)),
                 }
                 if rest.is_empty() {
                     self.scroll_to_cursor = None;
@@ -2646,7 +3413,9 @@ impl Explorer {
                 self.notice.text = Some(t!("ops.cancelled", op = t!(verb)).into_owned());
             }
             Ok(OpOutcome::Done) if here => {
-                if !follow.select.is_empty() {
+                let moved_on = follow.select_if_still
+                    && !follow.select.iter().all(|n| self.selection.contains(n));
+                if !follow.select.is_empty() && !moved_on {
                     self.selection = Selection::default();
                     self.selection.select_names(follow.select);
                     self.scroll_to_cursor = Some(ScrollStrategy::Nearest);
@@ -2704,11 +3473,159 @@ fn undo_subject(undo: &Undo) -> Option<(String, usize)> {
     Some((first, undo.len()))
 }
 
+/// The names a rename of several items gives them, for `stem` and their extensions (with the
+/// dot; none for a folder), as File Explorer names them (#1173): all `stem` when no two share an
+/// extension, since they can't clash; else every one numbered, from 1 within each extension.
+/// Extensions are told apart as the file system does, ignoring case; folders and files without
+/// one are together, as their names would clash.
+fn batch_names(stem: &str, exts: &[&str]) -> Vec<String> {
+    let keys: Vec<String> = exts.iter().map(|ext| ext.to_lowercase()).collect();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for key in &keys {
+        *counts.entry(key).or_default() += 1;
+    }
+    let numbered = counts.values().any(|&n| n > 1);
+    let mut taken: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    exts.iter()
+        .zip(&keys)
+        .map(|(ext, key)| {
+            if !numbered {
+                return format!("{stem}{ext}");
+            }
+            let n = taken.entry(key).or_default();
+            *n += 1;
+            format!("{stem} ({n}){ext}")
+        })
+        .collect()
+}
+
+/// Whether a path the clipboard lists for a paste isn't there: just a name (a virtual machine's
+/// tools list only that), or a path to nothing (#678). Background thread.
+fn absent(fs: &dyn arke_core::Fs, path: &Path) -> bool {
+    !path.is_absolute()
+        || fs
+            .stat(path)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Runs `op`, a paste's copy or move, and keeps what the follow-up needs of it: what landed (to
+/// select), how to undo it, and the op itself. Background thread.
+fn run_pasted(
+    op: FileOp,
+    env: &JobEnv,
+    progress: &Arc<OpProgress>,
+    follow: &mut OpFollowUp,
+) -> Result<OpOutcome, ShellError> {
+    let (result, undo, handed_off, landed, lossy) = env.run(&op, progress);
+    if let Some(names) = landed {
+        follow.select = names;
+    }
+    follow.undo = undo;
+    follow.lossy = lossy;
+    follow.op = Some(Box::new(op));
+    follow.handed_off = handed_off;
+    result
+}
+
+/// Pastes files the clipboard lists that aren't there into `dest` (#678), a virtual machine's.
+/// Outside it (on the host, of files copied inside), the clipboard's data object goes to the copy
+/// engine ([`JobEnv::run_clipboard_object`]), which makes VMware's tools bring them over. Inside
+/// it, the engine fails before copying anything: there the tools bring them over only for the
+/// shell's own copy ([`crate::platform::sys::bring_over_files`]), and Arke then copies them from
+/// where they came like any paste. The listed names are what to select afterwards. Background
+/// thread.
+fn paste_not_there(
+    paths: &[PathBuf],
+    dest: &Path,
+    env: &JobEnv,
+    progress: &Arc<OpProgress>,
+    follow: &mut OpFollowUp,
+) -> Result<OpOutcome, ShellError> {
+    log::info!(
+        "paste: {} listed, not there; the clipboard's data object goes to the copy engine",
+        paths.len()
+    );
+    follow.pasting(paths);
+    let _ole = crate::platform::sys::clipboard_thread();
+    let (result, undo) = env.run_clipboard_object(dest, progress);
+    let error = match (result, undo) {
+        (Err(error), None) => error,
+        (result, undo) => {
+            follow.undo = undo;
+            return result;
+        }
+    };
+    log::info!(
+        "paste: the copy engine copied nothing ({error}); the shell's copy brings them over"
+    );
+    let started = std::time::Instant::now();
+    match crate::platform::sys::bring_over_files(paths, dest, progress)? {
+        crate::shell::BroughtOver::Cancelled => Ok(OpOutcome::Cancelled),
+        crate::shell::BroughtOver::Copied => Ok(OpOutcome::Done),
+        crate::shell::BroughtOver::Here(sources) => {
+            log::info!(
+                "paste: {} brought over in {:?}; copied from there",
+                sources.len(),
+                started.elapsed()
+            );
+            // The bytes brought over were shown as they came; the copy counts its own, and its
+            // speed and time left are its own too.
+            progress
+                .bytes
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            progress
+                .restart
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let op = FileOp::Copy {
+                sources,
+                dest: dest.to_path_buf(),
+            };
+            run_pasted(op, env, progress, follow)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// #678: a bare name, or a path to nothing, is a file not there; a file that is there isn't.
     #[test]
+    fn a_listed_file_not_there_is_absent() {
+        let fs = arke_core::fs::RealFs;
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here.txt");
+        std::fs::write(&here, "x").unwrap();
+        assert!(!absent(&fs, &here));
+        assert!(absent(&fs, &dir.path().join("gone.txt")));
+        assert!(absent(&fs, Path::new("folder-test")), "just a name");
+        assert!(absent(&fs, Path::new("file-test.bin")));
+    }
+
+    /// Checked against File Explorer on Windows 11 (#1173): a.txt, b.docx and c.png renamed to
+    /// "x" become x.txt, x.docx and x.png; a.txt, b.docx, c.txt and d.png become x (1).txt,
+    /// x (1).docx, x (2).txt and x (1).png.
+    #[test]
+    fn several_items_are_named_as_file_explorer_names_them() {
+        assert_eq!(
+            batch_names("x", &[".txt", ".docx", ".png"]),
+            ["x.txt", "x.docx", "x.png"]
+        );
+        assert_eq!(
+            batch_names("x", &[".txt", ".docx", ".txt", ".png"]),
+            ["x (1).txt", "x (1).docx", "x (2).txt", "x (1).png"]
+        );
+        // The same extension in another case, and a folder with a file without one, would clash.
+        assert_eq!(
+            batch_names("x", &[".TXT", ".txt"]),
+            ["x (1).TXT", "x (2).txt"]
+        );
+        assert_eq!(batch_names("x", &["", ""]), ["x (1)", "x (2)"]);
+        assert_eq!(batch_names("x", &["", ".jpg"]), ["x", "x.jpg"]);
+    }
+
+    #[test]
+    #[cfg_attr(not(windows), ignore = "Windows drive letters")]
     fn the_recycle_bin_is_asked_about_once_per_drive() {
         let asked = std::cell::RefCell::new(Vec::new());
         let has_bin = |p: &Path| {
@@ -2745,26 +3662,23 @@ mod tests {
 
     #[test]
     fn copies_pair_with_their_sources_in_order_or_by_name() {
-        let sources = [PathBuf::from(r"C:\a\x.txt"), PathBuf::from(r"C:\a\y")];
+        let a = Path::new("a");
+        let sources = [a.join("x.txt"), a.join("y")];
         // Renamed on collision: order decides.
-        let renamed = [
-            PathBuf::from(r"C:\a\x - Copy.txt"),
-            PathBuf::from(r"C:\a\y - Copy"),
-        ];
+        let renamed = [a.join("x - Copy.txt"), a.join("y - Copy")];
         assert_eq!(
-            pair_copies(&sources, Path::new(r"C:\a"), &renamed),
+            pair_copies(&sources, a, &renamed),
             [
                 (sources[0].clone(), Some(renamed[0].clone())),
                 (sources[1].clone(), Some(renamed[1].clone())),
             ]
         );
         // Cancelled after the first, with a nested item reported too: by name.
-        let partial = [
-            PathBuf::from(r"D:\b\X.TXT"),
-            PathBuf::from(r"D:\b\X.TXT\inner"),
-        ];
+        let b = Path::new("b");
+        let partial = [b.join("X.TXT"), b.join("X.TXT").join("inner")];
+        let b_slash = format!("b{}", std::path::MAIN_SEPARATOR);
         assert_eq!(
-            pair_copies(&sources, Path::new(r"D:\b\"), &partial),
+            pair_copies(&sources, Path::new(&b_slash), &partial),
             [
                 (sources[0].clone(), Some(partial[0].clone())),
                 (sources[1].clone(), None),
@@ -2781,39 +3695,36 @@ mod tests {
     #[test]
     fn retry_and_removed_items_after_a_partial_delete() {
         use arke_core::failure::FailReason;
-        let paths: Vec<PathBuf> = [r"C:\t\a.txt", r"C:\t\dir", r"C:\t\ok.txt", r"C:\t\x."]
-            .into_iter()
-            .map(PathBuf::from)
-            .collect();
+        let t =
+            |rel: &str| -> PathBuf { rel.split('/').fold(PathBuf::from("t"), |p, n| p.join(n)) };
+        let at = |rel: &str| t(rel).to_string_lossy().into_owned();
+        let paths: Vec<PathBuf> = ["a.txt", "dir", "ok.txt", "x."].map(t).to_vec();
         let op = FileOp::Delete {
             paths: paths.clone(),
             recycle: true,
         };
         let partial = || ShellError::Items {
             failed: vec![
-                failure(r"C:\t\a.txt", FailReason::InUse),
-                failure(r"C:\t\dir\inner\held.txt", FailReason::AccessDenied),
-                failure(r"C:\t\x.", FailReason::BadName),
+                failure(&at("a.txt"), FailReason::InUse),
+                failure(&at("dir/inner/held.txt"), FailReason::AccessDenied),
+                failure(&at("x."), FailReason::BadName),
             ],
         };
         assert_eq!(
             retry_of(&op, &partial()),
             Some(FileOp::Delete {
-                paths: vec![PathBuf::from(r"C:\t\a.txt"), PathBuf::from(r"C:\t\dir")],
+                paths: vec![t("a.txt"), t("dir")],
                 recycle: true,
             })
         );
         // A name the Recycle Bin can't take fails the same way every time.
         let names_only = ShellError::Items {
-            failed: vec![failure(r"C:\t\x.", FailReason::BadName)],
+            failed: vec![failure(&at("x."), FailReason::BadName)],
         };
         assert_eq!(retry_of(&op, &names_only), None);
         assert_eq!(retry_of(&op, &ShellError::Unsupported), None);
 
-        assert_eq!(
-            removed_paths(&op, &Err(partial())),
-            [PathBuf::from(r"C:\t\ok.txt")]
-        );
+        assert_eq!(removed_paths(&op, &Err(partial())), [t("ok.txt")]);
         assert_eq!(removed_paths(&op, &Ok(OpOutcome::Done)), paths);
         assert!(removed_paths(&op, &Ok(OpOutcome::Cancelled)).is_empty());
     }
@@ -2824,7 +3735,8 @@ mod tests {
     fn failure_reports_name_the_items_and_say_what_to_do() {
         use crate::shell::{Holder, items_failed};
         use arke_core::failure::FailReason;
-        let mut held = failure(r"C:\t\report.docx", FailReason::InUse);
+        let at = |name: &str| Path::new("t").join(name).to_string_lossy().into_owned();
+        let mut held = failure(&at("report.docx"), FailReason::InUse);
         held.holders = vec![
             Holder {
                 app: "Microsoft Word".into(),
@@ -2857,12 +3769,12 @@ mod tests {
             )
         );
 
-        let denied = failure(r"C:\t\secret.txt", FailReason::AccessDenied);
+        let denied = failure(&at("secret.txt"), FailReason::AccessDenied);
         assert_eq!(
             crate::shell::failure_text(&denied),
             t!("fail.access_denied", name = "secret.txt")
         );
-        let other = failure(r"C:\t\odd.bin", FailReason::Other);
+        let other = failure(&at("odd.bin"), FailReason::Other);
         assert_eq!(
             crate::shell::failure_text(&other),
             t!("error.path", path = "odd.bin", error = "Some reason")
@@ -2870,8 +3782,8 @@ mod tests {
         let many = [
             denied,
             other,
-            failure(r"C:\t\long", FailReason::PathTooLong),
-            failure(r"C:\t\fourth", FailReason::DiskFull),
+            failure(&at("long"), FailReason::PathTooLong),
+            failure(&at("fourth"), FailReason::DiskFull),
         ];
         let text = items_failed(&many);
         assert!(text.contains("secret.txt") && text.contains("odd.bin") && text.contains("long"));
@@ -2889,15 +3801,19 @@ mod tests {
     fn failures_inside_a_folder_read_as_a_summary() {
         use crate::shell::{failures_summary, items_failed_in};
         use arke_core::failure::FailReason;
+        let cache = Path::new("u").join(".cache");
         let hashed = |i: usize| {
-            failure(
-                &format!(r"C:\u\.cache\models\{i:04}a1b2c3d4e5f60718.bin"),
-                FailReason::AccessDenied,
-            )
+            let file = cache
+                .join("models")
+                .join(format!("{i:04}a1b2c3d4e5f60718.bin"));
+            failure(&file.to_string_lossy(), FailReason::AccessDenied)
         };
         let mut failed: Vec<_> = (0..40).map(hashed).collect();
-        failed.push(failure(r"C:\u\.cache\x.txt", FailReason::InUse));
-        let roots = [PathBuf::from(r"C:\u\.cache"), PathBuf::from(r"C:\u\other")];
+        failed.push(failure(
+            &cache.join("x.txt").to_string_lossy(),
+            FailReason::InUse,
+        ));
+        let roots = [cache.clone(), Path::new("u").join("other")];
         let summary = failures_summary(&failed, &roots);
         assert_eq!(summary.count, 41);
         assert_eq!(summary.reason, FailReason::AccessDenied);
@@ -2940,22 +3856,23 @@ mod tests {
         ] {
             assert!(!is_internal_name(plain), "{plain}");
         }
+        let at = |name: &str| Path::new("t").join(name).to_string_lossy().into_owned();
         let failed = [
-            failure(r"C:\t\$R1A2B3C.txt", FailReason::InUse),
-            failure(r"C:\t\a.txt", FailReason::AccessDenied),
-            failure(r"C:\t\b.txt", FailReason::AccessDenied),
-            failure(r"C:\t\a.txt", FailReason::AccessDenied),
-            failure(r"C:\t\c.txt", FailReason::InUse),
-            failure(r"C:\t\d.txt", FailReason::Gone),
-            failure(r"C:\t\e.txt", FailReason::Gone),
+            failure(&at("$R1A2B3C.txt"), FailReason::InUse),
+            failure(&at("a.txt"), FailReason::AccessDenied),
+            failure(&at("b.txt"), FailReason::AccessDenied),
+            failure(&at("a.txt"), FailReason::AccessDenied),
+            failure(&at("c.txt"), FailReason::InUse),
+            failure(&at("d.txt"), FailReason::Gone),
+            failure(&at("e.txt"), FailReason::Gone),
         ];
         let summary = failures_summary(&failed, &[]);
         assert_eq!(summary.count, 7);
         // Three denied, two in use, two gone.
         assert_eq!(summary.reason, FailReason::AccessDenied);
         let tie = [
-            failure(r"C:\t\p.txt", FailReason::InUse),
-            failure(r"C:\t\q.txt", FailReason::Gone),
+            failure(&at("p.txt"), FailReason::InUse),
+            failure(&at("q.txt"), FailReason::Gone),
         ];
         assert_eq!(failures_summary(&tie, &[]).reason, FailReason::InUse);
         assert_eq!(summary.names, ["a.txt", "b.txt", "c.txt"]);
@@ -2972,6 +3889,41 @@ mod tests {
         }
     }
 
+    /// What a copy selects once it is done: for an item copied beside itself the copy the system
+    /// named, when the copy reported it; the others' own names.
+    #[test]
+    fn a_copy_beside_itself_lands_under_its_new_name() {
+        let s = Path::new("s");
+        let (a, b) = (s.join("a.txt"), Path::new("d").join("b.txt"));
+        let op = SettledOp {
+            items: vec![
+                Placed {
+                    source: a.clone(),
+                    folder: s.to_path_buf(),
+                    landing: Landing::Duplicate,
+                },
+                Placed {
+                    source: b.clone(),
+                    folder: s.to_path_buf(),
+                    landing: Landing::Free,
+                },
+            ],
+            ..SettledOp::plain(FileOp::Copy {
+                sources: vec![a, b],
+                dest: s.to_path_buf(),
+            })
+        };
+        let created = [s.join("a - Copy.txt"), s.join("b.txt")];
+        let names = |created: &[PathBuf]| -> Vec<String> {
+            landed(&op, created)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(names(&created), ["a - Copy.txt", "b.txt"]);
+        assert_eq!(names(&[]), ["b.txt"]);
+    }
+
     /// Items that failed only for properties the destination can't keep (#613) run again where
     /// they were going, without those properties: one the operation was handed as it was placed
     /// (under its Keep both name), one inside a folder it moved into that folder's place at the
@@ -2979,6 +3931,7 @@ mod tests {
     /// itself. The source folders the move leaves empty go, deepest first. Other failures, and
     /// items whose place the system named (inside a copy beside itself), are not run again.
     #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
     fn items_that_lost_properties_run_again_where_they_were_going() {
         use arke_core::failure::FailReason;
         let moved = SettledOp {

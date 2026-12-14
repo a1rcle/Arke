@@ -129,7 +129,8 @@ impl Properties {
         cx.notify();
     }
 
-    /// Windows' "Choose another app" dialog; afterwards the name is read again.
+    /// Windows' "Choose another app" dialog (opens the file with the pick); afterwards the name
+    /// is read again.
     pub(super) fn change_app(&mut self, window: &Window) {
         let Some(row) = self.single() else {
             return;
@@ -141,6 +142,25 @@ impl Properties {
         spawn_thread("properties-open-with", move || {
             let result = shell
                 .choose_app(&path, owner)
+                .map(|()| shell.default_app(&path))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::App(result));
+        });
+    }
+
+    /// "Change...": Windows' chooser for the default app of this file type, which opens nothing;
+    /// afterwards the name is read again.
+    pub(super) fn change_default_app(&mut self, window: &Window) {
+        let Some(row) = self.single() else {
+            return;
+        };
+        let path = row.path.clone();
+        let shell = Arc::clone(&self.services.shell);
+        let tx = self.tx.clone();
+        let owner = Explorer::owner_from(window);
+        spawn_thread("properties-default-app", move || {
+            let result = shell
+                .set_default_app(&path, owner)
                 .map(|()| shell.default_app(&path))
                 .map_err(|e| e.to_string());
             let _ = tx.send(Msg::App(result));

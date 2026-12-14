@@ -1,0 +1,368 @@
+Draw shared video frames: on Linux and FreeBSD, the surfaces of a scene (gpui-pre's
+`SharedFrames`) are uploaded into an R8 luma and an RG8 chroma texture per surface, kept while
+it is drawn and written again only for a new frame, and drawn with the surfaces pipeline;
+`SurfaceParams` carries the frame's YCbCr to RGB matrix (BT.601, BT.709 or BT.2020, limited or
+full range), which the shader used to hard-code.
+
+diff --git a/src/shaders.wgsl b/src/shaders.wgsl
+index 8dd2d02232995c162ac8d4bed05016368cccefda..748ac250be60b75626c470296a485bc767777c8c 100644
+--- a/src/shaders.wgsl
++++ b/src/shaders.wgsl
+@@ -1465,6 +1465,8 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+ struct SurfaceParams {
+     bounds: Bounds,
+     content_mask: Bounds,
++    // Arke: the frame's own conversion (its matrix and range), offsets in the last column.
++    ycbcr_to_rgb: mat4x4<f32>,
+ }
+ 
+ @group(1) @binding(0) var<uniform> surface_locals: SurfaceParams;
+@@ -1472,13 +1474,6 @@ struct SurfaceParams {
+ @group(1) @binding(2) var t_cb_cr: texture_2d<f32>;
+ @group(1) @binding(3) var s_surface: sampler;
+ 
+-const ycbcr_to_RGB = mat4x4<f32>(
+-    vec4<f32>( 1.0000f,  1.0000f,  1.0000f, 0.0),
+-    vec4<f32>( 0.0000f, -0.3441f,  1.7720f, 0.0),
+-    vec4<f32>( 1.4020f, -0.7141f,  0.0000f, 0.0),
+-    vec4<f32>(-0.7010f,  0.5291f, -0.8860f, 1.0),
+-);
+-
+ struct SurfaceVarying {
+     @builtin(position) position: vec4<f32>,
+     @location(0) texture_position: vec2<f32>,
+@@ -1503,5 +1498,5 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
+         textureSampleLevel(t_cb_cr, s_surface, input.texture_position, 0.0).rg,
+         1.0);
+ 
+-    return ycbcr_to_RGB * y_cb_cr;
++    return saturate(surface_locals.ycbcr_to_rgb * y_cb_cr);
+ }
+diff --git a/src/wgpu_renderer.rs b/src/wgpu_renderer.rs
+index 17bffa7544046bbf7a5583b83d7e94347f1c3ce6..8300f800ac8df41e725084f088b82a21d89c2002 100644
+--- a/src/wgpu_renderer.rs
++++ b/src/wgpu_renderer.rs
+@@ -96,6 +96,156 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
+ struct SurfaceParams {
+     bounds: PodBounds,
+     content_mask: PodBounds,
++    /// Arke: the frame's YCbCr to RGB conversion, column by column ([`ycbcr_to_rgb`]).
++    ycbcr_to_rgb: [[f32; 4]; 4],
++}
++
++/// Arke: the conversion from a frame's YCbCr (each 0 to 1, as sampled) to RGB, as the columns of
++/// the matrix the surface shader multiplies `(y, cb, cr, 1)` with: the matrix's coefficients, and
++/// video's 16 to 235 range (chroma 16 to 240) stretched unless the frame uses the full range.
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++fn ycbcr_to_rgb(matrix: gpui::YCbCrMatrix, full_range: bool) -> [[f32; 4]; 4] {
++    let (kr, kb) = match matrix {
++        gpui::YCbCrMatrix::Bt601 => (0.299, 0.114),
++        gpui::YCbCrMatrix::Bt709 => (0.2126, 0.0722),
++        gpui::YCbCrMatrix::Bt2020 => (0.2627, 0.0593),
++    };
++    let kg = 1.0 - kr - kb;
++    let (y_scale, y_offset, c_scale) = if full_range {
++        (1.0, 0.0, 1.0)
++    } else {
++        (255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0)
++    };
++    let c_offset = 128.0 / 255.0;
++    let r_cr = 2.0 * (1.0 - kr) * c_scale;
++    let g_cb = -2.0 * kb * (1.0 - kb) / kg * c_scale;
++    let g_cr = -2.0 * kr * (1.0 - kr) / kg * c_scale;
++    let b_cb = 2.0 * (1.0 - kb) * c_scale;
++    let base = -y_scale * y_offset;
++    [
++        [y_scale, y_scale, y_scale, 0.0],
++        [0.0, g_cb, b_cb, 0.0],
++        [r_cr, g_cr, 0.0, 0.0],
++        [
++            base - r_cr * c_offset,
++            base - (g_cb + g_cr) * c_offset,
++            base - b_cb * c_offset,
++            1.0,
++        ],
++    ]
++}
++
++/// Arke: the textures a [`gpui::SharedFrames`] is drawn from, kept while frames of its id are
++/// drawn, and copied into only when a new frame comes.
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++struct SurfaceTextures {
++    width: u32,
++    height: u32,
++    y: wgpu::Texture,
++    cb_cr: wgpu::Texture,
++    y_view: wgpu::TextureView,
++    cb_cr_view: wgpu::TextureView,
++    /// The serial of the frame they hold; `None` until one is copied in.
++    serial: Option<u64>,
++    /// That frame's conversion to RGB.
++    ycbcr_to_rgb: [[f32; 4]; 4],
++    /// A uniform buffer for each time the frames are drawn in a scene, kept from scene to scene.
++    params: Vec<wgpu::Buffer>,
++}
++
++#[cfg(any(target_os = "linux", target_os = "freebsd"))]
++impl SurfaceTextures {
++    fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
++        let texture = |label, format, width, height| {
++            device.create_texture(&wgpu::TextureDescriptor {
++                label: Some(label),
++                size: wgpu::Extent3d {
++                    width,
++                    height,
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format,
++                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++                view_formats: &[],
++            })
++        };
++        let y = texture("surface_y", wgpu::TextureFormat::R8Unorm, width, height);
++        let cb_cr = texture(
++            "surface_cb_cr",
++            wgpu::TextureFormat::Rg8Unorm,
++            width.div_ceil(2),
++            height.div_ceil(2),
++        );
++        Self {
++            width,
++            height,
++            y_view: y.create_view(&wgpu::TextureViewDescriptor::default()),
++            cb_cr_view: cb_cr.create_view(&wgpu::TextureViewDescriptor::default()),
++            y,
++            cb_cr,
++            serial: None,
++            ycbcr_to_rgb: ycbcr_to_rgb(gpui::YCbCrMatrix::Bt709, false),
++            params: Vec::new(),
++        }
++    }
++
++    /// Copies `frame` in, unless they hold it already. False when its planes are too small for
++    /// its size, which nothing is copied of.
++    fn upload(&mut self, queue: &wgpu::Queue, frame: &gpui::Nv12Frame<'_>) -> bool {
++        if self.serial == Some(frame.serial) {
++            return true;
++        }
++        let (width, height) = (frame.width, frame.height);
++        let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
++        // The last row needn't be padded to the stride.
++        let fits = |plane: &[u8], stride: u32, row: u32, rows: u32| {
++            stride >= row
++                && plane.len() as u64
++                    >= u64::from(stride) * u64::from(rows.saturating_sub(1)) + u64::from(row)
++        };
++        if width != self.width
++            || height != self.height
++            || !fits(frame.y, frame.y_stride, width, height)
++            || !fits(frame.cb_cr, frame.cb_cr_stride, 2 * chroma_width, chroma_height)
++        {
++            return false;
++        }
++        let copy = |texture: &wgpu::Texture, data: &[u8], stride: u32, width, height| {
++            queue.write_texture(
++                wgpu::TexelCopyTextureInfo {
++                    texture,
++                    mip_level: 0,
++                    origin: wgpu::Origin3d::ZERO,
++                    aspect: wgpu::TextureAspect::All,
++                },
++                data,
++                wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(stride),
++                    rows_per_image: Some(height),
++                },
++                wgpu::Extent3d {
++                    width,
++                    height,
++                    depth_or_array_layers: 1,
++                },
++            );
++        };
++        copy(&self.y, frame.y, frame.y_stride, width, height);
++        copy(
++            &self.cb_cr,
++            frame.cb_cr,
++            frame.cb_cr_stride,
++            chroma_width,
++            chroma_height,
++        );
++        self.serial = Some(frame.serial);
++        self.ycbcr_to_rgb = ycbcr_to_rgb(frame.matrix, frame.full_range);
++        true
++    }
+ }
+ 
+ #[repr(C)]
+@@ -263,6 +413,13 @@ struct WgpuResources {
+     globals_buffer: wgpu::Buffer,
+     globals_bind_group: wgpu::BindGroup,
+     instance_data: InstanceData,
++    /// Arke: the textures of the shared frames the last scene drew, by their id.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    surface_textures: FxHashMap<u64, SurfaceTextures>,
++    /// Arke: what each of the scene's surfaces is drawn with, in `Scene::surfaces`' order
++    /// (`None`: nothing to draw yet).
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    surface_bind_groups: Vec<Option<wgpu::BindGroup>>,
+ }
+ 
+ struct CachedTextureBindGroup {
+@@ -1346,6 +1503,10 @@ impl WgpuRendererCore {
+                 globals_buffer,
+                 globals_bind_group,
+                 instance_data,
++                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++                surface_textures: FxHashMap::default(),
++                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++                surface_bind_groups: Vec::new(),
+             },
+             atlas,
+             gamma_offset,
+@@ -1473,6 +1634,8 @@ impl WgpuRendererCore {
+             bytemuck::bytes_of(&globals),
+         );
+         self.prepare_texture_bind_groups(scene);
++        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++        self.prepare_surfaces(scene);
+         self.ensure_depth_texture(size);
+         let depth_view = &self
+             .depth_texture
+@@ -1611,8 +1774,23 @@ impl WgpuRendererCore {
+                             &mut pass,
+                         )?;
+                     }
++                    // Arke: shared frames (Linux), with what `prepare_surfaces` made for them.
++                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++                    PrimitiveBatch::Surfaces(range) => {
++                        let resources = self.resources();
++                        for index in range {
++                            if let Some(Some(bind_group)) =
++                                resources.surface_bind_groups.get(index)
++                            {
++                                pass.set_pipeline(&resources.pipelines.surfaces);
++                                pass.set_bind_group(1, bind_group, &[]);
++                                pass.draw(0..4, 0..1);
++                            }
++                        }
++                    }
+                     // Surfaces are macOS-only for video playback and are not
+                     // implemented by the WGPU renderer.
++                    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                     // Native views are only composited by the Metal renderer.
+                     PrimitiveBatch::NativeViews(_) => {}
+@@ -1772,6 +1950,108 @@ impl WgpuRendererCore {
+         }
+     }
+ 
++    /// Arke: copies the newest frame of each of the scene's shared frames into its textures
++    /// (made, or made again at a new size, as needed) and makes what each surface is drawn with.
++    /// Textures of frames the scene no longer draws are let go.
++    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
++    fn prepare_surfaces(&mut self, scene: &Scene) {
++        let max = self.max_texture_size;
++        let resources = &mut self.resources;
++        resources.surface_bind_groups.clear();
++        let mut drawn = SmallVec::<[(u64, usize); 2]>::new();
++        for surface in &scene.surfaces {
++            let frames = &surface.frames;
++            let times = match drawn.iter_mut().find(|(id, _)| *id == frames.id) {
++                Some((_, times)) => {
++                    *times += 1;
++                    *times - 1
++                }
++                None => {
++                    drawn.push((frames.id, 1));
++                    0
++                }
++            };
++            if times == 0 {
++                let device = &resources.device;
++                let queue = &resources.queue;
++                let textures = &mut resources.surface_textures;
++                frames.source.read(&mut |frame| {
++                    if frame.width == 0
++                        || frame.height == 0
++                        || frame.width > max
++                        || frame.height > max
++                    {
++                        return;
++                    }
++                    let entry = textures
++                        .entry(frames.id)
++                        .or_insert_with(|| SurfaceTextures::new(device, frame.width, frame.height));
++                    if (entry.width, entry.height) != (frame.width, frame.height) {
++                        let params = std::mem::take(&mut entry.params);
++                        *entry = SurfaceTextures::new(device, frame.width, frame.height);
++                        entry.params = params;
++                    }
++                    entry.upload(queue, frame);
++                });
++            }
++            let Some(textures) = resources.surface_textures.get_mut(&frames.id) else {
++                resources.surface_bind_groups.push(None);
++                continue;
++            };
++            if textures.serial.is_none() {
++                resources.surface_bind_groups.push(None);
++                continue;
++            }
++            while textures.params.len() <= times {
++                textures
++                    .params
++                    .push(resources.device.create_buffer(&wgpu::BufferDescriptor {
++                        label: Some("surface_params"),
++                        size: std::mem::size_of::<SurfaceParams>() as u64,
++                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++                        mapped_at_creation: false,
++                    }));
++            }
++            let params = SurfaceParams {
++                bounds: surface.bounds.into(),
++                content_mask: surface.content_mask.bounds.into(),
++                ycbcr_to_rgb: textures.ycbcr_to_rgb,
++            };
++            let buffer = &textures.params[times];
++            resources
++                .queue
++                .write_buffer(buffer, 0, bytemuck::bytes_of(&params));
++            let bind_group = resources
++                .device
++                .create_bind_group(&wgpu::BindGroupDescriptor {
++                    label: Some("surface_bind_group"),
++                    layout: &resources.bind_group_layouts.surfaces,
++                    entries: &[
++                        wgpu::BindGroupEntry {
++                            binding: 0,
++                            resource: buffer.as_entire_binding(),
++                        },
++                        wgpu::BindGroupEntry {
++                            binding: 1,
++                            resource: wgpu::BindingResource::TextureView(&textures.y_view),
++                        },
++                        wgpu::BindGroupEntry {
++                            binding: 2,
++                            resource: wgpu::BindingResource::TextureView(&textures.cb_cr_view),
++                        },
++                        wgpu::BindGroupEntry {
++                            binding: 3,
++                            resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
++                        },
++                    ],
++                });
++            resources.surface_bind_groups.push(Some(bind_group));
++        }
++        resources
++            .surface_textures
++            .retain(|id, _| drawn.iter().any(|(drawn, _)| drawn == id));
++    }
++
+     fn draw_instances(
+         &self,
+         instances: &InstanceBinding,

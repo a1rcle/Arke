@@ -6,6 +6,14 @@
 //! closes every watcher on that drive and waits until their handles are gone. If the request is
 //! cancelled, [`rearm_volume`] opens them again and asks each owner to rescan, since changes made
 //! in between were missed. The owners keep their [`WatchGuard`] the whole time and never notice.
+//!
+//! An open handle also makes Windows refuse to move, rename or delete any folder holding it, even
+//! one that shares delete as these do (#1131: a tab still showing `Projects\FolderA\dev` kept
+//! `FolderA` from being moved, "in use", 0x80270027). So before Arke moves, renames or deletes
+//! items, the file operation [`hold`]s them: every watch on them or inside them is closed the same
+//! way, and new ones there wait, until the operation ends. Then each opens again where its folder
+//! still is (an operation that failed or was cancelled) and its owner rescans; a folder that went
+//! elsewhere is followed by its owner, which watches it at its new place.
 
 use std::collections::HashSet;
 use std::io;
@@ -27,6 +35,8 @@ pub type RescanFn = Box<dyn Fn() + Send + Sync>;
 
 struct Slot {
     volume: Option<String>,
+    /// The watched folder ([`crate::path::key`]), for [`Registry::hold`].
+    key: String,
     arm: ArmFn,
     rescan: RescanFn,
     armed: Mutex<Option<Box<dyn Armed>>>,
@@ -44,28 +54,49 @@ impl Drop for WatchGuard {
     }
 }
 
+/// Keeps the watches on some folders and inside them closed ([`Registry::hold`]); dropping it
+/// opens them again where their folders still are.
+#[must_use = "dropping it opens the watches again at once"]
+pub struct Hold<'a> {
+    registry: &'a Registry,
+    /// The folders held ([`crate::path::key`]).
+    keys: Vec<String>,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        self.registry.unhold(&self.keys);
+    }
+}
+
 /// Watches by volume. One per process ([`registry`]); tests make their own.
 #[derive(Default)]
 pub struct Registry {
     slots: Mutex<Vec<Weak<Slot>>>,
     /// Volumes whose watchers are closed until [`Registry::rearm`] or [`Registry::forget`].
     released: Mutex<HashSet<String>>,
+    /// Folders ([`crate::path::key`]) whose watches, and those inside them, are closed while a
+    /// [`Hold`] lasts: one entry per folder of each hold, so holds that overlap each keep theirs.
+    held: Mutex<Vec<String>>,
 }
 
 impl Registry {
-    /// Registers a watch on `path` and opens it, unless its volume is released right now (then it
-    /// opens when the volume is rearmed).
+    /// Registers a watch on `path` and opens it, unless its volume is released or its folder held
+    /// right now (then it opens when the volume is rearmed or the hold ends).
     ///
     /// # Errors
     /// Whatever `arm` returns when opening fails.
     pub fn watch(&self, path: &Path, arm: ArmFn, rescan: RescanFn) -> io::Result<WatchGuard> {
         let volume = volume_key(path);
-        let held = volume
+        let key = crate::path::key(path);
+        let closed = volume
             .as_ref()
-            .is_some_and(|v| self.released.lock().contains(v));
-        let armed = if held { None } else { Some(arm()?) };
+            .is_some_and(|v| self.released.lock().contains(v))
+            || self.is_held(&key);
+        let armed = if closed { None } else { Some(arm()?) };
         let slot = Arc::new(Slot {
             volume,
+            key,
             arm,
             rescan,
             armed: Mutex::new(armed),
@@ -74,6 +105,14 @@ impl Registry {
         slots.retain(|s| s.strong_count() > 0);
         slots.push(Arc::downgrade(&slot));
         drop(slots);
+        // A hold that began while this opened didn't see it: closed here instead, and opened with
+        // the others when the hold ends.
+        if self.is_held(&slot.key) {
+            let armed = slot.armed.lock().take();
+            if let Some(armed) = armed {
+                armed.close();
+            }
+        }
         Ok(WatchGuard { slot })
     }
 
@@ -84,6 +123,114 @@ impl Registry {
             .filter_map(Weak::upgrade)
             .filter(|s| s.volume.as_deref() == Some(volume))
             .collect()
+    }
+
+    /// The watches on any of the folders `keys` ([`crate::path::key`]) or inside one.
+    fn inside(&self, keys: &[String]) -> Vec<Arc<Slot>> {
+        self.slots
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|s| keys.iter().any(|k| crate::path::key_within(&s.key, k)))
+            .collect()
+    }
+
+    /// Whether the folder `key` is held right now: it, or a folder holding it, is in a [`Hold`].
+    fn is_held(&self, key: &str) -> bool {
+        self.held
+            .lock()
+            .iter()
+            .any(|held| crate::path::key_within(key, held))
+    }
+
+    /// Whether `slot` has to stay closed: its volume is released or its folder held.
+    fn keeps_closed(&self, slot: &Slot) -> bool {
+        slot.volume
+            .as_ref()
+            .is_some_and(|v| self.released.lock().contains(v))
+            || self.is_held(&slot.key)
+    }
+
+    /// Opens `slot` again and asks its owner to rescan (changes were missed while it was closed),
+    /// unless it is open already or has to stay closed. A release or hold that came while it
+    /// opened closes it again (it opens with the others when that ends). Returns whether it opened.
+    ///
+    /// # Errors
+    /// Whatever its `arm` returns: the folder is gone, say. Then it stays closed.
+    fn reopen(&self, slot: &Slot) -> io::Result<bool> {
+        if self.keeps_closed(slot) {
+            return Ok(false);
+        }
+        let mut armed = slot.armed.lock();
+        if armed.is_some() {
+            return Ok(false);
+        }
+        *armed = Some((slot.arm)()?);
+        drop(armed);
+        if self.keeps_closed(slot) {
+            let armed = slot.armed.lock().take();
+            if let Some(armed) = armed {
+                armed.close();
+            }
+            return Ok(false);
+        }
+        (slot.rescan)();
+        Ok(true)
+    }
+
+    /// Closes every watch on any of `paths` or inside one and waits until their handles are
+    /// released; new watches there stay closed too. When the returned [`Hold`] drops, each opens
+    /// again where its folder still is, and its owner rescans. For a file operation about to move,
+    /// rename or delete `paths` (#1131). Costs a look through the watches when none is there.
+    /// Background threads: closing waits for the handles (2 s at most each).
+    pub fn hold<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> Hold<'_> {
+        let keys: Vec<String> = paths.into_iter().map(crate::path::key).collect();
+        if keys.is_empty() {
+            return Hold {
+                registry: self,
+                keys,
+            };
+        }
+        self.held.lock().extend(keys.iter().cloned());
+        let mut closed = 0;
+        for slot in self.inside(&keys) {
+            let armed = slot.armed.lock().take();
+            if let Some(armed) = armed {
+                armed.close();
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            log::info!(
+                "closed {closed} folder watches inside {} items moved, renamed or deleted",
+                keys.len()
+            );
+        }
+        Hold {
+            registry: self,
+            keys,
+        }
+    }
+
+    /// A [`Hold`] of the folders `keys` ended: the watches inside them that no other hold or
+    /// release keeps closed open again where their folders still are.
+    fn unhold(&self, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut held = self.held.lock();
+        for key in keys {
+            if let Some(ix) = held.iter().position(|k| k == key) {
+                held.swap_remove(ix);
+            }
+        }
+        drop(held);
+        for slot in self.inside(keys) {
+            // A folder that is gone (moved, deleted) isn't watched there: its owner follows it.
+            if let Err(err) = self.reopen(&slot) {
+                log::debug!("watch on {} not reopened: {err}", slot.key);
+            }
+        }
     }
 
     /// Closes every watch on `volume` (a [`volume_key`]) and waits until their handles are
@@ -102,24 +249,17 @@ impl Registry {
     }
 
     /// The removal or lock was cancelled: reopens the watches on `volume` and asks their owners to
-    /// rescan. Watches that can't be reopened stay closed. Returns how many reopened.
+    /// rescan. Watches that can't be reopened stay closed, and so do those a [`Hold`] keeps
+    /// closed (until it ends). Returns how many reopened.
     pub fn rearm(&self, volume: &str) -> usize {
         if !self.released.lock().remove(volume) {
             return 0;
         }
         let mut opened = 0;
         for slot in self.on_volume(volume) {
-            let mut armed = slot.armed.lock();
-            if armed.is_some() {
-                continue;
-            }
-            match (slot.arm)() {
-                Ok(watch) => {
-                    *armed = Some(watch);
-                    drop(armed);
-                    (slot.rescan)();
-                    opened += 1;
-                }
+            match self.reopen(&slot) {
+                Ok(true) => opened += 1,
+                Ok(false) => {}
                 Err(err) => log::info!("watch on {volume} not reopened: {err}"),
             }
         }
@@ -162,6 +302,12 @@ pub fn rearm_volume(root: &Path) -> usize {
     volume_key(root).map_or(0, |v| registry().rearm(&v))
 }
 
+/// [`Registry::hold`] on the process registry: before a file operation moves, renames or deletes
+/// `paths`.
+pub fn hold<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Hold<'static> {
+    registry().hold(paths)
+}
+
 /// [`Registry::forget`] on the process registry, for the drive holding `root`.
 pub fn forget_volume(root: &Path) {
     if let Some(v) = volume_key(root) {
@@ -192,13 +338,15 @@ pub fn volume_key(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct Counts {
         opened: AtomicUsize,
         closed: AtomicUsize,
         rescans: AtomicUsize,
+        /// The folder is gone: opening fails.
+        gone: AtomicBool,
     }
 
     struct Fake(Arc<Counts>);
@@ -215,6 +363,9 @@ mod tests {
             .watch(
                 Path::new(path),
                 Box::new(move || {
+                    if arm.gone.load(Ordering::SeqCst) {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
                     arm.opened.fetch_add(1, Ordering::SeqCst);
                     Ok(Box::new(Fake(Arc::clone(&arm))) as Box<dyn Armed>)
                 }),
@@ -226,6 +377,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows drive letters")]
     fn volume_keys_ignore_case_and_verbatim_prefixes() {
         assert_eq!(volume_key(Path::new(r"e:\photos")).as_deref(), Some("E:"));
         assert_eq!(
@@ -241,6 +393,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows drive letters")]
     fn releasing_a_volume_closes_only_its_watches_and_rearming_reopens_them() {
         let registry = Registry::default();
         let usb = Arc::new(Counts::default());
@@ -275,6 +428,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows drive letters")]
     fn watches_started_while_released_wait_for_rearm() {
         let registry = Registry::default();
         let counts = Arc::new(Counts::default());
@@ -286,6 +440,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows drive letters")]
     fn a_removed_volume_is_not_reopened_and_dropped_watches_are_gone() {
         let registry = Registry::default();
         let counts = Arc::new(Counts::default());
@@ -309,5 +464,86 @@ mod tests {
         let _fresh = watch(&registry, r"G:\c", &counts);
         assert_eq!(registry.open_on("G:"), 1);
         drop(kept);
+    }
+
+    /// #1131: moving `FolderA` closes the watches on it and inside it (`FolderA\dev`, in any case)
+    /// for the move, not those beside or above it (`FolderAB` only starts with its name). One
+    /// started meanwhile waits. When the hold ends, each opens again and its owner rescans.
+    #[cfg(windows)]
+    #[test]
+    fn holding_a_folder_closes_the_watches_inside_it_until_it_ends() {
+        let registry = Registry::default();
+        let inside = Arc::new(Counts::default());
+        let others = Arc::new(Counts::default());
+        let _folder = watch(&registry, r"C:\Projects\FolderA", &inside);
+        let _dev = watch(&registry, r"c:\projects\foldera\DEV", &inside);
+        let _parent = watch(&registry, r"C:\Projects", &others);
+        let _beside = watch(&registry, r"C:\Projects\FolderAB", &others);
+
+        let hold = registry.hold([Path::new(r"C:\Projects\FolderA\")]);
+        assert_eq!(inside.closed.load(Ordering::SeqCst), 2);
+        assert_eq!(others.closed.load(Ordering::SeqCst), 0);
+        assert_eq!(registry.open_on("C:"), 2);
+        let _new = watch(&registry, r"C:\Projects\FolderA\new", &inside);
+        assert_eq!(
+            inside.opened.load(Ordering::SeqCst),
+            2,
+            "waits for the hold"
+        );
+
+        drop(hold);
+        assert_eq!(registry.open_on("C:"), 5);
+        assert_eq!(inside.opened.load(Ordering::SeqCst), 5);
+        assert_eq!(inside.rescans.load(Ordering::SeqCst), 3);
+        assert_eq!(others.rescans.load(Ordering::SeqCst), 0, "never closed");
+
+        // Nothing watched inside: nothing to close or open.
+        drop(registry.hold([Path::new(r"C:\Elsewhere")]));
+        assert_eq!(registry.open_on("C:"), 5);
+        assert_eq!(inside.rescans.load(Ordering::SeqCst), 3);
+    }
+
+    /// A watch whose folder went away with the operation stays closed: its owner follows the
+    /// folder. Holds that overlap (an operation run in parts) each keep theirs closed.
+    #[cfg(windows)]
+    #[test]
+    fn a_moved_folder_is_not_watched_again_and_overlapping_holds_wait_for_each_other() {
+        let registry = Registry::default();
+        let counts = Arc::new(Counts::default());
+        let _dev = watch(&registry, r"C:\Projects\FolderA\dev", &counts);
+        let outer = registry.hold([Path::new(r"C:\Projects\FolderA")]);
+        let inner = registry.hold([Path::new(r"C:\Projects\FolderA\dev")]);
+        drop(inner);
+        assert_eq!(registry.open_on("C:"), 0, "the outer hold still lasts");
+        counts.gone.store(true, Ordering::SeqCst);
+        drop(outer);
+        assert_eq!(registry.open_on("C:"), 0);
+        assert_eq!(counts.rescans.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.opened.load(Ordering::SeqCst), 1);
+    }
+
+    /// A drive lock cancelled during an operation reopens the drive's watches, but not those the
+    /// operation holds: they open when it ends. A hold ending while the drive is released leaves
+    /// them to the drive's rearm.
+    #[cfg(windows)]
+    #[test]
+    fn a_hold_and_a_volume_release_each_keep_their_watches_closed() {
+        let registry = Registry::default();
+        let inside = Arc::new(Counts::default());
+        let other = Arc::new(Counts::default());
+        let _a = watch(&registry, r"E:\a\b", &inside);
+        let _c = watch(&registry, r"E:\c", &other);
+        registry.release("E:");
+        let move_of_a = registry.hold([Path::new(r"E:\a")]);
+        assert_eq!(registry.rearm("E:"), 1);
+        assert_eq!(registry.open_on("E:"), 1);
+        drop(move_of_a);
+        assert_eq!(registry.open_on("E:"), 2);
+        assert_eq!(inside.rescans.load(Ordering::SeqCst), 1);
+
+        registry.release("E:");
+        drop(registry.hold([Path::new(r"E:\a")]));
+        assert_eq!(registry.open_on("E:"), 0, "the drive is still released");
+        assert_eq!(registry.rearm("E:"), 2);
     }
 }

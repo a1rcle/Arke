@@ -5,8 +5,31 @@ pub(crate) use arke_platform::tray::TrayCommand;
 
 // Showing or hiding the icon, the menu's "Open folders in Arke" check mark and update entry, and
 // taking the icon away before Arke quits
+#[cfg(not(windows))]
+pub(crate) use super::port::tray::{remove, set_takeover, set_update, set_visible};
 #[cfg(windows)]
 pub(crate) use super::windows::tray::{remove, set_takeover, set_update, set_visible};
+
+#[cfg(not(windows))]
+pub(crate) use super::port::tray::install;
+
+/// Hands GPUI the activation token that came with the click on the icon (Wayland), before the
+/// window it asks for is opened or raised.
+#[cfg(target_os = "linux")]
+pub(crate) use super::port::tray::apply_activation_token;
+/// Hands GPUI the activation token that came with the click on the icon: none here.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn apply_activation_token(_cx: &mut gpui::App) {}
+
+/// Whether the desktop has a place for the icon: on Linux, a StatusNotifierWatcher (stock GNOME
+/// has none). Asks the system: not on the UI thread.
+#[cfg(target_os = "linux")]
+pub(crate) use super::port::tray::available;
+/// Whether the desktop has a place for the icon: always, where the system has one.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const fn available() -> bool {
+    true
+}
 
 /// Sets up the command receiver (once); the icon is shown separately with [`set_visible`]. UI
 /// thread.

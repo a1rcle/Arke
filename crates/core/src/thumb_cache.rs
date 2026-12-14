@@ -1006,6 +1006,33 @@ impl ThumbCache {
         Some(thumb)
     }
 
+    /// A small record that isn't a picture (a photo's size and day for the photo wall,
+    /// [`crate::photo_meta`]), kept by the same rules: from memory, else from disk, else made by
+    /// `source` and stored in both. Its key's `px` must be one no thumbnail is decoded at. On a
+    /// background thread (it may read the disk).
+    pub fn load_record(
+        &self,
+        key: &ThumbKey,
+        source: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = self.in_memory(key) {
+            return Some(bytes);
+        }
+        if let Some(disk) = &self.disk
+            && let Some(bytes) = disk.read(key)
+        {
+            let bytes: Arc<[u8]> = bytes.into();
+            self.memory.lock().insert(key.clone(), Arc::clone(&bytes));
+            return Some(bytes);
+        }
+        let bytes: Arc<[u8]> = source()?.into();
+        if let Some(disk) = &self.disk {
+            Self::store(disk, key, &bytes);
+        }
+        self.memory.lock().insert(key.clone(), Arc::clone(&bytes));
+        Some(bytes)
+    }
+
     fn store(disk: &Arc<Disk>, key: &ThumbKey, bytes: &[u8]) {
         match disk.write(key, bytes) {
             Ok(true) => Self::trim_in_background(disk),

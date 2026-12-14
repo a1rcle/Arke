@@ -52,14 +52,9 @@ fn first(key: &str) -> Vec<String> {
         .collect()
 }
 
-/// Highlights top-level row `ix` of the open menu, as the keyboard would.
-fn highlight(view: &Entity<Explorer>, cx: &mut VisualTestContext, ix: usize) {
-    view.update(cx, |v, cx| {
-        if let Some(menu) = v.context_menu.open.as_mut() {
-            menu.highlight_for_test(ix);
-        }
-        cx.notify();
-    });
+/// Highlights the row labelled `label` in the level the keys move in, as the keyboard does.
+fn highlight(cx: &mut VisualTestContext, label: &str) {
+    super::popup_menus::highlight_row(cx, label);
 }
 
 fn labels_at(view: &Entity<Explorer>, cx: &mut VisualTestContext, level: usize) -> Vec<String> {
@@ -103,8 +98,7 @@ fn the_new_entries_are_grouped_and_move_to_new_folder_can_be_hidden(cx: &mut Tes
         labels.last(),
         Some(&icons(Some(t!("menu.new_folder").into_owned())))
     );
-    let at = labels.iter().position(|l| *l == new).unwrap();
-    highlight(&view, cx, at);
+    highlight(cx, &t!("menu.new"));
     cx.simulate_keystrokes("right");
     assert_eq!(
         labels_at(&view, cx, 1),
@@ -139,19 +133,19 @@ fn the_new_entries_are_grouped_and_move_to_new_folder_can_be_hidden(cx: &mut Tes
 fn menu_entries_reorder_by_drag_in_settings(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.simulate_resize(size(px(1400.), px(3000.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.context_menu"), cx);
-    });
+    settings_category(cx, &t!("settings.context_menu"));
     refresh(cx);
     let above = |cx: &mut VisualTestContext, what: &str, a: &str, b: &str| {
         drawn(cx, &format!("{what} {a}")).top() < drawn(cx, &format!("{what} {b}")).top()
     };
     assert!(above(cx, "menu-row", "open", "properties"));
     assert!(above(cx, "menu-preview", "open", "properties"));
+    // The preview shows the menu opened down from the pointer: the icon row on top (#671).
+    assert!(above(cx, "menu-preview", "actions", "open"));
 
     // Properties dragged up onto Open.
     let (from, to) = (drawn(cx, "menu-row properties"), drawn(cx, "menu-row open"));
@@ -211,13 +205,11 @@ fn menu_entries_reorder_by_drag_in_settings(cx: &mut TestAppContext) {
 fn menu_rows_reorder_live_with_the_shared_drag(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
-    let (ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
     cx.simulate_resize(size(px(1400.), px(3000.)));
     cx.dispatch_action(crate::workspace::OpenSettings);
     cx.run_until_parked();
-    ws.update(cx, |ws, cx| {
-        ws.settings_category_for_test(&t!("settings.context_menu"), cx);
-    });
+    settings_category(cx, &t!("settings.context_menu"));
     refresh(cx);
     let (from, to) = (drawn(cx, "menu-row properties"), drawn(cx, "menu-row open"));
     cx.simulate_mouse_down(from.center(), MouseButton::Left, Modifiers::none());
@@ -283,9 +275,14 @@ fn the_menu_follows_the_order_set_in_settings(cx: &mut TestAppContext) {
 
     right_click(&view, cx, Some(1));
     let labels = menu_labels(&view, cx).unwrap();
+    // A file can be a favorite too (#348), with Open's rows.
     assert_eq!(
         labels[..3],
-        [properties.clone(), open.clone(), "—".to_owned()]
+        [
+            properties.clone(),
+            open.clone(),
+            t!("sidebar.add_favorite").into_owned()
+        ]
     );
     cx.simulate_keystrokes("escape");
 
@@ -345,8 +342,7 @@ fn a_whole_windows_submenu_can_be_pinned(cx: &mut TestAppContext) {
 
     right_click(&view, cx, Some(0));
     wait_more_options(&view, cx);
-    let slot = row_of(&view, cx, &more);
-    highlight(&view, cx, slot);
+    highlight(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
     let rows = labels_at(&view, cx, 1);
     let send_to = rows.iter().position(|l| l == "Send to ›").unwrap();
@@ -363,7 +359,7 @@ fn a_whole_windows_submenu_can_be_pinned(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     let at = row_of(&view, cx, &more) - 1;
     assert_eq!(menu_labels(&view, cx).unwrap()[at], "Send to ›");
-    highlight(&view, cx, at);
+    highlight(cx, "Send to");
     cx.simulate_keystrokes("right");
     assert_eq!(labels_at(&view, cx, 1), ["Desktop", "Mail recipient"]);
     let session = view
@@ -425,7 +421,7 @@ fn a_pinned_submenu_filled_on_opening_fills_once(cx: &mut TestAppContext) {
         shell.submenus_filled.lock().is_empty(),
         "nothing fills before it opens"
     );
-    highlight(&view, cx, at);
+    highlight(cx, "Give access to");
     cx.simulate_keystrokes("right");
     assert_eq!(labels_at(&view, cx, 1), [t!("menu.loading").into_owned()]);
     let _ = open_gate.send(());
@@ -439,14 +435,9 @@ fn a_pinned_submenu_filled_on_opening_fills_once(cx: &mut TestAppContext) {
 
     // Under "More options" it is filled already.
     cx.simulate_keystrokes("left");
-    let more_at = row_of(&view, cx, &more);
-    highlight(&view, cx, more_at);
+    highlight(cx, &t!("menu.more_options"));
     cx.simulate_keystrokes("right");
-    let give = labels_at(&view, cx, 1)
-        .iter()
-        .position(|l| l == "Give access to ›")
-        .unwrap();
-    highlight(&view, cx, give);
+    highlight(cx, "Give access to");
     cx.simulate_keystrokes("right");
     assert_eq!(labels_at(&view, cx, 2), ["Remove access"]);
     cx.run_until_parked();
@@ -454,10 +445,128 @@ fn a_pinned_submenu_filled_on_opening_fills_once(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("left left");
 
     // Back up top: the keyboard goes in and the first row runs in the Windows menu.
-    highlight(&view, cx, at);
+    highlight(cx, "Give access to");
     cx.simulate_keystrokes("right enter");
     wait_shell("ran the pinned submenu's command", || {
         !shell.shell_invoked.lock().is_empty()
     });
     assert_eq!(*shell.shell_invoked.lock(), [(session, 30)]);
+}
+
+/// Settings › Context menu on its "Open with" programs and pinned commands, opened on rows
+/// `pinned` and programs `programs`, with a screen reader connected.
+fn menu_rows_page<'a>(
+    cx: &'a mut TestAppContext,
+    pinned: &[&str],
+    programs: &[&str],
+) -> &'a mut VisualTestContext {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
+    let (_ws, cx) = setup_workspace(cx, fs, r"C:\o");
+    cx.simulate_resize(size(px(1400.), px(3000.)));
+    screen::connect(cx);
+    cx.dispatch_action(crate::workspace::OpenSettings);
+    cx.run_until_parked();
+    settings_category(cx, &t!("settings.context_menu"));
+    let pinned: Vec<String> = pinned.iter().map(ToString::to_string).collect();
+    let programs: Vec<PathBuf> = programs.iter().map(PathBuf::from).collect();
+    change(cx, move |st| {
+        st.menu_pinned = pinned;
+        st.open_with_extra = programs;
+    });
+    refresh(cx);
+    cx
+}
+
+/// What a screen reader reads as focused.
+fn reads(cx: &mut VisualTestContext) -> Option<String> {
+    refresh(cx);
+    screen::Screen::read(cx)
+        .focused()
+        .map(|n| n.label().to_owned())
+}
+
+/// Puts the keyboard on the row drawn as `selector`, as a click on it does.
+fn on_row(cx: &mut VisualTestContext, selector: &str) {
+    let row = drawn(cx, selector);
+    cx.simulate_click(row.center(), Modifiers::none());
+    refresh(cx);
+}
+
+/// #836: a pinned command's row is a Tab stop, and Shift+Alt with the arrows moves it as a drag
+/// does: saved at once, the keyboard staying on it, a screen reader told where it went, Home and
+/// End to the first or last place.
+#[gpui::test]
+fn shift_alt_arrows_move_a_pinned_command(cx: &mut TestAppContext) {
+    let cx = menu_rows_page(cx, &["Alpha", "Beta", "Gamma"], &[]);
+    let told = |cx: &mut VisualTestContext, position: &str| {
+        let text = t!("a11y.position", position = position, count = "3").into_owned();
+        screen::Screen::read(cx)
+            .with_role("Status")
+            .any(|n| n.label() == text)
+    };
+    on_row(cx, "menu-pinned Alpha");
+    assert_eq!(reads(cx).as_deref(), Some("Alpha"));
+
+    cx.simulate_keystrokes("alt-shift-down");
+    assert_eq!(settings(cx).menu_pinned, ["Beta", "Alpha", "Gamma"]);
+    assert_eq!(
+        reads(cx).as_deref(),
+        Some("Alpha"),
+        "the keyboard stays on it"
+    );
+    assert!(told(cx, "2"));
+    cx.simulate_keystrokes("alt-shift-end");
+    assert_eq!(settings(cx).menu_pinned, ["Beta", "Gamma", "Alpha"]);
+    assert!(told(cx, "3"));
+    cx.simulate_keystrokes("alt-shift-home");
+    assert_eq!(settings(cx).menu_pinned, ["Alpha", "Beta", "Gamma"]);
+    assert_eq!(reads(cx).as_deref(), Some("Alpha"));
+    assert!(told(cx, "1"));
+    cx.simulate_keystrokes("alt-shift-up");
+    assert_eq!(
+        settings(cx).menu_pinned,
+        ["Alpha", "Beta", "Gamma"],
+        "already first"
+    );
+
+    // Tab goes on from row to row.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(reads(cx).as_deref(), Some("Beta"));
+}
+
+/// Delete on a pinned command's or an "Open with" program's row removes it, as its Remove button
+/// does, and the keyboard goes on to the next row (the one before after the last), and to the
+/// page once none is left (#836).
+#[gpui::test]
+fn delete_removes_the_row_the_keyboard_is_on(cx: &mut TestAppContext) {
+    let (one, two) = (r"C:\tools\one.exe", r"C:\tools\two.exe");
+    let cx = menu_rows_page(cx, &["Alpha", "Beta", "Gamma"], &[one, two]);
+    on_row(cx, "menu-pinned Alpha");
+    cx.simulate_keystrokes("delete");
+    assert_eq!(settings(cx).menu_pinned, ["Beta", "Gamma"]);
+    assert_eq!(reads(cx).as_deref(), Some("Beta"), "on to the next row");
+
+    on_row(cx, "menu-pinned Gamma");
+    cx.simulate_keystrokes("delete");
+    assert_eq!(settings(cx).menu_pinned, ["Beta"]);
+    assert_eq!(
+        reads(cx).as_deref(),
+        Some("Beta"),
+        "the last gone: the one before"
+    );
+    cx.simulate_keystrokes("delete");
+    assert!(settings(cx).menu_pinned.is_empty());
+    refresh(cx);
+    assert!(
+        cx.update(|window, cx| window.focused(cx).is_some()),
+        "the keyboard stays on the page"
+    );
+
+    let name = |exe: &str| crate::explorer::app_name(Path::new(exe));
+    on_row(cx, &format!("openwith-row {one}"));
+    assert_eq!(reads(cx), Some(name(one)));
+    cx.simulate_keystrokes("delete");
+    assert_eq!(settings(cx).open_with_extra, [PathBuf::from(two)]);
+    assert_eq!(reads(cx), Some(name(two)), "on to the next program");
 }

@@ -6,185 +6,110 @@
 Renderizado por GPU, escrito en Rust, un único exe pequeño.</p>
 
 <p align="center">
-  <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=download" alt="Última versión"></a>
-  <a href="https://github.com/Koimsurai/Arke/actions/workflows/ci.yml"><img src="https://github.com/Koimsurai/Arke/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4" alt="Windows 10 y 11">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="AGPL-3.0"></a>
+  <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=version&color=c2410c" alt="Última versión"></a>
+  <a href="https://github.com/Koimsurai/Arke/stargazers"><img src="https://img.shields.io/github/stars/Koimsurai/Arke?style=flat&label=stars&color=c2410c" alt="Estrellas en GitHub"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-c2410c" alt="Windows 10 y 11">
+  <a href="#versión-preliminar-para-linux"><img src="https://img.shields.io/badge/Linux-beta-c2410c" alt="Linux (beta)"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-c2410c" alt="AGPL-3.0"></a>
 </p>
 
-<p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <b>Español</b> · <a href="README.pt-BR.md">Português (Brasil)</a></p>
+<p align="center">
+  <a href="https://trendshift.io/repositories/358399"><picture><source media="(prefers-color-scheme: dark)" srcset="https://trendshift.io/api/badge/trendshift/repositories/358399/daily?language=Rust&theme=dark"><img src="https://trendshift.io/api/badge/trendshift/repositories/358399/daily?language=Rust" width="250" height="55" alt="Trendshift: n.º 1 del día entre los repositorios de Rust"></picture></a>
+  <a href="https://upstar.dev/r/Koimsurai/Arke"><picture><source media="(prefers-color-scheme: dark)" srcset="https://upstar.dev/badge/Koimsurai/Arke/award/windows-dark.svg"><img src="https://upstar.dev/badge/Koimsurai/Arke/award/windows.svg" width="250" height="55" alt="Upstar, Windows: n.º 1 en ascenso de la semana"></picture></a>
+</p>
 
-<p align="center"><img src=".github/assets/preview.png" alt="Arke mostrando una carpeta con el panel de vista previa abierto"></p>
+<p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <b>Español</b> · <a href="README.pt-BR.md">Português (Brasil)</a> · <a href="README.ru.md">Русский</a> · <a href="README.fr.md">Français</a> · <a href="README.ko.md">한국어</a></p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.webp">
+  <img src=".github/assets/hero.webp" alt="Arke mostrando una carpeta con el panel de vista previa y su menú contextual">
+</picture>
+
+<div align="center">
+
+### Descarga
+
+| | x64 | ARM64 |
+| --- | --- | --- |
+| **Instalador** | [arke-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-setup.exe) | [arke-arm64-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64-setup.exe) |
+| **Portable** | [arke.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke.exe) | [arke-arm64.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64.exe) |
+
+¿No sabe cuál elegir? La mayoría de los PC son x64.
+
+[Todas las versiones](https://github.com/Koimsurai/Arke/releases) · [Scoop](#instalación) · [Versión preliminar para Linux](#versión-preliminar-para-linux)
+
+</div>
+
+> [!IMPORTANT]
+> Arke solo se publica aquí, en [GitHub Releases](https://github.com/Koimsurai/Arke/releases), y en el [bucket de Scoop](https://github.com/Koimsurai/scoop-bucket), con una réplica en [SourceForge](https://sourceforge.net/projects/arke/). Los demás sitios de descarga no son míos y sus archivos no coinciden con las versiones oficiales; `arke-explorer.com` y `github.com/arke-file-explorer` [distribuyen malware](https://github.com/Koimsurai/Arke/issues/1034). Cada versión incluye sumas SHA-256 para comprobarlo, y Arke nunca pide permisos de administrador al abrirse por primera vez.
+
+<table align="center">
+  <tr>
+    <td align="center" width="25%"><h3>0,2 s</h3>20 000 archivos a la Papelera de reciclaje<br><sub>Explorador de archivos: 47 s</sub></td>
+    <td align="center" width="25%"><h3>0,7 s</h3>para abrir una carpeta de 100 000 archivos<br><sub>Explorador de archivos: 2–3 s</sub></td>
+    <td align="center" width="25%"><h3>10 s</h3>para indexar un disco de 4 millones de archivos<br><sub>Everything: 21 s</sub></td>
+    <td align="center" width="25%"><h3>0</h3>telemetría, cuentas<br>ni anuncios<br><sub>gratis y de código abierto</sub></td>
+  </tr>
+</table>
 
 ## Por qué Arke
 
-**Sigue respondiendo.** El listado, la ordenación, las miniaturas, los tamaños de carpeta, la búsqueda
-y las operaciones con archivos se ejecutan fuera del hilo de la interfaz. Un recurso de red
-inaccesible o una carpeta con 100 000 archivos no le impiden desplazarse, escribir ni cambiar de pestaña.
-
-**Lo encuentra todo, al instante.** Arke mantiene un índice de nombres de archivo de sus unidades locales. Con el
-servicio opcional en segundo plano lee directamente la tabla maestra de archivos (MFT) de NTFS, indexa millones de
-archivos en segundos y sigue el diario de cambios, de modo que el índice está al día en cuanto lo abre.
-
-**Las operaciones con archivos no le hacen esperar.** Una carpeta de 20 000 archivos va a la Papelera de reciclaje en
-0,2 s en lugar de 47 s en el Explorador de archivos, y se restaura como de costumbre. Las copias y los movimientos muestran su progreso,
-se ponen en cola en la misma unidad, se pueden pausar y se pueden deshacer.
-
-**Está pensado para trabajar en muchas carpetas a la vez.** Las pestañas viven en una barra lateral vertical, se pueden
-anclar y guardar como espacios de trabajo con nombre. Cualquier pestaña se divide en dos paneles que navegan sincronizados o comparan
-su contenido, y al arrastrar un archivo sobre una pestaña, un favorito o un segmento de la ruta, se suelta justo
-ahí.
-
-**Es seguro para su sistema.** Arke no tiene telemetría. Aparte del servicio de búsqueda opcional, que
-Windows registra al instalarlo, Arke solo escribe en el registro si activa
-«Abrir carpetas en Arke»: entonces se registra como controlador de carpetas de su cuenta de Windows
-(solo bajo `HKEY_CURRENT_USER\Software\Classes`), y al desactivar la opción todo vuelve a su estado anterior.
-Las extensiones de shell de otros programas se ejecutan en un proceso aparte, así que una con errores no puede derribar a Arke.
+- **Sigue respondiendo.** El listado, la ordenación, las miniaturas, la búsqueda y las operaciones
+  con archivos se ejecutan fuera del hilo de la interfaz. Un recurso de red sin conexión o una
+  carpeta con 100 000 archivos no le impiden desplazarse, escribir ni cambiar de pestaña.
+- **Lo encuentra todo, al instante.** Arke mantiene un índice de nombres de archivo de sus unidades
+  locales, al día en cuanto lo abre.
+- **Está pensado para muchas carpetas a la vez.** Pestañas en una barra lateral vertical, espacios de
+  trabajo y dos paneles que navegan sincronizados o comparan su contenido.
+- **Es seguro para su sistema.** Nada cambia en Windows a menos que usted lo pida ([qué puede
+  cambiar y cómo se deshace](docs/system-changes.md), en inglés). Las extensiones de shell de otros
+  programas se ejecutan en un proceso aparte, así que una con errores no puede derribar a Arke.
 
 Si Arke le resulta útil, una ⭐ en GitHub ayuda a que otras personas lo encuentren.
-
-Arke apareció en el [boletín tecnológico n.º 420 de Ruan Yifeng](https://www.ruanyifeng.com/blog/2026/11/weekly-issue-420.html) y figura en [awesome-rust](https://github.com/rust-unofficial/awesome-rust), [awesome-gpui](https://github.com/zed-industries/awesome-gpui) y en AlternativeTo.
-
-<p><a href="https://alternativeto.net/software/arke/about/?utm_source=badge&utm_medium=referral"><img src="https://alternativeto.net/static/badges/badge-compact-color.svg" alt="Arke en AlternativeTo" height="40"></a></p>
 
 ## Características
 
 <table>
   <tr>
-    <td width="50%"><img src=".github/assets/split-view.png" alt="Una pestaña dividida en dos paneles, detalles a la izquierda e iconos a la derecha"></td>
-    <td width="50%"><img src=".github/assets/context-menu.png" alt="El menú contextual de Arke"></td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/layout-editor-dark.webp"><img src=".github/assets/layout-editor.webp" alt="Arrastrando el botón Eliminar de la barra de herramientas a la papelera del editor de diseño"></picture><br><b>Editor de diseño</b><br>Arrastre los botones de la barra de herramientas y las secciones de la barra lateral directamente en la ventana, y oculte lo que no use.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/photos-dark.webp"><img src=".github/assets/photos.webp" alt="Desplazándose por la vista Fotos, con los meses y los años al lado"></picture><br><b>Vista Fotos</b><br>Las imágenes con su propia forma, sin recortar, y con los meses y los años al lado.</td>
   </tr>
   <tr>
-    <td>Divida cualquier pestaña en dos paneles que navegan sincronizados o comparan su contenido.</td>
-    <td>Un menú contextual rápido propio, con el menú completo de Windows a un clic.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="Una pestaña dividida en dos paneles, detalles a la izquierda e iconos a la derecha"></picture><br><b>Vista dividida</b><br>Dos paneles en una pestaña que navegan sincronizados o comparan su contenido.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/quick-look-dark.webp"><img src=".github/assets/quick-look.webp" alt="La vista rápida mostrando un archivo Markdown"></picture><br><b>Vista rápida</b><br>Con la barra espaciadora se ve una vista previa de imágenes, archivos raw de cámara, PDF, Office, Markdown, código, archivos comprimidos, vídeos y audio.</td>
   </tr>
   <tr>
-    <td width="50%"><img src=".github/assets/quick-look.png" alt="La vista rápida mostrando un archivo Markdown"></td>
-    <td width="50%"><img src=".github/assets/properties.png" alt="La ventana Propiedades de Arke para una carpeta"></td>
-  </tr>
-  <tr>
-    <td>La vista rápida (Space) muestra Markdown como lo hace GitHub, además de imágenes, PDF, archivos de Office y código.</td>
-    <td>Una ventana Propiedades propia (Alt+Enter) que muestra adónde va el espacio de una carpeta.</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src=".github/assets/icons-light.png" alt="Vista de iconos en el tema claro"></td>
-    <td width="50%"><img src=".github/assets/themes.png" alt="Configuración del tema y del color de énfasis"></td>
-  </tr>
-  <tr>
-    <td>Vistas de detalles, iconos y columnas, con un panel de vista previa para la mayoría de los tipos de archivo.</td>
-    <td>Temas claro, oscuro y gris oscuro, colores de énfasis y un tinte o una imagen de fondo.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="El menú contextual de Arke"></picture><br><b>Un menú contextual rápido</b><br>El propio de Arke, con el menú completo de Windows a un clic.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="Configuración del tema y del color de énfasis, claro y oscuro"></picture><br><b>Sus colores</b><br>Temas claro, oscuro y gris oscuro, colores de énfasis y un tinte o una imagen de fondo.</td>
   </tr>
 </table>
 
-**Navegar**
-- Vistas de detalles, iconos (cualquier tamaño hasta 256 px, Ctrl+rueda del mouse) y columnas. En Detalles, las carpetas
-  se pueden expandir en su sitio, y se puede ordenar por varias columnas, reordenar columnas y mostrar los destinos de los vínculos.
-  Los elementos se pueden agrupar, y un clic en el encabezado de un grupo lo contrae.
-- Cada carpeta recuerda su vista y su ordenación.
-- Pestañas que se pueden anclar o guardar como espacios de trabajo. Divida una pestaña en dos paneles con una única vista previa compartida,
-  navegación sincronizada y comparación de carpetas. Clic central o Ctrl+clic en una carpeta de la barra lateral, en
-  Inicio o en la barra de direcciones para abrirla en una pestaña nueva (Ctrl+doble clic en la lista de archivos).
-- El cuadro de búsqueda está en el centro de la barra de título y busca en el panel activo. Cada panel tiene
-  su propia fila con Subir, su ruta y sus botones de vista, de modo que en la vista dividida cada lado conserva su propio
-  filtro.
-- Arrastre una pestaña fuera para darle una ventana propia, o suelte archivos sobre una pestaña para copiarlos o moverlos a
-  su carpeta.
-- Favoritos en la parte superior de la barra lateral y en Inicio, como mosaicos y como lista: agregue una carpeta o una pestaña desde
-  su menú, o arrástrela hasta allí. Arrástrelos para reordenarlos (los demás hacen sitio, como los iconos de aplicaciones en un
-  teléfono) o fuera para quitarlos, y cámbieles el nombre sin renombrar la carpeta. Las carpetas ancladas a
-  Acceso rápido en el Explorador de archivos también aparecen.
-- Una sola ventana de forma predeterminada (desde la 0.7): las carpetas de otras aplicaciones, Win+E y volver a iniciar Arke agregan una
-  pestaña a la ventana que usó por última vez. Desactive «Ventana única» en la configuración para tener una ventana por cada una.
-- Con «Las ventanas nuevas abren en: Última ubicación», las ventanas abiertas al cerrar Arke (o al apagarse
-  Windows) vuelven con sus pestañas. Una ventana que cierra mientras otras siguen abiertas no se conserva.
-- Carpetas que se abren al arrastrar sobre ellas, una bandeja para reunir archivos de distintas carpetas y una página de Inicio
-  con sus favoritos, archivos recientes, unidades y ubicaciones de red, cada una con su propio menú
-  de clic derecho (las unidades tienen expulsar, Formatear, Liberador de espacio en disco y Propiedades).
-- Deslice dos dedos en un panel táctil para ir atrás y adelante, como en un navegador.
-- La barra lateral se puede ensanchar arrastrando su borde y se contrae en una columna de iconos (Ctrl+B),
-  que se puede configurar para abrirse sobre el contenido al dejar el puntero encima (desactivado
-  de forma predeterminada). Favoritos, Este equipo y Red se contraen por separado haciendo clic en
-  su encabezado, Inicio, Favoritos y Este equipo se pueden ocultar, y el árbol de carpetas sigue a la
-  carpeta en la que está. Las columnas de la vista de columnas se pueden redimensionar. El › delante de
-  la unidad en la barra de ruta lleva a Inicio, Documentos, cualquier unidad o un recurso compartido de
-  red que haya abierto.
-- Escala de la interfaz del 80 % al 150 %, además de la propia escala de Windows.
-- Paleta de comandos (Ctrl+Shift+P) para todos los comandos, y atajos de teclado que se pueden cambiar.
+- **Búsqueda**: mientras escribe, en una carpeta o en todo el equipo, con filtros por tipo, tamaño y
+  fecha, y dentro de los archivos ([sintaxis de búsqueda](docs/search.md), en inglés).
+- **Vistas**: Detalles, Lista, iconos, columnas y Fotos. Cada carpeta recuerda su vista, su orden, sus
+  grupos y sus columnas.
+- **Archivos**: tareas que se pueden pausar una por una, deshacer y rehacer, cambio de nombre por lotes
+  y una bandeja para reunir archivos.
+- **Lugares**: recursos de red que fallan rápido cuando están sin conexión y reciben muchos archivos
+  pequeños a la vez, estado de OneDrive, teléfonos, SFTP y WebDAV (experimental), y archivos zip, 7z, tar y RAR.
+- **Windows**: opcionalmente abre las carpetas en lugar del Explorador de archivos, y los scripts y
+  lanzadores pueden comunicarse con él ([integración](docs/integration.md), en inglés).
+- **Teclado y lectores de pantalla**: se puede llegar a todo con el teclado, todos los atajos se
+  pueden cambiar ([guía de teclado](docs/keyboard.md), en inglés) y funciona con lectores de pantalla
+  (comprobado con NVDA).
 
-**Vista previa**
-- Un panel de vista previa redimensionable y la vista rápida (Space) para imágenes (también SVG), PDF, Word, Excel y
-  PowerPoint, texto y código con resaltado de sintaxis, Markdown, archivos comprimidos, archivos `.gz` y carpetas.
-- Los vídeos muestran un fotograma y los PDF su primera página como miniatura. La vista rápida amplía texto, documentos y páginas PDF
-  (Ctrl+rueda), y Espacio puede pasar el elemento a otro programa de vista previa, como QuickLook.
-
-**Búsqueda**
-- Mientras escribe, en esta carpeta, sus subcarpetas o todo el equipo, con coincidencia aproximada y
-  filtros por tipo, tamaño y fecha ([sintaxis de búsqueda](#sintaxis-de-búsqueda)).
-- Busque dentro de los archivos, incluidos PDF y documentos de Office, en una carpeta y sus subcarpetas.
-- Los archivos y carpetas que abre con frecuencia aparecen primero en los resultados de todo el equipo.
-
-**Archivos**
-- Copie y mueva con el motor del shell de Windows, con progreso, deshacer y rehacer. Las tareas en la misma
-  unidad se ponen en cola y se pueden pausar, con verificación opcional tras copiar o traspaso a otro programa de copia
-  como TeraCopy (experimental). Muchos archivos pequeños entre SSD locales se copian varios a la vez, mucho más rápido
-  que uno por uno.
-- Cambio de nombre por lotes, «Mover a una carpeta nueva» y un menú de mover/copiar/acceso directo al arrastrar con el botón derecho
-  del mouse o al soltar con Alt pulsada.
-- Una ventana Propiedades propia (Alt+Enter): tamaños, adónde va el espacio de una carpeta, atributos, la
-  aplicación con la que se abre un archivo, SHA-256 y desbloqueo de archivos descargados. La de Windows está a un clic.
-  Una unidad entera se cuenta en segundos, a partir del índice de búsqueda o, con el servicio de búsqueda, de
-  la tabla de archivos de la unidad, como hace WizTree.
-
-**Lugares**
-- Recursos de red que fallan rápido cuando un servidor está desconectado y muestran el último contenido conocido;
-  `\\server` lista sus recursos compartidos. Ubicaciones SFTP y WebDAV (experimental; http sin cifrar solo después de que
-  lo permita para esa ubicación). Las unidades asignadas y los lugares de red pueden tener nombres propios, guardados
-  solo en Arke.
-- OneDrive y otras carpetas en la nube con estado de sincronización. Las vistas previas nunca descargan archivos solo en línea.
-- Los teléfonos y otros dispositivos conectados por USB aparecen en Este equipo: explórelos, abra archivos y cópielos al
-  equipo (por ahora solo lectura, así que nada cambia en el dispositivo).
-- Archivos comprimidos: vista previa y extracción de zip y 7z (también con contraseña), tar (.gz, .xz, .bz2, .zst) y RAR, compresión a zip.
-  RAR y los tar xz / bzip2 / zstd usan la libarchive integrada en Windows (mejor en Windows 11
-  23H2 y posteriores).
-
-**Windows**
-- Las carpetas grandes van a la Papelera de reciclaje de una vez en las unidades locales: 20 000 archivos en aproximadamente un cuarto de
-  segundo en lugar de 40 s, ya que Windows no comprueba antes cada archivo. Restaurar funciona como siempre, y
-  todo lo que no puede garantizar (unidades de red, OneDrive, archivos en uso, directivas) se deja a Windows.
-  Se puede desactivar en la configuración. Los archivos sueltos tardan unos pocos milisegundos cada uno, todavía de dos a seis veces
-  más rápido que Windows. Cuando la Papelera de reciclaje está llena, los elementos más antiguos dejan sitio, como en el
-  Explorador de archivos, sin hacer más lento el borrado.
-- Las actualizaciones se descargan discretamente en segundo plano y se instalan la próxima vez que se reinicie Arke, nunca mientras
-  se copian archivos y nunca en una conexión de uso medido.
-- Los menús se abren en ventanas propias, como los menús de Windows, de modo que cerca del borde sobresalen de la ventana de Arke
-  en lugar de quedar comprimidos. Los comandos de Windows que ancle desde «Mostrar más opciones» (Git Bash,
-  Terminal de Windows, VS Code, 7-Zip, NanaZip...) aparecen en cuanto se abre el menú, y Mayús+clic derecho
-  agrega los extendidos, como en el Explorador de archivos.
-- Lanzadores y scripts (Listary, ALTRun, AutoHotkey, PowerShell) pueden leer las ventanas, pestañas y la
-  selección de Arke y abrir carpetas mediante una interfaz JSON ([docs/integration.md](docs/integration.md)).
-- Silencioso en reposo: si nada cambia en pantalla, no se redibuja nada, tampoco al minimizar. Los tamaños de
-  carpeta, la indexación y el servicio de búsqueda se ejecutan con prioridad baja en el modo de eficiencia de Windows, y con
-  solo el icono de la bandeja del sistema Arke libera sus cachés.
-- Opcionalmente (experimental), abra carpetas en Arke en lugar del Explorador de archivos (incluidas las carpetas abiertas desde otras
-  aplicaciones), también «Mostrar en carpeta» desde navegadores y «Abrir ubicación del archivo» desde otras aplicaciones.
-  Registra a Arke como controlador de carpetas de su cuenta y se deshace al desactivarlo.
-  El Explorador de archivos que inicie usted mismo (Win+E, la barra de tareas, Inicio) sigue siendo el Explorador de archivos a menos que también
-  active «Win+E y el icono del Explorador de archivos también abren Arke».
-- Compatibilidad con lectores de pantalla, compilaciones x64 y ARM64 (ambas probadas en hardware real),
-  lista de salto de la barra de tareas, expulsión segura de USB, bandeja del sistema, copia de seguridad de la configuración. Inglés, chino simplificado y
-  tradicional, japonés, alemán, español y portugués de Brasil (las correcciones de redacción son
-  bienvenidas en las incidencias).
-
-Las funciones *experimentales* están cubiertas por pruebas automatizadas y servidores de prueba locales, pero todavía no se
-usan ampliamente; consulte el [registro de cambios](CHANGELOG.md). Los comentarios en las incidencias son bienvenidos.
+[Todas las características](docs/features.md) (en inglés) · [Registro de cambios](CHANGELOG.md)
 
 ## Rendimiento
 
 <p align="center"><img src=".github/assets/responsive.gif" alt="Arke abriendo una carpeta con 100 000 archivos, desplazándola, reordenándola y filtrándola a la vez, y luego informando de un servidor sin conexión en menos de un segundo mientras la navegación continúa (tiempo real)"></p>
 
-<p align="center"><img src=".github/assets/search-compare.gif" alt="Búsqueda de un archivo en todo C: en el Explorador de archivos, Files y Arke (velocidad 3×; el cronómetro muestra segundos reales)"></p>
-
-<p align="center"><img src=".github/assets/delete-compare.gif" alt="Envío de la misma carpeta de 20 000 archivos (2,48 GB) a la Papelera de reciclaje: Arke en 0,2 s, el Explorador de archivos en 47,3 s, y luego su restauración desde la Papelera de reciclaje (velocidad 5×; los cronómetros muestran segundos reales)"></p>
+<table>
+  <tr>
+    <td width="50%" valign="top"><img src=".github/assets/search-compare.gif" alt="Búsqueda de un archivo en todo C: en el Explorador de archivos, Files y Arke (velocidad 3×; el cronómetro muestra segundos reales)"><br>Encontrar un archivo en C: con el Explorador de archivos, Files y Arke</td>
+    <td width="50%" valign="top"><img src=".github/assets/delete-compare.gif" alt="Envío de la misma carpeta de 20 000 archivos (2,48 GB) a la Papelera de reciclaje: Arke en 0,2 s, el Explorador de archivos en 47,3 s, y luego su restauración desde la Papelera de reciclaje (velocidad 5×; los cronómetros muestran segundos reales)"><br>20 000 archivos a la Papelera de reciclaje con Arke y con el Explorador de archivos</td>
+  </tr>
+</table>
 
 | | Arke | Para comparar |
 | --- | --- | --- |
@@ -193,301 +118,188 @@ usan ampliamente; consulte el [registro de cambios](CHANGELOG.md). Los comentari
 | Abrir una carpeta con 100 000 archivos | unos 0,7 s, 128 MB | File Pilot 0.8.5: 1,0–1,4 s, 563 MB · Explorador de archivos: 2–3 s |
 | Enviar 20 000 archivos (2,48 GB) a la Papelera de reciclaje | 0,2 s | Explorador de archivos: 47,3 s |
 
-\* El archivo estaba fuera de las carpetas que indexa la Búsqueda de Windows. Dentro de ellas, el Explorador de archivos encuentra los archivos
-mucho más rápido.
-
-<details>
-<summary>Cómo se midió</summary>
-
-Un PC: Intel i9-13900, 64 GB de RAM, Samsung 990 PRO NVMe, Windows 11 (compilación 26200), con
-análisis antivirus en tiempo real activado, lo que ralentiza todos los programas. Las cachés del sistema de archivos estaban calientes.
-
-- **Índice**: el servicio de búsqueda de Arke leyendo la tabla maestra de archivos de NTFS, en un perfil nuevo;
-  Everything 1.4.1 Lite con su servicio, con el tamaño de archivo y la fecha de modificación indexados (los valores predeterminados), tras
-  borrar su base de datos. Las cifras de Arke proceden de `arke --bench index`, las de Everything de su registro
-  de depuración; la memoria es el conjunto de trabajo una vez terminada la indexación.
-- **Búsqueda**: cada programa se inició en `C:\` y buscó el mismo nombre de archivo; el cronómetro arranca
-  al empezar a escribir. El Explorador de archivos y Files dependen de la Búsqueda de Windows para las carpetas indexadas y examinan
-  el disco en el resto.
-- **Carpeta**: una carpeta de 100 000 archivos generados (`cargo run -p genfiles -- 100000`), abierta desde un
-  inicio en frío de cada programa; mediana de tres ejecuciones tras un calentamiento, cronometrada hasta que la ventana dejó de
-  cambiar. File Pilot (beta gratuita) solo está en esta prueba: todavía no tiene búsqueda en todo el disco.
-- **Papelera de reciclaje**: la misma carpeta (20 000 archivos en 20 carpetas, 2,48 GB) enviada a la Papelera de reciclaje
-  desde cada programa en una sola toma, cronometrada desde Eliminar hasta que la carpeta salió de la lista. Arke usa su
-  Papelera de reciclaje rápida (activada de forma predeterminada en las unidades locales); ambos restauran desde la Papelera de reciclaje de Windows
-  como de costumbre.
-
-Sus cifras serán distintas. Arke registra sus propios tiempos en `%LOCALAPPDATA%\Arke\arke.log`.
-
-Ejecute `arke --bench index` para medir el índice en su equipo.
-
-</details>
+\* Fuera de las carpetas que indexa la Búsqueda de Windows; dentro de ellas, el Explorador de
+archivos es mucho más rápido.
+[Cómo se midió](docs/benchmarks.md) (en inglés)
 
 ## Instalación
 
-Descargue desde [Releases](https://github.com/Koimsurai/Arke/releases). Ambas descargas son el mismo
-Arke, con las mismas funciones y actualizaciones, y ambas guardan la configuración en `%APPDATA%\Arke`:
+Ambas descargas son el mismo Arke, con las mismas funciones y actualizaciones:
 
-- **Portátil**, `arke-<version>.exe`: un único exe sin entorno de ejecución que funciona desde cualquier carpeta. No se
-  instala nada, por lo que no aparece en el menú Inicio ni en Configuración › Aplicaciones; Configuración › Acerca de › **Quitar Arke
-  de este equipo** lo elimina.
-- **Instalador**, `arke-<version>-setup.exe`: instala Arke para su cuenta sin aprobación de administrador,
-  o para todos los usuarios en Archivos de programa, y lo agrega al menú Inicio y a Configuración › Aplicaciones,
-  desde donde puede desinstalarlo.
+- **Instalador**: agrega Arke al menú Inicio y a Configuración › Aplicaciones, para su cuenta sin
+  aprobación de administrador o para todos los usuarios.
+- **Portable**: un único exe que funciona desde cualquier carpeta. Configuración › Acerca de y
+  actualizaciones › **Quitar Arke de este equipo** lo elimina.
 
-En PC con ARM64, use los archivos `-arm64` (`arke-<version>-arm64.exe`,
-`arke-<version>-arm64-setup.exe`).
-
-Con [Scoop](https://scoop.sh):
+Con [Scoop](https://scoop.sh), que además lo mantiene actualizado:
 
 ```bash
 scoop bucket add arke https://github.com/Koimsurai/scoop-bucket
 scoop install arke/arke
 ```
 
-Scoop lo mantiene actualizado (`scoop update arke`), y Arke le deja ese trabajo.
+Arke consulta GitHub en busca de una versión nueva aproximadamente una vez por hora e instala solo
+archivos firmados con su propia clave. Los exe no tienen firma de código para Windows, así que
+SmartScreen puede pedir confirmación la primera vez.
 
-Las compilaciones aún no están firmadas, por lo que SmartScreen puede pedir confirmación la primera vez.
-La firma a través de SignPath Foundation está en trámite, consulta la
-[política de firma de código](#política-de-firma-de-código).
+### Versión preliminar para Linux
 
-Arke consulta GitHub en busca de una versión nueva como máximo una vez al día y solo instala una cuando usted lo indica
-(Configuración › Acerca de).
+Arke también funciona en Linux, por ahora como versión preliminar que sale con las versiones candidatas
+(RC): X11 y Wayland, x86_64 y ARM64. Este comando lo instala en su carpeta personal, sin root:
 
-<details>
-<summary><b>Servicio opcional en segundo plano</b></summary>
+```bash
+curl -fsSL https://github.com/Koimsurai/Arke/releases/latest/download/install.sh | sh
+```
 
-Configuración › Búsqueda › Actualizaciones en vivo instala un pequeño servicio de Windows, con aprobación de administrador.
-Solo lee el diario de cambios y la tabla maestra de archivos del sistema de archivos, nunca el contenido de los archivos, y
-nunca informa de nombres dentro de las carpetas de perfil de otros usuarios. Puede quitarlo desde el mismo lugar.
-
-</details>
-
-## Sintaxis de búsqueda
-
-Escriba en el cuadro de búsqueda (Ctrl+F). El panel situado debajo elige el ámbito (esta carpeta, subcarpetas o
-todo el equipo) y los filtros; Tab pasa a él. Esta carpeta se filtra de forma aproximada, así que `rprt` encuentra
-`report`. Las subcarpetas y todo el equipo muestran los nombres que contienen las palabras tal como se escribieron; los
-que solo tienen sus letras en orden esperan en «Resultados similares» hasta que se abre, y aparecen enseguida si nada
-coincide exactamente. Empiece con `'` (`'report`) para ver solo coincidencias exactas. Los filtros también se pueden
-escribir y combinar:
-
-| Filtro | Ejemplo | Significado |
-| --- | --- | --- |
-| `type:` | `type:image;video`, `type:folder` | Tipo de archivo: folder, document, image, audio, video, archive, code, app |
-| `ext:` o `*.` | `ext:pdf;docx`, `*.png` | Extensión de archivo |
-| `size:` | `size:>10mb`, `size:1mb..10mb`, `size:large` | Tamaño del archivo (`empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic` como en Everything) |
-| `dm:` | `dm:today`, `dm:7d`, `dm:2026-11`, `dm:>2026-01-01` | Fecha de modificación: una palabra clave, las últimas N horas/días/semanas, o un intervalo de fechas |
-| `file:` / `folder:` | `folder: photos` | Solo archivos o solo carpetas |
-| `folder\name` | `docs\report` | Nombre dentro de una carpeta cuyo nombre coincide con `docs` |
-| `content:` | `content:"due date"` | Texto dentro de los archivos, incluidos PDF y documentos de Office (esta carpeta y subcarpetas) |
-
-Con filtros pero sin nombre (`ext:pdf dm:7d`), los resultados se listan del más reciente al más antiguo. Las palabras clave de fecha también
-funcionan en el idioma de la interfaz (今天, 本周, 本週…). En todo el equipo, lo que abre con frecuencia
-aparece más arriba; puede desactivarlo o borrarlo en Configuración › Búsqueda.
-
-## Teclado
-
-<details>
-<summary>Atajos</summary>
-
-| Teclas | Acción |
-| --- | --- |
-| Ctrl+T | Ir a una carpeta (lugares recientes, pestañas abiertas y rutas) |
-| Ctrl+Shift+P | Paleta de comandos: busque cualquier comando y ejecútelo; todos los atajos se pueden cambiar en Configuración › Atajos de teclado |
-| Ctrl+N | Ventana nueva con la carpeta actual |
-| Ctrl+W · Ctrl+Shift+T | Cerrar pestaña (en la vista dividida, el lado activo) · reabrir la pestaña cerrada |
-| Ctrl+Tab · Ctrl+Shift+Tab · Ctrl+1…9 | Cambiar de pestaña |
-| Ctrl+Shift+S · Ctrl+Shift+D | Panel doble: navegación sincronizada · comparar carpetas |
-| Tab · Alt+C · Alt+M | Vista dividida: cambiar de panel · copiar · mover la selección al otro panel |
-| Ctrl+F · Ctrl+Shift+F · Ctrl+K | Buscar en esta carpeta · en esta carpeta y subcarpetas · en todo el equipo; Tab pasa al ámbito y los filtros |
-| Ctrl+L · Alt+D | Editar la ruta |
-| F6 · Shift+F6 | Área siguiente · anterior: lista de archivos, barra lateral, barra de ruta, barra de herramientas, cuadro de búsqueda |
-| Alt+← · Alt+→ · Alt+↑ | Atrás · adelante · subir |
-| F5 · Ctrl+R | Actualizar |
-| Space | Vista rápida |
-| F2 | Cambiar nombre (con varios seleccionados: cambia el nombre de todos) |
-| Shift+F10 | Menú contextual |
-| Ctrl+Shift+N | Nueva carpeta |
-| Ctrl+C · Ctrl+X · Ctrl+V | Copiar · cortar · pegar, compartido con el Explorador de archivos |
-| Ctrl+Shift+C | Copiar ruta |
-| Ctrl+Z · Ctrl+Y o Ctrl+Shift+Z | Deshacer · rehacer la última operación con archivos |
-| Ctrl+Shift+A | Agregar a la bandeja |
-| Delete · Shift+Delete | Enviar a la Papelera de reciclaje · eliminar permanentemente |
-| Ctrl+H | Mostrar elementos ocultos |
-| Ctrl+Shift+1…4 · Ctrl+Shift+6 | Iconos, de extragrandes a pequeños · vista de detalles |
-| Ctrl+, | Configuración |
-
-</details>
-
-## Accesibilidad
-
-Arke funciona con los lectores de pantalla de Windows a través de UI Automation, la interfaz que usan
-Narrator y NVDA; JAWS también debería funcionar. Se ha comprobado con NVDA y con herramientas de UI
-Automation. Los comentarios de personas que usan un lector de pantalla a diario son muy bienvenidos,
-también sobre otros lectores de pantalla.
-
-Se puede usar con el teclado y con un lector de pantalla: la lista de archivos, la barra lateral, las
-pestañas, la barra de ruta, la barra de herramientas, la búsqueda, Configuración, los menús y la ventana
-de Propiedades. F6 y Shift+F6 pasan de un área a otra. Algunos cuadros de diálogo aún no se han revisado.
-
-La [guía de teclado](docs/keyboard.md) (en inglés) enumera todos los atajos por zona. Si algo no se
-puede alcanzar o no se anuncia, [abre un issue](https://github.com/Koimsurai/Arke/issues) e indica tu
-lector de pantalla y su versión.
+[Paquetes, distribuciones y lo que ya funciona](https://github.com/Koimsurai/Arke/issues/65) (en inglés)
 
 ## Preguntas frecuentes
 
 <details>
 <summary><b>¿Me afecta la AGPL si solo lo uso, en casa o en el trabajo?</b></summary>
 
-No. La licencia solo añade obligaciones cuando distribuye un Arke modificado (o lo ofrece a través de una
-red); usarlo, incluso dentro de una empresa, no conlleva ninguna.
+No. La licencia solo añade obligaciones cuando distribuye un Arke modificado (o lo ofrece a través de
+una red); usarlo, incluso dentro de una empresa, no conlleva ninguna.
 
 </details>
 
 <details>
-<summary><b>¿Qué cambia en mi sistema?</b></summary>
+<summary><b>¿Qué cambia en mi sistema y cómo lo elimino?</b></summary>
 
-Nada, a menos que usted lo pida. Instalar el servicio de búsqueda opcional (con su aprobación) lo registra
-en Windows, que mantiene los servicios en
-`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\ArkeIndex`. Aparte de eso, el único cambio en el registro
-es la opción opcional «Abrir carpetas en Arke», que registra a Arke como controlador de carpetas de su cuenta de Windows, solo bajo
-`HKEY_CURRENT_USER\Software\Classes`: los verbos `open` y `explore` de `Folder` (de modo que cada carpeta
-que abre el shell, incluidos «Mostrar en carpeta» de navegadores y editores, inicia Arke en lugar del Explorador de
-archivos; lo que Arke no puede mostrar, como el Panel de control, se entrega directamente al Explorador) y, solo
-con «Win+E y el icono del Explorador de archivos también abren Arke», el controlador de Win+E. Lo que hubiera antes
-se guarda en `%APPDATA%\Arke\folder-handler-backup.json` y se restituye exactamente cuando desactiva la
-opción o ejecuta `arke --restore-explorer`. Arke también vigila las ventanas nuevas del Explorador para
-los casos que el registro no alcanza, como `explorer.exe /select,...`. En los PC donde Windows
-envía Win+E directamente al Explorador de archivos sin consultar el registro (un cambio que Windows viene
-desplegando desde finales de 2026), Arke toma Win+E con un hook de teclado mientras se ejecuta en segundo plano:
-solo reacciona a E mientras se mantiene pulsada una tecla Windows y no registra nada. La configuración reside en `%APPDATA%\Arke`, el índice de búsqueda, el registro y las
-actualizaciones descargadas en `%LOCALAPPDATA%\Arke`. «Iniciar al iniciar sesión en Windows» es un acceso directo en su carpeta de
-Inicio, y «Mostrar Arke en el menú Inicio» uno en la carpeta de su menú Inicio. Las contraseñas de las ubicaciones SFTP y WebDAV van al Administrador de credenciales de Windows, y solo cuando
-marca «Recordar». El servicio de búsqueda opcional es la única parte que necesita aprobación
-de administrador. El instalador, si lo usa, agrega la entrada de desinstalación que Windows muestra en Configuración › Aplicaciones
-(para su cuenta, o para todos los usuarios si lo instala así) y pide aprobación solo para una
-instalación para todos los usuarios.
-
-</details>
-
-<details>
-<summary><b>¿Cómo lo elimino por completo?</b></summary>
-
-Configuración › Acerca de › **Quitar Arke de este equipo**. Elimina el servicio de búsqueda si lo instaló
-(Windows pide aprobación de administrador para esa parte), los accesos directos del menú Inicio y de «Iniciar al iniciar sesión en
-Windows», las contraseñas SFTP y WebDAV guardadas, la lista de salto, `%LOCALAPPDATA%\Arke`, `%APPDATA%\Arke`
-(a menos que marque «Conservar mi configuración») y por último el propio exe, y luego muestra lo que eliminó.
-
-Desde un terminal o un script: `arke --uninstall`, con `--keep-settings`, `--quiet` (sin cuadros de diálogo,
-solo el aviso de administrador para el servicio) o `--dry-run` (solo lista lo que eliminaría).
-¿Instalado con Scoop o winget (cuando Arke esté disponible en winget)? `arke --uninstall` deja el exe al gestor de paquetes; elimínelo
-con `scoop uninstall arke` o `winget uninstall Koimsurai.Arke`.
-
-También desactiva «Abrir carpetas en Arke» y restituye el controlador de carpetas anterior. ¿Prefiere quitar Arke a mano? Desactive esa opción (o ejecute `arke --restore-explorer`) **antes** de borrar el exe, para que las carpetas sigan abriéndose en el Explorador de archivos.
+Nada, a menos que usted lo pida. El instalador, el servicio de búsqueda opcional y el ajuste opcional
+«Abrir carpetas en Arke» escriben en el registro, y cada uno se deshace al quitarlo o desactivarlo.
+[What Arke changes on your system](docs/system-changes.md) (en inglés) enumera cada clave y cada
+archivo. Configuración › Acerca de y actualizaciones › **Quitar Arke de este equipo** lo elimina todo.
 
 </details>
 
 <details>
 <summary><b>¿Por qué me avisa SmartScreen o mi antivirus?</b></summary>
 
-Las compilaciones aún no están firmadas, y un exe nuevo sin firmar no tiene reputación en SmartScreen.
-Cada versión incluye en sus notas una suma de comprobación SHA-256 y un análisis de VirusTotal de los exe, y
-siempre puede compilarlo usted mismo desde el código fuente. Para las versiones posteriores a la 0.1.0,
-`gh attestation verify arke-<version>.exe -R Koimsurai/Arke` confirma que un exe fue compilado por el flujo de trabajo de publicación de este repositorio.
+Los exe no tienen firma de código, y un exe nuevo sin firmar no tiene reputación en SmartScreen. Cada
+versión incluye sumas de comprobación SHA-256 y un análisis de VirusTotal,
+`gh attestation verify arke-<version>.exe -R Koimsurai/Arke` confirma que un exe fue compilado por el
+flujo de trabajo de publicación de este repositorio, y también puede compilarlo usted mismo desde el
+código fuente.
 
-Algunos antivirus bloquean cada versión nueva hasta que la permite. Si detiene la versión nueva
-cuando Arke se reinicia tras una actualización, Arke restituye la versión que tenía y se lo indica; permita
-`arke.exe` en su antivirus y actualice de nuevo.
+Algunos antivirus bloquean cada versión nueva hasta que la permite. Si detiene la versión nueva tras
+una actualización, Arke restituye la versión que tenía y se lo indica; permita `arke.exe` y actualice
+de nuevo.
 
 </details>
 
 <details>
 <summary><b>¿Habrá una versión para Linux o macOS?</b></summary>
 
-Todavía no. `crates/core` es en su mayor parte independiente de la plataforma, pero las partes que hacen rápido a Arke en
-Windows (el índice MFT, la integración con el shell) son específicas de Windows. Cuénteme en una incidencia qué
-necesitaría.
+Para Linux hay una [versión preliminar](#versión-preliminar-para-linux). La de macOS vendrá después: una
+primera investigación muestra que Arke puede funcionar allí, pero todavía no hay fecha
+([estado actual](https://github.com/Koimsurai/Arke/discussions/1314)).
 
 </details>
 
-## Cómo informar de un problema
+## Lo que Arke no hará
 
-La forma más fácil es desde Arke: **Configuración › Acerca de › Informar de un problema › Abrir una incidencia en GitHub**.
-Rellena sus versiones de Arke y de Windows, la configuración principal y las últimas líneas del registro, sin los nombres de su
-cuenta, equipo, servidor ni archivos. También puede copiar el informe o guardarlo como
-archivo y enviarlo de otra forma, y **Mostrar archivo de registro** abre el propio registro.
+Estas peticiones se repiten y la respuesta ya está decidida; [los motivos y qué usar en su
+lugar](docs/what-arke-wont-do.md) (en inglés).
 
-Si Arke no inicia, el registro está en `%LOCALAPPDATA%\Arke\arke.log`.
+- **Complementos que se ejecuten dentro de Arke.** Otros programas trabajan con él mediante la
+  [API de integración](docs/integration.md) (en inglés).
+- **Meter código en otros programas de forma predeterminada.** Reemplazar sus cuadros de diálogo Abrir y
+  Guardar lo exigiría; [estado actual](https://github.com/Koimsurai/Arke/discussions/1288).
+- **Ejecutarse como administrador por su cuenta.** Solo la operación que lo necesita lo pide.
+- **Soporte especial para un solo programa.**
+- **Acceso a la red que usted no pidió**, ni telemetría.
+- **Un navegador web** dentro de Arke.
+- **Un ajuste para cada preferencia**, ni **nada que haga Arke más lento**.
+- **Pull requests**, hasta más o menos la versión 1.0.
+
+## Comentarios
+
+**Configuración › Acerca de y actualizaciones › Informar de un problema** rellena una incidencia con
+sus versiones, los ajustes principales y las últimas líneas del registro, sin los nombres de su
+cuenta, equipo, servidor ni archivos. También indica cómo está instalado Arke (con los nombres de
+carpeta ocultos) y su uso de memoria, los antivirus que muestra Seguridad de Windows y si están
+activos, los filtros antivirus del sistema de archivos y, de cada unidad, el tipo, el sistema de
+archivos, si es Dev Drive, el bloqueo de BitLocker y el espacio libre (etiquetas ocultas). Verá el
+texto exacto antes de enviar nada. Si Arke no inicia, el registro está en
+`%LOCALAPPDATA%\Arke\arke.log`. Las ideas y las correcciones de redacción también son bienvenidas
+como [incidencias](https://github.com/Koimsurai/Arke/issues).
+
+## Apoyar a Arke
+
+Arke es gratuito y de código abierto, no tiene versión de pago y todas las funciones son para todos. Si
+quieres dar las gracias, puedes hacerlo en [Ko-fi](https://ko-fi.com/koimsurai) o en
+[爱发电 (Afdian)](https://afdian.com/a/koimsurai), que acepta WeChat Pay y Alipay. El dinero se destina solo a las herramientas de IA con las que se desarrolla Arke y a equipos
+para probarlo. No desbloquea nada, y no aportar está perfectamente bien.
 
 ## Compilar desde el código fuente
 
-Necesita Windows 10 u 11, las herramientas de compilación de MSVC y rustup; la versión de la cadena de herramientas está fijada en
-`rust-toolchain.toml` y se instala automáticamente.
+Necesita Windows 10 u 11, las herramientas de compilación de MSVC y rustup.
 
 ```bash
 cargo arke                     # run
-cargo arke -- "C:\Windows"     # open a folder
 cargo nextest run --workspace  # tests
-cargo lint                     # clippy, as strict as CI
 ```
 
-| Ruta | |
-| --- | --- |
-| `crates/core` | Modelo independiente de la plataforma: listado, ordenación, filtrado, búsqueda, índice |
-| `crates/formats` | Formatos de archivo para la vista previa y la búsqueda en el contenido: Office, Markdown, EXIF, codificaciones de texto, resaltado |
-| `crates/app` | La aplicación GPUI y el código de Windows que la necesita |
-| `crates/platform` | La capa del sistema operativo, sin la aplicación: operaciones con archivos, los menús del shell, unidades, la Papelera de reciclaje (por ahora solo Windows) |
-| `crates/ui` | El sistema de diseño y los controles GPUI: tema, iconos, animaciones, campo de texto, ventanas emergentes |
-| `crates/indexd` | El servicio opcional en segundo plano (MFT y diario USN) |
-| `crates/notes` | Notas de la versión: el formato de los changesets y los changelogs (la página Novedades y xtask) |
-| `tools/xtask` | Herramientas de publicación: changesets, versionado, empaquetado, publicación |
-
-Por ahora Arke no acepta pull requests, pero los informes de errores y las ideas son muy bienvenidos como
-[incidencias](https://github.com/Koimsurai/Arke/issues). Consulte [CONTRIBUTING.md](CONTRIBUTING.md) para
-las convenciones y el proceso de publicación.
-
-## Agradecimientos
-
-Arke está construido sobre [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), el framework
-de interfaz del editor Zed, y sobre los crates de código abierto enumerados en
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). La sintaxis de búsqueda sigue a
-[Everything](https://www.voidtools.com/), el aspecto debe mucho a la aplicación
-[Files](https://files.community/), y la barra lateral de pestañas es un guiño al navegador Arc.
-
-Gracias a la comunidad de [LINUX DO](https://linux.do).
-
-El nombre viene de la mitología griega: Arke es la hermana gemela de Iris, ambas mensajeras con alas.
+[CONTRIBUTING.md](CONTRIBUTING.md) (en inglés) recoge las convenciones y el proceso de publicación, y
+[docs/architecture.md](docs/architecture.md) (en inglés) cómo está organizado el código.
 
 ## Política de firma de código
 
 Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/) (firma de código gratuita de SignPath.io, certificado emitido
-por SignPath Foundation).
-
-- Commits y revisión: [Koimsurai](https://github.com/Koimsurai)
-- Aprobación: [Koimsurai](https://github.com/Koimsurai)
-
-Solo se firman los exe que compila el flujo de publicación de este repositorio en GitHub Actions a
-partir de un commit con etiqueta, y cada versión se aprueba a mano antes de firmarla.
+[SignPath Foundation](https://signpath.org/) (firma de código gratuita de SignPath.io, certificado
+emitido por SignPath Foundation). Commits, revisión y aprobación:
+[Koimsurai](https://github.com/Koimsurai). Solo se firman los exe que compila el flujo de publicación
+de este repositorio en GitHub Actions a partir de un commit con etiqueta, y cada versión se aprueba a
+mano antes de firmarla.
 
 ## Privacidad
 
-Arke no recopila ni envía ningún dato sobre usted ni sobre sus archivos. Solo se conecta a internet para
-consultar GitHub en busca de una versión nueva (como máximo una vez al día, se puede desactivar en Configuración › Acerca de), para
-descargar una cuando usted decide instalarla, y para acceder a los recursos de red y las ubicaciones SFTP y WebDAV
-que usted mismo abre.
+Arke no recopila ni envía ningún dato sobre usted ni sobre sus archivos. Solo se conecta a internet
+para consultar GitHub en busca de una versión nueva (se puede desactivar), para descargarla y para
+acceder a las ubicaciones de red que usted mismo abre
+([detalles](docs/system-changes.md#network-access), en inglés).
 
-Si GitHub es lento o está bloqueado donde usted está, Configuración › Acerca de › Actualizaciones ›
-Ruta de descarga envía la búsqueda y la descarga de actualizaciones a través de un espejo (una dirección
-`https://` antepuesta a la de GitHub) o un proxy HTTP (`host:puerto`) que usted elija. Arke no incluye
-ninguno propio y solo usa uno si usted lo escribe. Quien lo gestiona ve su dirección IP y qué versión de
-Arke consulta o descarga; nada más pasa por él. Si falla, Arke consulta GitHub directamente y lo indica
-bajo el ajuste. Arke solo instala descargas firmadas con su propia clave, así que un espejo o proxy no
-puede colar una versión modificada o anterior.
+## Agradecimientos
+
+Arke está construido sobre [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), el
+framework de interfaz del editor Zed. La sintaxis de búsqueda sigue a
+[Everything](https://www.voidtools.com/), el aspecto debe mucho a la aplicación
+[Files](https://files.community/), y la barra lateral de pestañas es un guiño al navegador Arc.
+Gracias a la comunidad de [LINUX DO](https://linux.do).
+
+Arke fue la aplicación recomendada en [Windows Weekly 1013](https://twit.tv/shows/windows-weekly/episodes/1013)
+y han hablado de él [Thurrott](https://www.thurrott.com/windows/windows-11/344630/tip-get-this-free-rust-based-file-explorer-replacement),
+[Neowin](https://www.neowin.net/news/all-new-windows-11-file-explorer-shows-insane-speed-feats-vs-official-microsoft-app/),
+[Wccftech](https://wccftech.com/this-free-rust-based-windows-11-file-explorer-alternative-sends-20000-files-to-the-recycle-bin-in-just-0-2-seconds-over-200x-faster-than-microsofts-own/),
+[Mado no Mori](https://forest.watch.impress.co.jp/docs/review/2163895.html) (en japonés),
+[WinFuture](https://winfuture.de/news,163197.html) (en alemán),
+[IT-Connect](https://www.it-connect.fr/arke-alternative-explorateur-fichiers-windows/) (en francés) y el
+[boletín tecnológico n.º 420 de Ruan Yifeng](https://www.ruanyifeng.com/blog/2026/11/weekly-issue-420.html)
+(en chino). Figura en [awesome-rust](https://github.com/rust-unofficial/awesome-rust),
+[awesome-gpui](https://github.com/zed-industries/awesome-gpui) y en
+[AlternativeTo](https://alternativeto.net/software/arke/about/).
+
+## El nombre
+
+En la mitología griega, Arke es la hermana gemela de Iris, diosa del arcoíris y mensajera de los dioses.
+Al principio quería llamarlo Iris: rápida, hermosa y siempre llevando cosas de un lugar a otro. Pero a
+Iris ya la conoce todo el mundo. Arke también tenía alas relucientes, hasta que se puso del lado de los
+titanes y Zeus se las quitó. Hay quien dice que es el segundo arcoíris, más tenue, junto al de su
+hermana; búsquela la próxima vez que vea uno doble. El nombre es también un guiño al navegador Arc.
+
+## Evolución de las estrellas
+
+<a href="https://www.star-history.com/#Koimsurai/Arke&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Koimsurai/Arke&type=Date&theme=dark">
+    <img src="https://api.star-history.com/svg?repos=Koimsurai/Arke&type=Date" alt="Estrellas de Arke en GitHub a lo largo del tiempo">
+  </picture>
+</a>
 
 ## Licencia
 
-[AGPL-3.0](LICENSE). Los avisos de terceros están en [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), y
-los textos completos de las licencias de las dependencias incluidas en el exe en
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (también en Configuración › Acerca de › Licencias).
+[AGPL-3.0](LICENSE). Los avisos de terceros están en [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),
+y los textos de licencia de las dependencias en [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+Copyright © 2026 Koimsurai ([NOTICE](NOTICE))

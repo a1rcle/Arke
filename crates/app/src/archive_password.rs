@@ -11,6 +11,7 @@ use gpui::{
 };
 use rust_i18n::t;
 
+use crate::a11y::A11yExt as _;
 use crate::net_dialog::{field, label};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -97,11 +98,11 @@ impl ArchivePasswordDialog {
         &mut self,
         _: &Entity<TextInput>,
         event: &InputEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            InputEvent::Confirm => self.submit(cx),
+            InputEvent::Confirm => self.submit(window, cx),
             InputEvent::Cancel => self.cancel(cx),
             InputEvent::Changed => {
                 if std::mem::take(&mut self.wrong) {
@@ -111,9 +112,12 @@ impl ArchivePasswordDialog {
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    /// Extracts with the password. Without one the keyboard goes to the field, so the button isn't
+    /// silent to a screen reader.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let password = self.password.read(cx).text().to_owned();
         if password.is_empty() {
+            window.focus(&self.password.focus_handle(cx), cx);
             return;
         }
         self.password.update(cx, |input, cx| input.set_text("", cx));
@@ -130,22 +134,8 @@ impl ArchivePasswordDialog {
         cx.emit(ArchivePasswordEvent::Closed);
     }
 
-    #[cfg(test)]
-    pub(crate) fn type_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.password
-            .update(cx, |input, cx| input.set_text(text.to_owned(), cx));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_for_test(&mut self, cx: &mut Context<Self>) {
-        self.submit(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn wrong_for_test(&self) -> bool {
-        self.wrong
-    }
-
+    /// Whether it fades in. Kept for tests: the motion isn't in what a screen reader reads, and
+    /// tests run without animations.
     #[cfg(test)]
     pub(crate) const fn appears_for_test(&self) -> bool {
         self.appear
@@ -182,7 +172,13 @@ impl Render for ArchivePasswordDialog {
             d.child(crate::a11y::end_label_scope())
         })
         .when(self.wrong, |d| {
-            d.child(error_line(t!("archive_password.wrong").into_owned()))
+            let wrong = t!("archive_password.wrong").into_owned();
+            // Read out as it appears: a screen reader user isn't left at an empty field.
+            d.child(
+                error_line(wrong.clone())
+                    .id("archive-password-wrong")
+                    .a11y_live(gpui::Role::Alert, wrong),
+            )
         })
         .buttons(DialogButtons::new(
             Button::new("archive-password-cancel", t!("confirm.cancel").into_owned())
@@ -191,7 +187,7 @@ impl Render for ArchivePasswordDialog {
                 "archive-password-ok",
                 t!("archive_password.ok").into_owned(),
             )
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx))),
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx))),
         ))
     }
 }

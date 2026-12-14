@@ -21,23 +21,268 @@ pub(crate) use crate::platform::error::{EjectError, NetError, PlatformError};
 // What a drive's disc is (`platform/disc.rs`).
 pub(crate) use crate::platform::disc::DiscMedia;
 
+// The file types under "New" (`platform/shell_new.rs`, #735).
+pub(crate) use crate::platform::shell_new::{NewFill, NewType, NewTypes};
+
 // The data the platform layer works with (`platform/types.rs`).
+/// "Open with" apps, from the shell host (Windows only).
+#[cfg(windows)]
+pub(crate) use crate::platform::types::AssocApp;
 #[cfg(test)]
 pub(crate) use crate::platform::types::Holder;
 pub(crate) use crate::platform::types::{
-    Access, ClipboardFiles, CloudScan, DragImage, DragImageRequest, DragOffers, FileDetails,
-    FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome, OpProgress, OsError,
-    PdfRender, PickRequest, Placed, PutBack, RecycledItem, Seen, SettledOp, ShellMenu,
-    ShellMenuEntry, Undo, VolumeInfo, WindowRef, tidy_separators,
+    Access, ClipboardData, ClipboardFiles, CloudScan, DragImage, DragImageRequest, DragOffers,
+    FileDetails, FileOp, FolderVisit, Found, ItemFailure, Landing, NetConnect, OpOutcome,
+    OpProgress, OsError, PdfRender, PickRequest, Placed, PutBack, RecycleIds, RecycledItem, Seen,
+    SettledOp, ShellMenu, ShellMenuEntry, TypeApp, Undo, VolumeInfo, WindowRef, tidy_separators,
 };
 
 /// The system window GPUI draws `window` in, where the platform has one.
+/// A moment on the local wall clock, as each system's [`Shell::format_time_short`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WallClock {
+    pub(crate) year: i64,
+    pub(crate) month: u32,
+    pub(crate) day: u32,
+    pub(crate) hour: u32,
+    pub(crate) minute: u32,
+}
+
+/// The part of a moment [`short_time_text`] asks the system to spell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegionalPart {
+    /// The time of day.
+    Time,
+    /// The full date.
+    Date,
+    /// The date without its year.
+    MonthDay,
+}
+
+/// [`Shell::format_time_short`] for `then`, seen at `now`: the time only today and yesterday, the
+/// month and day this year, the full date before. `regional` gives the system's own spelling of
+/// a part of `then` where it has one (Windows' regional format, #467); without, 24-hour time and
+/// Arke's dates.
+pub(crate) fn short_time_text(
+    then: WallClock,
+    now: WallClock,
+    regional: impl FnOnce(RegionalPart) -> Option<String>,
+) -> String {
+    let day_number = |t: WallClock| {
+        arke_core::time::days_from_civil(t.year, i64::from(t.month), i64::from(t.day))
+    };
+    let (m, d) = (then.month.to_string(), then.day.to_string());
+    let days = day_number(now) - day_number(then);
+    if days != 0 && days != 1 && then.year == now.year {
+        let own = t!("time.this_year", month = m, day = d).into_owned();
+        // Words say which number is the month. Numbers alone go in the region's order, as the
+        // full dates above and below them do: the language of the interface may have the other
+        // one (#1494).
+        if own.contains(char::is_alphabetic) {
+            return own;
+        }
+        let Some(text) = regional(RegionalPart::MonthDay) else {
+            return own;
+        };
+        // "04.12." but "04.12" in the languages that end it without the dot.
+        return if own.contains('.') && !own.ends_with('.') {
+            text.trim_end_matches('.').to_owned()
+        } else {
+            text
+        };
+    }
+    match days {
+        0 | 1 => {
+            let clock = regional(RegionalPart::Time)
+                .unwrap_or_else(|| format!("{:02}:{:02}", then.hour, then.minute));
+            if days == 0 {
+                t!("time.today", time = clock).into_owned()
+            } else {
+                t!("time.yesterday", time = clock).into_owned()
+            }
+        }
+        _ => regional(RegionalPart::Date)
+            .unwrap_or_else(|| t!("time.date", year = then.year, month = m, day = d).into_owned()),
+    }
+}
+
+/// The month and day of a Windows short date pattern, without the year: `dd.MM.` of `dd.MM.yyyy`,
+/// `MM-dd` of `yyyy-MM-dd`. `None` when the pattern has no day or month number or name, or has
+/// the year between them.
+#[cfg(any(windows, test))]
+pub(crate) fn month_day_pattern(pattern: &str) -> Option<&str> {
+    let (mut day, mut month, mut years) = (None, None, Vec::new());
+    let mut quoted = false;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if c == '\'' {
+            quoted = !quoted;
+            continue;
+        }
+        if quoted {
+            continue;
+        }
+        let mut end = start + c.len_utf8();
+        while let Some((at, next)) = chars.next_if(|&(_, next)| next == c) {
+            end = at + next.len_utf8();
+        }
+        match c {
+            // Three or more are the weekday.
+            'd' if end - start <= 2 => day = Some(start..end),
+            'M' => month = Some(start..end),
+            'y' | 'g' => years.push(start),
+            _ => {}
+        }
+    }
+    let (day, month) = (day?, month?);
+    let (start, mut end) = (day.start.min(month.start), day.end.max(month.end));
+    if years.iter().any(|year| (start..end).contains(year)) {
+        return None;
+    }
+    if pattern[end..].starts_with('.') {
+        end += 1;
+    }
+    Some(&pattern[start..end])
+}
+
+#[cfg(test)]
+mod short_time_tests {
+    use super::*;
+
+    const fn at(year: i64, month: u32, day: u32) -> WallClock {
+        WallClock {
+            year,
+            month,
+            day,
+            hour: 9,
+            minute: 5,
+        }
+    }
+
+    #[test]
+    fn a_short_date_pattern_loses_its_year() {
+        for (pattern, want) in [
+            ("dd.MM.yyyy", Some("dd.MM.")),
+            ("d. M. yyyy", Some("d. M.")),
+            ("M/d/yyyy", Some("M/d")),
+            ("dd/MM/yyyy", Some("dd/MM")),
+            ("yyyy-MM-dd", Some("MM-dd")),
+            ("yyyy. MM. dd.", Some("MM. dd.")),
+            ("ddd dd-MMM-yy", Some("dd-MMM")),
+            ("d 'de' MMMM 'de' yyyy", Some("d 'de' MMMM")),
+            ("dd/yyyy/MM", None),
+            ("MM/yyyy", None),
+            ("", None),
+        ] {
+            assert_eq!(month_day_pattern(pattern), want, "{pattern}");
+        }
+    }
+
+    /// Dates of this year are in the region's order, as those of other years are: an English
+    /// interface in the Czech Republic had 12/4 among dates like 09.05.2024 (#1494).
+    #[test]
+    fn this_years_dates_follow_the_region() {
+        let now = at(2026, 12, 13);
+        let czech = |part| {
+            Some(
+                match part {
+                    RegionalPart::Time => "9:05",
+                    RegionalPart::Date => "09.05.2024",
+                    RegionalPart::MonthDay => "04.12.",
+                }
+                .to_owned(),
+            )
+        };
+        rust_i18n::set_locale("en");
+        assert_eq!(short_time_text(at(2026, 12, 4), now, czech), "04.12.");
+        assert_eq!(short_time_text(at(2024, 5, 9), now, czech), "09.05.2024");
+        assert_eq!(short_time_text(now, now, czech), "Today 9:05");
+        assert_eq!(short_time_text(at(2026, 12, 4), now, |_| None), "12/4");
+        // Russian ends it without the dot; Chinese names the month and the day.
+        rust_i18n::set_locale("ru");
+        assert_eq!(short_time_text(at(2026, 12, 4), now, czech), "04.12");
+        rust_i18n::set_locale("zh-TW");
+        assert_eq!(short_time_text(at(2026, 12, 4), now, czech), "12 月 4 日");
+        rust_i18n::set_locale("en");
+    }
+}
+
+/// The system's handle of `window`: its HWND on Windows, its X11 window id under X11. None under
+/// Wayland, which has no handle a client could place, restore or order a window by.
 pub(crate) fn window_ref(window: &gpui::Window) -> Option<WindowRef> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(WindowRef::from_raw(h.hwnd.get())),
+        RawWindowHandle::Xcb(h) => isize::try_from(h.window.get())
+            .ok()
+            .map(WindowRef::from_raw),
+        RawWindowHandle::Xlib(h) => isize::try_from(h.window).ok().map(WindowRef::from_raw),
         _ => None,
     }
+}
+
+/// `paths` split into the groups that are opened by one call (#747): files in the same folder
+/// with the same `key` (what decides the program they open with: the file type's handler). A
+/// file with no key opens alone. Groups, and the files in them, keep the order of `paths`. Pure.
+pub(crate) fn open_groups<K: Eq>(
+    paths: &[PathBuf],
+    mut key: impl FnMut(&Path) -> Option<K>,
+) -> Vec<Vec<PathBuf>> {
+    type Own<K> = (Option<PathBuf>, K);
+    let mut groups: Vec<(Option<Own<K>>, Vec<PathBuf>)> = Vec::new();
+    for path in paths {
+        let own = key(path).map(|k| (path.parent().map(Path::to_path_buf), k));
+        match own {
+            Some(own) => {
+                if let Some((_, files)) = groups
+                    .iter_mut()
+                    .find(|(group, _)| group.as_ref() == Some(&own))
+                {
+                    files.push(path.clone());
+                } else {
+                    groups.push((Some(own), vec![path.clone()]));
+                }
+            }
+            None => groups.push((None, vec![path.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, files)| files).collect()
+}
+
+/// Whether opening `path` runs it (a program, a script, an installer, a shortcut) rather than
+/// handing it to a viewer: these are never opened together with others (#747), each starts on its
+/// own as before. By extension, case-insensitive; no extension counts too. Pure.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "files open together only through Windows' shell")
+)]
+pub(crate) fn runs_itself(path: &Path) -> bool {
+    path.extension().is_none_or(|ext| {
+        [
+            "exe",
+            "com",
+            "bat",
+            "cmd",
+            "msi",
+            "msix",
+            "appx",
+            "scr",
+            "ps1",
+            "vbs",
+            "js",
+            "wsf",
+            "lnk",
+            "url",
+            "cpl",
+            "msc",
+            "jar",
+            "reg",
+            "inf",
+            "appref-ms",
+        ]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 /// The localized reason a share could not be connected, disconnected or mapped, for Arke's dialog
@@ -60,12 +305,21 @@ pub(crate) fn eject_error_text(error: &EjectError) -> String {
         EjectError::Busy => t!("eject.busy").into_owned(),
         EjectError::BusyBy { name } => t!("eject.busy_by", name = name).into_owned(),
         EjectError::Shell(reason) => reason.clone(),
+        // Not shown: the sidebar says nothing for it (`eject_drive_by`).
+        EjectError::StillThere => String::new(),
     }
 }
 
 /// Errors from [`Shell`] and its platform implementations (`win*.rs`). Display is the localized,
 /// user-facing text; callers put it in notices and banners as is.
 #[derive(Debug, thiserror::Error)]
+#[cfg_attr(
+    not(windows),
+    expect(
+        dead_code,
+        reason = "some failures only Windows' shell and shell host report"
+    )
+)]
 pub(crate) enum ShellError {
     /// A system call failed; shows the system's text for it.
     #[error("{0}")]
@@ -85,9 +339,24 @@ pub(crate) enum ShellError {
     /// Launching was denied, usually by antivirus or policy blocking other programs.
     #[error("{}", t!("error.open_blocked", error = .0.message()))]
     OpenBlocked(#[source] OsError),
+    /// The file's type opens with Arke itself, so opening it would only come back here (#913).
+    #[error("{}", t!("error.opens_with_arke"))]
+    OpensWithArke,
+    /// A remote server sent the file on to another server (`https://host:port`) the user hasn't
+    /// allowed for the location: they are asked (#381, #1404).
+    #[error("{}", arke_remote::RemoteError::Elsewhere(.0.clone()))]
+    Elsewhere(String),
     /// Not available on this shell (default trait implementations).
     #[error("{}", t!("undo.unsupported"))]
     Unsupported,
+    /// The system has no way to ask for administrator permission (Linux: no `pkexec`, or no
+    /// polkit agent to show its prompt), so nothing ran as administrator.
+    #[error("{}", t!("elevate.no_prompt"))]
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "Windows always has its elevation prompt")
+    )]
+    NoAdminPrompt,
     /// A required environment variable (named) is not set.
     #[error("{0}")]
     MissingEnv(&'static str),
@@ -206,6 +475,7 @@ pub(crate) fn failure_text(failure: &ItemFailure) -> String {
         }
         FailReason::InUse => t!("fail.in_use", name = name),
         FailReason::AccessDenied => t!("fail.access_denied", name = name),
+        FailReason::StillBusy => t!("fail.still_busy", name = name),
         FailReason::ReadOnly => t!("fail.read_only", name = name),
         FailReason::PathTooLong => t!("fail.too_long", name = name),
         FailReason::NoRecycleBin => t!("fail.no_recycle_bin", name = name),
@@ -213,6 +483,7 @@ pub(crate) fn failure_text(failure: &ItemFailure) -> String {
         FailReason::BadName => t!("fail.bad_name", name = name),
         FailReason::BadNameInside => t!("fail.bad_name_inside", name = name),
         FailReason::DiskFull => t!("fail.disk_full", name = name),
+        FailReason::TooBigForDrive => t!("fail.too_big_for_drive", name = name),
         FailReason::Offline => t!("fail.offline", name = name),
         FailReason::NameTaken => t!("fail.name_taken", name = name),
         FailReason::PropertiesLost => t!("fail.properties_lost", name = name),
@@ -238,9 +509,9 @@ pub(crate) fn items_failed_in(failed: &[ItemFailure], roots: &[PathBuf]) -> Stri
     let mut text = match failed {
         [one]
             if !is_internal_name(&one.name())
-                && !roots.iter().any(|r| {
-                    r != &one.path && arke_core::path::is_same_or_inside(&one.path, r)
-                }) =>
+                && !roots
+                    .iter()
+                    .any(|r| r != &one.path && arke_core::path::is_within(&one.path, r)) =>
         {
             failure_text(one)
         }
@@ -356,7 +627,7 @@ pub(crate) fn failures_summary(failed: &[ItemFailure], roots: &[PathBuf]) -> Fai
     for f in failed {
         let name = roots
             .iter()
-            .find(|r| arke_core::path::is_same_or_inside(&f.path, r))
+            .find(|r| arke_core::path::is_within(&f.path, r))
             .map_or_else(
                 || f.name(),
                 |r| {
@@ -386,11 +657,13 @@ fn failures_summary_text(summary: &FailureSummary) -> String {
     let why = match summary.reason {
         FailReason::InUse => t!("fail.why_in_use").into_owned(),
         FailReason::AccessDenied => t!("fail.why_denied").into_owned(),
+        FailReason::StillBusy => t!("fail.why_still_busy").into_owned(),
         FailReason::ReadOnly => t!("fail.why_read_only").into_owned(),
         FailReason::PathTooLong => t!("fail.why_too_long").into_owned(),
         FailReason::NoRecycleBin | FailReason::TooBigForBin => t!("fail.why_no_bin").into_owned(),
         FailReason::BadName | FailReason::BadNameInside => t!("fail.why_bad_name").into_owned(),
         FailReason::DiskFull => t!("fail.why_disk_full").into_owned(),
+        FailReason::TooBigForDrive => t!("fail.why_too_big_for_drive").into_owned(),
         FailReason::Offline => t!("fail.why_offline").into_owned(),
         FailReason::NameTaken => t!("fail.why_name_taken").into_owned(),
         FailReason::PropertiesLost => t!("fail.why_properties_lost").into_owned(),
@@ -409,20 +682,6 @@ fn failures_summary_text(summary: &FailureSummary) -> String {
         t!("fail.why_names", why = why, names = names).into_owned()
     };
     tn!("fail.many", summary.count, list = list).into_owned()
-}
-
-/// Adds `sentence` after `text`, a failure report: after the gap between sentences, or only a
-/// space where `text` already ends with a sentence of its own (a hint like "Close it there, then
-/// try again.").
-pub(crate) fn add_sentence(text: &mut String, sentence: &str) {
-    let ended = text.ends_with(['.', '!', '?', '\u{3002}', '\u{ff01}', '\u{ff1f}']);
-    let gap = if ended {
-        t!("confirm.gap")
-    } else {
-        t!("fail.sentence_gap")
-    };
-    text.push_str(&gap);
-    text.push_str(sentence);
 }
 
 /// "Stopped before the end. “x” was only partly deleted; … 1 item failed: …".
@@ -513,6 +772,10 @@ pub(crate) struct Place {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "WSL and cloud sync roots are Windows'")
+)]
 pub(crate) enum PlaceKind {
     Folder(KnownFolder),
     /// `space` is (free, total) bytes, queried only for fixed local disks.
@@ -623,6 +886,10 @@ pub(crate) fn redo_of(op: &FileOp, undo: &Undo) -> Option<FileOp> {
 
 /// How a drag into another program (Windows drag and drop) ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows' drag loop sees a drag come back")
+)]
 pub(crate) enum DragOutEnd {
     /// Dropped in another program, or cancelled. Arke's drag ends too.
     Finished,
@@ -631,10 +898,85 @@ pub(crate) enum DragOutEnd {
     Returned,
 }
 
+/// How asking a virtual machine's tools to bring over the files the clipboard lists ended (#678).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "only Windows asks a virtual machine's tools")
+)]
+pub(crate) enum BroughtOver {
+    /// They are here now, for Arke to copy.
+    Here(Vec<PathBuf>),
+    /// The shell copied them itself after all.
+    Copied,
+    /// The user cancelled while they were coming; the tools finish in their own folder.
+    Cancelled,
+}
+
+/// How a folder on this computer that couldn't be listed stands (#1069, #1085).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows tells a folder's permissions apart")
+)]
+pub(crate) enum FolderAccess {
+    /// Not refused by its permissions (it failed for another reason), or nothing can be done
+    /// about it here (a network folder, Arke already runs as administrator): nothing to offer.
+    #[default]
+    NotDenied,
+    /// Its permissions refuse the user, and an administrator can add the user to them for good,
+    /// as File Explorer's Continue does.
+    Grantable,
+    /// Its permissions refuse the user, and it is one of Windows' own folders: File Explorer
+    /// can't open it either.
+    Protected,
+}
+
+/// How "Get access permanently" ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows grants access to a folder")
+)]
+pub(crate) enum AccessGrant {
+    /// The user can open the folder now.
+    Granted,
+    /// The system's permission prompt was answered no: nothing changed.
+    Declined,
+    /// Windows refused even as administrator, or it is one of Windows' own folders: nothing
+    /// changed.
+    #[cfg_attr(
+        all(not(windows), test),
+        expect(dead_code, reason = "only Windows grants access to a folder")
+    )]
+    Protected,
+}
+
 /// `FILE_ATTRIBUTE_READONLY`.
 pub(crate) const ATTR_READONLY: u32 = 0x1;
 /// `FILE_ATTRIBUTE_HIDDEN`.
 pub(crate) const ATTR_HIDDEN: u32 = 0x2;
+
+/// The verbs of a Windows menu's items, submenus' too: what a log line says the menu held.
+fn menu_verbs(entries: &[ShellMenuEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .flat_map(|e| match e {
+            ShellMenuEntry::Item { verb: Some(v), .. } => vec![v.clone()],
+            ShellMenuEntry::Submenu { children, .. } => menu_verbs(children),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// The one item a verb can be run on by its path alone ([`Shell::run_path_verb`]): a selection of
+/// several items has no such way, as the verb must see them together.
+fn direct_verb_target(paths: &[PathBuf]) -> Option<&Path> {
+    match paths {
+        [one] => Some(one.as_path()),
+        _ => None,
+    }
+}
 
 /// Runs the item with `verb` ("properties", ...) from the classic Windows menu of `paths`. The
 /// menu process reads the menu, finds the item (including in submenus) and runs it, so third-party
@@ -656,6 +998,16 @@ pub(crate) fn run_menu_verb(
     }
     let menu = shell.shell_menu(paths, false, false)?;
     let Some(id) = find(&menu.entries, verb) else {
+        // Logged: the click does nothing then, and only the log can say why (#1188).
+        let verbs = menu_verbs(&menu.entries);
+        log::info!(
+            "the Windows menu of {} has no \"{verb}\" item ({} items; verbs: {})",
+            paths
+                .first()
+                .map_or_else(String::new, |p| p.display().to_string()),
+            menu.entries.len(),
+            verbs.join(", ")
+        );
         shell.release_shell_menu(menu.session);
         return Ok(false);
     };
@@ -711,7 +1063,27 @@ pub(crate) trait Shell: Send + Sync + 'static {
         paths: &[PathBuf],
         owner: Option<WindowRef>,
     ) -> Result<(), ShellError> {
-        run_menu_verb(self, paths, "properties", owner).map(|_| ())
+        let from_menu = run_menu_verb(self, paths, "properties", owner);
+        if matches!(from_menu, Ok(true)) {
+            return Ok(());
+        }
+        // The item's menu had no Properties item or could not be read (a folder some extension
+        // breaks the menu of, #1188): the shell is asked for the verb by the path instead, which
+        // reads no menu.
+        let Some(path) = direct_verb_target(paths) else {
+            return from_menu.map(|_| ());
+        };
+        match self.run_path_verb(path, "properties") {
+            Err(ShellError::Unsupported) => from_menu.map(|_| ()),
+            other => other,
+        }
+    }
+    /// Runs the shell's canonical `verb` on `path` by the path alone, with no context menu read
+    /// (`ShellExecuteEx`), in the menu host where third-party code stays. Returns once the verb was
+    /// started. Background thread.
+    fn run_path_verb(&self, path: &Path, verb: &str) -> Result<(), ShellError> {
+        let _ = (path, verb);
+        Err(ShellError::Unsupported)
     }
     /// Known folders and drive letters. Background thread; must not probe network drives.
     fn load_places(&self) -> Vec<Place>;
@@ -725,10 +1097,36 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// `sort` is the order of the folder view it is opened from: viewers that step through the folder (Photos'
     /// previous and next) follow it, as when opened from File Explorer. `None` outside a folder view.
     fn open(&self, path: &Path, sort: Option<arke_core::SortSpec>) -> Result<(), ShellError>;
+    /// Opens several files with their default programs, handing the files that share a program to
+    /// it in one call, as File Explorer does for Enter on a selection (#747): a player gets them
+    /// as one playlist in one window instead of one window each. Returns the files that failed,
+    /// each with why. `paths` are files (not folders). Background thread, like [`Self::open`].
+    fn open_many(
+        &self,
+        paths: &[PathBuf],
+        sort: Option<arke_core::SortSpec>,
+    ) -> Vec<(PathBuf, ShellError)> {
+        paths
+            .iter()
+            .filter_map(|path| Some((path.clone(), self.open(path, sort).err()?)))
+            .collect()
+    }
+    /// Whether the system opens `path`, a file, with this Arke: its type's default program is
+    /// Arke's own exe (#913). Handing such a file to [`Self::open`] only starts Arke with it again,
+    /// so it is never handed over. Background thread.
+    fn opens_with_arke(&self, path: &Path) -> bool {
+        let _ = path;
+        false
+    }
     /// Expands environment variables such as `%USERPROFILE%` and a leading `~`. Pure.
     fn expand_env(&self, input: &str) -> String;
     /// Local time for display. Pure.
     fn format_time(&self, time: SystemTime) -> String;
+    /// Local time with the long date, for the details of one item (the preview pane, Properties).
+    /// Pure.
+    fn format_time_long(&self, time: SystemTime) -> String {
+        self.format_time(time)
+    }
     /// Short time for list columns: time only for today and yesterday, month and day this year, full date otherwise. Pure.
     fn format_time_short(&self, time: SystemTime) -> String {
         self.format_time(time)
@@ -809,11 +1207,33 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = (paths, offers, image, after_lost_press);
         Ok(DragOutEnd::Finished)
     }
+    /// Starts [`Self::drag_out`] on systems where the drag runs in `window`'s own event loop
+    /// (Linux: Wayland's and X11's drag and drop), so the call can't wait for the drop: how it
+    /// ends comes through the receiver. `None`: the system has no such drag (or it couldn't
+    /// start), and [`Self::drag_out`] runs the drag to its end instead. UI thread, while the
+    /// button is down, outside GPUI's event dispatch.
+    fn start_drag_out(
+        &self,
+        paths: &[PathBuf],
+        offers: DragOffers,
+        after_lost_press: bool,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> Option<flume::Receiver<DragOutEnd>> {
+        let _ = (paths, offers, after_lost_press, window, cx);
+        None
+    }
     /// Whether another program's window is on top of `owner` at the cursor, such as a launcher
     /// toolbar or an always-on-top window: a drag over it belongs to Windows drag and drop even
     /// inside Arke's bounds (#128). UI thread, no file system access.
     fn covered_at_cursor(&self, owner: Option<WindowRef>) -> bool {
         let _ = owner;
+        false
+    }
+    /// Whether Esc is down or was pressed since this was last asked, whoever got the key: Windows
+    /// takes Ctrl+Esc for Start, so the window never sees the Esc that cancels a Ctrl drag.
+    /// UI thread, no file system access.
+    fn escape_pressed(&self) -> bool {
         false
     }
     /// The top-level window under the cursor and where the cursor is in its client area
@@ -873,6 +1293,42 @@ pub(crate) trait Shell: Send + Sync + 'static {
             .collect();
         self.undo(&Undo::PutBack(back), owner)
     }
+    /// Moves Recycle Bin items out of the bin into the folder `dest`, as File Explorer does when
+    /// they are dragged out or cut and pasted there: each keeps its original name. Windows asks if
+    /// a file with the same name already exists there. Background thread.
+    fn recycle_restore_to(
+        &self,
+        items: &[RecycledItem],
+        dest: &Path,
+        owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        let back = items
+            .iter()
+            .map(|item| PutBack {
+                now: item.now.clone(),
+                parent: dest.to_path_buf(),
+                name: item.name.clone(),
+            })
+            .collect();
+        self.undo(&Undo::PutBack(back), owner)
+    }
+    /// Reads the shell's IDs of Recycle Bin `items`, which a drag of them out of the window needs
+    /// ([`Self::drag_out_recycled`]). Slow for a big bin: background thread, when the drag starts.
+    fn recycle_drag_ids(&self, items: &[RecycledItem]) -> Result<RecycleIds, ShellError> {
+        let _ = items;
+        Ok(RecycleIds::default())
+    }
+    /// Drags Recycle Bin items into another program as the shell's own items, offering a move
+    /// only (the bin has no copy). Like [`Self::drag_out`]: UI thread, while the button is down.
+    fn drag_out_recycled(
+        &self,
+        ids: &RecycleIds,
+        image: Option<&DragImage>,
+        after_lost_press: bool,
+    ) -> Result<DragOutEnd, ShellError> {
+        let _ = (ids, image, after_lost_press);
+        Ok(DragOutEnd::Finished)
+    }
     /// Permanently deletes Recycle Bin items (their data and their bin records). Shows no Windows dialogs: the caller
     /// confirms first, progress goes to `progress` and setting `progress.cancel` stops before the next item. Items that
     /// fail are reported by name in `ShellError::Items` while the rest are still deleted. Background thread.
@@ -914,14 +1370,17 @@ pub(crate) trait Shell: Send + Sync + 'static {
         false
     }
     /// Drags remote items into another program as virtual files, offering copy only; like
-    /// [`Shell::drag_out`]. Their listing must be made already. UI thread.
+    /// [`Shell::drag_out`]. Their listing must be made already. A program that only takes files
+    /// with a path has them downloaded once they are dropped on it, which `copies` hears of
+    /// (#1433). UI thread.
     fn drag_out_remote(
         &self,
         items: &Arc<crate::remote_shell::RemoteItems>,
         image: Option<&DragImage>,
         after_lost_press: bool,
+        copies: &flume::Sender<crate::remote_shell::DropCopy>,
     ) -> Result<DragOutEnd, ShellError> {
-        let _ = (items, image, after_lost_press);
+        let _ = (items, image, after_lost_press, copies);
         Ok(DragOutEnd::Finished)
     }
     /// Clears the clipboard after a cut and paste, only if the sequence is still `seq` so later copies survive. Background thread.
@@ -930,6 +1389,19 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn clipboard_seq(&self) -> u32;
     /// Whether the clipboard has files, virtual ones included (format check only, clipboard not opened). UI thread safe.
     fn clipboard_has_files(&self) -> bool;
+    /// Whether the clipboard has a picture or text, which Paste makes a new file of when there
+    /// are no files (#675). A format check only: the clipboard is not opened or read. UI thread safe.
+    fn clipboard_has_data(&self) -> bool {
+        false
+    }
+    /// Whether Paste has something to paste: files, a picture or text. UI thread safe.
+    fn clipboard_can_paste(&self) -> bool {
+        self.clipboard_has_files() || self.clipboard_has_data()
+    }
+    /// The picture or text on the clipboard (#675); `None` if there is neither. Background thread.
+    fn clipboard_data(&self) -> Result<Option<ClipboardData>, ShellError> {
+        Ok(None)
+    }
 
     /// Whether the path is on a local disk: internal, USB stick, SD card or RAM disk, but not a
     /// network or optical drive (thumbnails, folder sizes and cloud status are local only). Background thread.
@@ -954,6 +1426,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
         None
     }
 
+    /// The icon of the app that opens files of type `ext` (lowercase, no dot) by default, about
+    /// `px` physical pixels wide, for the badge on Arke's own type icons (#280); `None` when no
+    /// app is associated or its icon can't be read. Reads no file of that type. Background thread.
+    fn app_icon(&self, _ext: &str, _px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+        None
+    }
+
     /// Windows' thumbnail of a video (a frame), fitted within `max_side`, made in a separate
     /// process. Background thread; may take seconds. `Ok(None)`: the file has none. `Err`: none
     /// could be asked for (the process can't start), which says nothing about the file.
@@ -963,6 +1442,26 @@ pub(crate) trait Shell: Send + Sync + 'static {
         max_side: u32,
     ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
         let _ = (path, max_side);
+        Ok(None)
+    }
+
+    /// The thumbnail of an online-only cloud file (#1317), fitted within `max_side`, without
+    /// downloading it: what the system's thumbnail cache holds, or what a sync client known to
+    /// make thumbnails from its server (OneDrive) gives. Background thread. `Ok(None)`: none.
+    fn cloud_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        let _ = (path, max_side);
+        Ok(None)
+    }
+
+    /// The small picture a phone has of one of its photos or videos (#1009), undecoded. Background
+    /// thread; the phone does one thing at a time, so it may take a while. `Ok(None)`: it has
+    /// none, or `path` isn't on a phone.
+    fn device_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
+        let _ = path;
         Ok(None)
     }
 
@@ -1014,6 +1513,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
     /// Whether "More options" can be prefetched when the context menu opens. Only possible out of process;
     /// otherwise it is read when the user opens it.
     fn shell_menu_prefetch(&self) -> bool {
+        true
+    }
+    /// Whether "More options" may hold anything for `items` (full path, whether it is a folder;
+    /// with `background`, the one folder whose empty space it is), to leave it out when it can't.
+    /// Answered from what is known already, without waiting: UI thread.
+    fn has_shell_menu(&self, items: &[(PathBuf, bool)], background: bool) -> bool {
+        let _ = (items, background);
         true
     }
     /// Invokes entry `id` from [`Shell::shell_menu`]; the menu is released afterwards. `client_point` is where the
@@ -1074,6 +1580,32 @@ pub(crate) trait Shell: Send + Sync + 'static {
     ) -> Result<(ShellMenu, std::time::Duration), ShellError> {
         Err(ShellError::Unsupported)
     }
+    /// The packaged apps' commands registered for item kind `kind` itself (`.txt`, `Directory`,
+    /// `Drive`, `Directory\Background`), not only for every file (`*`): the classic Windows
+    /// menu brings most of those already, so only these are read beside every menu (#809).
+    /// Background thread.
+    fn packaged_commands_of_type(&self, _kind: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Class ids of the shell extensions and commands blocked for File Explorer
+    /// (`Shell Extensions\Blocked`): left out of "More options" too (#731). Kept a few minutes
+    /// by the platform. Background thread.
+    fn blocked_shell_extensions(&self) -> Arc<[String]> {
+        Vec::new().into()
+    }
+    /// The file types under "New" in a folder's menu (their `ShellNew` registrations, #735) and
+    /// the shortcut. Reads every extension's key in the registry: a background thread, and the
+    /// caller keeps it.
+    fn new_file_types(&self) -> NewTypes {
+        NewTypes::default()
+    }
+    /// Gives the file just made at `path` what its type starts with: a template's or the
+    /// registry's bytes, or the type's command run on it (the shortcut wizard). Background
+    /// thread.
+    fn fill_new_file(&self, path: &Path, fill: &NewFill) -> Result<(), ShellError> {
+        let _ = (path, fill);
+        Err(ShellError::Unsupported)
+    }
     /// The drag-and-drop handlers of the folder `folder` (`shellex\DragDropHandlers`), whose items
     /// File Explorer adds to the menu of a drop there with the right button. Background thread.
     fn shell_drop_handlers(
@@ -1098,6 +1630,24 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn set_clipboard_text(&self, text: &str) -> Result<(), ShellError>;
     /// Opens in Windows Explorer, selecting the item when `select` is set. Background thread.
     fn reveal_in_explorer(&self, path: &Path, select: bool) -> Result<(), ShellError>;
+    /// Whether `text` names a place that isn't a file-system folder (a Control Panel page, a
+    /// virtual `shell:` folder, a `::{CLSID}` object), which only File Explorer shows (#504).
+    /// Background thread.
+    fn is_namespace_path(&self, text: &str) -> bool {
+        let _ = text;
+        false
+    }
+    /// Opens `target`, a place from [`Self::is_namespace_path`] as it was typed, in File Explorer
+    /// (#504). Background thread.
+    fn open_namespace_in_explorer(&self, target: &str) -> Result<(), ShellError> {
+        let _ = target;
+        Err(ShellError::Unsupported)
+    }
+    /// Hands the drive at `root` to File Explorer (a blank disc to burn, #470): while File
+    /// Explorer keeps opening folders on it, "Open folders in Arke" leaves them to it.
+    fn hand_drive_to_explorer(&self, root: &Path) {
+        let _ = root;
+    }
     /// Shortcut (`.lnk`) target and whether it is a folder. Uses the data stored in the link (`IShellLink`) without
     /// touching the target, so disconnected network targets do not hang. `None` for non-file-system targets
     /// (Control Panel, URLs, ...). Background thread.
@@ -1133,6 +1683,13 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = limit;
         Vec::new()
     }
+    /// Takes `path` off the Windows recent list: deletes its shortcut(s) from the user's Recent
+    /// folder, as File Explorer's "Remove from recent files" does. The file itself is not
+    /// touched. Background thread.
+    fn remove_recent_file(&self, path: &Path) -> Result<(), ShellError> {
+        let _ = path;
+        Err(ShellError::Unsupported)
+    }
     /// Which physical drive `path` is on, for the operation queue: jobs on the same key run one
     /// after another. The default is the volume (`E:`, or `\\server\share` for network shares). Background thread.
     fn drive_key(&self, path: &Path) -> String {
@@ -1167,14 +1724,78 @@ pub(crate) trait Shell: Send + Sync + 'static {
         let _ = root;
         Err(ShellError::Unsupported)
     }
+    /// Whether the drive at `root` is a BitLocker drive that is locked: its contents can't be
+    /// listed until it is unlocked (#623). A few shell calls; background thread.
+    fn is_drive_locked(&self, root: &Path) -> bool {
+        let _ = root;
+        false
+    }
+    /// Windows' own unlock dialog for the locked drive at `root` (the shell's `unlock-bde` verb).
+    /// Returns once the drive can be listed (`true`) or Arke gave up waiting for it (`false`: the
+    /// dialog was closed, or is still open). Background thread.
+    fn unlock_drive(&self, root: &Path) -> Result<bool, ShellError> {
+        let _ = root;
+        Err(ShellError::Unsupported)
+    }
+    /// How the folder at `path`, which couldn't be listed, stands: whether its permissions refuse
+    /// the user and, if so, whether "Get access permanently" can help (#1085). Asked only after a
+    /// listing failed; opens the folder once and reads its attributes and owner. Background
+    /// thread.
+    fn folder_access(&self, path: &Path) -> FolderAccess {
+        let _ = path;
+        FolderAccess::NotDenied
+    }
+    /// "Get access permanently" (#1085): after the system's permission prompt, adds the user to
+    /// the permissions of the folder at `path`, and of what is inside it, as File Explorer's
+    /// Continue does. Blocks until the prompt is answered and the change is done. Background
+    /// thread.
+    fn grant_folder_access(&self, path: &Path) -> Result<AccessGrant, ShellError> {
+        let _ = path;
+        Err(ShellError::Unsupported)
+    }
     /// Ejects a drive (Safely Remove Hardware). Returns the reason if it is in use. Background thread.
     fn eject_drive(&self, root: &Path) -> Result<(), ShellError> {
         let _ = root;
         Err(ShellError::Unsupported)
     }
+    /// Ejects a drive with the shell's own `eject` verb, as File Explorer's menu does, after
+    /// [`Self::eject_drive`] was refused: when a program holds the drive Windows asks itself
+    /// (Retry, Continue), and forcing it is its call, not Arke's. Background thread.
+    fn eject_with_windows(&self, root: &Path) -> Result<(), ShellError> {
+        let _ = root;
+        Err(ShellError::Unsupported)
+    }
+    /// Whether [`Self::eject_with_windows`] is there to offer for a drive in use: Windows' eject
+    /// asks itself what to do about the program holding the drive. Linux's desktops have no such
+    /// question to hand over to (udisks only says the drive is busy), so there a drive in use
+    /// offers Retry alone.
+    fn ejects_with_windows(&self) -> bool {
+        cfg!(windows)
+    }
     /// Windows "Choose another app" dialog, as Explorer opens it, with "Always" (saved by
     /// Windows itself, never by Arke). Background thread.
     fn choose_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
+        let _ = (path, owner);
+        Err(ShellError::Unsupported)
+    }
+    /// The apps Windows offers for `path`'s type in its "Open with" submenu (#821), in its order,
+    /// with icons `icon_px` pixels wide. Empty when there are none or they can't be read.
+    /// Background thread.
+    fn type_apps(&self, path: &Path, icon_px: u32) -> Vec<TypeApp> {
+        let _ = (path, icon_px);
+        Vec::new()
+    }
+    /// Opens `path` with the app Windows names `id` (a [`TypeApp::id`] from [`Self::type_apps`]),
+    /// as File Explorer's "Open with" submenu does. `Ok(false)` when Windows no longer offers
+    /// that app for the type. Background thread.
+    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
+        let _ = (path, id);
+        Err(ShellError::Unsupported)
+    }
+    /// Windows' "How do you want to open .xxx files from now on?" chooser, as File Explorer's
+    /// Properties "Change..." shows it: the pick becomes the default app of the file type, and
+    /// nothing is opened. Background thread.
+    fn set_default_app(&self, path: &Path, owner: Option<WindowRef>) -> Result<(), ShellError> {
         let _ = (path, owner);
         Err(ShellError::Unsupported)
     }
@@ -1348,6 +1969,10 @@ pub(crate) trait Shell: Send + Sync + 'static {
 
 /// Shortcut file name such as `notes.txt - Shortcut.lnk` (localized; drive roots use the letter).
 /// Adds a number when `taken` reports the name exists.
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "shortcut files (.lnk) are Windows'")
+)]
 pub(crate) fn shortcut_path(source: &Path, dest: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     shortcut_path_named(
         source,
@@ -1358,6 +1983,10 @@ pub(crate) fn shortcut_path(source: &Path, dest: &Path, taken: impl Fn(&Path) ->
 }
 
 /// [`shortcut_path`] with the naming pattern from `label`, so tests do not depend on the locale.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "shortcut files (.lnk) are Windows'")
+)]
 pub(crate) fn shortcut_path_named(
     source: &Path,
     dest: &Path,
@@ -1381,4 +2010,21 @@ pub(crate) fn shortcut_path_named(
         n += 1;
     }
     path
+}
+
+#[cfg(test)]
+mod direct_verb_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_single_item_is_run_by_its_path() {
+        let one = [PathBuf::from(r"C:\Users\someone")];
+        assert_eq!(
+            direct_verb_target(&one),
+            Some(Path::new(r"C:\Users\someone"))
+        );
+        assert_eq!(direct_verb_target(&[]), None);
+        let two = [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b")];
+        assert_eq!(direct_verb_target(&two), None);
+    }
 }

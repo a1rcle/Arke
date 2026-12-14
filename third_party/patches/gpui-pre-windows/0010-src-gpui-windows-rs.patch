@@ -1,7 +1,7 @@
 Arke's changes to src/gpui_windows.rs. (First export: one patch per file. Regroup them by change, see third_party/README.md.)
 
 diff --git a/src/gpui_windows.rs b/src/gpui_windows.rs
-index e7a45a034dc235dab7bc49cad209f9cdef143802..ebeb260e800c6fb0b921f0240aae2acd9bddbd43 100644
+index e7a45a034dc235dab7bc49cad209f9cdef143802..f7488e7a391516f785df8525c1c5a3b1f9bbbac4 100644
 --- a/src/gpui_windows.rs
 +++ b/src/gpui_windows.rs
 @@ -10,12 +10,16 @@ mod directx_devices;
@@ -47,7 +47,7 @@ index e7a45a034dc235dab7bc49cad209f9cdef143802..ebeb260e800c6fb0b921f0240aae2acd
 +    take_dropped_data_object,
 +};
 +// Arke: menus in popup windows (see `WindowKind::AnchoredPopup` in `window.rs`).
-+pub use window::set_popup_mouse_passthrough;
++pub use window::{set_popup_hit_area, set_popup_mouse_passthrough};
 +// Arke: Windows' modal drag loop runs inside event dispatch (see `begin_modal_drag`).
 +pub use window::{ModalDragGuard, begin_modal_drag};
 +// Arke: the integration API's `WM_COPYDATA` channel and window classes (see `window.rs`), and

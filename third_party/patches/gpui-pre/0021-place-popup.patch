@@ -1,0 +1,50 @@
+Arke: Window::place_popup places an anchored popup again (Wayland: xdg_positioner and xdg_popup.reposition); a popup opened hidden is shown by activate_window, so it is placed at the size its content turns out to be.
+
+diff --git a/src/platform.rs b/src/platform.rs
+index ab3b5fbc5372ced23086fbdc73d57b0eddd8bcdb..5e903a3d39d821d2427a02c11e39ea430afb4509 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1486,6 +1486,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     #[cfg(all(target_os = "linux", feature = "wayland"))]
+     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
+     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
++    /// See [`Window::place_popup`](crate::Window::place_popup).
++    fn place_popup(
++        &self,
++        _options: &popup::PopupOptions,
++        _size: Size<Pixels>,
++        _geometry: Bounds<Pixels>,
++    ) {
++    }
+     fn window_decorations(&self) -> Decorations {
+         Decorations::Server
+     }
+diff --git a/src/window.rs b/src/window.rs
+index f95e008014daa36a7e5e35c1617823ade1eb1ed8..aefc0c825301febb81a82c8291acecca52bf6f73 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2911,6 +2911,24 @@ impl Window {
+         self.platform_window.set_input_region(region);
+     }
+ 
++    /// Linux (wayland) only: places this anchored popup (`WindowKind::AnchoredPopup`) again, as
++    /// `options` say (their `parent` stays the one it opened with), at `size`. `geometry` is the
++    /// part of the window, in window coordinates, that the options place: what is outside it (a
++    /// shadow drawn around a panel) is shown but not placed, and is not kept on the screen.
++    ///
++    /// A popup opened hidden (`WindowOptions::show` false) is laid out but not shown until
++    /// [`Self::activate_window`], so it can be placed at the size its content turns out to be.
++    /// Where the compositor put it is [`Self::bounds`]: its origin is the popup's in its parent
++    /// window's coordinates, once the compositor has placed it.
++    pub fn place_popup(
++        &self,
++        options: &crate::popup::PopupOptions,
++        size: Size<Pixels>,
++        geometry: Bounds<Pixels>,
++    ) {
++        self.platform_window.place_popup(options, size, geometry);
++    }
++
+     /// Return the `WindowBounds` to indicate that how a window should be opened
+     /// after it has been closed
+     pub fn window_bounds(&self) -> WindowBounds {

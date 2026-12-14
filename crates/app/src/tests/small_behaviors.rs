@@ -49,16 +49,16 @@ fn closing_the_last_tab_can_open_home(cx: &mut TestAppContext) {
     });
     ws.update_in(cx, |ws, window, cx| ws.close_tab(0, window, cx));
     cx.run_until_parked();
-    assert_eq!(ws.update(cx, |ws, cx| ws.tab_titles_for_test(cx)).len(), 1);
+    assert_eq!(tab_names(cx).len(), 1);
     assert_eq!(
-        ws.update(cx, |ws, _| ws.shown_page_for_test()),
+        shown_page(cx),
         Some(rust_i18n::t!("home.title").into_owned()),
         "the tab shows Home"
     );
     // Closing it again while Home shows leaves it be.
     ws.update_in(cx, |ws, window, cx| ws.close_tab(0, window, cx));
     cx.run_until_parked();
-    assert_eq!(ws.update(cx, |ws, cx| ws.tab_titles_for_test(cx)).len(), 1);
+    assert_eq!(tab_names(cx).len(), 1);
 }
 
 /// Single-click mode: resting the pointer on an item selects only it and moves the cursor there;
@@ -119,6 +119,58 @@ fn resting_on_an_item_selects_it_in_single_click_mode(cx: &mut TestAppContext) {
     single_click(false, cx);
 }
 
+/// #935: while an item's menu is open, resting the pointer on another item leaves the selection
+/// alone, so the menu acts on what was right-clicked; and the pointer having rested on an item
+/// right before the right click doesn't narrow several selected items to it.
+#[gpui::test]
+fn an_open_menu_keeps_the_selection_it_was_opened_on(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\o",
+        vec![file("a.txt", 1), file("b.txt", 1), file("c.txt", 1)],
+    );
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\o");
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    cx.run_until_parked();
+    single_click(true, cx);
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let over = |n: f32| point(bounds.left() + px(60.), bounds.top() + row * (n + 0.5));
+    let rest = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    let selected = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+    let right_click = |cx: &mut VisualTestContext, n: f32| {
+        cx.simulate_mouse_down(over(n), MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(over(n), MouseButton::Right, Modifiers::none());
+        assert!(menu_labels(&view, cx).is_some(), "the menu is open");
+    };
+
+    right_click(cx, 0.);
+    cx.simulate_mouse_move(over(2.), None, Modifiers::none());
+    rest(cx);
+    assert!(menu_labels(&view, cx).is_some(), "still open");
+    assert_eq!(selected(cx), ["a.txt"]);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // Closed: pointing selects again.
+    cx.simulate_mouse_move(over(1.), None, Modifiers::none());
+    rest(cx);
+    assert_eq!(selected(cx), ["b.txt"]);
+
+    // Two selected, the pointer just come to one of them, then its menu.
+    view.update(cx, |v, cx| {
+        v.selection.select_names(["a.txt".into(), "c.txt".into()]);
+        cx.notify();
+    });
+    cx.simulate_mouse_move(over(2.), None, Modifiers::none());
+    right_click(cx, 2.);
+    rest(cx);
+    assert_eq!(selected(cx), ["a.txt", "c.txt"]);
+    single_click(false, cx);
+}
+
 /// Home hides the recent files when Windows' "Show recently used files" is off, and doesn't read
 /// the list at all.
 #[gpui::test]
@@ -133,29 +185,29 @@ fn home_hides_recent_files_when_windows_does(cx: &mut TestAppContext) {
     shell
         .recent_off
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
-    ws.update_in(cx, |ws, window, cx| {
-        ws.open_home_for_test(false, window, cx);
-    });
+    let (_ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
+    screen::connect(cx);
+    open_home(cx, false);
+    let heading = |screen: &screen::Screen, title: &str| {
+        screen.with_role("Heading").any(|n| n.label() == title)
+    };
+    // The section is drawn (with "Loading") until the answer comes back, then goes.
     let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if ws
-            .update(cx, |ws, cx| ws.home_recent_for_test(cx))
-            .is_some()
+    let screen = loop {
+        let screen = screen::Screen::read(cx);
+        if heading(&screen, t!("home.drives").as_ref())
+            && !heading(&screen, t!("home.recent").as_ref())
         {
-            break;
+            break screen;
         }
-        assert!(Instant::now() < deadline, "home never loaded");
+        assert!(Instant::now() < deadline, "the recent files never went");
         std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(
-        ws.update(cx, |ws, cx| ws.home_recent_shown_for_test(cx)),
-        Some(false)
-    );
-    assert_eq!(
-        ws.update(cx, |ws, cx| ws.home_recent_for_test(cx)),
-        Some(Vec::new())
+    };
+    assert!(
+        !screen
+            .nodes()
+            .any(|n| n.element().contains("\"home-recent\"")),
+        "no recent file is listed"
     );
     assert_eq!(*shell.recent_limit.lock(), None, "the list wasn't read");
 }
@@ -183,11 +235,10 @@ fn ctrl_f_opens_the_search_box_in_the_default_scope(cx: &mut TestAppContext) {
                 s.update(|st| st.search_default = wanted, cx);
             });
         });
-        // Out of the box (back to the list), then Ctrl+F.
-        view.update_in(cx, |v, window, cx| {
-            v.set_scope(Scope::Here, cx);
-            v.focus_list_for_test(window, cx);
-        });
+        // Out of the box (a click on the list's empty space), then Ctrl+F.
+        view.update(cx, |v, cx| v.set_scope(Scope::Here, cx));
+        let list = view.update(cx, |v, _| v.list_bounds_for_test());
+        cx.simulate_click(list.center(), Modifiers::none());
         cx.dispatch_action(FocusFilter);
         cx.run_until_parked();
         assert_eq!(scope(cx), wanted);
@@ -196,4 +247,77 @@ fn ctrl_f_opens_the_search_box_in_the_default_scope(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert_eq!(scope(cx), Scope::Here);
     }
+}
+
+fn set_search_default(wanted: crate::explorer::scope::Scope, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(|st| st.search_default = wanted, cx);
+        });
+    });
+}
+
+/// A click into the empty search box starts on the default scope, as Ctrl+F does (#896, #833);
+/// a box that already holds a query keeps its scope.
+#[gpui::test]
+fn clicking_the_search_box_starts_on_the_default_scope(cx: &mut TestAppContext) {
+    use crate::explorer::scope::Scope;
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\t"));
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    cx.run_until_parked();
+    let scope = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.scope());
+    let click_box = |cx: &mut VisualTestContext| {
+        let at = cx
+            .debug_bounds("filter-box")
+            .expect("search box drawn")
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let click_list = |cx: &mut VisualTestContext| {
+        let list = view.update(cx, |v, _| v.list_bounds_for_test());
+        cx.simulate_click(list.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    set_search_default(Scope::Subfolders, cx);
+    click_box(cx);
+    assert_eq!(
+        scope(cx),
+        Scope::Subfolders,
+        "a click starts on the default"
+    );
+    assert!(
+        view.update(cx, |v, _| v.query.is_empty()),
+        "nothing typed yet, so the folder's items stay listed (#833)"
+    );
+    assert!(
+        view.update(cx, |v, _| !v.search.mode
+            && v.search.waiting == Some(Scope::Subfolders)),
+        "the scope waits for the first character and the folder stays listed"
+    );
+    assert_eq!(view.update(cx, |v, _| names(v)), ["a.txt"]);
+
+    // Ctrl+F from the list works the same.
+    view.update(cx, |v, cx| v.set_scope(Scope::Here, cx));
+    click_list(cx);
+    cx.dispatch_action(FocusFilter);
+    cx.run_until_parked();
+    assert_eq!(scope(cx), Scope::Subfolders);
+
+    // A box holding a query keeps its scope when clicked.
+    view.update(cx, |v, cx| v.set_scope(Scope::Here, cx));
+    set_search_default(Scope::Here, cx);
+    cx.dispatch_action(FocusFilter);
+    cx.simulate_input("abc");
+    cx.run_until_parked();
+    click_list(cx);
+    set_search_default(Scope::Subfolders, cx);
+    click_box(cx);
+    assert_eq!(scope(cx), Scope::Here, "the query's scope stays");
+    assert_eq!(view.update(cx, |v, _| v.query.clone()), "abc");
 }

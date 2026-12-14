@@ -46,7 +46,8 @@ pub(super) struct Narrows {
 /// Plain name query (no filters, folders, exclusions or other syntax): can search within the
 /// previous results.
 pub(super) fn can_narrow(input: &str) -> bool {
-    !input.trim().is_empty() && !input.contains(['!', '^', '$', '\'', '\\', '/', ':', '*', '|'])
+    !input.trim().is_empty()
+        && !input.contains(['!', '^', '$', '\'', '\\', '/', ':', '*', '?', '|'])
 }
 
 /// Whether results can be kept for narrowing: every alphanumeric term has at least 3 chars
@@ -186,12 +187,13 @@ impl IndexService {
             ..Query::parse(input, clock)
         };
         let shared = &self.shared;
+        let rules = shared.rules();
         crate::rank::frecent_hits(
             snapshot,
             &query,
             show_hidden,
             max,
-            |path| is_indexable(&shared.opts.roots, path) && !shared.rules.is_inside_excluded(path),
+            |path| is_indexable(&shared.opts.roots, path) && !rules.is_inside_excluded(path),
             |path| {
                 shared.fs.stat(path).ok().map(|e| Stat {
                     is_dir: e.is_dir_like(),

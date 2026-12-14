@@ -1,0 +1,39 @@
+# The Linux release build's tools in an AlmaLinux 9 container (release.yml, release-cache.yml):
+# GPUI's libraries (packaging/linux/build-deps.sh), rustup with the toolchain of
+# rust-toolchain.toml, and nFPM for the .deb, .rpm and Arch packages, checked against its
+# SHA-256. Needs the checkout. Update nFPM's version and hashes together.
+name: Linux build environment
+description: Installs the libraries, rustup and a pinned nFPM for a Linux release build
+
+runs:
+  using: composite
+  steps:
+    - name: libraries
+      shell: bash
+      run: sh packaging/linux/build-deps.sh
+    - name: rustup
+      shell: bash
+      run: | # zizmor: ignore[github-env] a fixed folder, rustup's own; nothing from outside goes in
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+          sh -s -- -y --profile minimal --default-toolchain none
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        # The one rust-toolchain.toml names.
+        "$HOME/.cargo/bin/rustup" toolchain install
+    - name: nFPM
+      shell: bash
+      env:
+        NFPM_VERSION: 2.49.1
+        NFPM_SHA256_X86_64: 381db5efc5b65219f14b91aae0493577191ac399d1108abd5d1387a6ff900dd6
+        NFPM_SHA256_ARM64: c28f963b7fca909f4cd26d2b3b0103bd091dcf528850e82bda9beb6ffd610a6d
+      run: |
+        case "$(uname -m)" in
+          x86_64) arch=x86_64; sha=$NFPM_SHA256_X86_64 ;;
+          aarch64) arch=arm64; sha=$NFPM_SHA256_ARM64 ;;
+          *) echo "::error::no nFPM for $(uname -m)"; exit 1 ;;
+        esac
+        file="nfpm_${NFPM_VERSION}_Linux_$arch.tar.gz"
+        curl -fsSL -o "$RUNNER_TEMP/$file" \
+          "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/$file"
+        echo "$sha  $RUNNER_TEMP/$file" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/$file" -C /usr/local/bin nfpm
+        nfpm --version | tail -n 3

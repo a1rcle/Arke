@@ -184,9 +184,17 @@ impl Properties {
                         .map_or_else(|| t!("props.calculating").into_owned(), Self::contains_text),
                 ));
             }
+            // A picture's size in pixels, which was only in the line under the name.
+            if let Some(photo) = loaded.photo.as_ref() {
+                out.push(InfoRow::plain(
+                    "props-dimensions",
+                    t!("preview.dimensions"),
+                    format!("{} × {}", photo.width, photo.height),
+                ));
+            }
         }
         if let Some(row) = single {
-            let time = |t: Option<std::time::SystemTime>| t.map(|t| shell.format_time(t));
+            let time = |t: Option<std::time::SystemTime>| t.map(|t| shell.format_time_long(t));
             if let Some(photo) = loaded
                 .photo
                 .as_ref()
@@ -239,24 +247,5 @@ impl Properties {
                 .map(|(path, bytes)| (leaf(&path), bytes))
                 .collect(),
         })
-    }
-
-    /// The info rows as (id, label, value), for tests.
-    #[cfg(test)]
-    pub(crate) fn info_for_test(&self) -> Vec<(&'static str, String, String)> {
-        self.info_rows()
-            .into_iter()
-            .map(|r| (r.id, r.label, r.value))
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn summary_for_test(&self) -> Vec<String> {
-        self.summary()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn usage_for_test(&self) -> Option<Usage> {
-        self.usage().copied()
     }
 }

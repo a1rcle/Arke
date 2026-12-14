@@ -1,0 +1,192 @@
+# The .deb, .rpm and Arch packages of a Linux release: the program of the tarball, laid out under
+# /usr, with no scripts of their own (the distributions' triggers and hooks refresh the menu and
+# icon caches). bundle.sh runs nFPM with this file and sets:
+#
+#   ARKE_VERSION     0.13.0, 0.13.0-rc.1 (packaged as 0.13.0~rc.1, which sorts before 0.13.0)
+#   ARKE_NFPM_ARCH   amd64 or arm64
+#   ARKE_APP_DIR     the arke.app folder going into the tarball
+#   ARKE_PACKAGING   this folder
+#
+# /usr/share/arke/packaged-by tells Arke a package manager installed it, so it never replaces the
+# program itself and points at the package manager instead (update.rs, `package_manager`).
+name: arke
+arch: ${ARKE_NFPM_ARCH}
+platform: linux
+version: ${ARKE_VERSION}
+version_schema: semver
+release: "1"
+section: utils
+priority: optional
+maintainer: Koimsurai <132542914+Koimsurai@users.noreply.github.com>
+description: |-
+  A file manager that never freezes
+  GPU-rendered and written in Rust, with tabs, a preview pane and fast search;
+  disks, networks and big folders never hold up the window.
+vendor: Koimsurai
+homepage: https://github.com/Koimsurai/Arke
+license: AGPL-3.0-only
+
+contents:
+  - src: ${ARKE_APP_DIR}/bin/arke
+    dst: /usr/bin/arke
+    expand: true
+    file_info:
+      mode: 0755
+  # Quick Look's video player (crates/video-host): links GStreamer, which the packages only
+  # recommend; Arke runs without it and shows videos' poster frames.
+  - src: ${ARKE_APP_DIR}/bin/arke-video-host
+    dst: /usr/bin/arke-video-host
+    expand: true
+    file_info:
+      mode: 0755
+  - src: ${ARKE_APP_DIR}/share/applications/io.github.koimsurai.Arke.desktop
+    dst: /usr/share/applications/io.github.koimsurai.Arke.desktop
+    expand: true
+    file_info:
+      mode: 0644
+  # What GNOME Software and KDE Discover show for Arke (AppStream).
+  - src: ${ARKE_APP_DIR}/share/metainfo/io.github.koimsurai.Arke.metainfo.xml
+    dst: /usr/share/metainfo/io.github.koimsurai.Arke.metainfo.xml
+    expand: true
+    file_info:
+      mode: 0644
+  # "Continue as administrator": the prompt's words and `auth_admin_keep` for /usr/bin/arke
+  # --admin-helper (crates/app/src/platform/linux/admin.rs).
+  - src: ${ARKE_APP_DIR}/share/polkit-1/actions/io.github.koimsurai.Arke.policy
+    dst: /usr/share/polkit-1/actions/io.github.koimsurai.Arke.policy
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/icons/hicolor/48x48/apps/io.github.koimsurai.Arke.png
+    dst: /usr/share/icons/hicolor/48x48/apps/io.github.koimsurai.Arke.png
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/icons/hicolor/128x128/apps/io.github.koimsurai.Arke.png
+    dst: /usr/share/icons/hicolor/128x128/apps/io.github.koimsurai.Arke.png
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/icons/hicolor/256x256/apps/io.github.koimsurai.Arke.png
+    dst: /usr/share/icons/hicolor/256x256/apps/io.github.koimsurai.Arke.png
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/icons/hicolor/scalable/apps/io.github.koimsurai.Arke.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.github.koimsurai.Arke.svg
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/doc/arke/THIRD_PARTY_LICENSES.md
+    dst: /usr/share/doc/arke/THIRD_PARTY_LICENSES.md
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/doc/arke/THIRD_PARTY_NOTICES.md
+    dst: /usr/share/doc/arke/THIRD_PARTY_NOTICES.md
+    expand: true
+    file_info:
+      mode: 0644
+  # Debian keeps the license as `copyright`; Arch under /usr/share/licenses.
+  - src: ${ARKE_APP_DIR}/share/doc/arke/LICENSE
+    dst: /usr/share/doc/arke/copyright
+    expand: true
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/doc/arke/LICENSE
+    dst: /usr/share/doc/arke/LICENSE
+    expand: true
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ${ARKE_APP_DIR}/share/doc/arke/LICENSE
+    dst: /usr/share/licenses/arke/LICENSE
+    expand: true
+    packager: archlinux
+    file_info:
+      mode: 0644
+  - src: ${ARKE_PACKAGING}/packaged-by/deb
+    dst: /usr/share/arke/packaged-by
+    expand: true
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ${ARKE_PACKAGING}/packaged-by/rpm
+    dst: /usr/share/arke/packaged-by
+    expand: true
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ${ARKE_PACKAGING}/packaged-by/archlinux
+    dst: /usr/share/arke/packaged-by
+    expand: true
+    packager: archlinux
+    file_info:
+      mode: 0644
+
+# What the program links to (xcb, xkbcommon, xkbcommon-x11; `objdump -p`, NEEDED) and loads when
+# it runs (the Wayland client library and Vulkan; EGL only when Vulkan is missing). The .rpm
+# names the libraries themselves, which Fedora, AlmaLinux and openSUSE all provide.
+# GStreamer is only recommended: arke-video-host links it (its base plugins hold the player,
+# good and libav the usual demuxers and decoders), and without it Quick Look shows videos' poster
+# frames. Fedora's own libav plugin leaves H.264 out; RPM Fusion's has it.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libgcc-s1
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libvulkan1
+    recommends:
+      - mesa-vulkan-drivers | vulkan-icd
+      - libegl1
+      - gstreamer1.0-plugins-base
+      - gstreamer1.0-plugins-good
+      - gstreamer1.0-libav
+  rpm:
+    depends:
+      - libxcb.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libvulkan.so.1()(64bit)
+    recommends:
+      - mesa-vulkan-drivers
+      - libEGL.so.1()(64bit)
+      - gstreamer1-plugins-base
+      - gstreamer1-plugins-good
+      - gstreamer1-plugin-libav
+      # Fedora's libav plugin leaves out H.264 and AV1. The bad set has the AV1 decoder and the
+      # H.264 parser OpenH264's decoder needs; OpenH264 comes from the fedora-cisco-openh264
+      # repository, enabled by default. Where a name is missing, dnf and zypper go on without.
+      - gstreamer1-plugins-bad-free
+      - gstreamer1-plugin-openh264
+      # The same on openSUSE, whose packages are named without the 1.
+      - gstreamer-plugins-base
+      - gstreamer-plugins-good
+      - gstreamer-plugins-libav
+      - gstreamer-plugins-bad
+      - gstreamer-plugin-openh264
+  archlinux:
+    depends:
+      - glibc
+      - gcc-libs
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland
+      - vulkan-icd-loader
+    # Arch's optdepends.
+    recommends:
+      - "vulkan-driver: GPU rendering"
+      - "libglvnd: rendering through EGL where Vulkan is missing"
+      - "gst-plugins-base: playing videos in Quick Look"
+      - "gst-plugins-good: playing more kinds of video"
+      - "gst-libav: playing more kinds of video (H.264, H.265...)"
+
+archlinux:
+  packager: Koimsurai <132542914+Koimsurai@users.noreply.github.com>

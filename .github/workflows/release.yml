@@ -1,6 +1,9 @@
 # Pushing a v* tag publishes a release: v0.2.0-rc.1 is an RC, v0.2.0 is stable.
-# The test job and one build job per architecture run side by side with a read-only token; only
-# the publish job can write to the repo, and it only uploads what the build jobs made.
+# The test job and one build job per architecture (Windows and Linux) run side by side with a
+# read-only token, the Linux builds' installs are tried on each supported distribution; only the
+# publish job can write to the repo, and it only uploads what the build jobs made.
+# Linux is in preview: its jobs run for RC tags only, until the repository variable LINUX_STABLE
+# is true, so a stable release can ship for Windows alone (packaging/linux/README.md#preview).
 name: release
 
 on:
@@ -42,9 +45,12 @@ jobs:
         run: cargo nextest run --locked --workspace --profile ci
 
   # The release has arke-<version>.exe (x64) and arke-<version>-arm64.exe, their installers
-  # arke-<version>[-arm64]-setup.exe, each with a .sha256, and THIRD_PARTY_LICENSES.md. Each architecture builds in its own job, at the same time (fat
-  # LTO makes each one long); ARM64 is cross-compiled (the runner image has the MSVC ARM64 build
-  # tools). Tests run on x64 only.
+  # arke-<version>[-arm64]-setup.exe, each with a .sha256 and a .minisig, each exe's symbols
+  # arke-<version>[-arm64].pdb (for reading crash logs), and THIRD_PARTY_LICENSES.md; a stable release also has the four under names without the version
+  # (arke.exe, arke-arm64.exe, arke-setup.exe, arke-arm64-setup.exe), which the README's
+  # /releases/latest/download/ links use, each with its own .sha256 and .minisig. Each
+  # architecture builds in its own job, at the same time (fat LTO makes each one long); ARM64 is
+  # cross-compiled (the runner image has the MSVC ARM64 build tools). Tests run on x64 only.
   build:
     runs-on: windows-latest
     strategy:
@@ -118,8 +124,124 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Linux: per architecture a tarball (install.sh installs it, Arke updates itself from it) and
+  # .deb, .rpm and Arch packages of the same program (packaging/linux/README.md). Built in an
+  # AlmaLinux 9 container: glibc 2.34, the oldest of the systems Arke supports, so the program
+  # runs on all of them. Each architecture on its own kind of runner: bundle.sh runs the program
+  # it packages (for its menu entry).
+  build-linux:
+    if: contains(github.ref_name, '-rc.') || vars.LINUX_STABLE == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: almalinux:9
+    env:
+      ARKE_UNPORTED: "1"
+      ARKE_REQUIRE_PACKAGES: "1"
+    steps:
+      # Before the checkout, so it is a git checkout: xtask reads the commit and the tags.
+      - name: git
+        run: dnf -y install git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: build environment
+        uses: ./.github/actions/linux-build-env # zizmor: ignore[self-repository] actionlint does not accept $/ yet; the checkout above is this commit
+      # Saved from main by release-cache.yml, like the Windows builds'. Restore only.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-linux-${{ matrix.arch }}
+          workspaces: ". -> target/dist"
+          save-if: false # zizmor: ignore[cache-poisoning] restore only; caches are saved from main only
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-about
+      - name: tag matches the version
+        id: version
+        shell: bash
+        run: bash .github/release-tag.sh
+      - name: build
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.version.outputs.channel }}
+          NUMBER: ${{ steps.version.outputs.number }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          args=("$CHANNEL" --arch "$ARCH")
+          if [ -n "$NUMBER" ]; then args+=(--number "$NUMBER"); fi
+          cargo xtask build "${args[@]}"
+          ls -l dist
+      # The newest glibc symbol the program asks for: above AlmaLinux 9's 2.34 it would not start
+      # there (or on Ubuntu 22.04, 2.35, for anything past that).
+      - name: glibc baseline
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          need=$(objdump -T "target/dist/$ARCH-unknown-linux-gnu/release/arke" |
+            grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -n 1)
+          echo "the program needs $need"
+          if [ "$(printf '%s\nGLIBC_2.34\n' "$need" | sort -V | tail -n 1)" != GLIBC_2.34 ]; then
+            echo "::error::the program needs $need, newer than AlmaLinux 9's GLIBC_2.34"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Each Linux build installed where people run it: the package with the system's own tool
+  # (which brings the libraries), then the tarball with install.sh as an ordinary user, each
+  # checked by `arke --version` and taken away again (packaging/linux/smoke-test.sh).
+  smoke-linux:
+    needs: build-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - fedora:latest
+          - almalinux:9
+          - archlinux:latest
+          - opensuse/tumbleweed
+        arch: [x86_64]
+        runner: [ubuntu-24.04]
+        include:
+          - image: debian:12
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+          - image: fedora:latest
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }} # zizmor: ignore[unpinned-images] the rolling systems as users have them today; nothing secret runs here
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist
+      - name: install, start, remove
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: sh packaging/linux/smoke-test.sh dist "" "$ARCH"
+
   publish:
-    needs: [test, build]
+    needs: [test, build, build-linux, smoke-linux]
+    # The Linux jobs skipped (a stable tag during the preview) don't stop it; any job failing does.
+    if: ${{ !cancelled() && !failure() }}
     runs-on: windows-latest
     permissions:
       contents: write
@@ -145,6 +267,14 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/*.exe
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: needs.build-linux.result == 'success'
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
       # Signs every file Arke downloads (update_sig.rs checks them): only this job sees the key.
       - name: publish
         shell: bash
@@ -153,7 +283,10 @@ jobs:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           CHANNEL: ${{ needs.test.outputs.channel }}
           NUMBER: ${{ needs.test.outputs.number }}
+          LINUX: ${{ needs.build-linux.result }}
         run: |
+          # When build-linux ran, both Linux architectures' files must be in dist/.
+          if [ "$LINUX" = success ]; then export ARKE_REQUIRE_LINUX=1; fi
           args=("$CHANNEL")
           if [ -n "$NUMBER" ]; then args+=(--number "$NUMBER"); fi
           xtask-bin/xtask.exe publish "${args[@]}" --prebuilt

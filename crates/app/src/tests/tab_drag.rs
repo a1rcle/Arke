@@ -12,6 +12,11 @@ fn p(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// `name` in `C:\f`, as the list there joins it.
+fn in_f(name: &str) -> PathBuf {
+    Path::new(r"C:\f").join(name)
+}
+
 fn workspaces(cx: &VisualTestContext) -> Vec<gpui::WindowHandle<Workspace>> {
     cx.windows()
         .into_iter()
@@ -260,17 +265,25 @@ fn dropping_a_tab_on_another_windows_tabs_moves_it_there(cx: &mut TestAppContext
     assert_eq!(windows.len(), 2);
     let (source, other) = (windows[0], windows[1]);
     assert_eq!(tabs_in(other, cx), [Some(p(r"C:\c"))]);
-    let (origin, slot) = other
-        .update(cx, |ws, window, _| {
-            (window.bounds().origin, ws.tab_slot_for_test(0))
-        })
+    let origin = other
+        .update(cx, |_, window, _| window.bounds().origin)
         .unwrap();
-    let slot = slot.expect("the other window's tab should be drawn");
+    let mut there = VisualTestContext::from_window(other.into(), &cx.cx);
+    there.update(|window, _| window.refresh());
+    there.run_until_parked();
+    let slot = there
+        .debug_bounds("tab-0")
+        .expect("the other window's tab should be drawn");
     assert!(origin.x > px(800.), "beside the first window: {origin:?}");
 
-    // b dropped on the upper half of c over there: before it.
+    // b dropped on the left half of c over there: before it. A quarter in, not the middle, where
+    // the side is decided and a fraction of a pixel between the windows' coordinates tips it.
     start_tab_drag(cx, "tab-1");
-    let over = origin + point(slot.center().x, slot.top() + px(3.));
+    // The release is in this window's coordinates, read from its place on the screen now.
+    let here = source
+        .update(cx, |_, window, _| window.bounds().origin)
+        .unwrap();
+    let over = origin - here + point(slot.left() + slot.size.width / 4., slot.top() + px(3.));
     release_at(cx, over, Modifiers::none());
     assert_eq!(workspaces(cx).len(), 2);
     assert_eq!(tabs_in(source, cx), [Some(p(r"C:\a"))]);
@@ -349,11 +362,13 @@ fn drop_files_on_a_tab(cx: &mut TestAppContext, layout: TabLayout) {
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn files_dropped_on_a_vertical_tab_go_into_its_folder(cx: &mut TestAppContext) {
     drop_files_on_a_tab(cx, TabLayout::Vertical);
 }
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn files_dropped_on_a_horizontal_tab_go_into_its_folder(cx: &mut TestAppContext) {
     drop_files_on_a_tab(cx, TabLayout::Horizontal);
 }
@@ -383,17 +398,14 @@ fn the_tab_menu_adds_and_removes_a_favorite(cx: &mut TestAppContext) {
     let add = t!("sidebar.add_favorite").into_owned();
     let remove = t!("sidebar.remove_favorite").into_owned();
 
-    let labels = ws.update(cx, |ws, cx| ws.tab_menu_labels_for_test(0, cx));
+    let labels = side_menus::tab_menu_labels(cx, 0);
     assert!(labels.contains(&add), "{labels:?}");
     let pins: Vec<&String> = labels
         .iter()
         .filter(|l| l.to_lowercase().contains("pin"))
         .collect();
     assert_eq!(pins, [&t!("sidebar.pin_tab").into_owned()], "{labels:?}");
-    ws.update_in(cx, |ws, window, cx| {
-        ws.run_tab_menu_for_test(0, &add, window, cx);
-    });
-    cx.run_until_parked();
+    side_menus::pick(cx, &add);
     assert_eq!(
         favorites(cx),
         Some(vec![p(r"C:\a"), p(r"C:\b"), p(r"C:\w")])
@@ -401,15 +413,12 @@ fn the_tab_menu_adds_and_removes_a_favorite(cx: &mut TestAppContext) {
     // It is on the tiles now: shown with its name.
     assert!(cx.debug_bounds("tile-slot-2").is_some());
 
-    let labels = ws.update(cx, |ws, cx| ws.tab_menu_labels_for_test(0, cx));
+    let labels = side_menus::tab_menu_labels(cx, 0);
     assert!(
         labels.contains(&remove) && !labels.contains(&add),
         "{labels:?}"
     );
-    ws.update_in(cx, |ws, window, cx| {
-        ws.run_tab_menu_for_test(0, &remove, window, cx);
-    });
-    cx.run_until_parked();
+    side_menus::pick(cx, &remove);
     assert_eq!(favorites(cx), Some(vec![p(r"C:\a"), p(r"C:\b")]));
 
     // Full tiles: the list below takes it, and the menu still says it is a favorite.
@@ -417,14 +426,11 @@ fn the_tab_menu_adds_and_removes_a_favorite(cx: &mut TestAppContext) {
         .map(|n| p(&format!(r"C:\t{n}")))
         .collect();
     with_settings(cx, |s| s.favorites = Some(full.clone()));
-    ws.update_in(cx, |ws, window, cx| {
-        ws.run_tab_menu_for_test(0, &add, window, cx);
-    });
-    cx.run_until_parked();
+    side_menus::run_tab_menu(cx, 0, &add);
     assert_eq!(favorites(cx), Some(full));
     let pinned = cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.pinned.clone());
     assert_eq!(pinned, [p(r"C:\w")]);
-    let labels = ws.update(cx, |ws, cx| ws.tab_menu_labels_for_test(0, cx));
+    let labels = side_menus::tab_menu_labels(cx, 0);
     assert!(labels.contains(&remove), "{labels:?}");
 }
 
@@ -438,6 +444,7 @@ fn left_edge(cx: &mut VisualTestContext, tile: &'static str) -> Point<gpui::Pixe
 /// a mark showing where; its middle still drops into the tile's folder. A tab dropped on a tile
 /// adds its folder. Files are not added.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn folders_and_tabs_dragged_onto_the_favorites_are_added_where_the_mark_shows(
     cx: &mut TestAppContext,
 ) {
@@ -635,7 +642,7 @@ fn folders_dragged_onto_the_pinned_list_are_pinned_there(cx: &mut TestAppContext
     move_to(cx, head + point(px(1.), px(0.)));
     assert!(cx.debug_bounds("pin-insertion-mark").is_some());
     release_at(cx, head + point(px(1.), px(0.)), Modifiers::none());
-    assert_eq!(pinned(cx), [p(r"C:\f\one"), p(r"C:\p")]);
+    assert_eq!(pinned(cx), [in_f("one"), p(r"C:\p")]);
 
     start_row_drag(cx, &view, 1);
     let row = cx.debug_bounds("pin-row-1").expect("the second pinned row");
@@ -643,7 +650,7 @@ fn folders_dragged_onto_the_pinned_list_are_pinned_there(cx: &mut TestAppContext
     move_to(cx, low);
     move_to(cx, low + point(px(1.), px(0.)));
     release_at(cx, low + point(px(1.), px(0.)), Modifiers::none());
-    assert_eq!(pinned(cx), [p(r"C:\f\one"), p(r"C:\p"), p(r"C:\f\two")]);
+    assert_eq!(pinned(cx), [in_f("one"), p(r"C:\p"), in_f("two")]);
     assert!(
         shell.ops().is_empty(),
         "nothing moved into the pinned folders"
@@ -692,6 +699,7 @@ fn wait_for_no_mark(cx: &mut VisualTestContext) {
 /// into its folder as on its middle, during the drop: before the hover check has answered, or once
 /// it has shown there is no folder among them.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn files_from_explorer_dropped_on_a_tile_edge_go_into_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\f", vec![file("x.txt", 1), file("y.txt", 1)]);
@@ -750,6 +758,7 @@ fn files_from_explorer_dropped_on_a_tile_edge_go_into_it(cx: &mut TestAppContext
 
 /// The same on the pinned list: the top edge of a row takes files into its folder.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn files_from_explorer_dropped_on_a_pinned_row_edge_go_into_it(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\f", vec![file("x.txt", 1)]);
@@ -788,6 +797,7 @@ fn files_from_explorer_dropped_on_a_pinned_row_edge_go_into_it(cx: &mut TestAppC
 /// Among files they aren't added: the drop at the edge goes into the tile's folder, as on its
 /// middle (the drop policy adds only when every item is a folder).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn folders_from_explorer_dropped_on_a_tile_edge_are_still_added(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\f", vec![dir("one"), dir("two"), file("x.txt", 1)]);
@@ -812,11 +822,12 @@ fn folders_from_explorer_dropped_on_a_tile_edge_are_still_added(cx: &mut TestApp
     // A folder: given time to be checked, the mark still shows.
     let edge = left_edge(cx, "tile-slot-1");
     explorer_drag(cx, &[r"C:\f\one"], edge);
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cx.debug_bounds("pin-insertion-mark").is_none() {
+        assert!(Instant::now() < deadline, "the tiles offer to add it");
         std::thread::sleep(Duration::from_millis(10));
         explorer_move(cx, edge);
     }
-    assert!(cx.debug_bounds("pin-insertion-mark").is_some());
     cx.simulate_event(FileDropEvent::Submit {
         position: edge + point(px(1.), px(0.)),
     });
@@ -851,7 +862,7 @@ fn folders_from_explorer_dropped_on_a_tile_edge_are_still_added(cx: &mut TestApp
 }
 
 /// Files let go on the Recycle Bin's row are recycled, with Shift deleted permanently after the
-/// usual confirm; folders at its edges join the favorites above it.
+/// usual confirm. A section of its own since 0.13 (#1026), it adds nothing to the favorites.
 #[gpui::test]
 fn files_dropped_on_the_recycle_bin_are_recycled(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -879,22 +890,10 @@ fn files_dropped_on_the_recycle_bin_are_recycled(cx: &mut TestAppContext) {
     assert_eq!(
         shell.ops()[0],
         FileOp::Delete {
-            paths: vec![p(r"C:\f\x.txt")],
+            paths: vec![in_f("x.txt")],
             recycle: true,
         }
     );
-
-    // The folder at its top edge: pinned above it, nothing deleted.
-    start_row_drag(cx, &view, 0);
-    let bin = cx.debug_bounds("recycle-drop").unwrap();
-    let top = point(bin.center().x, bin.top() + px(2.));
-    move_to(cx, top);
-    move_to(cx, top + point(px(1.), px(0.)));
-    assert!(cx.debug_bounds("pin-insertion-mark").is_some());
-    release_at(cx, top + point(px(1.), px(0.)), Modifiers::none());
-    let pinned = cx.update(|_, cx| SettingsStore::global(cx).read(cx).settings.pinned.clone());
-    assert_eq!(pinned, [p(r"C:\f\one")]);
-    assert_eq!(shell.ops().len(), 1, "nothing else deleted");
 }
 
 /// Esc while a tab is dragged puts the tabs back in the order they had when it started.
@@ -977,11 +976,12 @@ fn folders_from_the_temp_folder_are_not_added(cx: &mut TestAppContext) {
 
     // A folder from elsewhere goes first in the list.
     explorer_drag(cx, &[r"C:\f\two"], head);
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cx.debug_bounds("pin-insertion-mark").is_none() {
+        assert!(Instant::now() < deadline, "the list offers to add it");
         std::thread::sleep(Duration::from_millis(10));
         explorer_move(cx, head);
     }
-    assert!(cx.debug_bounds("pin-insertion-mark").is_some());
     cx.simulate_event(FileDropEvent::Submit {
         position: head + point(px(1.), px(0.)),
     });

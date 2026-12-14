@@ -15,16 +15,21 @@
 //!
 //! The row's flyouts, Sort and View options, work the same way once Space or Enter opened them
 //! (see [`FlyoutKeys`]).
+//!
+//! Shift+F10 or the Menu key opens the menu of the button the keyboard is on, as its right click
+//! does, and Shift+Alt with Left or Right (Home, End) moves the button among its segment's
+//! (`explorer/bar_layout.rs`, R-2); screen readers are told where it went.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    App, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, Stateful, WeakEntity, Window,
-    prelude::*,
+    App, Bounds, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, Pixels, Stateful, WeakEntity,
+    Window, canvas, prelude::*,
 };
 
 use super::{Explorer, ViewMode};
+use crate::key_reorder::KeyMove;
 use crate::settings::{Density, Settings};
 
 /// What pressing a button does: its click.
@@ -42,6 +47,10 @@ struct Row {
     /// The ring shows on it (the keyboard is in use).
     ring: bool,
     buttons: Vec<(&'static str, Press)>,
+    /// Where the button the keyboard is on is drawn, for its menu.
+    drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// These are the navigation group's, drawn just before the row ([`ToolbarKeys::begin_lead`]).
+    lead: bool,
 }
 
 /// The row's keyboard state, kept between frames.
@@ -51,6 +60,11 @@ pub(super) struct ToolbarKeys {
     at: Option<&'static str>,
     /// The buttons drawn last frame, in order, while the row had the focus.
     buttons: Vec<(&'static str, Press)>,
+    /// Where the button the keyboard is on was drawn last frame: its menu opens under it.
+    drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// What screen readers were last told about the row's arrangement (a button moved or
+    /// hidden).
+    pub(super) said: Option<String>,
 }
 
 impl ToolbarKeys {
@@ -59,18 +73,40 @@ impl ToolbarKeys {
             focus,
             at: None,
             buttons: Vec::new(),
+            drawn: Rc::new(Cell::new(None)),
+            said: None,
         }
     }
 
     /// The row's buttons are about to be built; `held`: the row has the focus, `ring`: by key.
     pub(super) fn begin(&self, held: bool, ring: bool) {
         let at = self.at;
+        let drawn = Rc::clone(&self.drawn);
         ROW.with_borrow_mut(|row| {
+            // The navigation group's buttons, drawn just before the row while it was moved there
+            // (`bar_layout.rs`), stay its first.
+            let lead = row
+                .take()
+                .filter(|r| r.lead)
+                .map_or_else(Default::default, |r| r.buttons);
             *row = held.then(|| Row {
                 at,
                 ring,
-                buttons: Vec::new(),
+                buttons: lead,
+                drawn,
+                lead: false,
             });
+        });
+    }
+
+    /// The navigation group's buttons are about to be built, just before the row's: they are the
+    /// row's first (`held`, `ring`: as for [`Self::begin`]).
+    pub(super) fn begin_lead(&self, held: bool, ring: bool) {
+        self.begin(held, ring);
+        ROW.with_borrow_mut(|row| {
+            if let Some(row) = row.as_mut() {
+                row.lead = true;
+            }
         });
     }
 
@@ -141,13 +177,34 @@ fn stop(el: Stateful<Div>, id: &'static str, press: Press) -> Stateful<Div> {
             None => row.buttons.is_empty(),
         };
         row.buttons.push((id, press));
-        Some((current, current && row.ring))
+        Some((
+            current,
+            current && row.ring,
+            Rc::clone(&row.drawn),
+            row.lead,
+        ))
     });
-    let Some((current, ring)) = mark else {
+    let Some((current, ring, drawn, lead)) = mark else {
         return el;
     };
     let el = if current {
-        el.aria_active_descendant()
+        // Read as focused: inside the row, as the row's active descendant; the navigation group,
+        // drawn before the row (`bar_layout.rs`), isn't inside the element that has the focus,
+        // so it says so itself.
+        let el = if lead {
+            el.a11y_focus_override()
+        } else {
+            el.aria_active_descendant()
+        };
+        // Where it is, for the menu Shift+F10 opens under it.
+        el.relative().child(
+            canvas(
+                move |bounds, _, _| drawn.set(Some(bounds)),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
     } else {
         el
     };
@@ -222,20 +279,46 @@ impl Explorer {
         cx.notify();
     }
 
-    /// Tests: the button the keyboard is on.
-    #[cfg(test)]
-    pub(crate) const fn toolbar_at_for_test(&self) -> Option<&'static str> {
-        self.toolbar.at
-    }
-
     /// The arrows, Home and End in the row; Escape closes an open flyout, else goes back to the
-    /// list.
+    /// list. Shift+F10 and the Menu key open the menu of the button the keyboard is on; Shift+Alt
+    /// with the arrows, Home or End moves it (R-2).
     pub(super) fn toolbar_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let m = &event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        if (key == "f10" && m.shift && !m.control && !m.alt) || key == "menu" {
+            let item = self.toolbar.at.and_then(crate::layout::Item::of_button);
+            let at = self.toolbar.drawn.get().map_or_else(
+                || {
+                    let size = window.viewport_size();
+                    gpui::point(size.width / 2., size.height / 3.)
+                },
+                |b| gpui::point(b.left(), b.bottom()),
+            );
+            self.open_bar_menu(item, at, true, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if m.shift && m.alt && !m.control && !m.platform {
+            let to = match key {
+                "left" => Some(KeyMove::Earlier),
+                "right" => Some(KeyMove::Later),
+                "home" => Some(KeyMove::First),
+                "end" => Some(KeyMove::Last),
+                _ => None,
+            };
+            if let (Some(to), Some(id)) = (to, self.toolbar.at)
+                && self.move_bar_button(id, to, cx)
+            {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if event.keystroke.modifiers.modified() {
             return;
         }
@@ -249,6 +332,8 @@ impl Explorer {
                 if !self.toolbar.step(key) {
                     return;
                 }
+                // The keyboard moved on: what was said about the last button is done.
+                self.toolbar.said = None;
             }
         }
         cx.stop_propagation();
@@ -310,6 +395,14 @@ pub(super) enum Choice {
     SortBy(arke_core::SortColumn),
     /// Sort: ascending (`true`) or descending.
     SortOrder(bool),
+    /// Sort: where folders go (#309).
+    FolderOrder(crate::settings::FolderOrder),
+    /// Sort: not grouped.
+    GroupOff,
+    /// Sort: grouped by a column, or by the sort's (`None`, #402).
+    GroupBy(Option<arke_core::SortColumn>),
+    /// Sort: folders as a group of their own (#995).
+    FoldersOwnGroup,
     /// View options: a layout.
     Layout(ViewMode),
     /// View options: the icon size slider.
@@ -320,10 +413,11 @@ pub(super) enum Choice {
     Switch(ViewSwitch),
 }
 
-/// The view options flyout's switches (the same settings as in Settings).
+/// The view options flyout's switches: the same settings as in Settings, but grouping, which is
+/// the folder's own (#478).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ViewSwitch {
-    /// Group rows (not in Columns).
+    /// Group items, for the folder shown (not in Columns).
     GroupRows,
     /// The Details tree (Details only).
     DetailsTree,
@@ -334,23 +428,35 @@ pub(super) enum ViewSwitch {
 }
 
 impl ViewSwitch {
-    /// Whether it is on.
-    pub(super) const fn on(self, s: &Settings) -> bool {
+    /// Whether it is on: its setting, or for grouping whether the folder shown is `grouped`.
+    pub(super) const fn on(self, s: &Settings, grouped: bool) -> bool {
         match self {
-            Self::GroupRows => s.group_rows,
+            Self::GroupRows => grouped,
             Self::DetailsTree => s.details_tree,
             Self::ShowHidden => s.show_hidden,
             Self::ShowExtensions => s.show_extensions,
         }
     }
 
-    /// Turns it the other way.
+    /// Turns its setting the other way. Grouping has none: the folder shown changes instead
+    /// ([`Explorer::flip_view_switch`]).
     pub(super) const fn flip(self, s: &mut Settings) {
         match self {
-            Self::GroupRows => s.group_rows = !s.group_rows,
+            Self::GroupRows => {}
             Self::DetailsTree => s.details_tree = !s.details_tree,
             Self::ShowHidden => s.show_hidden = !s.show_hidden,
             Self::ShowExtensions => s.show_extensions = !s.show_extensions,
+        }
+    }
+}
+
+impl Explorer {
+    /// A view options switch was flipped: its setting, for every tab, or the grouping of the
+    /// folder shown (#478).
+    pub(super) fn flip_view_switch(&mut self, switch: ViewSwitch, cx: &mut Context<Self>) {
+        match switch {
+            ViewSwitch::GroupRows => self.toggle_grouping(cx),
+            _ => change(cx, |s| switch.flip(s)),
         }
     }
 }
@@ -478,13 +584,20 @@ impl Explorer {
                 } else {
                     self.icons.size.smaller()
                 };
-                if let Some(size) = size {
-                    self.pick_icon_size(size, cx);
+                match size {
+                    Some(size) if self.view_mode == ViewMode::Photos => {
+                        self.pick_photo_size(size, cx);
+                    }
+                    Some(size) => self.pick_icon_size(size, cx),
+                    None => {}
                 }
                 at
             }
-            ("up" | "left", false) | ("tab", true) => at.saturating_sub(1),
-            ("down" | "right" | "tab", false) => (at + 1).min(last),
+            // Tab goes round the choices, as in a dialog (#795); the arrows stop at the ends.
+            ("tab", true) => (at + last) % (last + 1),
+            ("tab", false) => (at + 1) % (last + 1),
+            ("up" | "left", false) => at.saturating_sub(1),
+            ("down" | "right", false) => (at + 1).min(last),
             ("home", false) => 0,
             ("end", false) => last,
             _ => return,
@@ -512,6 +625,10 @@ impl Explorer {
         match choice {
             Choice::SortBy(column) => self.pick_sort_column(column, cx),
             Choice::SortOrder(ascending) => self.pick_sort_direction(ascending, cx),
+            Choice::FolderOrder(order) => self.pick_folder_order(order, cx),
+            Choice::GroupOff => self.pick_group_off(cx),
+            Choice::GroupBy(by) => self.pick_group_by(by, cx),
+            Choice::FoldersOwnGroup => self.toggle_folders_own_group(cx),
             Choice::Layout(ViewMode::Details) => {
                 self.view_details(&super::ViewDetails, window, cx);
             }
@@ -519,10 +636,14 @@ impl Explorer {
             Choice::Layout(ViewMode::Columns) => {
                 self.view_columns(&super::ViewColumns, window, cx);
             }
+            Choice::Layout(ViewMode::Photos) => {
+                self.view_photos(&super::ViewPhotos, window, cx);
+            }
+            Choice::Layout(ViewMode::List) => self.view_list(&super::ViewList, window, cx),
             // The arrows move it.
             Choice::IconSize => {}
             Choice::Density(density) => change(cx, |s| s.density = density),
-            Choice::Switch(switch) => change(cx, |s| switch.flip(s)),
+            Choice::Switch(switch) => self.flip_view_switch(switch, cx),
         }
     }
 }

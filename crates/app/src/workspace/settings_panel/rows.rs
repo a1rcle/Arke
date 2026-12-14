@@ -1,6 +1,7 @@
 //! The rows and controls every settings page is built from: cards, groups, switches, dropdowns
 //! and expanders, drawn with `arke_ui::components`. Each row notes itself for the search as it is
-//! built (`search.rs`).
+//! built (`search.rs`), and a row whose setting differs from its default puts its "↺" before its
+//! control (`reset.rs`).
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -12,7 +13,7 @@ use gpui::{
 };
 use rust_i18n::t;
 
-use super::{SettingsPanel, search};
+use super::{SettingsPanel, reset, search};
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::keynav::KeyStop as _;
@@ -47,6 +48,9 @@ pub(super) struct Dropdown {
     pub(super) options: Vec<Applier>,
     /// The window its list is drawn in (`popup.rs`).
     pub(super) popup: crate::popup::Single,
+    /// Where a right-click opened it (a row's menu), in the window; `None` opens it under the
+    /// control it belongs to.
+    pub(super) at: Option<gpui::Point<gpui::Pixels>>,
 }
 
 /// Draws an open dropdown's list.
@@ -83,6 +87,8 @@ pub(in crate::workspace) struct Ui {
     pub(super) view: WeakEntity<SettingsPanel>,
     pub(super) viewport: gpui::Size<gpui::Pixels>,
     pub(super) list_scroll: UniformListScrollHandle,
+    /// The scrollbar of that list.
+    pub(super) list_scrollbar: crate::scrollbar::ScrollbarDrag,
     /// The open dropdown puts its list here.
     pub(super) panel: Rc<std::cell::RefCell<Option<PanelBuilder>>>,
     /// Every dropdown records where its button is.
@@ -123,6 +129,7 @@ pub(super) fn sub_row_with(
     let title = SharedString::from(title.into_owned());
     let spoken = desc.as_ref().map(|d| SharedString::from(d.to_string()));
     let lit = search::note(&title, spoken.as_deref());
+    let reset = reset::take_reset(false);
     let row = div()
         .pl(theme::s_16() + icon_col() + theme::s_16())
         .pr(theme::s_16())
@@ -134,6 +141,7 @@ pub(super) fn sub_row_with(
             d.child(crate::a11y::described_scope(title.clone(), spoken))
         })
         .child(row_text(title, desc.map(row_desc)))
+        .children(reset)
         .child(div().flex_none().child(control))
         .when(a11y, |d| d.child(crate::a11y::end_label_scope()));
     search::light(row, lit)
@@ -146,30 +154,6 @@ pub(super) fn command_field((input, focused): (&Entity<TextInput>, bool)) -> Any
         .w(theme::scaled_px(240.))
         .child(input.clone())
         .into_any_element()
-}
-
-/// Groups a page's items by `groups` (item indices per group, in order). Unlisted items are dropped;
-/// a bad index is caught by a debug assertion.
-pub(super) fn regroup(
-    items: Vec<AnyElement>,
-    groups: &[(Option<Cow<'static, str>>, &[usize])],
-) -> Vec<AnyElement> {
-    let mut items: Vec<Option<AnyElement>> = items.into_iter().map(Some).collect();
-    let out = groups
-        .iter()
-        .map(|(title, picks)| {
-            let rows = picks
-                .iter()
-                .filter_map(|&ix| items.get_mut(ix).and_then(Option::take))
-                .collect();
-            group(title.clone(), rows)
-        })
-        .collect();
-    debug_assert!(
-        items.iter().all(Option::is_none),
-        "some settings are not assigned to a group"
-    );
-    out
 }
 
 /// A settings group: small heading, one box, hairlines between rows, as in Windows 11 Settings.
@@ -274,6 +258,7 @@ pub(super) fn row_with(
     // The switch or dropdown on the right is named after the row for screen readers.
     let a11y = crate::a11y::active();
     let lit = search::note(&title, spoken.as_deref());
+    let reset = reset::take_reset(false);
     let row = div()
         .min_h(card_min_h())
         .px(theme::s_16())
@@ -286,9 +271,39 @@ pub(super) fn row_with(
         })
         .child(row_icon(icon, theme::text_muted()))
         .child(row_text(title, desc))
+        .children(reset)
         .child(div().flex_none().child(control))
         .when(a11y, |d| d.child(crate::a11y::end_label_scope()));
     search::light(row, lit)
+}
+
+/// A row whose choices are drawn under its title rather than beside it (the theme's tiles, the
+/// accent's swatches): the title row as [`card`] with the name of the `chosen` one on its right,
+/// where the choices don't show their names, and `body` under it, lined up with the title.
+pub(super) fn row_over(
+    icon: Icon,
+    title: impl Into<SharedString>,
+    desc: Option<Cow<'static, str>>,
+    chosen: Option<String>,
+    body: AnyElement,
+) -> AnyElement {
+    let chosen = div()
+        .text_size(theme::fs_12())
+        .text_color(theme::text_muted())
+        .children(chosen)
+        .into_any_element();
+    div()
+        .flex()
+        .flex_col()
+        .child(card(icon, title, desc, chosen))
+        .child(
+            div()
+                .pl(theme::s_16() + icon_col() + theme::s_16())
+                .pr(theme::s_16())
+                .pb(theme::s_16())
+                .child(body),
+        )
+        .into_any_element()
 }
 
 /// A row whose control is a set of chips: they wrap to more lines as the row narrows, and the
@@ -305,6 +320,7 @@ pub(super) fn wrapping_card(
     let a11y = crate::a11y::active();
     let spoken = desc.as_ref().map(|d| SharedString::from(d.to_string()));
     let lit = search::note(&title, spoken.as_deref());
+    let reset = reset::take_reset(false);
     let row = div()
         .debug_selector(move || id.to_owned())
         .min_h(card_min_h())
@@ -318,6 +334,7 @@ pub(super) fn wrapping_card(
         })
         .child(row_icon(icon, theme::text_muted()))
         .child(row_text(title, desc.map(row_desc)).min_w(gpui::relative(1. / 3.)))
+        .children(reset)
         .child(div().min_w_0().child(control))
         .when(a11y, |d| d.child(crate::a11y::end_label_scope()));
     search::light(row, lit)
@@ -475,6 +492,7 @@ pub(in crate::workspace) fn choice_with<T: Copy + PartialEq + 'static>(
                     keyboard,
                     options: appliers.to_vec(),
                     popup: crate::popup::Single::new(),
+                    at: None,
                 }),
                 cx,
             );
@@ -595,6 +613,7 @@ pub(in crate::workspace) fn choice_with<T: Copy + PartialEq + 'static>(
     };
     let row = std::rc::Rc::new(row);
     let list_scroll = ui.list_scroll.clone();
+    let list_scrollbar = std::rc::Rc::clone(&ui.list_scrollbar);
     // At least as wide as its button, like a Windows combo box, so the edges it is lined up with
     // match.
     let min_w = ui
@@ -610,6 +629,7 @@ pub(in crate::workspace) fn choice_with<T: Copy + PartialEq + 'static>(
             // Only the rows in view are built, each in its own font.
             let height = (theme::h_ctl_md() * count as f32).min(dropdown_max_h() - theme::s_8());
             div()
+                .relative()
                 .w(font_list_w())
                 .child(
                     uniform_list((id, usize::MAX - 3), count, move |range, _, _| {
@@ -620,6 +640,11 @@ pub(in crate::workspace) fn choice_with<T: Copy + PartialEq + 'static>(
                     .track_scroll(&list_scroll)
                     .h(height),
                 )
+                // The same scrollbar as the other long lists, over the rows.
+                .child(crate::scrollbar::scrollbar(
+                    list_scroll.0.borrow().base_handle.clone(),
+                    std::rc::Rc::clone(&list_scrollbar),
+                ))
                 .into_any_element()
         } else {
             div()
@@ -635,12 +660,25 @@ pub(in crate::workspace) fn choice_with<T: Copy + PartialEq + 'static>(
             .child(list)
             .into_any_element()
     }));
-    let scrim = deferred(
+    div()
+        .child(button)
+        .child(scrim(id, ui.viewport, view))
+        .into_any_element()
+}
+
+/// The invisible layer over the page while a dropdown or a row's menu is open: a click outside
+/// the list only closes it.
+pub(super) fn scrim(
+    id: &'static str,
+    viewport: gpui::Size<gpui::Pixels>,
+    view: WeakEntity<SettingsPanel>,
+) -> AnyElement {
+    deferred(
         anchored().position(point(px(0.), px(0.))).child(
             div()
                 .id((id, usize::MAX))
-                .w(ui.viewport.width)
-                .h(ui.viewport.height)
+                .w(viewport.width)
+                .h(viewport.height)
                 .occlude()
                 .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                     cx.stop_propagation();
@@ -648,8 +686,8 @@ pub(in crate::workspace) fn choice_with<T: Copy + PartialEq + 'static>(
                 }),
         ),
     )
-    .with_priority(1);
-    div().child(button).child(scrim).into_any_element()
+    .with_priority(1)
+    .into_any_element()
 }
 
 /// Expandable card. The whole header (icon, name, description, current value, chevron) is clickable;
@@ -664,8 +702,25 @@ pub(in crate::workspace) fn expander(
     body: AnyElement,
     cx: &mut Context<SettingsPanel>,
 ) -> AnyElement {
+    expander_spoken(id, icon, title, (desc, None), summary, open, body, cx)
+}
+
+/// [`expander`] whose current value a screen reader reads with the header, before the
+/// description: a state, such as Updates' "Arke is up to date" (#322).
+pub(in crate::workspace) fn expander_spoken(
+    id: &'static str,
+    icon: Icon,
+    title: impl Into<SharedString>,
+    (desc, spoken): (Cow<'static, str>, Option<String>),
+    summary: AnyElement,
+    open: bool,
+    body: AnyElement,
+    cx: &mut Context<SettingsPanel>,
+) -> AnyElement {
     let title: SharedString = title.into();
     let lit = search::note(&title, Some(&*desc));
+    // The header is the control: after a reset the keyboard goes back to it.
+    let reset = reset::take_reset(true);
     let card = div()
         .flex()
         .flex_col()
@@ -675,7 +730,10 @@ pub(in crate::workspace) fn expander(
                 .debug_selector(move || id.to_owned())
                 .a11y_lazy(gpui::Role::Button, || title.to_string())
                 .a11y_node({
-                    let desc = desc.to_string();
+                    let desc = match spoken {
+                        Some(value) => format!("{value}. {desc}"),
+                        None => desc.to_string(),
+                    };
                     move |node| node.set_description(desc)
                 })
                 .a11y_open_close(open, cx.entity().downgrade(), move |this, _, cx| {
@@ -692,6 +750,7 @@ pub(in crate::workspace) fn expander(
                 .hover(|s| s.bg(theme::wash()))
                 .child(row_icon(icon, theme::text_muted()))
                 .child(row_text(title, Some(row_desc(desc))))
+                .children(reset)
                 .child(div().flex_none().child(summary))
                 .child(
                     svg()

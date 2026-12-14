@@ -156,6 +156,11 @@ impl Selection {
         self.bump_revision();
     }
 
+    /// Name of the item the cursor is on.
+    pub fn cursor_name(&self) -> Option<&Arc<str>> {
+        self.cursor.as_ref()
+    }
+
     /// Cursor position in the list. `hint` is the last known position, checked before a linear
     /// scan.
     pub fn cursor_index(&self, entries: &[Entry], hint: Option<usize>) -> Option<usize> {
@@ -180,6 +185,14 @@ impl Selection {
         }
         self.cursor = Some(Arc::clone(&entry.name));
         self.anchor = Some(Arc::clone(&entry.name));
+        self.bump_revision();
+    }
+
+    /// Ctrl+arrow: puts the cursor on `ix` and leaves the selection and the range anchor as they
+    /// are.
+    pub fn move_cursor(&mut self, entries: &[Entry], ix: usize) {
+        let Some(entry) = entries.get(ix) else { return };
+        self.cursor = Some(Arc::clone(&entry.name));
         self.bump_revision();
     }
 
@@ -210,6 +223,18 @@ impl Selection {
         self.names.clear();
         self.names
             .extend(entries.iter().map(|e| Arc::clone(&e.name)));
+        self.bump_revision();
+    }
+
+    /// "Invert selection" (#879): selects the items of `entries` that aren't selected and
+    /// deselects the ones that are. The cursor and anchor stay.
+    pub fn invert(&mut self, entries: &[Entry]) {
+        let rest: HashSet<Arc<str>> = entries
+            .iter()
+            .filter(|e| !self.names.contains(&e.name))
+            .map(|e| Arc::clone(&e.name))
+            .collect();
+        self.names = rest;
         self.bump_revision();
     }
 
@@ -321,6 +346,24 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_moves_without_changing_the_selection() {
+        let list = entries(&["a", "b", "c", "d"]);
+        let mut sel = Selection::default();
+        sel.select_only(&list, 0);
+        let before = sel.revision();
+        sel.move_cursor(&list, 2);
+        assert_ne!(sel.revision(), before);
+        assert_eq!(selected(&sel, &list), ["a"]);
+        assert_eq!(sel.cursor_index(&list, None), Some(2));
+        // Ctrl+Space then picks the item the cursor is on.
+        sel.toggle(&list, 2);
+        assert_eq!(selected(&sel, &list), ["a", "c"]);
+        // Past the end nothing moves.
+        sel.move_cursor(&list, 9);
+        assert_eq!(sel.cursor_index(&list, None), Some(2));
+    }
+
+    #[test]
     fn selection_survives_reorder_and_removal() {
         let list = entries(&["a", "b", "c"]);
         let mut sel = Selection::default();
@@ -393,6 +436,27 @@ mod tests {
         sel.remove_names(&[Arc::from("gone")]);
         sel.retain_existing(&list);
         assert_eq!(sel.revision(), before);
+    }
+
+    /// Invert selection: what was selected isn't, the rest is, and a name the list no longer
+    /// has drops out.
+    #[test]
+    fn invert_swaps_selected_and_unselected() {
+        let list = entries(&["a", "b", "c", "d"]);
+        let mut sel = Selection::default();
+        sel.select_only(&list, 1);
+        sel.toggle(&list, 3);
+        sel.names.insert("gone".into());
+        let before = sel.revision();
+        sel.invert(&list);
+        assert_eq!(selected(&sel, &list), ["a", "c"]);
+        assert!(!sel.contains("gone"));
+        assert_ne!(sel.revision(), before);
+        sel.invert(&list);
+        assert_eq!(selected(&sel, &list), ["b", "d"]);
+        sel.clear();
+        sel.invert(&list);
+        assert_eq!(sel.len(), 4);
     }
 
     #[test]

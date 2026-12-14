@@ -3,6 +3,7 @@
 use super::*;
 
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn pin_folders_favorites_and_expand_the_tree(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\p", vec![dir("a"), dir("b"), file("f.txt", 1)]);
@@ -55,7 +56,20 @@ fn pin_folders_favorites_and_expand_the_tree(cx: &mut TestAppContext) {
 
     // Tree: expanding b lists subfolders (no files) in the background, in case-insensitive natural
     // order. Folders without subfolders are detected up front (no expand chevron).
-    ws.update(cx, |ws, cx| ws.toggle_expand_for_test(b.clone(), cx));
+    // Pinned to the list, b's row has a chevron to click.
+    let pin = b.clone();
+    cx.update(|_, cx| {
+        crate::settings::SettingsStore::global(cx)
+            .update(cx, |s, cx| s.update(move |st| st.pinned = vec![pin], cx));
+    });
+    let chevron: &'static str = format!("fchev-0-{}", b.display()).leak();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cx.debug_bounds(chevron).is_none() {
+        assert!(Instant::now() < deadline, "{chevron} never drawn");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    click_drawn(cx, chevron);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
@@ -87,6 +101,7 @@ fn pin_folders_favorites_and_expand_the_tree(cx: &mut TestAppContext) {
 
 /// Home lists only the ten most recent files, newest first, even if the shell returns more.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn home_lists_the_ten_most_recent_files(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![file("a.txt", 1)]);
@@ -98,23 +113,33 @@ fn home_lists_the_ten_most_recent_files(cx: &mut TestAppContext) {
             used: now - Duration::from_secs(60 * i),
         })
         .collect();
-    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
-    ws.update_in(cx, |ws, window, cx| {
-        ws.open_home_for_test(false, window, cx);
-    });
+    let (_ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\t");
+    // Tall enough that every row is on the page.
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1600.)));
+    screen::connect(cx);
+    open_home(cx, false);
+    // The recent files as Home lists them, by name ("file0.txt, docs": name, folder).
+    let rows = |cx: &mut VisualTestContext| -> Vec<String> {
+        screen::Screen::read(cx)
+            .in_order()
+            .into_iter()
+            .filter(|n| n.role() == "Button" && n.element().contains("\"home-recent\""))
+            .map(|n| n.label().split(", ").next().unwrap_or_default().to_owned())
+            .collect()
+    };
     let deadline = Instant::now() + Duration::from_secs(20);
     let listed = loop {
-        cx.run_until_parked();
-        if let Some(listed) = ws.update(cx, |ws, cx| ws.home_recent_for_test(cx)) {
+        let listed = rows(cx);
+        if !listed.is_empty() {
             break listed;
         }
         assert!(Instant::now() < deadline, "recent files never loaded");
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(*shell.recent_limit.lock(), Some(crate::home::RECENT_MAX));
-    assert_eq!(listed.len(), 10);
-    assert_eq!(listed[0], PathBuf::from(r"C:\docs\file0.txt"));
-    assert_eq!(listed[9], PathBuf::from(r"C:\docs\file9.txt"));
+    assert_eq!(listed.len(), 10, "{listed:?}");
+    assert_eq!(listed[0], "file0.txt");
+    assert_eq!(listed[9], "file9.txt");
 }
 
 /// #330: a drive plugged in while Arke runs shows in the sidebar of every window right away,

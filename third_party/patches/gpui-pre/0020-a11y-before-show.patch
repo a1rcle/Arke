@@ -1,0 +1,69 @@
+Arke: a platform may keep a new window hidden until its accessibility adapter exists (PlatformWindow::show_deferred, called right after a11y_init); the window state is read after it is shown.
+
+diff --git a/src/platform.rs b/src/platform.rs
+index 12ae29e6123de1e4b166763e568785ac9cb77b31..ab3b5fbc5372ced23086fbdc73d57b0eddd8bcdb 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -1539,6 +1539,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     /// Initialize the accessibility adapter with callbacks.
+     fn a11y_init(&self, _callbacks: A11yCallbacks) {}
+ 
++    /// Arke: shows a window opened to be shown that the platform kept hidden until its
++    /// accessibility adapter existed ([`Self::a11y_init`]), or until now when there is none.
++    /// Called once, right after `a11y_init`; nothing for a platform that shows it on opening.
++    fn show_deferred(&self) {}
++
+     /// Provide a TreeUpdate to the accessibility adapter.
+     fn a11y_tree_update(&self, _tree_update: accesskit::TreeUpdate) {}
+ 
+diff --git a/src/window.rs b/src/window.rs
+index b98801d4be014eacabfc9f97cbee6de0861531cb..f95e008014daa36a7e5e35c1617823ade1eb1ed8 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1739,10 +1739,6 @@ impl Window {
+         let appearance = platform_window.appearance();
+         let text_system = Rc::new(WindowTextSystem::new(cx.text_system().clone()));
+         let invalidator = WindowInvalidator::new(handle.window_id());
+-        let active = Rc::new(Cell::new(platform_window.is_active()));
+-        let visibility = platform_window.visibility();
+-        #[cfg(feature = "profiler")]
+-        profiler::journal::record_window_visibility(handle.window_id(), visibility);
+         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
+         let needs_present = Rc::new(Cell::new(false));
+         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+@@ -1753,12 +1749,6 @@ impl Window {
+             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
+         platform_window.set_background_appearance(window_background);
+ 
+-        match window_bounds {
+-            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+-            WindowBounds::Maximized(_) => platform_window.zoom(),
+-            WindowBounds::Windowed(_) => {}
+-        }
+-
+         let accessibility_force_disabled = cx.accessibility_force_disabled;
+         let a11y_active_flag = Arc::new(AtomicBool::new(false));
+ 
+@@ -1885,6 +1875,22 @@ impl Window {
+                 .detach();
+         }
+ 
++        // Arke: a platform that waits for the accessibility adapter before showing the window
++        // (Windows) shows it now, so a screen reader that asks as the window appears finds the
++        // adapter, not a bare window it then ignores; the state read below is the shown window's.
++        platform_window.show_deferred();
++
++        match window_bounds {
++            WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
++            WindowBounds::Maximized(_) => platform_window.zoom(),
++            WindowBounds::Windowed(_) => {}
++        }
++
++        let active = Rc::new(Cell::new(platform_window.is_active()));
++        let visibility = platform_window.visibility();
++        #[cfg(feature = "profiler")]
++        profiler::journal::record_window_visibility(handle.window_id(), visibility);
++
+         platform_window.on_close(Box::new({
+             let window_id = handle.window_id();
+             let cx = cx.to_async();

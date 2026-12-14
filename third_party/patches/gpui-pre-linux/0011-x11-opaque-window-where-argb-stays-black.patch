@@ -1,0 +1,191 @@
+Arke: an X11 window gets the opaque visual where a 32-bit (ARGB) one would stay black. Mesa's X11 WSI before 24.0.2 presents lavapipe's software frames with a PutImage of depth 24 when the server has no DRI3 (Xvfb, a virtual machine without 3D acceleration on Debian 12 or Ubuntu 22.04), which a 32-bit window rejects. Such a window doesn't offer client-side decorations, whose transparent margins would show black.
+
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index f9e3b54499561449e9d77951f43f9d1ce9d3a118..0be70a4160a21397275135872537da4570d61645 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -280,6 +280,129 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
+     set
+ }
+ 
++/// Arke: whether a window of a 32-bit (ARGB) visual would stay black. Mesa's X11 WSI before
++/// 24.0.2 ("vk/wsi/x11/sw: use swapchain depth for putimage") presents a software rendered
++/// frame (lavapipe) with a PutImage of depth 24, which a 32-bit window rejects (BadMatch), when
++/// the server has no DRI3 for its MIT-SHM path: Xvfb, or a virtual machine without 3D
++/// acceleration on Debian 12 or Ubuntu 22.04. Such a window gets the opaque visual instead.
++///
++/// The adapter is known once the first window has made the GPU context; for that first window
++/// a 1×1 window of the default visual, never mapped, makes it first, but only on a server
++/// without DRI3, the only place it matters.
++fn argb_window_stays_black(
++    xcb: &Rc<XCBConnection>,
++    gpu_context: &gpui_wgpu::GpuContext,
++    compositor_gpu: Option<CompositorGpuHint>,
++    screen_index: usize,
++    visual_set: &VisualSet,
++) -> bool {
++    let has_extension = |name: &'static str| {
++        xcb.extension_information(name)
++            .ok()
++            .flatten()
++            .is_some()
++    };
++    if has_extension(x11rb::protocol::dri3::X11_EXTENSION_NAME)
++        && has_extension("Present")
++        && has_extension("MIT-SHM")
++    {
++        return false;
++    }
++    if gpu_context.borrow().is_none()
++        && let Err(err) = make_gpu_context(xcb, gpu_context, compositor_gpu, screen_index, visual_set)
++    {
++        log::warn!("no GPU context before the first window: {err:#}");
++        return false;
++    }
++    let Some(info) = gpu_context
++        .borrow()
++        .as_ref()
++        .map(|context| context.adapter.get_info())
++    else {
++        return false;
++    };
++    let stays_black = software_put_image_has_depth_24(&info);
++    if stays_black {
++        log::info!(
++            "{} ({}) can't present to a 32-bit window on this X server: windows are opaque",
++            info.name,
++            info.driver_info
++        );
++    }
++    stays_black
++}
++
++/// Makes the GPU context with a window of the default visual that is never shown.
++fn make_gpu_context(
++    xcb: &Rc<XCBConnection>,
++    gpu_context: &gpui_wgpu::GpuContext,
++    compositor_gpu: Option<CompositorGpuHint>,
++    screen_index: usize,
++    visual_set: &VisualSet,
++) -> anyhow::Result<()> {
++    let probe = xcb.generate_id()?;
++    check_reply(
++        || "X11 CreateWindow for the GPU context failed.",
++        xcb.create_window(
++            visual_set.inherit.depth,
++            probe,
++            visual_set.root,
++            0,
++            0,
++            1,
++            1,
++            0,
++            xproto::WindowClass::INPUT_OUTPUT,
++            visual_set.inherit.id,
++            &xproto::CreateWindowAux::new(),
++        ),
++    )?;
++    let raw_window = RawWindow {
++        connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(xcb)
++            as *mut _,
++        screen_id: screen_index,
++        window_id: probe,
++        visual_id: visual_set.inherit.id,
++    };
++    let config = WgpuSurfaceConfig {
++        size: Size {
++            width: DevicePixels(1),
++            height: DevicePixels(1),
++        },
++        transparent: false,
++        preferred_present_mode: None,
++    };
++    // The renderer (and its surface) goes before the window it draws to.
++    let made = WgpuRenderer::new(gpu_context.clone(), &raw_window, config, compositor_gpu).map(drop);
++    check_reply(
++        || "X11 DestroyWindow for the GPU context failed.",
++        xcb.destroy_window(probe),
++    )
++    .log_err();
++    made
++}
++
++/// Whether `info` is Mesa's software Vulkan driver (lavapipe) from before 24.0.2, whose X11
++/// presentation without DRI3 sends a PutImage of depth 24 whatever the window's depth.
++fn software_put_image_has_depth_24(info: &gpui_wgpu::wgpu::AdapterInfo) -> bool {
++    info.backend == gpui_wgpu::wgpu::Backend::Vulkan
++        && info.device_type == gpui_wgpu::wgpu::DeviceType::Cpu
++        && mesa_before_24_0_2(&info.driver_info)
++}
++
++/// Whether a Vulkan driver's `driverInfo` names a Mesa older than 24.0.2, as in
++/// "Mesa 23.2.1-1ubuntu3.1~22.04.3 (LLVM 15.0.7)".
++fn mesa_before_24_0_2(driver_info: &str) -> bool {
++    let Some(version) = driver_info.strip_prefix("Mesa ") else {
++        return false;
++    };
++    let mut numbers = version
++        .split(|c: char| !c.is_ascii_digit())
++        .map(|n| n.parse::<u32>().unwrap_or(0));
++    let mut next = || numbers.next().unwrap_or(0);
++    (next(), next(), next()) < (24, 0, 2)
++}
++
+ #[derive(Debug, Clone, Copy)]
+ struct RawWindow {
+     connection: *mut c_void,
+@@ -556,14 +679,23 @@ impl X11WindowState {
+ 
+         let visual_set = find_visuals(xcb, x_screen_index);
+ 
+-        let visual = match visual_set.transparent {
++        let transparent = visual_set.transparent.filter(|_| {
++            !argb_window_stays_black(xcb, &gpu_context, compositor_gpu, x_screen_index, &visual_set)
++        });
++        let visual = match transparent {
+             Some(visual) => visual,
+             None => {
+-                log::warn!("Unable to find a transparent visual",);
++                if visual_set.transparent.is_none() {
++                    log::warn!("Unable to find a transparent visual",);
++                }
+                 visual_set.inherit
+             }
+         };
+         log::info!("Using {:?}", visual);
++        // Arke: without a transparent visual the parts of a window left transparent come out
++        // black, so it can't draw its own frame with rounded corners and a shadow.
++        let client_side_decorations_supported =
++            client_side_decorations_supported && transparent.is_some();
+ 
+         let colormap = if visual.colormap != 0 {
+             visual.colormap
+@@ -2308,7 +2440,7 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
+ 
+ #[cfg(test)]
+ mod startup_id_tests {
+-    use super::startup_time;
++    use super::{mesa_before_24_0_2, startup_time};
+ 
+     #[test]
+     fn startup_ids_give_the_launch_time() {
+@@ -2318,4 +2450,19 @@ mod startup_id_tests {
+         assert_eq!(startup_time("x_TIME0"), None);
+         assert_eq!(startup_time("x_TIME"), None);
+     }
++
++    #[test]
++    fn mesa_versions_before_the_putimage_depth_fix() {
++        assert!(mesa_before_24_0_2("Mesa 22.3.6 (LLVM 15.0.6)"));
++        assert!(mesa_before_24_0_2(
++            "Mesa 23.2.1-1ubuntu3.1~22.04.3 (LLVM 15.0.7)"
++        ));
++        assert!(mesa_before_24_0_2("Mesa 24.0.1"));
++        assert!(!mesa_before_24_0_2("Mesa 24.0.2"));
++        assert!(!mesa_before_24_0_2(
++            "Mesa 24.2.8-1ubuntu1~24.04.1 (LLVM 19.1.1)"
++        ));
++        assert!(!mesa_before_24_0_2("Mesa 25.2.0 (LLVM 20.1.8)"));
++        assert!(!mesa_before_24_0_2("NVIDIA 550.54"));
++    }
+ }

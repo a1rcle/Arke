@@ -79,17 +79,38 @@ pub(crate) struct Privacy {
     pub(crate) profiles: Option<PathBuf>,
     /// The connected user's own profile.
     pub(crate) mine: Option<PathBuf>,
+    /// Everything: only for the console probes an administrator runs (`cli.rs`), never a client.
+    pub(crate) everything: bool,
 }
 
 impl Privacy {
+    /// Compared by [`arke_core::path::key`], not by `Path::strip_prefix`: that one is
+    /// case-sensitive and takes `C:/Users` and `\\?\C:\Users` for other folders, so a change
+    /// reported under another spelling of a profile would get through. When where profiles live
+    /// isn't known, only the user's own profile is (none when that isn't known either).
     pub(crate) fn allows(&self, path: &Path) -> bool {
+        use arke_core::path::{key, key_within};
+        use std::path::MAIN_SEPARATOR;
+        if self.everything {
+            return true;
+        }
         let Some(profiles) = &self.profiles else {
+            return self
+                .mine
+                .as_ref()
+                .is_some_and(|mine| key_within(&key(path), &key(mine)));
+        };
+        let (path, profiles_key) = (key(path), key(profiles));
+        if !key_within(&path, &profiles_key) {
+            return true;
+        }
+        let Some(rest) = path.strip_prefix(profiles_key.as_str()) else {
             return true;
         };
-        let Ok(rest) = path.strip_prefix(profiles) else {
-            return true;
-        };
-        let mut parts = rest.components();
+        let mut parts = rest
+            .trim_start_matches(MAIN_SEPARATOR)
+            .split(MAIN_SEPARATOR)
+            .filter(|part| !part.is_empty());
         let Some(owner) = parts.next() else {
             return true;
         };
@@ -97,16 +118,11 @@ impl Privacy {
         if parts.next().is_none() {
             return true;
         }
-        let owner = owner.as_os_str().to_string_lossy().to_lowercase();
-        if owner == "public" {
+        if owner.eq_ignore_ascii_case("public") {
             return true;
         }
         self.mine.as_ref().is_some_and(|mine| {
-            mine.file_name()
-                .is_some_and(|m| m.to_string_lossy().to_lowercase() == owner)
-                && mine
-                    .parent()
-                    .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(profiles.as_os_str()))
+            key_within(&path, &key(mine)) && mine.parent().is_some_and(|p| key(p) == profiles_key)
         })
     }
 }
@@ -136,7 +152,7 @@ pub(crate) fn to_changes(
             continue;
         };
         let moved_in = rec.is_dir() && rec.reason & REASON_RENAME_NEW_NAME != 0;
-        if !privacy.allows(&path) {
+        if !privacy.allows(&path) || inside_skipped(&path) {
             continue;
         }
         if let Some(&i) = index.get(&path) {
@@ -147,6 +163,18 @@ pub(crate) fn to_changes(
         }
     }
     out
+}
+
+/// Whether `path` is inside a folder the listing doesn't go into
+/// ([`arke_core::index::is_skipped_dir`]: the recycle bin, restore data and such); such a folder
+/// itself is listed, so a change to it is sent.
+fn inside_skipped(path: &Path) -> bool {
+    let mut parts = path.components();
+    parts.next_back();
+    parts.any(|part| {
+        matches!(part, std::path::Component::Normal(_))
+            && arke_core::index::is_skipped_dir(&part.as_os_str().to_string_lossy().to_lowercase())
+    })
 }
 
 #[cfg(test)]
@@ -170,6 +198,7 @@ mod tests {
         Privacy {
             profiles: Some(PathBuf::from(r"C:\Users")),
             mine: Some(PathBuf::from(r"C:\Users\Me")),
+            everything: false,
         }
     }
 
@@ -309,10 +338,90 @@ mod tests {
         let nobody = Privacy {
             profiles: Some(PathBuf::from(r"C:\Users")),
             mine: None,
+            everything: false,
         };
         assert!(
             !nobody.allows(Path::new(r"C:\Users\Me\a.txt")),
             "unknown user sees no profiles"
         );
+    }
+
+    /// Not knowing where profiles live, only the user's own one is told about; not knowing the
+    /// user either, nothing.
+    #[test]
+    fn without_the_profiles_folder_only_ones_own_profile_is_shown() {
+        let mine_only = Privacy {
+            profiles: None,
+            mine: Some(PathBuf::from(r"C:\Users\Me")),
+            everything: false,
+        };
+        assert!(mine_only.allows(Path::new(r"C:\Users\Me\Desktop\a.txt")));
+        assert!(!mine_only.allows(Path::new(r"C:\Users\Bob\Desktop\diary.txt")));
+        assert!(!mine_only.allows(Path::new(r"C:\Windows\notepad.exe")));
+        let nobody = Privacy {
+            profiles: None,
+            mine: None,
+            everything: false,
+        };
+        assert!(!nobody.allows(Path::new(r"C:\Users\Bob\Desktop\diary.txt")));
+        assert!(!nobody.allows(Path::new(r"C:\Windows\notepad.exe")));
+    }
+
+    /// Nothing inside the folders the listing skips is sent, whoever's it is; the folders
+    /// themselves are.
+    #[test]
+    fn changes_inside_skipped_folders_are_not_sent() {
+        let dirs: HashMap<u128, PathBuf> = [
+            (5, PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21-1-2-3-1002")),
+            (6, PathBuf::from(r"C:\System Volume Information")),
+            (7, PathBuf::from(r"C:\")),
+            (8, PathBuf::from(r"C:\$RECYCLE.BIN")),
+        ]
+        .into();
+        let mut resolve = Cached::new(|frn| dirs.get(&frn).cloned());
+        let records = [
+            rec(10, 5, REASON_FILE_CREATE, false, "$RABC123.docx"),
+            rec(11, 6, REASON_FILE_CREATE, false, "tracking.log"),
+            rec(12, 8, REASON_FILE_CREATE, true, "S-1-5-21-1-2-3-1001"),
+            rec(13, 7, REASON_FILE_CREATE, true, "$Recycle.Bin"),
+            rec(14, 7, REASON_FILE_CREATE, false, "kept.txt"),
+        ];
+        let changes = to_changes(&records, &mut resolve, &privacy());
+        let paths: Vec<&Path> = changes.iter().map(|c| c.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            [Path::new(r"C:\$Recycle.Bin"), Path::new(r"C:\kept.txt")]
+        );
+    }
+
+    /// Another spelling of a profile (letter case, `/`, `\\?\`) is still that profile, and a
+    /// folder that only shares the start of its name is not.
+    #[cfg(windows)]
+    #[test]
+    fn hides_other_profiles_however_they_are_spelled() {
+        let p = Privacy {
+            profiles: Some(PathBuf::from(r"C:\Users")),
+            mine: Some(PathBuf::from(r"C:\Users\a")),
+            everything: false,
+        };
+        for (path, allowed) in [
+            (r"C:\Users\a\Desktop\x.txt", true),
+            (r"c:\USERS\A\x.txt", true),
+            ("C:/Users/a/x.txt", true),
+            (r"\\?\C:\Users\a\x.txt", true),
+            (r"C:\Users\Bob\diary.txt", false),
+            (r"c:\users\BOB\diary.txt", false),
+            ("C:/Users/Bob/diary.txt", false),
+            (r"\\?\C:\Users\Bob\diary.txt", false),
+            (r"\\?\c:\USERS\bob\diary.txt", false),
+            (r"C:\Users\ab\diary.txt", false),
+            ("C:/Users/ab/diary.txt", false),
+            (r"C:\Users\Bob\", true),
+            (r"C:\Users\PUBLIC\x.mp3", true),
+            (r"C:\Users2\Bob\x.txt", true),
+            (r"C:\Users", true),
+        ] {
+            assert_eq!(p.allows(Path::new(path)), allowed, "{path}");
+        }
     }
 }

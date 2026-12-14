@@ -1,116 +1,152 @@
-//! Settings › About: the version, the settings file, updates, What's New, the setup guide,
-//! reporting a problem, backing up the settings, and removing Arke. The page's own state is the
-//! update route's box, the report's scrolling, the backup's box and note, and the removal's
-//! confirmation.
+//! Settings › About and updates: the version, the settings file, updates, What's New, the setup
+//! guide, reporting a problem, and removing Arke. The page's own state is the update route's box,
+//! the report's scrolling and the removal's confirmation.
 
 use std::borrow::Cow;
 
 use gpui::{AnyElement, ClickEvent, Context, Entity, Focusable as _, Window, div, prelude::*};
 use rust_i18n::t;
 
-use super::rows::{card, expander, group, set, switch, text_button};
-use super::{Page, SettingsEvent, SettingsPanel, backup};
+use super::rows::{card, icon_col, set, sub_row_with, switch, text_button};
+use super::{Page, SettingsEvent, SettingsPanel};
 use crate::assets::Icon;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 
-pub(super) fn draw(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> Vec<AnyElement> {
-    let Page {
-        s,
-        panel: page,
-        ui,
-        window,
-    } = *p;
-    let portable = crate::paths::is_portable();
-    let route_focused = page.route_input.focus_handle(cx).is_focused(window);
-    let update = super::super::update_page::update_card(
-        s,
-        page.expanded.contains("update"),
-        (&page.route_input, route_focused),
-        ui,
+/// What Arke is, under its name: a file explorer for Windows, or for Linux.
+const TAGLINE: &str = if cfg!(windows) {
+    "settings.about_tagline"
+} else {
+    "settings.about_tagline_linux"
+};
+
+pub(super) fn header(_: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    about_header()
+}
+
+pub(super) fn settings_file(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::FileExt,
+        t!("settings.settings_file"),
+        crate::settings::default_path().map(|p| Cow::Owned(p.display().to_string())),
+        text_button(
+            "reveal-settings",
+            t!("settings.open_folder"),
+            cx.listener(|_, _: &ClickEvent, _, cx| {
+                if let Some(path) = crate::settings::default_path() {
+                    cx.emit(SettingsEvent::Reveal(path));
+                }
+            }),
+        ),
+    )
+}
+
+pub(super) fn update(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    super::super::update_page::update_card(
+        p.s,
+        p.panel.expanded.contains("update"),
+        p.panel.shell.as_ref(),
+        p.ui,
         cx,
-    );
-    let report = super::super::report_page::report_card(
+    )
+}
+
+/// The download route, a row of the "Network and file locations" group (it was inside the update
+/// card). Hidden while a package manager owns the exe, as the rest of the update card is.
+pub(super) fn update_route(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let page = p.panel;
+    let focused = page.route_input.focus_handle(cx).is_focused(p.window);
+    // With an icon like the other rows of the group (the update card's own copy has none).
+    div()
+        .min_h(super::rows::card_min_h())
+        .px(theme::s_16())
+        .py(theme::s_12())
+        .flex()
+        .items_center()
+        .gap(theme::s_16())
+        .child(super::rows::row_icon(Icon::Globe, theme::text_muted()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(super::super::update_page::route_row(
+                    &p.s.update_route,
+                    (&page.route_input, focused),
+                )),
+        )
+        .into_any_element()
+}
+
+/// "What's new in this version": a link under the update card, in its box.
+pub(super) fn whats_new(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let title = t!("whats_new.link");
+    let lit = super::search::note(&title, None);
+    let line = div()
+        .pl(theme::s_16() + icon_col() + theme::s_16())
+        .pr(theme::s_16())
+        .pb(theme::s_12())
+        .flex()
+        .child(
+            crate::components::Link::new("whats-new-show", title.into_owned())
+                .key_stop()
+                .text_size(theme::fs_13())
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.emit(SettingsEvent::WhatsNew(
+                        super::super::whats_new_page::Mode::Browse,
+                    ));
+                })),
+        );
+    super::search::light(line, lit)
+}
+
+pub(super) fn setup_guide(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    card(
+        Icon::Explorer,
+        t!("onboarding.settings_title"),
+        Some(t!("onboarding.settings_desc")),
+        text_button(
+            "setup-guide-open",
+            t!("onboarding.settings_open"),
+            cx.listener(|_, _: &ClickEvent, window, cx| {
+                // Closing it puts the focus back on this button (#322).
+                super::super::welcome::open_guide(window.focused(cx), window, cx);
+            }),
+        ),
+    )
+}
+
+pub(super) fn whats_new_auto(p: &Page<'_>, _: &mut Context<SettingsPanel>) -> AnyElement {
+    sub_row_with(
+        t!("whats_new.auto"),
+        Some(t!("whats_new.auto_desc")),
+        switch("whats-new-auto", p.s.whats_new_auto, |st| {
+            st.whats_new_auto = !st.whats_new_auto;
+        }),
+    )
+}
+
+pub(super) fn report(p: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    let page = p.panel;
+    super::super::report_page::report_card(
         page.expanded.contains("report"),
         &page.report_scroll,
         &page.report_scrollbar,
         cx,
-    );
-    let backup_open = page.expanded.contains("backup");
-    let backup = backup::backup_body(page.backup.as_ref(), &page.import_input, window, cx);
-    #[cfg_attr(
-        not(windows),
-        expect(unused_mut, reason = "only Windows adds a card below")
-    )]
-    let mut about = vec![
-        card(
-            Icon::FileExt,
-            t!("settings.settings_file"),
-            crate::settings::default_path().map(|p| Cow::Owned(p.display().to_string())),
-            text_button(
-                "reveal-settings",
-                t!("settings.open_folder"),
-                cx.listener(|_, _: &ClickEvent, _, cx| {
-                    if let Some(path) = crate::settings::default_path() {
-                        cx.emit(SettingsEvent::Reveal(path));
-                    }
-                }),
-            ),
-        ),
-        update,
-        card(
-            Icon::Bolt,
-            t!("whats_new.title"),
-            Some(t!("whats_new.desc")),
-            text_button(
-                "whats-new-show",
-                t!("whats_new.open"),
-                cx.listener(|_, _: &ClickEvent, _, cx| {
-                    cx.emit(SettingsEvent::WhatsNew(
-                        super::super::whats_new_page::Mode::Browse,
-                    ));
-                }),
-            ),
-        ),
-        card(
-            Icon::Explorer,
-            t!("onboarding.settings_title"),
-            Some(t!("onboarding.settings_desc")),
-            text_button(
-                "setup-guide-open",
-                t!("onboarding.settings_open"),
-                cx.listener(|_, _: &ClickEvent, window, cx| {
-                    // Closing it puts the focus back on this button (#322).
-                    super::super::welcome::open_guide(window.focused(cx), window, cx);
-                }),
-            ),
-        ),
-        card(
-            Icon::Bolt,
-            t!("whats_new.auto"),
-            Some(t!("whats_new.auto_desc")),
-            switch("whats-new-auto", s.whats_new_auto, |st| {
-                st.whats_new_auto = !st.whats_new_auto;
-            }),
-        ),
-        report,
-        expander(
-            "backup",
-            Icon::Restore,
-            t!("backup.title"),
-            t!("backup.desc"),
-            backup::backup_summary(),
-            backup_open,
-            backup,
-            cx,
-        ),
-    ];
-    // A portable copy has nothing to uninstall: deleting its folder removes it (#345).
-    if !portable {
-        #[cfg(windows)]
-        about.push(super::super::uninstall_page::uninstall_card(cx));
+    )
+}
+
+/// "Remove Arke from this PC", only drawn on Windows and in a copy that isn't portable
+/// (`registry.rs`).
+pub(super) fn uninstall(_: &Page<'_>, cx: &mut Context<SettingsPanel>) -> AnyElement {
+    #[cfg(windows)]
+    {
+        super::super::uninstall_page::uninstall_card(cx)
     }
-    vec![about_header(), group(None, about)]
+    #[cfg(not(windows))]
+    {
+        let _ = cx;
+        div().into_any_element()
+    }
 }
 
 /// About header: the app mark, the name and the version. The only place the version is shown.
@@ -137,7 +173,7 @@ fn about_header() -> AnyElement {
                 .child(
                     div()
                         .text_size(theme::fs_13())
-                        .child(t!("settings.about_tagline").into_owned()),
+                        .child(t!(TAGLINE).into_owned()),
                 )
                 .child(
                     div()

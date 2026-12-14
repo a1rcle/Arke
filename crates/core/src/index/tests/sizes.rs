@@ -145,6 +145,7 @@ fn usage_from_the_index_matches_a_walk() {
 /// Files added or changed right in the folder after the build (a fresh download) count: the
 /// index's old copy of a changed one is left out, the new size goes in.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn usage_from_the_index_counts_files_changed_since_the_build() {
     let fs = size_tree();
     let index = Index::build(
@@ -274,6 +275,7 @@ fn counted(index: &Index, fs: &FakeFs, overlay: &Overlay) -> (crate::dirsize::Us
 /// has one) and gets what walking everything gets. The totals survive saving, mapping and
 /// folding changes in; an index built by walking has none.
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn skipped_folders_are_counted_from_the_listing() {
     let fs = skipped_tree();
     let index = listed_skipping(&fs);
@@ -376,6 +378,7 @@ fn skipped_folders_are_counted_from_the_listing() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn folder_sizes_from_the_index_match_a_walk() {
     let fs = size_tree();
     let index = Index::build(
@@ -428,6 +431,7 @@ fn folder_sizes_from_the_index_match_a_walk() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn folder_sizes_follow_the_overlay() {
     let fs = size_tree();
     let index = Index::build(

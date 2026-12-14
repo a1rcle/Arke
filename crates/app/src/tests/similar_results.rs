@@ -54,6 +54,7 @@ fn shown_count(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> String {
 /// hit is listed and counted, with a closed row under it; opening it lists the similar names
 /// after the exact one (in any sort order), closing it takes them away again.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn whole_pc_lists_names_as_typed_and_similar_ones_on_request(cx: &mut TestAppContext) {
     let exact = r"C:\tools\validrive.exe";
     let (view, cx) = whole_pc(
@@ -129,6 +130,7 @@ fn whole_pc_lists_names_as_typed_and_similar_ones_on_request(cx: &mut TestAppCon
 /// Nothing matches as typed: the similar names show right away, under a note instead of the
 /// row. A query starting with `'` asks for exact matches only: no row, and no similar names.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn whole_pc_shows_similar_names_when_none_match_as_typed(cx: &mut TestAppContext) {
     let (view, cx) = whole_pc(
         cx,
@@ -167,6 +169,7 @@ fn whole_pc_shows_similar_names_when_none_match_as_typed(cx: &mut TestAppContext
 /// opened (the folders aren't walked again), and right away under the note when nothing matches
 /// as typed.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn subfolder_search_lists_similar_names_after_exact_ones(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\s", vec![dir("sub"), file("notes.txt", 1)]);
@@ -232,6 +235,7 @@ fn press(cx: &mut VisualTestContext, key: &'static str) {
 /// cursor kept on it, so Down goes on to the first similar hit and Up comes back. On it, no hit
 /// is under the cursor: Enter opens nothing and the count stays that of the hits.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_similar_results_row_is_a_keyboard_stop(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(

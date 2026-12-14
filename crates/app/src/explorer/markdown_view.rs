@@ -1,30 +1,43 @@
 //! Markdown preview layout: lays out the block tree from `arke_core::markdown` (parsed off the UI
 //! thread) the way GitHub shows a README: styled inline text, headings with rules, nested and task
-//! lists, quotes, tables and highlighted code. Links open with Ctrl+click.
+//! lists, quotes, tables and highlighted code. Links open with Ctrl+click. The text of each block
+//! can be selected and copied (`preview/select.rs`).
 
 use std::cell::Cell;
+use std::sync::Arc;
 
 use arke_core::markdown::{Align, Block, Doc, Inline, Item, Style};
 use gpui::{
-    AnyElement, App, FontStyle, FontWeight, InteractiveText, SharedString, StrikethroughStyle,
-    StyledText, TextRun, UnderlineStyle, div, prelude::*, px, svg,
+    AnyElement, App, FontStyle, FontWeight, InteractiveText, ObjectFit, SharedString,
+    StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div, img, prelude::*, px, svg,
 };
 use rust_i18n::t;
 
+use super::preview::{MdImage, MdImages, TextSelect, select_runs, text_piece};
 use crate::assets::Icon;
 use crate::theme::{self, UiFont as _};
 
-/// Code font (the text and code previews use the same).
-const MONO: &str = theme::MONO_FONT;
-
-/// One Markdown document. `large` is Quick Look: bigger text and more room between blocks.
-pub(super) fn markdown(doc: &Doc, large: bool) -> AnyElement {
-    markdown_at(doc, large, 1.)
+/// One Markdown document, with the pictures read from its folder (#554), its text selectable on
+/// `select`'s surface. `large` is Quick Look: bigger text and more room between blocks.
+pub(super) fn markdown(
+    doc: &Doc,
+    images: &MdImages,
+    large: bool,
+    select: &TextSelect,
+) -> AnyElement {
+    markdown_at(doc, images, large, 1., select)
 }
 
 /// [`markdown`] with its text scaled by `zoom` (Quick Look's Ctrl+wheel).
-pub(super) fn markdown_at(doc: &Doc, large: bool, zoom: f32) -> AnyElement {
+pub(super) fn markdown_at(
+    doc: &Doc,
+    images: &MdImages,
+    large: bool,
+    zoom: f32,
+    select: &TextSelect,
+) -> AnyElement {
     let layout = Layout {
+        images,
         large,
         zoom,
         body: if large {
@@ -33,6 +46,7 @@ pub(super) fn markdown_at(doc: &Doc, large: bool, zoom: f32) -> AnyElement {
             theme::fs_13()
         } * zoom,
         next_id: Cell::new(0),
+        select,
     };
     div()
         .flex()
@@ -61,16 +75,20 @@ impl Tone {
     }
 }
 
-struct Layout {
+struct Layout<'a> {
+    /// Pictures read from the file's folder, by source; any other image shows its description.
+    images: &'a MdImages,
     large: bool,
     /// Text scale; `body` already includes it
     zoom: f32,
     body: gpui::Pixels,
     /// Ids for text with links (each needs its own).
     next_id: Cell<usize>,
+    /// Where the text's pieces are kept for selecting and copying.
+    select: &'a TextSelect,
 }
 
-impl Layout {
+impl Layout<'_> {
     fn block_gap(&self) -> gpui::Pixels {
         if self.large {
             theme::s_16()
@@ -178,15 +196,18 @@ impl Layout {
         text: &str,
         marks: &[(std::ops::Range<usize>, arke_core::highlight::Token)],
     ) -> AnyElement {
-        let highlights = marks.iter().map(|(range, token)| {
-            (
-                range.clone(),
-                gpui::HighlightStyle {
-                    color: Some(theme::code_color(*token).into()),
-                    ..gpui::HighlightStyle::default()
-                },
-            )
-        });
+        let highlights = marks
+            .iter()
+            .map(|(range, token)| {
+                (
+                    range.clone(),
+                    gpui::HighlightStyle {
+                        color: Some(theme::code_color(*token).into()),
+                        ..gpui::HighlightStyle::default()
+                    },
+                )
+            })
+            .collect();
         div()
             .rounded(theme::r_8())
             .border_1()
@@ -206,7 +227,7 @@ impl Layout {
                 div()
                     .px(theme::s_12())
                     .py(theme::s_8())
-                    .font_family(MONO)
+                    .font_family(theme::mono_font())
                     .text_size(
                         if self.large {
                             theme::fs_13()
@@ -214,7 +235,11 @@ impl Layout {
                             theme::fs_12()
                         } * self.zoom,
                     )
-                    .child(StyledText::new(text.to_owned()).with_highlights(highlights)),
+                    .child(text_piece(
+                        self.select,
+                        SharedString::from(text.to_owned()),
+                        highlights,
+                    )),
             )
             .into_any_element()
     }
@@ -261,9 +286,67 @@ impl Layout {
             .into_any_element()
     }
 
-    /// Inline text in runs: bold, italic, struck, code on a wash, links underlined in the accent
-    /// color (Ctrl+click opens them; a tooltip says so).
+    /// Inline text; a picture that was read from the file's folder (#554) is drawn where its
+    /// description was, ending the line it is in. Pictures alone in a paragraph (badges, a row of
+    /// screenshots) sit side by side and wrap. Without a picture shown this is [`Self::text_plain`].
     fn text(&self, inline: &Inline, weight: FontWeight, tone: Tone) -> AnyElement {
+        let mut shown = inline
+            .images
+            .iter()
+            .filter(|image| self.images.contains_key(&image.src))
+            .peekable();
+        if shown.peek().is_none() {
+            return self.text_plain(inline, weight, tone);
+        }
+        let mut parts = Vec::new();
+        let mut only_pictures = true;
+        let mut at = 0;
+        for image in shown {
+            let before = inline.slice(at..image.range.start);
+            if !before.is_blank() {
+                only_pictures = false;
+                parts.push(self.text_plain(&before, weight, tone));
+            }
+            if let Some(picture) = self.images.get(&image.src) {
+                parts.push(self.picture(picture));
+            }
+            at = image.range.end;
+        }
+        let after = inline.slice(at..inline.text.len());
+        if !after.is_blank() {
+            only_pictures = false;
+            parts.push(self.text_plain(&after, weight, tone));
+        }
+        div()
+            .flex()
+            .gap(theme::s_8())
+            .when(only_pictures, |d| d.flex_row().flex_wrap().items_start())
+            .when(!only_pictures, gpui::Styled::flex_col)
+            .children(parts)
+            .into_any_element()
+    }
+
+    /// A picture at its own size, at most as wide as the page.
+    fn picture(&self, picture: &MdImage) -> AnyElement {
+        let ratio = picture.width as f32 / (picture.height as f32).max(1.);
+        div()
+            .w_full()
+            .max_w(px(picture.width as f32) * self.zoom)
+            .rounded(theme::r_4())
+            .overflow_hidden()
+            .child(
+                img(Arc::clone(&picture.image))
+                    .w_full()
+                    .aspect_ratio(ratio)
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element()
+    }
+
+    /// Inline text in runs: bold, italic, struck, code on a wash, links underlined in the accent
+    /// color (Ctrl+click opens them; a tooltip says so). A piece of the selectable text: the
+    /// text on each side of a picture is one of its own.
+    fn text_plain(&self, inline: &Inline, weight: FontWeight, tone: Tone) -> AnyElement {
         let mut runs = Vec::with_capacity(inline.runs.len());
         let mut link_ranges = Vec::new();
         let mut link_targets = Vec::new();
@@ -279,16 +362,24 @@ impl Layout {
             }
             at += run.len;
         }
-        let styled = StyledText::new(inline.text.clone()).with_runs(runs);
+        let text = SharedString::from(inline.text.clone());
+        let piece = self.select.piece(&text);
+        let selected = self.select.range_in(piece, &text);
+        let styled = StyledText::new(text.clone()).with_runs(select_runs(runs, selected));
+        let probe = self.select.probe(piece, text, styled.layout().clone());
         if link_ranges.is_empty() {
-            return styled.into_any_element();
+            return div()
+                .relative()
+                .child(styled)
+                .child(probe)
+                .into_any_element();
         }
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let targets = std::rc::Rc::new(link_targets);
         let ranges = link_ranges.clone();
         let tips = std::rc::Rc::clone(&targets);
-        InteractiveText::new(("md-text", id), styled)
+        let linked = InteractiveText::new(("md-text", id), styled)
             .on_click(link_ranges, move |ix, window, cx| {
                 if window.modifiers().control
                     && let Some(url) = targets.get(ix)
@@ -301,7 +392,11 @@ impl Layout {
                 let url = tips.get(ix)?;
                 let tip = t!("preview.md_link_tip", url = url).into_owned();
                 Some(cx.new(|_| crate::workspace::Tooltip(tip.into())).into())
-            })
+            });
+        div()
+            .relative()
+            .child(linked)
+            .child(probe)
             .into_any_element()
     }
 }
@@ -313,7 +408,7 @@ fn text_run(len: usize, style: Style, weight: FontWeight, tone: Tone) -> TextRun
         weight
     });
     if style.code {
-        font.family = SharedString::from(MONO);
+        font.family = theme::mono_font();
     }
     if style.emph {
         font.style = FontStyle::Italic;

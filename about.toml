@@ -20,7 +20,13 @@ accepted = [
   "Unlicense",
   "Zlib",
 ]
-targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+# Windows' exe and Linux's program (packaging/linux): one file covers both.
+targets = [
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
 # Only what ships in the exe: no build scripts' or tests' dependencies, no workspace crates.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true

@@ -15,7 +15,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -24,11 +24,11 @@ use windows::core::{PCWSTR, w};
 
 use super::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, lazy_clipboard};
 use crate::error::PlatformError;
-use crate::types::ClipboardFiles;
+use crate::types::{ClipboardData, ClipboardFiles};
 use crate::windows::long_path;
 
 /// CF_HDROP payload: a DROPFILES header plus a double-NUL-terminated list of wide paths.
-pub(crate) fn hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
+pub fn hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     let header = DROPFILES {
         pFiles: size_of::<DROPFILES>() as u32,
         pt: POINT::default(),
@@ -422,6 +422,93 @@ pub fn clipboard_has_files() -> bool {
     // SAFETY: only checks format availability; non-blocking.
     unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_ok()
         || crate::windows::virtual_drop::clipboard_has_virtual_files()
+}
+
+/// The registered `PNG` clipboard format, which programs that keep a picture's transparency offer.
+fn png_format() -> u32 {
+    static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FORMAT.get_or_init(|| {
+        // SAFETY: the argument is a static wide string.
+        unsafe { RegisterClipboardFormatW(w!("PNG")) }
+    })
+}
+
+/// Whether a clipboard format is offered. Doesn't open the clipboard.
+fn offers(format: u32) -> bool {
+    // SAFETY: only checks format availability; non-blocking.
+    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+/// Whether the clipboard offers a picture or text (#675). A format check only: the clipboard
+/// isn't opened and nothing is read, so it is fine to ask while a menu opens.
+pub fn clipboard_has_data() -> bool {
+    offers(png_format()) || offers(u32::from(CF_DIB.0)) || offers(u32::from(CF_UNICODETEXT.0))
+}
+
+/// The picture or text on the clipboard (a picture first, as the more specific of the two);
+/// `None` when it holds neither, or only empty text. Background thread.
+pub fn clipboard_data() -> Result<Option<ClipboardData>, PlatformError> {
+    let (png, dib, text) = (
+        png_format(),
+        u32::from(CF_DIB.0),
+        u32::from(CF_UNICODETEXT.0),
+    );
+    if !(offers(png) || offers(dib) || offers(text)) {
+        return Ok(None);
+    }
+    let _clipboard = OpenedClipboard::open(None)?;
+    // The handles belong to the clipboard and are only read before it closes, never freed.
+    let read = |format: u32| {
+        // SAFETY: the clipboard is open.
+        let handle = unsafe { GetClipboardData(format) }.ok()?;
+        // SAFETY: clipboard memory, read while the clipboard is open.
+        unsafe { global_bytes(HGLOBAL(handle.0)) }
+    };
+    if offers(png)
+        && let Some(bytes) = read(png)
+    {
+        return Ok(Some(ClipboardData::Png(bytes)));
+    }
+    if offers(dib)
+        && let Some(bytes) = read(dib)
+    {
+        return Ok(Some(ClipboardData::Dib(bytes)));
+    }
+    if offers(text)
+        && let Some(bytes) = read(text)
+    {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        if !units.is_empty() {
+            return Ok(Some(ClipboardData::Text(String::from_utf16_lossy(&units))));
+        }
+    }
+    Ok(None)
+}
+
+/// A copy of a block of global memory, `None` when it can't be locked.
+///
+/// # Safety
+/// `mem` must be a valid HGLOBAL that stays valid during the call.
+unsafe fn global_bytes(mem: HGLOBAL) -> Option<Vec<u8>> {
+    // SAFETY: a valid HGLOBAL, as the caller guarantees.
+    let size = unsafe { GlobalSize(mem) };
+    // SAFETY: a valid HGLOBAL, as the caller guarantees; unlocked below.
+    let ptr = unsafe { GlobalLock(mem) }.cast::<u8>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the block is locked and `size` bytes long.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+    // The last unlock reports itself as a failure (zero with NO_ERROR): nothing to check.
+    // SAFETY: pairs with the GlobalLock above.
+    let _ = unsafe { GlobalUnlock(mem) };
+    Some(bytes)
 }
 
 #[cfg(test)]

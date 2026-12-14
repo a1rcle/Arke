@@ -24,13 +24,11 @@ impl IndexService {
     /// change journal and is caught up (complete and current). `None` otherwise.
     fn live_index_for(&self, dir: &Path) -> Option<(Arc<Index>, Overlay)> {
         let shared = &self.shared;
-        let root = shared.opts.roots.iter().position(|r| {
-            dir.components().count() >= r.components().count()
-                && dir
-                    .components()
-                    .zip(r.components())
-                    .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
-        })?;
+        let root = shared
+            .opts
+            .roots
+            .iter()
+            .position(|r| crate::path::is_within(dir, r))?;
         let live = shared.journaled.lock().get(root).copied().unwrap_or(false)
             && shared.caught_up.lock().get(root).copied().unwrap_or(false);
         if !live {
@@ -247,13 +245,11 @@ impl IndexService {
         cancel: &AtomicBool,
     ) -> Option<Vec<(String, crate::dirsize::DirSize)>> {
         let shared = &self.shared;
-        let root = shared.opts.roots.iter().position(|r| {
-            dir.components().count() >= r.components().count()
-                && dir
-                    .components()
-                    .zip(r.components())
-                    .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
-        })?;
+        let root = shared
+            .opts
+            .roots
+            .iter()
+            .position(|r| crate::path::is_within(dir, r))?;
         let live = shared.journaled.lock().get(root).copied().unwrap_or(false)
             && shared.caught_up.lock().get(root).copied().unwrap_or(false);
         if !live {
@@ -318,7 +314,7 @@ impl IndexService {
         let index = shared.index.read().clone()?;
         // Folders past the limit were never listed: they'd look empty. Without its children
         // table, going over the whole index could take longer than walking a small folder.
-        if shared.rules.max_items.is_some_and(|max| index.len() >= max) || !index.has_children() {
+        if shared.opts.max_items.is_some_and(|max| index.len() >= max) || !index.has_children() {
             return None;
         }
         let overlay = shared.overlay.lock().under(dir);

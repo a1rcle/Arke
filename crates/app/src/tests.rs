@@ -30,37 +30,57 @@ use crate::workspace::{CloseTab, NewTab, Workspace};
 
 mod a11y_tree;
 mod archive_password;
+mod arrange;
 mod blank_disc;
+mod check_over_thumbnail;
 mod click_parity;
 mod column_view;
 mod compress;
+mod confirm_keys;
 mod conflicts;
 mod dialog_keys;
 mod dividers;
 mod drag_threshold;
+mod edit_layout;
 mod elevate;
+mod expanded_more_options;
 mod external_programs;
 mod extract_queue;
 mod favorites;
+mod finish_first;
+mod focus_back_by_size;
+mod folder_merge;
 mod folder_views;
+mod follow_rename;
 mod idle;
 mod integration_api;
+mod keyboard_reach;
+mod known_folder_icons;
+mod layout_entry;
 mod lazy_submenus;
 mod list_inset;
+mod list_view;
 #[cfg(windows)]
 mod live_preview_save;
 #[cfg(windows)]
 mod live_recycle;
+mod menu_content;
 mod menu_customize;
 mod menu_parts;
 mod motion;
+mod notice_timeout;
+mod op_pause;
+mod open_many;
 mod ops_panel;
 mod page_filter;
+mod paste_data;
+mod photo_wall;
 mod place_names;
 mod popup_menus;
 mod preview_info;
 mod preview_media;
 mod preview_resave;
+mod preview_select;
 mod preview_shelf;
 mod preview_text;
 mod properties_card;
@@ -71,10 +91,14 @@ mod quick_look_video;
 mod quiet_toasts;
 mod quiet_update;
 mod remote;
+mod row_marquee;
 mod scale;
+mod screen;
 mod search_columns;
 mod search_select;
+mod settings_reset;
 mod settings_search;
+mod side_menus;
 mod sidebar_keys;
 mod sidebar_sections;
 mod sidebar_tree;
@@ -84,6 +108,7 @@ mod sort_options;
 mod status_chip;
 mod stuck_drag;
 mod tab_drag;
+mod tab_menu;
 mod tab_strip;
 mod tabs;
 mod tests_columns;
@@ -93,6 +118,7 @@ mod tests_home_keys;
 mod tests_onboarding;
 mod tests_quick_access;
 mod text_input_menu;
+mod title_bar_tabs;
 mod toast_layout;
 mod too_big_for_bin;
 mod top_bar;
@@ -102,6 +128,7 @@ mod views;
 mod virtual_drop;
 mod whats_new;
 mod windows;
+mod workspaces_more;
 
 // The tests that were in this file, by topic; the helpers above them stay here.
 mod context_menu;
@@ -115,6 +142,7 @@ mod preview_pane;
 mod recycle_bin;
 mod redraw;
 mod rename;
+mod rename_then_open;
 mod search;
 mod settings_page;
 mod sidebar_home;
@@ -127,14 +155,17 @@ type OpHook = Box<dyn Fn(&FileOp) + Send + Sync>;
 /// A PDF page render request: path, page, box.
 type PdfRenderCall = (PathBuf, u32, (u32, u32));
 
-/// A data object for the fake clipboard to hand out.
+/// A data object for the fake clipboard to hand out (Windows' virtual files).
+#[cfg(windows)]
 struct FakeClipboardData(crate::platform::DropData);
 
 // SAFETY: only ever holds the in-process fake source of
 // `platform/src/windows/virtual_drop/tests.rs`, which keeps
 // no thread state of its own and is reference-counted atomically, like any COM object.
+#[cfg(windows)]
 unsafe impl Send for FakeClipboardData {}
 // SAFETY: as above.
+#[cfg(windows)]
 unsafe impl Sync for FakeClipboardData {}
 
 /// What a folder visit reports when the shell selects items in it.
@@ -187,16 +218,21 @@ impl FakeVideoHost {
                     text: "no codec (test)".into(),
                 });
             } else {
+                // An audio file: the host answers with no picture size, and never sends frames.
+                let audio = Path::new(&name).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mp3") || ext.eq_ignore_ascii_case("flac")
+                });
+                let (width, height) = if audio { (0, 0) } else { (64, 36) };
                 send(Report::Opened {
                     session: id,
-                    width: 64,
-                    height: 36,
+                    width,
+                    height,
                     duration: Some(60.),
                     has_audio: true,
                     handles: Vec::new(),
                     adapter: 0,
                 });
-                if !name.starts_with("slow") {
+                if !audio && !name.starts_with("slow") {
                     send(Report::Frame {
                         session: id,
                         index: 0,
@@ -266,12 +302,19 @@ struct FakeShell {
     opened: Mutex<Vec<PathBuf>>,
     /// The view order each `opened` file was opened in.
     opened_sorts: Mutex<Vec<Option<SortSpec>>>,
+    /// The files of each `open_many` call (they are in `opened` too).
+    opened_batches: Mutex<Vec<Vec<PathBuf>>>,
     ops: Mutex<Vec<FileOp>>,
     clipboard: Mutex<Option<(ClipboardFiles, u32)>>,
     /// Remote items Arke put on the clipboard as virtual files, and the sequence number then.
     remote_clipboard: Mutex<Option<(Arc<crate::remote_shell::RemoteItems>, u32)>>,
     /// Virtual files on the clipboard (a Remote Desktop copy), read when there are no files.
+    #[cfg(windows)]
     virtual_clipboard: Mutex<Option<FakeClipboardData>>,
+    /// A picture or text on the clipboard, read when there are no files (#675).
+    data_clipboard: Mutex<Option<crate::shell::ClipboardData>>,
+    /// The local time `local_parts` tells (`None`: it can't be told).
+    clock: Mutex<Option<[u16; 6]>>,
     seq: AtomicU32,
     /// Simulates an operation's effect on the file system (e.g. a new folder appears in FakeFs).
     on_op: Mutex<Option<OpHook>>,
@@ -282,8 +325,17 @@ struct FakeShell {
     type_icons: Mutex<Vec<String>>,
     /// The sizes those type icons were asked at, in the same order.
     type_icon_sizes: Mutex<Vec<u32>>,
+    /// Extensions whose default app's icon was asked for (#280).
+    app_icons: Mutex<Vec<String>>,
+    /// The extensions whose default app has an icon; none unless a test says so, so other tests'
+    /// pictures aren't joined by badges.
+    app_icon_types: Mutex<Vec<String>>,
     /// Videos asked for a thumbnail; ones named `broken*` have none.
     video_thumbs: Mutex<Vec<PathBuf>>,
+    /// Online-only cloud files asked for a thumbnail (#1317); ones named `uncached*` have none.
+    pub(crate) cloud_thumbs: Mutex<Vec<PathBuf>>,
+    /// Files on a phone whose picture was asked for.
+    device_thumbs: Mutex<Vec<PathBuf>>,
     /// Files asked for their details; ones named `silent*` have none.
     detail_reads: Mutex<Vec<PathBuf>>,
     /// Videos played in Quick Look (`Shell::open_video`), by the fake host below.
@@ -305,6 +357,13 @@ struct FakeShell {
     packaged_types: Mutex<Vec<(String, Vec<String>)>>,
     /// Items added at the end of the whole Windows menu.
     extra_menu: Mutex<Vec<crate::shell::ShellMenuEntry>>,
+    /// Class ids blocked for File Explorer (`Shell Extensions\Blocked`, #731).
+    blocked_extensions: Mutex<Vec<String>>,
+    /// The file types under "New" (#735), and how many times they were read.
+    new_types: Mutex<crate::shell::NewTypes>,
+    new_types_read: std::sync::atomic::AtomicUsize,
+    /// New files given what their type starts with (path, fill).
+    filled: Mutex<Vec<(PathBuf, crate::shell::NewFill)>>,
     /// While set, reading one source's menu waits for a message on it (a slow source).
     part_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Submenus the whole menu says are still filling ([`crate::shell::ShellMenu::filling`]).
@@ -344,6 +403,10 @@ struct FakeShell {
     purge_gate: Mutex<Option<flume::Receiver<()>>>,
     /// Files handed to Windows drag and drop (dragged into other apps).
     dragged_out: Mutex<Vec<Vec<PathBuf>>>,
+    /// Recycle Bin items whose shell IDs were read for a drag out (their `now` places), and how
+    /// many items each drag handed to Windows.
+    recycle_ids_read: Mutex<Vec<Vec<String>>>,
+    dragged_recycled: Mutex<Vec<usize>>,
     /// Programs started with files dropped on them (program, files).
     programs_run: Mutex<Vec<(PathBuf, Vec<PathBuf>)>>,
     /// Drag-and-drop handlers of every folder and their menus (sessions from 200).
@@ -366,6 +429,8 @@ struct FakeShell {
     drag_returns: std::sync::atomic::AtomicBool,
     /// Another program's window is on top of Arke at the cursor.
     covered: std::sync::atomic::AtomicBool,
+    /// Esc was pressed since it was last asked about (`Shell::escape_pressed`).
+    escape: std::sync::atomic::AtomicBool,
     /// For each drag out, whether it was handed over after a lost press (`Shell::drag_out`).
     dragged_out_after_lost_press: Mutex<Vec<bool>>,
     /// Extra places (e.g. Downloads pointing at a temp folder).
@@ -383,6 +448,8 @@ struct FakeShell {
     /// Windows' recent files list, newest first, and the limit Arke asked for.
     recent: Mutex<Vec<crate::home::RecentFile>>,
     recent_limit: Mutex<Option<usize>>,
+    /// The files taken off the recent list (`remove_recent_file`).
+    recent_removed: Mutex<Vec<PathBuf>>,
     /// Windows' "Show recently used files" is off.
     recent_off: std::sync::atomic::AtomicBool,
     /// What the next file dialogs return (`None` is Cancel), and the requests they got.
@@ -400,11 +467,18 @@ struct FakeShell {
     /// Panes whose announced folder was shown again (F5).
     folder_revisits: Mutex<Vec<u64>>,
     visit_changed: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// The items each read of upload states asked about (`cloud_pending_items`), and the ones
+    /// that read as uploading.
+    pub(crate) provider_reads: Mutex<Vec<Vec<Arc<str>>>>,
+    pub(crate) uploading: Mutex<Vec<Arc<str>>>,
     visit_select: Mutex<Option<SelectCallback>>,
     /// Network probe handed to the directory service (servers and their shares).
     net_probe: Mutex<Option<Arc<dyn arke_core::net::NetProbe>>>,
     /// Items deletes fail on: why, and the programs holding them.
     fail_delete: Mutex<Vec<(PathBuf, FailReason, Vec<crate::shell::Holder>)>>,
+    /// Items a copy or move refuses for lack of permission, as into a folder only administrators
+    /// may change: the operation stops with them, nothing done.
+    deny_settled: Mutex<Vec<PathBuf>>,
     /// Drives (or folders) without a Recycle Bin: nothing under them has one.
     no_bin: Mutex<Vec<PathBuf>>,
     /// Programs started (program, command line after it), for the external copy and preview
@@ -418,6 +492,14 @@ struct FakeShell {
     pipe_missing: std::sync::atomic::AtomicBool,
     /// Files Windows' "Choose another app" dialog was opened for.
     chose_app: Mutex<Vec<PathBuf>>,
+    /// The apps every file's type offers in the "Open with" submenu (#821), as (id, name), and
+    /// how many times they were read.
+    type_apps: Mutex<Vec<(String, String)>>,
+    type_apps_read: std::sync::atomic::AtomicUsize,
+    /// Files opened with one of those apps: the file and the app's id.
+    opened_with: Mutex<Vec<(PathBuf, String)>>,
+    /// Files the "choose the default app" dialog (Properties "Change...") was opened for.
+    set_default_app_calls: Mutex<Vec<PathBuf>>,
     /// Attribute changes asked for (paths, bits set, bits cleared); they fail while
     /// `fail_attributes` is set.
     attribute_calls: Mutex<Vec<(Vec<PathBuf>, u32, u32)>>,
@@ -431,6 +513,34 @@ struct FakeShell {
     native_properties: Mutex<Vec<Vec<PathBuf>>>,
     /// Drives holding a blank disc.
     blank_discs: Mutex<Vec<PathBuf>>,
+    /// BitLocker drives that are locked; asking to unlock one (`unlock_drive`) lists it as asked
+    /// and unlocks it.
+    pub(crate) locked_drives: Mutex<Vec<PathBuf>>,
+    /// The drives `unlock_drive` was asked for.
+    pub(crate) unlocks_asked: Mutex<Vec<PathBuf>>,
+    /// Folders whose permissions refuse the user (#1085), and how each stands; any other is
+    /// `NotDenied`.
+    pub(crate) folder_access: Mutex<Vec<(PathBuf, crate::shell::FolderAccess)>>,
+    /// What `grant_folder_access` answers (the system's prompt), and the folders it was asked
+    /// for. Granted, the folder is no longer refused.
+    pub(crate) access_answer: Mutex<Option<crate::shell::AccessGrant>>,
+    pub(crate) access_asked: Mutex<Vec<PathBuf>>,
+    /// Drives that can be ejected (USB sticks); ejecting one fails as a drive in use does.
+    ejectable: Mutex<Vec<PathBuf>>,
+    /// Drives Arke asked to eject itself, in order.
+    ejects: Mutex<Vec<PathBuf>>,
+    /// Drives handed to Windows' own eject (`eject_with_windows`), in order.
+    windows_ejects: Mutex<Vec<PathBuf>>,
+    /// The shell has no eject of its own to offer, as on Linux (`ejects_with_windows`).
+    no_windows_eject: std::sync::atomic::AtomicBool,
+    /// Drives handed to File Explorer (`hand_drive_to_explorer`).
+    pub(crate) handed_drives: Mutex<Vec<PathBuf>>,
+    /// Texts the fake shell knows as places that aren't file-system folders (`is_namespace_path`).
+    pub(crate) namespace_paths: Mutex<Vec<String>>,
+    /// What was handed to File Explorer as typed (`open_namespace_in_explorer`).
+    pub(crate) namespace_opened: Mutex<Vec<String>>,
+    /// Extensions (lowercase, no dot) Windows opens with Arke itself (`opens_with_arke`, #913).
+    pub(crate) arke_types: Mutex<Vec<String>>,
     /// Operations run as administrator ("Continue as administrator", #586).
     elevated: Mutex<Vec<crate::shell::SettledOp>>,
     /// Copies and moves run as settled with the user (`Shell::file_op_settled`).
@@ -444,12 +554,34 @@ struct FakeShell {
     unsettled: Mutex<Vec<FileOp>>,
     /// Asking for administrator permission can help (`Shell::can_elevate`).
     elevation: std::sync::atomic::AtomicBool,
+    /// While set, a file operation waits for a message on it before it does anything.
+    op_gate: Mutex<Option<flume::Receiver<()>>>,
     /// While set, an operation run as administrator reports its first item done and waits for a
     /// message on it, or for its cancel.
     elevate_gate: Mutex<Option<flume::Receiver<()>>>,
+    /// The system's permission prompt is answered no: nothing runs as administrator.
+    refuse_elevation: std::sync::atomic::AtomicBool,
 }
 
 impl FakeShell {
+    /// A rename refused like a delete is (`fail_delete` names the item): nothing changes.
+    fn refused_rename(&self, op: &FileOp) -> Option<ShellError> {
+        let FileOp::Rename { path, .. } = op else {
+            return None;
+        };
+        let failing = self.fail_delete.lock().clone();
+        let (_, reason, holders) = failing.into_iter().find(|(f, _, _)| f == path)?;
+        self.ops.lock().push(op.clone());
+        let failed = vec![crate::shell::ItemFailure {
+            path: path.clone(),
+            reason,
+            detail: String::new(),
+            holders,
+            code: None,
+        }];
+        Some(ShellError::Items { failed })
+    }
+
     fn ops(&self) -> Vec<FileOp> {
         self.ops.lock().clone()
     }
@@ -506,6 +638,29 @@ impl Shell for FakeShell {
         Ok(())
     }
 
+    fn open_many(&self, paths: &[PathBuf], sort: Option<SortSpec>) -> Vec<(PathBuf, ShellError)> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_many called on the UI thread"
+        );
+        self.opened_sorts.lock().extend(paths.iter().map(|_| sort));
+        self.opened.lock().extend(paths.iter().cloned());
+        self.opened_batches.lock().push(paths.to_vec());
+        Vec::new()
+    }
+
+    fn opens_with_arke(&self, path: &Path) -> bool {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "opens_with_arke called on the UI thread"
+        );
+        let Some(ext) = path.extension() else {
+            return false;
+        };
+        let ext = ext.to_string_lossy().to_lowercase();
+        self.arke_types.lock().contains(&ext)
+    }
+
     fn expand_env(&self, input: &str) -> String {
         input
             .replace("%HOME%", r"C:\home")
@@ -539,6 +694,27 @@ impl Shell for FakeShell {
             "file_op_settled called on the UI thread"
         );
         self.settled.lock().push(op.clone());
+        let gate = self.op_gate.lock().clone();
+        if let Some(gate) = gate {
+            let _ = gate.recv();
+        }
+        let denied: Vec<_> = {
+            let denying = self.deny_settled.lock();
+            op.items
+                .iter()
+                .filter(|item| denying.contains(&item.source))
+                .map(|item| {
+                    crate::shell::ItemFailure::new(
+                        item.source.clone(),
+                        FailReason::AccessDenied,
+                        String::new(),
+                    )
+                })
+                .collect()
+        };
+        if !denied.is_empty() {
+            return (Err(ShellError::Items { failed: denied }), None);
+        }
         let losing = self.lose_properties.lock().clone();
         let (lost, kept): (Vec<_>, Vec<_>) = op
             .items
@@ -597,6 +773,11 @@ impl Shell for FakeShell {
             FileOp::Delete { paths, .. } => paths.len(),
             _ => 1,
         } as u64;
+        if self.refuse_elevation.load(Ordering::Relaxed) {
+            progress.refused.store(true, Ordering::Relaxed);
+            return Ok(OpOutcome::Cancelled);
+        }
+        progress.approved.store(true, Ordering::Relaxed);
         let gate = self.elevate_gate.lock().clone();
         if gate.is_some() {
             // What the copy engine's progress sink reports: its own units, and items as they
@@ -651,6 +832,9 @@ impl Shell for FakeShell {
                     .collect(),
             )
         };
+        if let Some(refused) = self.refused_rename(op) {
+            return (Err(refused), None);
+        }
         // Deletes that fail on some items: the rest go, and only they can be undone. Too big for
         // the Recycle Bin only stops recycling them; deleting them permanently works.
         if let FileOp::Delete { paths, recycle } = op {
@@ -692,6 +876,7 @@ impl Shell for FakeShell {
                             reason,
                             detail: String::new(),
                             holders,
+                            code: None,
                         }
                     })
                     .collect();
@@ -788,6 +973,10 @@ impl Shell for FakeShell {
         })
     }
 
+    fn escape_pressed(&self) -> bool {
+        self.escape.swap(false, Ordering::Relaxed)
+    }
+
     fn covered_at_cursor(&self, _owner: Option<WindowRef>) -> bool {
         self.covered.load(Ordering::Relaxed)
     }
@@ -880,6 +1069,57 @@ impl Shell for FakeShell {
         Ok(OpOutcome::Done)
     }
 
+    fn recycle_restore_to(
+        &self,
+        items: &[crate::shell::RecycledItem],
+        dest: &Path,
+        _owner: Option<WindowRef>,
+    ) -> Result<OpOutcome, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle_restore_to called on the UI thread"
+        );
+        self.recycled.lock().retain(|kept| !items.contains(kept));
+        self.undone.lock().push(crate::shell::Undo::PutBack(
+            items
+                .iter()
+                .map(|item| crate::shell::PutBack {
+                    now: item.now.clone(),
+                    parent: dest.to_path_buf(),
+                    name: item.name.clone(),
+                })
+                .collect(),
+        ));
+        Ok(OpOutcome::Done)
+    }
+
+    fn recycle_drag_ids(
+        &self,
+        items: &[crate::shell::RecycledItem],
+    ) -> Result<crate::shell::RecycleIds, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recycle_drag_ids called on the UI thread"
+        );
+        self.recycle_ids_read
+            .lock()
+            .push(items.iter().map(|item| item.now.clone()).collect());
+        Ok(crate::shell::RecycleIds {
+            folder: vec![0],
+            children: vec![vec![0]; items.len()],
+        })
+    }
+
+    fn drag_out_recycled(
+        &self,
+        ids: &crate::shell::RecycleIds,
+        _image: Option<&crate::shell::DragImage>,
+        _after_lost_press: bool,
+    ) -> Result<crate::shell::DragOutEnd, ShellError> {
+        self.dragged_recycled.lock().push(ids.children.len());
+        Ok(crate::shell::DragOutEnd::Finished)
+    }
+
     fn recycle_purge(
         &self,
         items: &[crate::shell::RecycledItem],
@@ -909,6 +1149,7 @@ impl Shell for FakeShell {
                     reason: *reason,
                     detail: String::new(),
                     holders: holders.clone(),
+                    code: None,
                 });
             } else {
                 self.recycled.lock().retain(|kept| kept != item);
@@ -970,10 +1211,15 @@ impl Shell for FakeShell {
             !arke_core::fs::is_ui_thread(),
             "clipboard opened on the UI thread"
         );
-        let data = self.virtual_clipboard.lock().as_ref().map(|d| d.0.clone());
-        data.map(|d| crate::platform::VirtualDrop::take(&d))
-            .transpose()
-            .map_err(ShellError::from)
+        #[cfg(windows)]
+        {
+            let data = self.virtual_clipboard.lock().as_ref().map(|d| d.0.clone());
+            data.map(|d| crate::platform::VirtualDrop::take(&d))
+                .transpose()
+                .map_err(ShellError::from)
+        }
+        #[cfg(not(windows))]
+        Ok(None)
     }
 
     fn clear_clipboard_if(&self, seq: u32) {
@@ -995,9 +1241,27 @@ impl Shell for FakeShell {
     }
 
     fn clipboard_has_files(&self) -> bool {
-        self.clipboard.lock().is_some()
-            || self.remote_clipboard.lock().is_some()
-            || self.virtual_clipboard.lock().is_some()
+        #[cfg(windows)]
+        if self.virtual_clipboard.lock().is_some() {
+            return true;
+        }
+        self.clipboard.lock().is_some() || self.remote_clipboard.lock().is_some()
+    }
+
+    fn clipboard_has_data(&self) -> bool {
+        self.data_clipboard.lock().is_some()
+    }
+
+    fn clipboard_data(&self) -> Result<Option<crate::shell::ClipboardData>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "clipboard opened on the UI thread"
+        );
+        Ok(self.data_clipboard.lock().clone())
+    }
+
+    fn local_parts(&self, _time: SystemTime) -> Option<[u16; 6]> {
+        *self.clock.lock()
     }
 
     fn is_local_disk(&self, path: &Path) -> bool {
@@ -1159,6 +1423,40 @@ impl Shell for FakeShell {
             .collect()
     }
 
+    fn packaged_commands_of_type(&self, kind: &str) -> Vec<String> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.packaged_types
+            .lock()
+            .iter()
+            .filter(|(_, types)| types.iter().any(|t| t.eq_ignore_ascii_case(kind)))
+            .map(|(clsid, _)| clsid.clone())
+            .collect()
+    }
+
+    fn blocked_shell_extensions(&self) -> Arc<[String]> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.blocked_extensions.lock().clone().into()
+    }
+
+    fn new_file_types(&self) -> crate::shell::NewTypes {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "New's file types read on the UI thread"
+        );
+        self.new_types_read
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.new_types.lock().clone()
+    }
+
+    fn fill_new_file(&self, path: &Path, fill: &crate::shell::NewFill) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "a new file filled on the UI thread"
+        );
+        self.filled.lock().push((path.to_path_buf(), fill.clone()));
+        Ok(())
+    }
+
     fn shell_menu_handlers(
         &self,
         _paths: &[PathBuf],
@@ -1234,6 +1532,8 @@ impl Shell for FakeShell {
             "clipboard opened on the UI thread"
         );
         *self.clipboard_text.lock() = Some(text.to_owned());
+        // Another clipboard now, as the real one's sequence number says.
+        self.seq.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1347,8 +1647,83 @@ impl Shell for FakeShell {
         Ok(())
     }
 
+    fn hand_drive_to_explorer(&self, root: &Path) {
+        self.handed_drives.lock().push(root.to_path_buf());
+    }
+
+    fn is_namespace_path(&self, text: &str) -> bool {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "is_namespace_path called on the UI thread"
+        );
+        self.namespace_paths.lock().iter().any(|p| p == text)
+    }
+
+    fn open_namespace_in_explorer(&self, target: &str) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_namespace_in_explorer called on the UI thread"
+        );
+        self.namespace_opened.lock().push(target.to_owned());
+        Ok(())
+    }
+
     fn is_optical(&self, root: &Path) -> bool {
         self.blank_discs.lock().iter().any(|d| d == root)
+    }
+
+    fn is_drive_locked(&self, root: &Path) -> bool {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.locked_drives.lock().iter().any(|d| d == root)
+    }
+
+    fn unlock_drive(&self, root: &Path) -> Result<bool, ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.unlocks_asked.lock().push(root.to_path_buf());
+        self.locked_drives.lock().retain(|d| d != root);
+        Ok(true)
+    }
+
+    fn folder_access(&self, path: &Path) -> crate::shell::FolderAccess {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.folder_access
+            .lock()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map_or_default(|(_, access)| *access)
+    }
+
+    fn grant_folder_access(&self, path: &Path) -> Result<crate::shell::AccessGrant, ShellError> {
+        assert!(!arke_core::fs::is_ui_thread());
+        self.access_asked.lock().push(path.to_path_buf());
+        let answer = (*self.access_answer.lock()).unwrap_or(crate::shell::AccessGrant::Granted);
+        if answer == crate::shell::AccessGrant::Granted {
+            self.folder_access.lock().retain(|(p, _)| p != path);
+        }
+        Ok(answer)
+    }
+
+    fn is_ejectable(&self, root: &Path) -> bool {
+        self.ejectable.lock().iter().any(|d| d == root)
+    }
+
+    fn eject_drive(&self, root: &Path) -> Result<(), ShellError> {
+        self.ejects.lock().push(root.to_path_buf());
+        Err(crate::shell::EjectError::BusyBy {
+            name: "Notepad".into(),
+        }
+        .into())
+    }
+
+    fn eject_with_windows(&self, root: &Path) -> Result<(), ShellError> {
+        self.windows_ejects.lock().push(root.to_path_buf());
+        Ok(())
+    }
+
+    fn ejects_with_windows(&self) -> bool {
+        !self
+            .no_windows_eject
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn disc_media(&self, root: &Path) -> crate::shell::DiscMedia {
@@ -1392,6 +1767,16 @@ impl Shell for FakeShell {
         Ok(())
     }
 
+    fn set_default_app(&self, path: &Path, _owner: Option<WindowRef>) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "set_default_app called on the UI thread"
+        );
+        self.set_default_app_calls.lock().push(path.to_path_buf());
+        *self.app_name.lock() = Some("Paint".into());
+        Ok(())
+    }
+
     fn choose_app(&self, path: &Path, _owner: Option<WindowRef>) -> Result<(), ShellError> {
         assert!(
             !arke_core::fs::is_ui_thread(),
@@ -1400,6 +1785,38 @@ impl Shell for FakeShell {
         self.chose_app.lock().push(path.to_path_buf());
         *self.app_name.lock() = Some("Paint".into());
         Ok(())
+    }
+
+    fn type_apps(&self, _: &Path, _: u32) -> Vec<crate::shell::TypeApp> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "type_apps called on the UI thread"
+        );
+        self.type_apps_read
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.type_apps
+            .lock()
+            .iter()
+            .map(|(id, name)| crate::shell::TypeApp {
+                id: id.clone(),
+                name: name.clone(),
+                icon: None,
+            })
+            .collect()
+    }
+
+    fn open_with_type_app(&self, path: &Path, id: &str) -> Result<bool, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "open_with_type_app called on the UI thread"
+        );
+        let offered = self.type_apps.lock().iter().any(|(known, _)| known == id);
+        if offered {
+            self.opened_with
+                .lock()
+                .push((path.to_path_buf(), id.to_owned()));
+        }
+        Ok(offered)
     }
 
     fn file_details(&self, _: &Path) -> crate::shell::FileDetails {
@@ -1509,6 +1926,16 @@ impl Shell for FakeShell {
         self.cloud.lock().clone()
     }
 
+    fn cloud_pending_items(&self, _: &Path, items: &[(Arc<str>, bool)]) -> Vec<Arc<str>> {
+        let names: Vec<Arc<str>> = items.iter().map(|(n, _)| Arc::clone(n)).collect();
+        self.provider_reads.lock().push(names.clone());
+        let uploading = self.uploading.lock();
+        names
+            .into_iter()
+            .filter(|n| uploading.contains(n))
+            .collect()
+    }
+
     fn folder_visit(&self, slot: u64, visit: Option<crate::shell::FolderVisit>) {
         self.folder_visits
             .lock()
@@ -1539,6 +1966,16 @@ impl Shell for FakeShell {
         );
         *self.recent_limit.lock() = Some(limit);
         self.recent.lock().clone()
+    }
+
+    fn remove_recent_file(&self, path: &Path) -> Result<(), ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "recent file removed on the UI thread"
+        );
+        self.recent.lock().retain(|r| r.path != path);
+        self.recent_removed.lock().push(path.to_path_buf());
+        Ok(())
     }
 
     fn pick_file(
@@ -1586,6 +2023,32 @@ impl Shell for FakeShell {
         })
     }
 
+    fn app_icon(&self, ext: &str, px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "app_icon called on the UI thread"
+        );
+        self.app_icons.lock().push(ext.to_owned());
+        let has = self.app_icon_types.lock().iter().any(|t| t == ext);
+        has.then(|| arke_core::thumbs::Thumbnail {
+            width: px,
+            height: px,
+            rgba: vec![255; (px * px * 4) as usize],
+        })
+    }
+
+    fn device_thumbnail(&self, path: &Path) -> Result<Option<Vec<u8>>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "device_thumbnail called on the UI thread"
+        );
+        self.device_thumbs.lock().push(path.to_path_buf());
+        let none = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("none"));
+        Ok((!none).then(|| png_bytes(160, 120)))
+    }
+
     fn video_thumbnail(
         &self,
         path: &Path,
@@ -1611,6 +2074,26 @@ impl Shell for FakeShell {
         )
     }
 
+    fn cloud_thumbnail(
+        &self,
+        path: &Path,
+        max_side: u32,
+    ) -> Result<Option<arke_core::thumbs::Thumbnail>, ShellError> {
+        assert!(
+            !arke_core::fs::is_ui_thread(),
+            "cloud_thumbnail called on the UI thread"
+        );
+        self.cloud_thumbs.lock().push(path.to_path_buf());
+        let uncached = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("uncached"));
+        Ok((!uncached).then(|| arke_core::thumbs::Thumbnail {
+            width: max_side,
+            height: max_side,
+            rgba: vec![90; (max_side * max_side * 4) as usize],
+        }))
+    }
+
     fn media_details(
         &self,
         path: &Path,
@@ -1624,7 +2107,13 @@ impl Shell for FakeShell {
             .file_name()
             .map_or_default(|n| n.to_string_lossy().into_owned());
         Ok((!name.starts_with("silent")).then(|| {
-            arke_core::media_info::MediaDetails::from_raw(1920, 1080, 1_870_000_000, 4_500_000)
+            arke_core::media_info::MediaDetails::from_raw(
+                1920,
+                1080,
+                1_870_000_000,
+                4_500_000,
+                29_970,
+            )
         }))
     }
 
@@ -1690,9 +2179,13 @@ fn setup<'a>(
     let (host, cx) = cx.add_window_view(move |window, cx| {
         use gpui::AppContext as _;
         let view = cx.new(|cx| Explorer::new(services, start, None, Instant::now(), window, cx));
+        // As in the window's own (`Workspace::new`): losing the keyboard fails the test.
+        let focus_lost =
+            cx.on_focus_lost(window, |_, window, _| crate::workspace::focus_lost(window));
         PaneHost {
             view,
             title: crate::explorer::TitleLayout::default(),
+            _focus_lost: focus_lost,
         }
     });
     let view = host.read_with(cx, |host, _| host.view.clone());
@@ -1703,6 +2196,7 @@ fn setup<'a>(
 struct PaneHost {
     view: Entity<Explorer>,
     title: crate::explorer::TitleLayout,
+    _focus_lost: gpui::Subscription,
 }
 
 impl gpui::Render for PaneHost {
@@ -1899,17 +2393,165 @@ fn tab_paths(ws: &Workspace, cx: &App) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
+/// The folders of every pane of every tab, as the session saves them.
+fn all_pane_paths(ws: &Workspace, cx: &App) -> Vec<Vec<PathBuf>> {
+    ws.session_snapshot(cx)
+        .tabs
+        .into_iter()
+        .map(|t| t.panes)
+        .collect()
+}
+
+/// Whether each tab is pinned, in order, as the session saves them.
+fn pinned_tabs(ws: &Workspace, cx: &App) -> Vec<bool> {
+    ws.session_snapshot(cx)
+        .tabs
+        .iter()
+        .map(|t| t.pinned)
+        .collect()
+}
+
+/// The window's tabs as a screen reader reads them, in order: each one's name (a split tab's
+/// titles joined, `a | b`) and whether it is the tab shown.
+fn tabs_read(cx: &mut VisualTestContext) -> Vec<(String, bool)> {
+    screen::connect(cx);
+    let screen = screen::Screen::read(cx);
+    let tabs = t!("sidebar.tabs");
+    let Some(list) = screen
+        .with_role("TabList")
+        .find(|l| l.label().starts_with(&*tabs))
+    else {
+        return Vec::new();
+    };
+    list.descendants()
+        .into_iter()
+        .filter(|n| n.role() == "Tab")
+        .map(|n| (n.label().to_owned(), n.selected() == Some(true)))
+        .collect()
+}
+
+/// The names of the window's tabs, in order, as a screen reader reads them. A tab showing a page
+/// is named after the page (Home, Settings...).
+fn tab_names(cx: &mut VisualTestContext) -> Vec<String> {
+    tabs_read(cx).into_iter().map(|(name, _)| name).collect()
+}
+
+/// The page the shown tab shows (Home, Settings, the Recycle Bin, What's new), read from the
+/// tab's name; `None` while it shows a folder.
+fn shown_page(cx: &mut VisualTestContext) -> Option<String> {
+    let pages = [
+        t!("home.title"),
+        t!("settings.title"),
+        t!("recycle.title"),
+        t!("whats_new.title"),
+    ];
+    tabs_read(cx)
+        .into_iter()
+        .find(|(_, shown)| *shown)
+        .map(|(name, _)| name)
+        .filter(|name| pages.iter().any(|p| p == name))
+}
+
+/// Presses the control with `role` named `name`, as a screen reader's "click" does. For a name
+/// that controls of other roles share (a folder's tab, its tree row and its Home card).
+fn press_as(cx: &mut VisualTestContext, role: &str, name: &str) {
+    screen::connect(cx);
+    let id = screen::Screen::read(cx)
+        .with_role(role)
+        .find(|n| n.label() == name)
+        .unwrap_or_else(|| panic!("no {role} named {name:?} is shown"))
+        .id();
+    cx.simulate_a11y_action(id, gpui::AccessibleAction::Click);
+    cx.run_until_parked();
+}
+
+/// Opens the Settings card `title` that expands, as a screen reader does with its header.
+fn expand_card(cx: &mut VisualTestContext, title: &str) {
+    screen::connect(cx);
+    let id = screen::Screen::read(cx)
+        .with_role("Button")
+        .find(|n| n.label() == title)
+        .unwrap_or_else(|| panic!("no card named {title:?} is shown"))
+        .id();
+    cx.simulate_a11y_action(id, gpui::AccessibleAction::Expand);
+    cx.run_until_parked();
+}
+
+/// Shows the Settings category `title`, pressed in the category list.
+fn settings_category(cx: &mut VisualTestContext, title: &str) {
+    press_as(cx, "Tab", title);
+}
+
+/// Clicks the element drawn as `selector` with `modifiers` held.
+fn click_drawn_with(
+    cx: &mut VisualTestContext,
+    selector: &'static str,
+    modifiers: gpui::Modifiers,
+) {
+    cx.run_until_parked();
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"));
+    cx.simulate_click(bounds.center(), modifiers);
+    cx.run_until_parked();
+}
+
+/// A middle click on the element drawn as `selector` (opens a page in a tab behind).
+fn middle_click_drawn(cx: &mut VisualTestContext, selector: &'static str) {
+    use gpui::{Modifiers, MouseButton};
+    cx.run_until_parked();
+    let at = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} should be drawn"))
+        .center();
+    cx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Middle, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// Opens Home from the sidebar's Home row; `new_tab`: with Ctrl held, in a new tab.
+fn open_home(cx: &mut VisualTestContext, new_tab: bool) {
+    // Ctrl alone opens it behind (#591): Ctrl+Shift opens it in front.
+    let modifiers = if new_tab {
+        gpui::Modifiers::control_shift()
+    } else {
+        gpui::Modifiers::none()
+    };
+    cx.run_until_parked();
+    // The sidebar collapsed to its column of icons has Home as a button there.
+    if cx.debug_bounds("open-home").is_none() {
+        assert!(
+            !new_tab,
+            "a new tab from the column of icons isn't needed yet"
+        );
+        press_as(cx, "Button", &t!("home.title"));
+        return;
+    }
+    click_drawn_with(cx, "open-home", modifiers);
+}
+
+/// Opens the Recycle Bin from its row in the sidebar (its button in the collapsed one).
+fn open_recycle(cx: &mut VisualTestContext) {
+    let title = t!("recycle.title");
+    screen::connect(cx);
+    let in_tree = screen::Screen::read(cx)
+        .with_role("TreeItem")
+        .any(|n| n.label() == title);
+    press_as(cx, if in_tree { "TreeItem" } else { "Button" }, &title);
+}
+
+/// Closes Settings from the sidebar's Settings row, which closes it while it is shown.
+fn close_settings(cx: &mut VisualTestContext) {
+    click_drawn(cx, "open-settings");
+}
+
 /// A fake bin with `names` (deleted from `C:\o`, newest first in the list), and the open
-/// Recycle Bin page once they are listed.
+/// Recycle Bin page once they are listed, read by a screen reader.
 fn open_recycle_page<'a>(
     cx: &'a mut TestAppContext,
     shell: &Arc<FakeShell>,
     names: &[&str],
-) -> (
-    Entity<Workspace>,
-    Entity<crate::recycle_bin::RecycleBin>,
-    &'a mut VisualTestContext,
-) {
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\o", vec![file("a.txt", 1)]);
     *shell.recycled.lock() = names
@@ -1927,29 +2569,28 @@ fn open_recycle_page<'a>(
     let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(shell), r"C:\o");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\o"));
-    cx.update(|window, cx| {
-        ws.update(cx, |ws, cx| ws.open_recycle_for_test(window, cx));
+    recycle_bin::read_bin(cx);
+    open_recycle(cx);
+    assert!(
+        ws.update(cx, |ws, _| ws.recycle_for_test()).is_some(),
+        "page should be open"
+    );
+    wait_screen(cx, "items not listed", |cx| {
+        recycle_bin::bin_rows(cx) == names
     });
-    let page = ws
-        .update(cx, |ws, _| ws.recycle_for_test())
-        .expect("page should be open");
-    let want: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-    wait_page(cx, &page, "items not listed", |p, _| {
-        p.items_for_test() == want
-    });
-    (ws, page, cx)
+    (ws, cx)
 }
 
-fn wait_page(
+/// Waits until `done` holds for what the window shows.
+fn wait_screen(
     cx: &mut VisualTestContext,
-    page: &Entity<crate::recycle_bin::RecycleBin>,
     what: &str,
-    pred: impl Fn(&crate::recycle_bin::RecycleBin, &App) -> bool,
+    done: impl Fn(&mut VisualTestContext) -> bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
-        if page.update(cx, |p, cx| pred(p, cx)) {
+        if done(cx) {
             return;
         }
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
@@ -2196,22 +2837,6 @@ fn read_settings<R>(
     Some(panel.read_with(cx, f))
 }
 
-/// Acts on the Settings page, which must be open.
-fn update_settings<R>(
-    ws: &Entity<Workspace>,
-    cx: &mut VisualTestContext,
-    f: impl FnOnce(
-        &mut crate::workspace::SettingsPanel,
-        &mut gpui::Window,
-        &mut gpui::Context<crate::workspace::SettingsPanel>,
-    ) -> R,
-) -> R {
-    let panel = ws
-        .read_with(cx, |ws, _| ws.settings_panel_for_test())
-        .expect("Settings should be open");
-    panel.update_in(cx, f)
-}
-
 fn settings(cx: &mut VisualTestContext) -> crate::settings::Settings {
     cx.update(|_, cx| {
         crate::settings::SettingsStore::global(cx)
@@ -2291,9 +2916,11 @@ fn saved_tab(path: &str, home: bool) -> crate::settings::SessionTab {
         active_pane: 0,
         ratio: 0.5,
         pinned: false,
+        name: None,
         synced: false,
         home,
         page: None,
+        expanded: Vec::new(),
         other: serde_json::Map::new(),
     }
 }

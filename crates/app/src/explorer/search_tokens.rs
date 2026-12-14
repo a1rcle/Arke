@@ -208,10 +208,4 @@ impl Explorer {
                 .into_any_element(),
         )
     }
-
-    /// Tests: the box's tokens, as their terms.
-    #[cfg(test)]
-    pub(crate) fn filter_terms_for_test(&self) -> Vec<String> {
-        self.filter_terms.clone()
-    }
 }

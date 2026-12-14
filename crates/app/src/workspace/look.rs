@@ -35,12 +35,16 @@ pub(crate) fn apply_theme(window: &mut Window, cx: &mut App) {
     theme::set_sidebar_collapsed(look.sidebar_collapsed);
     theme::set_accent(accent);
     theme::set_tint(match look.tint {
-        crate::settings::Tint::None | crate::settings::Tint::Paper => None,
+        crate::settings::Tint::None
+        | crate::settings::Tint::Paper
+        | crate::settings::Tint::White => None,
         crate::settings::Tint::Accent => Some(accent.unwrap_or(theme::ARKE_ACCENT)),
         crate::settings::Tint::Color(color) => Some(color),
     });
     // The sidebar and top bar in the file list's color (#576).
     theme::set_frame_paper(look.tint == crate::settings::Tint::Paper);
+    // The file list in pure white in the light theme.
+    theme::set_white_paper(look.tint == crate::settings::Tint::White);
     crate::prefs::apply(&look, cx);
     theme::set_font(&look.font);
     theme::set_scale(look.ui_scale);
@@ -71,8 +75,10 @@ pub(crate) fn apply_theme(window: &mut Window, cx: &mut App) {
         crate::settings::ThemeMode::Dark => Some(true),
         crate::settings::ThemeMode::System => None,
     };
+    // Run as another account than the desktop's, "System" is the desktop's (#1118).
     let dark = forced
         .or(chosen)
+        .or_else(|| crate::platform::sys::desktop_user_light_theme().map(|light| !light))
         .unwrap_or_else(|| is_dark(window.appearance()));
     if dark != theme::is_dark() {
         theme::set_dark(dark);

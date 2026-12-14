@@ -13,11 +13,25 @@ pub(crate) fn use_mica() -> bool {
         && std::env::var_os("ARKE_THEME").is_none()
 }
 
+/// The main screen. Wayland has none (gpui gives no primary display there): the smallest screen
+/// stands in, so a window sized for it fits on whichever screen the compositor puts it on.
+pub(crate) fn main_display(cx: &App) -> Option<std::rc::Rc<dyn gpui::PlatformDisplay>> {
+    cx.primary_display().or_else(|| {
+        cx.displays().into_iter().min_by(|a, b| {
+            let area = |d: &std::rc::Rc<dyn gpui::PlatformDisplay>| {
+                let size = d.bounds().size;
+                f32::from(size.width) * f32::from(size.height)
+            };
+            area(a).total_cmp(&area(b))
+        })
+    })
+}
+
 /// New window size: 75% of the usable screen (so large screens don't get a tiny window), clamped to
 /// 1180×760 .. 2200×1400.
 pub(crate) fn default_window_size(cx: &App) -> gpui::Size<gpui::Pixels> {
     let (min, max) = (size(px(1180.), px(760.)), size(px(2200.), px(1400.)));
-    let Some(screen) = cx.primary_display().map(|d| d.visible_bounds().size) else {
+    let Some(screen) = main_display(cx).map(|d| d.visible_bounds().size) else {
         return min;
     };
     let fit = |want: gpui::Pixels, lo: gpui::Pixels, hi: gpui::Pixels, room: gpui::Pixels| {
@@ -45,19 +59,81 @@ fn remembered_size(
 }
 
 /// Bounds for a window opened while another one exists: centered, in the remembered size
-/// ([`remembered_size`]). `None` for the first window, or without a remembered size: the default
-/// size.
+/// ([`remembered_size`]), and stepped down and right past any open window already there
+/// ([`clear_of_open_windows`]), so it never opens exactly on top of one. `None` for the first
+/// window. Without a remembered size (nothing saved yet, as on a first run): on Windows `None`, the
+/// default size where the system places it, stepped off the others already; elsewhere the default
+/// size ([`default_window_size`]), stepped as above, as X11 window managers center a window
+/// without a place on top of the one before.
 pub(crate) fn later_window_bounds(
     first_window: bool,
     remembered: Option<settings::WindowPlace>,
-    cx: &App,
+    cx: &mut App,
 ) -> Option<WindowBounds> {
     if first_window {
         return None;
     }
-    let usable = cx.primary_display()?.visible_bounds().size;
-    let size = remembered_size(remembered?, usable);
-    Some(WindowBounds::Windowed(Bounds::centered(None, size, cx)))
+    let usable = main_display(cx)?.visible_bounds().size;
+    let size = match remembered {
+        Some(place) => remembered_size(place, usable),
+        None if cfg!(windows) => return None,
+        None => default_window_size(cx),
+    };
+    let centered = WindowBounds::Windowed(Bounds::centered(None, size, cx));
+    Some(clear_of_open_windows(centered, cx))
+}
+
+/// `bounds` (a window about to open), stepped past the open windows whose top-left corner is
+/// where its own is ([`cascade`]) on the screen it is on. A maximized window stays as it is.
+pub(crate) fn clear_of_open_windows(bounds: WindowBounds, cx: &mut App) -> WindowBounds {
+    let WindowBounds::Windowed(wanted) = bounds else {
+        return bounds;
+    };
+    let screen = cx
+        .displays()
+        .into_iter()
+        .find(|d| d.bounds().contains(&wanted.origin))
+        .or_else(|| main_display(cx));
+    let Some(area) = screen.map(|d| d.visible_bounds()) else {
+        return bounds;
+    };
+    let taken: Vec<_> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<crate::workspace::Workspace>())
+        .filter_map(|w| w.update(cx, |_, window, _| window.bounds().origin).ok())
+        .collect();
+    WindowBounds::Windowed(cascade(wanted, &taken, area))
+}
+
+/// How far each window of a cascade is from the one before it, across and down: about a title
+/// bar, as File Explorer steps its windows.
+const CASCADE_STEP: f32 = 32.;
+
+/// `bounds`, moved down and right by [`CASCADE_STEP`] while an open window's top-left corner
+/// (`taken`) is where its own is; back to the top-left of `area` (the usable screen) when a step
+/// would leave it.
+fn cascade(
+    bounds: Bounds<gpui::Pixels>,
+    taken: &[gpui::Point<gpui::Pixels>],
+    area: Bounds<gpui::Pixels>,
+) -> Bounds<gpui::Pixels> {
+    let near = |a: gpui::Point<gpui::Pixels>, b: gpui::Point<gpui::Pixels>| {
+        (a.x - b.x).abs() < px(2.) && (a.y - b.y).abs() < px(2.)
+    };
+    let step = gpui::point(px(CASCADE_STEP), px(CASCADE_STEP));
+    let mut placed = bounds;
+    // Bounded: a screen holds only so many steps, and as many windows can't all be open.
+    for _ in 0..=taken.len() {
+        if !taken.iter().any(|&t| near(t, placed.origin)) {
+            break;
+        }
+        placed.origin += step;
+        if placed.right() > area.right() || placed.bottom() > area.bottom() {
+            placed.origin = area.origin;
+        }
+    }
+    placed
 }
 
 /// Where a saved window opens again.
@@ -72,7 +148,7 @@ pub(crate) struct Restored {
 /// Last window position, on the screen that shows most of it.
 pub(crate) fn restored_bounds(place: settings::WindowPlace, cx: &App) -> Option<Restored> {
     let screens: Vec<_> = cx.displays().iter().map(|d| (d.id(), d.bounds())).collect();
-    let main = cx.primary_display().map(|d| d.bounds());
+    let main = main_display(cx).map(|d| d.bounds());
     place_on_screens(place, &screens, main)
 }
 
@@ -123,6 +199,29 @@ fn place_on_screens(
     }
 }
 
+/// Device pixels per logical pixel on a monitor `device_width` device pixels wide, which gpui gives
+/// as `logical_width` logical ones. `None` for an empty monitor.
+pub(crate) fn monitor_scale(device_width: i32, logical_width: f32) -> Option<f32> {
+    let device_width = device_width as f32;
+    (logical_width > 0. && device_width > 0.).then(|| device_width / logical_width)
+}
+
+/// The window rectangle (left, top, width, height in device pixels) that puts a window's content
+/// at `bounds`, logical pixels of a monitor with `scale`. `frame` is what the frame (the invisible
+/// resize borders) adds to the content's width and height at the DPI the window has when it is
+/// placed; it is split in half on each side, as gpui does when it places a window and reads its
+/// position back.
+pub(crate) fn device_rect(bounds: Bounds<gpui::Pixels>, scale: f32, frame: (i32, i32)) -> [i32; 4] {
+    let device = |v: gpui::Pixels| (f32::from(v) * scale).round() as i32;
+    let (extra_width, extra_height) = frame;
+    [
+        device(bounds.origin.x) - extra_width / 2,
+        device(bounds.origin.y) - extra_height / 2,
+        device(bounds.size.width) + extra_width,
+        device(bounds.size.height) + extra_height,
+    ]
+}
+
 /// Settings read only after the first window opened (a slow disk): it moves to where the window
 /// it takes the tabs of was.
 pub(crate) fn move_to_place(window: &mut gpui::Window, place: settings::WindowPlace, cx: &App) {
@@ -135,7 +234,7 @@ pub(crate) fn move_to_place(window: &mut gpui::Window, place: settings::WindowPl
         let screen = restored
             .display
             .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display());
+            .or_else(|| main_display(cx));
         if let Some(screen) = screen {
             platform::sys::move_window(hwnd, u64::from(screen.id()), screen.bounds(), bounds);
         }
@@ -218,6 +317,76 @@ mod tests {
         assert_eq!(
             place_on_screens(small, &screens, Some(main)).map(|r| r.bounds),
             Some(WindowBounds::Windowed(screen(10., 10., 720., 480.)))
+        );
+    }
+
+    /// A monitor's scale is its own: 2560×1440 at 125% is 2048 logical pixels wide.
+    #[test]
+    fn the_scale_comes_from_the_monitor_itself() {
+        assert_eq!(monitor_scale(2560, 2048.), Some(1.25));
+        assert_eq!(monitor_scale(3840, 2560.), Some(1.5));
+        assert_eq!(monitor_scale(2560, 0.), None);
+        assert_eq!(monitor_scale(0, 2048.), None);
+    }
+
+    /// The saved 1000×700 at (−1600, 480) on a 125% monitor is 1250×875 device pixels at
+    /// (−2000, 600), with the frame added around it, half on each side (#466).
+    #[test]
+    fn the_rect_is_converted_once_at_the_target_monitors_scale() {
+        let saved = screen(-1600., 480., 1000., 700.);
+        assert_eq!(device_rect(saved, 1.25, (0, 0)), [-2000, 600, 1250, 875]);
+        assert_eq!(device_rect(saved, 1.25, (20, 10)), [-2010, 595, 1270, 885]);
+        // Read back the way gpui does (content in device pixels over the scale), the size is the
+        // saved one: nothing shrinks from one start to the next.
+        let [x, y, width, height] = device_rect(saved, 1.25, (20, 10));
+        let back = screen(
+            (x + 10) as f32 / 1.25,
+            (y + 5) as f32 / 1.25,
+            (width - 20) as f32 / 1.25,
+            (height - 10) as f32 / 1.25,
+        );
+        assert_eq!(back, saved);
+    }
+
+    /// A Properties window opens on the screen of the window it came from. Given only that screen,
+    /// another screen whose logical pixels overlap it (each monitor has its own) can't take it.
+    #[test]
+    fn properties_stay_on_the_screen_they_were_opened_from() {
+        use crate::properties::place_window;
+        // 3840×2160 at 150% and, to its right, 3840×2160 at 200%: logical 0..2560 and 1920..3840.
+        let main = screen(0., 0., 2560., 1440.);
+        let second = screen(1920., 0., 1920., 1080.);
+        let source = screen(2000., 200., 800., 600.);
+        let fresh = size(px(760.), px(520.));
+        let both = place_window(Some((source, 2.)), &[main, second], fresh, None).unwrap();
+        assert!(main.contains(&both.center()) && both.right() <= main.right());
+        let got = place_window(Some((source, 2.)), &[second], fresh, None).unwrap();
+        assert_eq!(got.center(), source.center());
+        assert!(second.contains(&got.origin));
+    }
+
+    /// A later window steps down and right past the windows already at its spot, back to the
+    /// screen's top-left once a step would leave the screen; a free spot is kept.
+    #[test]
+    fn later_windows_cascade_instead_of_covering_each_other() {
+        let area = screen(0., 40., 1600., 1160.);
+        let centered = screen(200., 190., 1200., 900.);
+        let at = |x: f32, y: f32| gpui::point(px(x), px(y));
+        assert_eq!(cascade(centered, &[], area), centered);
+        assert_eq!(cascade(centered, &[at(10., 10.)], area), centered);
+        assert_eq!(
+            cascade(centered, &[at(200., 190.)], area),
+            screen(232., 222., 1200., 900.)
+        );
+        assert_eq!(
+            cascade(centered, &[at(232., 222.), at(200.5, 190.)], area),
+            screen(264., 254., 1200., 900.)
+        );
+        // Off the bottom of the screen: back to its top-left corner.
+        let low = screen(200., 290., 1200., 900.);
+        assert_eq!(
+            cascade(low, &[at(200., 290.)], area),
+            screen(0., 40., 1200., 900.)
         );
     }
 

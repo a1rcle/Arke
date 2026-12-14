@@ -8,17 +8,26 @@
 //! between items, Left and Right (or 1, 2, 3) change the item's choice, and Ctrl+1, 2, 3 set every
 //! item's. A click outside does nothing: the choices made so far stay. The list draws only the
 //! rows in view, so thousands of conflicts stay smooth.
+//!
+//! Every button is a Tab stop, each row's choices too, and Enter and Space press the one with the
+//! keyboard as a click does: Enter on the press, Space on the release, as in the confirmation
+//! dialog. It opens with the keyboard on Continue, so a screen reader is in it at once (#795).
+//!
+//! Every choice made is read out, for one item or for all, the same one again too; after a choice
+//! for all also that Continue starts it. The keyboard stays where it is: moved to Continue, a
+//! second Enter would replace files before that was heard.
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
-use arke_core::filetype::{FileKind, kind_for_extension};
+use arke_core::filetype::FileKind;
 use arke_core::format::{format_count, format_size};
 use gpui::{
-    App, ClickEvent, Context, FocusHandle, KeyBinding, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, actions, anchored, deferred, div, point, prelude::*, px,
-    uniform_list,
+    App, ClickEvent, Context, FocusHandle, KeyBinding, KeyDownEvent, KeyUpEvent, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, actions, anchored, deferred, div, point,
+    prelude::*, px, uniform_list,
 };
 use rust_i18n::t;
 
@@ -26,6 +35,7 @@ use super::Explorer;
 use super::conflicts::{Ask, Choice, Conflict, Side};
 use crate::a11y::A11yExt as _;
 use crate::components::{Button, DialogButtons};
+use crate::keynav::KeyStop as _;
 use crate::scrollbar::ScrollbarDrag;
 use crate::shell::FileOp;
 use crate::theme;
@@ -82,6 +92,17 @@ fn row_h() -> gpui::Pixels {
     theme::scaled_px(76.)
 }
 
+/// A button of the dialog, as the keyboard presses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Press {
+    /// One of the buttons above the list.
+    All(Choice),
+    /// Row `.0`'s choice `.1` (an index into [`Choice::ALL`]).
+    Row(usize, usize),
+    Cancel,
+    Go,
+}
+
 /// The open dialog.
 struct Dialog {
     ask: Box<Ask>,
@@ -92,8 +113,42 @@ struct Dialog {
     title: SharedString,
     body: SharedString,
     focus: FocusHandle,
+    /// Each button's focus, so the keys know which one they press. The rows' are made as the rows
+    /// are drawn.
+    keys: RefCell<HashMap<Press, FocusHandle>>,
+    /// The button Space went down on; it is pressed when Space comes up on it.
+    space_down: Option<Press>,
+    /// What a screen reader is told about the last choice, and how many there were, so the same
+    /// choice again is read out again.
+    said: (usize, Option<String>),
     scroll: UniformListScrollHandle,
     scrollbar: ScrollbarDrag,
+}
+
+impl Dialog {
+    /// Reads `text` out.
+    fn say(&mut self, text: String) {
+        self.said = (self.said.0 + 1, Some(text));
+    }
+
+    /// The focus of `press`'s button, made the first time it is asked for: a Tab stop (an
+    /// element's `tab_index` doesn't make a focus it is given one, only one it makes itself).
+    fn key(&self, press: Press, cx: &App) -> FocusHandle {
+        self.keys
+            .borrow_mut()
+            .entry(press)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// The button with the keyboard, if one has it.
+    fn keyboard_on(&self, window: &Window) -> Option<Press> {
+        self.keys
+            .borrow()
+            .iter()
+            .find(|(_, focus)| focus.is_focused(window))
+            .map(|(press, _)| *press)
+    }
 }
 
 /// The dialog's own state: the one open and the jobs waiting to ask. Only this module changes it.
@@ -156,19 +211,6 @@ fn details(side: &Side, time: &dyn Fn(std::time::SystemTime) -> String) -> Strin
     }
 }
 
-/// The kind icon for a conflicting item.
-fn kind_of(conflict: &Conflict) -> FileKind {
-    if conflict.incoming.is_dir {
-        return FileKind::Folder;
-    }
-    let ext = conflict
-        .rel
-        .rsplit_once('.')
-        .map_or("", |(_, ext)| ext)
-        .to_lowercase();
-    kind_for_extension(&ext)
-}
-
 fn choice_label(choice: Choice) -> String {
     match choice {
         Choice::KeepBoth => t!("conflict.keep_both"),
@@ -214,18 +256,22 @@ impl Explorer {
                 continue;
             }
             let (title, body) = question(&ask);
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            asks.open = Some(Dialog {
+            let open = Dialog {
                 choices: vec![Choice::KeepBoth; ask.scan.conflicts.len()],
                 ask,
                 cursor: 0,
                 title: title.into(),
                 body: body.into(),
-                focus,
+                focus: cx.focus_handle(),
+                keys: RefCell::default(),
+                space_down: None,
+                said: (0, None),
                 scroll: UniformListScrollHandle::new(),
                 scrollbar: ScrollbarDrag::default(),
-            });
+            };
+            // The keyboard starts on Continue, the default button (#795).
+            window.focus(&open.key(Press::Go, cx), cx);
+            asks.open = Some(open);
             cx.notify();
             break;
         }
@@ -241,6 +287,17 @@ impl Explorer {
         let Some(open) = self.confirm_dialog.conflicts.open.take() else {
             return;
         };
+        if let Some(choices) = &answer {
+            // Kept with the job: run again as administrator, it doesn't ask again (#586).
+            let answers = open
+                .ask
+                .scan
+                .conflicts
+                .iter()
+                .cloned()
+                .zip(choices.iter().copied());
+            crate::op_center::OpCenter::remember_answers(cx, &open.ask.progress, answers.collect());
+        }
         // The job may have stopped meanwhile: then nobody waits for the answer.
         let _ = open.ask.reply.send(answer);
         window.focus(&self.list_focus, cx);
@@ -263,6 +320,71 @@ impl Explorer {
         self.answer_conflicts(None, window, cx);
     }
 
+    /// What a click on `press`'s button runs.
+    fn conflict_press(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
+        match press {
+            Press::All(choice) => self.choose_all(choice, cx),
+            Press::Row(ix, k) => {
+                if let Some(choice) = Choice::ALL.get(k).copied() {
+                    self.choose_conflict(ix, choice, cx);
+                }
+            }
+            Press::Cancel => self.conflict_cancel(&ConflictCancel, window, cx),
+            Press::Go => self.conflict_go(&ConflictGo, window, cx),
+        }
+    }
+
+    /// Enter presses the button with the keyboard at once, Space when it comes up (#795). Before
+    /// the button's own handling, so neither presses it twice; Enter with no button focused is
+    /// the dialog's (Continue, `ConflictGo`).
+    fn conflict_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.confirm_dialog.conflicts.open.as_mut() else {
+            return;
+        };
+        let plain = !event.keystroke.modifiers.modified();
+        match event.keystroke.key.as_str() {
+            "enter" if plain => {
+                if let Some(press) = open.keyboard_on(window) {
+                    cx.stop_propagation();
+                    open.space_down = None;
+                    self.conflict_press(press, window, cx);
+                }
+            }
+            "space" if plain => {
+                if let Some(press) = open.keyboard_on(window) {
+                    cx.stop_propagation();
+                    // A held key repeats: the first press counts.
+                    if !event.is_held {
+                        open.space_down = Some(press);
+                    }
+                }
+            }
+            _ => open.space_down = None,
+        }
+    }
+
+    fn conflict_key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key != "space" {
+            return;
+        }
+        let Some(open) = self.confirm_dialog.conflicts.open.as_mut() else {
+            return;
+        };
+        let Some(press) = open.space_down.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        // Still on the button it went down on.
+        if open.keyboard_on(window) == Some(press) {
+            self.conflict_press(press, window, cx);
+        }
+    }
+
     /// Moves the keys' row to `to` (clamped) and keeps it in view.
     fn conflict_cursor(&mut self, to: impl FnOnce(usize, usize) -> usize, cx: &mut Context<Self>) {
         let Some(open) = self.confirm_dialog.conflicts.open.as_mut() else {
@@ -278,19 +400,33 @@ impl Explorer {
         cx.notify();
     }
 
-    fn conflict_up(&mut self, _: &ConflictUp, _: &mut Window, cx: &mut Context<Self>) {
+    /// Up, Down, Home and End move through the list: the keyboard goes to the dialog from a
+    /// button, so a screen reader reads the row they reach (#795).
+    fn keys_to_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.confirm_dialog.conflicts.open.as_ref()
+            && !open.focus.is_focused(window)
+        {
+            window.focus(&open.focus, cx);
+        }
+    }
+
+    fn conflict_up(&mut self, _: &ConflictUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_list(window, cx);
         self.conflict_cursor(|at, _| at.saturating_sub(1), cx);
     }
 
-    fn conflict_down(&mut self, _: &ConflictDown, _: &mut Window, cx: &mut Context<Self>) {
+    fn conflict_down(&mut self, _: &ConflictDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_list(window, cx);
         self.conflict_cursor(|at, _| at + 1, cx);
     }
 
-    fn conflict_first(&mut self, _: &ConflictFirst, _: &mut Window, cx: &mut Context<Self>) {
+    fn conflict_first(&mut self, _: &ConflictFirst, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_list(window, cx);
         self.conflict_cursor(|_, _| 0, cx);
     }
 
-    fn conflict_last(&mut self, _: &ConflictLast, _: &mut Window, cx: &mut Context<Self>) {
+    fn conflict_last(&mut self, _: &ConflictLast, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to_list(window, cx);
         self.conflict_cursor(|_, count| count, cx);
     }
 
@@ -299,17 +435,19 @@ impl Explorer {
         let Some(open) = self.confirm_dialog.conflicts.open.as_mut() else {
             return;
         };
-        let allowed = open
-            .ask
-            .scan
-            .conflicts
-            .get(ix)
-            .is_some_and(|c| c.allows(choice));
-        if let (true, Some(slot)) = (allowed, open.choices.get_mut(ix)) {
+        let (Some(conflict), Some(slot)) =
+            (open.ask.scan.conflicts.get(ix), open.choices.get_mut(ix))
+        else {
+            return;
+        };
+        if conflict.allows(choice) {
             *slot = choice;
             open.cursor = ix;
-            cx.notify();
         }
+        // The choice it has now: its own still, when it doesn't allow the one asked for.
+        let said = crate::a11y::item_label(&conflict.rel, &[choice_label(*slot)]);
+        open.say(said);
+        cx.notify();
     }
 
     /// Sets the choice of the keys' row.
@@ -359,11 +497,28 @@ impl Explorer {
         let Some(open) = self.confirm_dialog.conflicts.open.as_mut() else {
             return;
         };
+        let mut set = 0;
         for (slot, conflict) in open.choices.iter_mut().zip(&open.ask.scan.conflicts) {
             if conflict.allows(choice) {
                 *slot = choice;
+                set += 1;
             }
         }
+        let total = open.choices.len();
+        let count = if set == total {
+            format_count(set)
+        } else {
+            format!("{} / {}", format_count(set), format_count(total))
+        };
+        open.say(
+            t!(
+                "conflict.said_all",
+                count = count,
+                choice = choice_label(choice),
+                go = t!("conflict.go")
+            )
+            .into_owned(),
+        );
         cx.notify();
     }
 
@@ -418,20 +573,23 @@ impl Explorer {
         // after picking a choice for all; from the keyboard the button keeps it, as Tab left it.
         let all = |id: &'static str, choice: Choice, label: String| {
             let dialog = open.focus.clone();
-            Button::new(id, label).key_stop().on_click(cx.listener(
-                move |this, event: &ClickEvent, window, cx| {
+            Button::new(id, label)
+                .key_stop()
+                .track_focus(&open.key(Press::All(choice), cx))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     this.choose_all(choice, cx);
                     if !event.is_keyboard() {
                         dialog.focus(window, cx);
                     }
-                },
-            ))
+                }))
         };
         let dialog = crate::components::Dialog::new("conflict-dialog", open.title.clone())
             .message(open.body.clone())
             .viewport(viewport)
             .key_context(CONTEXT)
             .focus_scope(&open.focus)
+            .capture_key_down(cx.listener(Self::conflict_key_down))
+            .capture_key_up(cx.listener(Self::conflict_key_up))
             .on_action(cx.listener(Self::conflict_go))
             .on_action(cx.listener(Self::conflict_cancel))
             .on_action(cx.listener(Self::conflict_up))
@@ -468,6 +626,9 @@ impl Explorer {
             .max_h(viewport.height - margin * 2.)
             .child(
                 div()
+                    .id("conflict-all")
+                    .a11y(gpui::Role::Group, t!("conflict.for_all"))
+                    .a11y_announce_each(open.said.0, || open.said.1.clone())
                     // Enter on one of these buttons presses it, not Go.
                     .key_context(crate::components::dialog::BUTTONS_CONTEXT)
                     .flex_none()
@@ -516,16 +677,16 @@ impl Explorer {
             )
             .buttons(
                 DialogButtons::new(
-                    Button::new("conflict-cancel", t!("confirm.cancel").into_owned()).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                    Button::new("conflict-cancel", t!("confirm.cancel").into_owned())
+                        .track_focus(&open.key(Press::Cancel, cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.conflict_cancel(&ConflictCancel, window, cx);
-                        }),
-                    ),
-                    Button::new("conflict-go", t!("conflict.go").into_owned()).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                        })),
+                    Button::new("conflict-go", t!("conflict.go").into_owned())
+                        .track_focus(&open.key(Press::Go, cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.conflict_go(&ConflictGo, window, cx);
-                        }),
-                    ),
+                        })),
                 )
                 .flex_none(),
             );
@@ -612,7 +773,11 @@ impl Explorer {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.conflict_cursor(|_, _| ix, cx);
                     }))
-                    .child(super::kind_icon(kind_of(conflict), theme::icon_lg()))
+                    .child(if conflict.incoming.is_dir {
+                        super::kind_icon(FileKind::Folder, theme::icon_lg())
+                    } else {
+                        super::path_icon(std::path::Path::new(&*conflict.rel), theme::icon_lg())
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -631,31 +796,37 @@ impl Explorer {
                             .child(line(incoming, newer == Some(true)))
                             .child(line(existing, newer == Some(false))),
                     )
-                    .child(Self::render_choices(ix, conflict, choice, cx));
+                    .child(Self::render_choices(ix, conflict, choice, open, cx));
                 Some(row.into_any_element())
             })
             .collect()
     }
 
-    /// A row's choices as a segmented control; one the item doesn't allow is dimmed.
+    /// A row's choices as a segmented control; one the item doesn't allow is dimmed. Each one it
+    /// allows is a Tab stop, which Enter and Space press (`conflict_key_down`, #795).
     fn render_choices(
         ix: usize,
         conflict: &Conflict,
         current: Choice,
+        open: &Dialog,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         crate::components::Segmented::new()
             .into_div()
+            // Enter on a choice presses it, not Continue.
+            .key_context(crate::components::dialog::BUTTONS_CONTEXT)
             .flex_none()
             .items_center()
             .children(Choice::ALL.into_iter().enumerate().map(|(k, choice)| {
                 let active = choice == current;
                 let enabled = conflict.allows(choice);
                 let label = choice_label(choice);
+                let key = enabled.then(|| open.key(Press::Row(ix, k), cx));
                 div()
                     .id(("conflict-choice", ix * Choice::ALL.len() + k))
                     .debug_selector(move || format!("conflict-{ix}-{k}"))
                     .a11y(gpui::Role::RadioButton, label.clone())
+                    .when_some(key, |d, key| d.track_focus(&key).key_stop())
                     .aria_toggled(crate::a11y::toggled(active))
                     .a11y_disabled(!enabled)
                     .h(super::viewopts::segment_h())
@@ -668,9 +839,15 @@ impl Explorer {
                         crate::components::segment(d, active, theme::text_subtle())
                     })
                     .when(!active && enabled, |d| {
+                        let dialog = open.focus.clone();
+                        // As the buttons above the list: a click hands the keyboard back to the
+                        // dialog, so Enter then runs Continue.
                         d.cursor_pointer().on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
+                            move |this, event: &ClickEvent, window, cx| {
                                 this.choose_conflict(ix, choice, cx);
+                                if !event.is_keyboard() {
+                                    window.focus(&dialog, cx);
+                                }
                             },
                         ))
                     })

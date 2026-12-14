@@ -57,6 +57,7 @@ fn only_even_counts_from_two_are_double_clicks() {
 /// Clicking again and again in one spot: the 2nd click opens the folder, the 3rd (a plain click
 /// on whatever is under the cursor in the new folder) opens nothing, the 4th is a double-click.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn a_run_of_clicks_opens_on_the_even_ones_only(cx: &mut TestAppContext) {
     single_click(false, cx);
     let fs = FakeFs::new();
@@ -88,6 +89,7 @@ fn a_run_of_clicks_opens_on_the_even_ones_only(cx: &mut TestAppContext) {
 
 /// Ctrl+double-click opens a new tab on the 2nd and the 4th click of a run, not on the 3rd.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn ctrl_double_click_opens_a_tab_on_even_counts_only(cx: &mut TestAppContext) {
     single_click(false, cx);
     let fs = FakeFs::new();
@@ -152,6 +154,7 @@ fn nested_fs() -> Arc<FakeFs> {
 /// "Open items with a single click": every click of a quick run opens, so three clicks at one spot
 /// go down three levels, as in File Explorer (#425).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn single_click_mode_opens_on_every_click_of_a_run(cx: &mut TestAppContext) {
     let (ws, cx) = setup_workspace(cx, nested_fs(), r"C:\t");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
@@ -172,6 +175,7 @@ fn single_click_mode_opens_on_every_click_of_a_run(cx: &mut TestAppContext) {
 
 /// Double-click mode: of a run of four clicks, the 2nd and the 4th open, two levels (#425).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn double_click_mode_opens_on_even_counts_in_nested_folders(cx: &mut TestAppContext) {
     single_click(false, cx);
     let (ws, cx) = setup_workspace(cx, nested_fs(), r"C:\t");
@@ -197,6 +201,7 @@ fn double_click_mode_opens_on_even_counts_in_nested_folders(cx: &mut TestAppCont
 /// Single-click mode: the 2nd click of a run lands on the file the 1st one launched, which stays
 /// under the cursor. It must not launch it again.
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn single_click_mode_launches_a_file_once_per_run(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
     fs.insert_dir(r"C:\t", vec![file("f.txt", 1), file("g.txt", 1)]);
@@ -227,6 +232,7 @@ fn single_click_mode_launches_a_file_once_per_run(cx: &mut TestAppContext) {
 /// Middle click on a folder opens it in a background tab; with Ctrl it opens and switches to it
 /// (#591).
 #[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn ctrl_middle_click_opens_a_folder_tab_in_front(cx: &mut TestAppContext) {
     single_click(false, cx);
     let fs = FakeFs::new();

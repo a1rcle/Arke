@@ -68,3 +68,49 @@ jobs:
         env:
           CARGO_TARGET_DIR: target/dist
         run: cargo build --locked --release -p arke-app --bin arke --target ${{ matrix.target }}
+
+  # The same for release.yml's build-linux: its container, key and target directory.
+  cache-linux:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: almalinux:9
+    env:
+      ARKE_UNPORTED: "1"
+    steps:
+      - name: git
+        run: dnf -y install git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Before the cache lookup: its key names the compiler.
+      - name: build environment
+        uses: ./.github/actions/linux-build-env # zizmor: ignore[self-repository] actionlint does not accept $/ yet; the checkout above is this commit
+      - id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-linux-${{ matrix.arch }}
+          workspaces: ". -> target/dist"
+          lookup-only: true
+          save-if: false
+      - id: cache
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-linux-${{ matrix.arch }}
+          workspaces: ". -> target/dist"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: build
+        if: steps.lookup.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/dist
+          TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+        run: >
+          cargo build --locked --release -p arke-app --bin arke
+          -p arke-video-host --bin arke-video-host --target "$TARGET"

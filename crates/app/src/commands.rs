@@ -13,7 +13,8 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    Action, App, Entity, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem,
+    Action, App, Entity, Global, KeyBinding, KeyBindingContextPredicate, KeybindingKeystroke,
+    Keystroke, OperatingSystem,
 };
 use rust_i18n::t;
 
@@ -57,7 +58,6 @@ pub(crate) struct Command {
     /// Default keys, the first one is shown.
     keys: &'static [&'static str],
     /// Keys bound only in the list, left as they are when `keys` change.
-    #[cfg_attr(not(test), expect(dead_code, reason = "only the list test reads it"))]
     also: &'static [&'static str],
     /// Changes files (paste, delete, new folder, undo...): never run through the integration API
     /// (`api.rs`), which only lists and runs the others. Mark new commands that change files too.
@@ -213,6 +213,7 @@ pub(crate) static COMMANDS: &[Command] = &[
         [],
         crate::workspace::OpenSetupGuide
     ),
+    command!("edit_layout", WORKSPACE, [], crate::layout::EditLayout),
     command!(
         "go_up",
         EXPLORER_PAGES,
@@ -220,16 +221,21 @@ pub(crate) static COMMANDS: &[Command] = &[
         also["backspace"],
         crate::explorer::GoUp
     ),
+    // No key by default (#878): File Explorer on Windows 11 gives Alt+Home nothing, so neither
+    // does Arke; it is in the palette and can be given one in Settings.
+    command!("go_home", WORKSPACE, [], crate::workspace::GoHome),
     command!(
         "go_back",
         EXPLORER_PAGES,
         ["alt-left"],
+        also["back"],
         crate::explorer::GoBack
     ),
     command!(
         "go_forward",
         EXPLORER_PAGES,
         ["alt-right"],
+        also["forward"],
         crate::explorer::GoForward
     ),
     command!(
@@ -285,6 +291,33 @@ pub(crate) static COMMANDS: &[Command] = &[
         EXPLORER,
         ["ctrl-h"],
         crate::explorer::ToggleHidden
+    ),
+    // No key by default (#880): it is in the palette and can be given one in Settings.
+    command!(
+        "toggle_extensions",
+        EXPLORER,
+        [],
+        crate::explorer::ToggleExtensions
+    ),
+    // No key by default (#180): the button over the preview pane's details does the same.
+    command!(
+        "toggle_preview_details",
+        EXPLORER,
+        [],
+        crate::explorer::TogglePreviewDetails
+    ),
+    // No key by default (#489): a group header's menu does the same.
+    command!(
+        "collapse_all_groups",
+        EXPLORER,
+        [],
+        crate::explorer::CollapseAllGroups
+    ),
+    command!(
+        "expand_all_groups",
+        EXPLORER,
+        [],
+        crate::explorer::ExpandAllGroups
     ),
     command!(
         "copy_as_path",
@@ -373,15 +406,43 @@ pub(crate) static COMMANDS: &[Command] = &[
         ["ctrl-shift-4"],
         crate::explorer::ViewIconsSmall
     ),
+    command!(
+        "view_list",
+        EXPLORER,
+        ["ctrl-shift-5"],
+        crate::explorer::ViewList
+    ),
     command!("view_columns", EXPLORER, [], crate::explorer::ViewColumns),
+    command!(
+        "view_photos",
+        EXPLORER,
+        ["ctrl-shift-9"],
+        crate::explorer::ViewPhotos
+    ),
     command!("toggle_tree", EXPLORER, [], crate::explorer::ToggleTree),
     command!("select_all", LIST, ["ctrl-a"], crate::explorer::SelectAll),
+    // Ctrl+numpad plus, as in Explorer: every Details column to fit its content.
+    command!("fit_columns", LIST, ["ctrl-+"], crate::explorer::FitColumns),
+    command!(
+        "invert_selection",
+        LIST,
+        [],
+        crate::explorer::InvertSelection
+    ),
+    command!(
+        "quick_look",
+        LIST,
+        ["space", "shift-space"],
+        crate::explorer::SpacePreview
+    ),
     command!(
         "open_in_new_tab",
         LIST,
         ["ctrl-enter"],
         crate::explorer::OpenInNewTab
     ),
+    // No key by default: Shift+Enter is "open location" in search results.
+    command!("open_in_split", LIST, [], crate::explorer::OpenInSplit),
     command!(
         "open_location",
         LIST,
@@ -431,6 +492,7 @@ const MOVES_FOCUS: &[&str] = &[
     "command_palette",
     "open_workspaces",
     "open_settings",
+    "edit_layout",
     "focus_next_region",
     "focus_prev_region",
     "focus_path_bar",
@@ -463,17 +525,29 @@ pub(crate) fn keys_of(command: &Command, overrides: &Overrides) -> Vec<String> {
 }
 
 /// The key shown for `command`: its first one.
-pub(crate) fn shown_key(command: &Command, overrides: &Overrides) -> Option<String> {
-    keys_of(command, overrides).first().map(|k| display(k))
+pub(crate) fn shown_key(command: &Command, overrides: &Overrides, cx: &App) -> Option<String> {
+    keys_of(command, overrides).first().map(|k| display(k, cx))
 }
 
-/// `ctrl-shift-p` as `Ctrl+Shift+P`.
-pub(crate) fn display(chord: &str) -> String {
+/// `ctrl-shift-p` as `Ctrl+Shift+P`. A key Windows reports as the shifted symbol (`ctrl-_`, which
+/// is what recording Ctrl+Shift+- stores and what older settings hold) is shown as the keys
+/// pressed, `Ctrl+Shift+-`, using the current keyboard layout (#883).
+pub(crate) fn display(chord: &str, cx: &App) -> String {
+    let mapper = cx.keyboard_mapper();
+    display_with(chord, |key| {
+        KeybindingKeystroke::new_with_mapper(key, false, mapper.as_ref())
+    })
+}
+
+/// [`display`] with `map` standing for the keyboard layout.
+fn display_with(chord: &str, map: impl FnOnce(Keystroke) -> KeybindingKeystroke) -> String {
     let Ok(key) = Keystroke::parse_with_os(chord, OS) else {
         return chord.to_owned();
     };
+    // The layout turns `ctrl-_` into Ctrl+Shift with the key `-`, the way the keymap matches it.
+    let key = map(key);
     let mut out = String::new();
-    let m = key.modifiers;
+    let m = *key.modifiers();
     for (on, name) in [
         (m.control, "Ctrl+"),
         (m.alt, "Alt+"),
@@ -484,7 +558,7 @@ pub(crate) fn display(chord: &str) -> String {
             out.push_str(name);
         }
     }
-    let mut chars = key.key.chars();
+    let mut chars = key.key().chars();
     if let Some(first) = chars.next() {
         out.extend(first.to_uppercase());
         out.push_str(chars.as_str());
@@ -510,7 +584,8 @@ pub(crate) fn chord_of(key: &Keystroke) -> Option<String> {
 }
 
 /// Whether a recorded keystroke can be a shortcut: not a bare key that a text box would take as
-/// typing. Control, Alt or Win with a key, a function key, or Delete.
+/// typing. Control, Alt or Win with a key, a function key, or Delete or Backspace (#881 #891; text
+/// boxes bind both deeper, so they keep deleting).
 pub(crate) fn assignable(key: &Keystroke) -> bool {
     if key.is_modifier_key() {
         return false;
@@ -520,7 +595,24 @@ pub(crate) fn assignable(key: &Keystroke) -> bool {
         .key
         .strip_prefix('f')
         .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)));
-    m.control || m.alt || m.platform || function_key || key.key == "delete"
+    let deleting = key.key == "delete" || (key.key == "backspace" && !m.shift);
+    m.control || m.alt || m.platform || function_key || deleting
+}
+
+/// Whether `binding` is a list-only key (`Command::also`) that another command has been given in
+/// Settings: Backspace goes up in the list unless it was given to something else (#881 #891).
+fn shadowed_also(binding: &KeyBinding, overrides: &Overrides) -> bool {
+    let [key] = binding.keystrokes() else {
+        return false;
+    };
+    let chord = key.unparse(OS);
+    COMMANDS.iter().any(|c| {
+        c.also
+            .iter()
+            .any(|a| canonical(a).as_deref() == Some(chord.as_str()))
+            && binding.action().partial_eq(&*c.action())
+            && holder(&chord, c.id, overrides).is_some()
+    })
 }
 
 /// [`assignable`], and for a command that works in every program also a key the system can
@@ -637,7 +729,7 @@ fn rebuild(overrides: &Overrides, cx: &mut App) {
     let kept: Vec<KeyBinding> = map
         .borrow()
         .bindings()
-        .filter(|b| !changed.iter().any(|c| replaces(c, b)))
+        .filter(|b| !changed.iter().any(|c| replaces(c, b)) && !shadowed_also(b, overrides))
         .cloned()
         .collect();
     let mut bindings = Vec::new();
@@ -727,5 +819,89 @@ mod global_tests {
         assert!(!assignable_to(global, &key("shift-delete")));
         assert!(assignable_to(global, &key("ctrl-alt-f")));
         assert!(assignable_to(global, &key("win-space")));
+    }
+}
+
+/// #883: Shift with a symbol key is shown as the keys pressed, not as the symbol Windows reports.
+/// Windows only: GPUI makes a keystroke shown apart from the one pressed only there.
+#[cfg(all(test, windows))]
+mod shifted_symbol_tests {
+    use super::*;
+
+    /// The shifted symbols of a US keyboard's number and punctuation rows, and their keys.
+    const US_ROW: &[(&str, &str)] = &[
+        ("~", "`"),
+        ("!", "1"),
+        ("@", "2"),
+        ("#", "3"),
+        ("$", "4"),
+        ("%", "5"),
+        ("^", "6"),
+        ("&", "7"),
+        ("*", "8"),
+        ("(", "9"),
+        (")", "0"),
+        ("_", "-"),
+        ("+", "="),
+        ("{", "["),
+        ("}", "]"),
+        ("|", "\\"),
+        (":", ";"),
+        ("\"", "'"),
+        ("<", ","),
+        (">", "."),
+        ("?", "/"),
+    ];
+
+    /// What the Windows keyboard mapper does on a US layout: `ctrl-_` and `ctrl-shift--` both
+    /// become Control and Shift on the key `-`.
+    fn us_layout(mut key: Keystroke) -> KeybindingKeystroke {
+        let mut shown = key.modifiers;
+        if let Some((_, base)) = US_ROW.iter().find(|(symbol, _)| *symbol == key.key) {
+            shown.shift = true;
+            key.modifiers.shift = false;
+            return KeybindingKeystroke::new(key, shown, (*base).to_owned());
+        }
+        if key.modifiers.shift
+            && let Some((symbol, base)) = US_ROW.iter().find(|(_, base)| *base == key.key)
+        {
+            let base = (*base).to_owned();
+            (*symbol).clone_into(&mut key.key);
+            key.modifiers.shift = false;
+            return KeybindingKeystroke::new(key, shown, base);
+        }
+        KeybindingKeystroke::from_keystroke(key)
+    }
+
+    fn shown(chord: &str) -> String {
+        display_with(chord, us_layout)
+    }
+
+    #[test]
+    fn a_shifted_symbol_is_shown_as_the_keys_pressed() {
+        assert_eq!(shown("ctrl-_"), "Ctrl+Shift+-");
+        // The way a hand-written or default binding spells it.
+        assert_eq!(shown("ctrl-shift--"), "Ctrl+Shift+-");
+        for (symbol, base) in US_ROW {
+            assert_eq!(
+                shown(&format!("ctrl-{symbol}")),
+                format!("Ctrl+Shift+{base}")
+            );
+            assert_eq!(
+                shown(&format!("ctrl-alt-shift-{base}")),
+                format!("Ctrl+Alt+Shift+{base}")
+            );
+        }
+        assert_eq!(shown("ctrl-@"), "Ctrl+Shift+2");
+    }
+
+    #[test]
+    fn letters_and_plain_keys_are_unchanged() {
+        assert_eq!(shown("ctrl-shift-n"), "Ctrl+Shift+N");
+        assert_eq!(shown("ctrl-n"), "Ctrl+N");
+        assert_eq!(shown("alt-up"), "Alt+Up");
+        assert_eq!(shown("ctrl--"), "Ctrl+-");
+        assert_eq!(shown("ctrl-2"), "Ctrl+2");
+        assert_eq!(shown("f5"), "F5");
     }
 }

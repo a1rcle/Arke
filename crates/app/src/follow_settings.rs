@@ -1,6 +1,7 @@
 //! What the app keeps in step from its start: settings that reach outside Arke's windows
 //! (startup and Start menu shortcuts, taskbar pins, the jump list, File Explorer's takeover,
-//! Win+E, the update route, the language), drives coming and going, and file type names.
+//! Win+E, the update route, the language), drives coming and going, folders renamed outside
+//! Arke, and file type names.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::App;
 
 use crate::explorer::Services;
-use crate::open_request::{answer_taken_over, open_fresh};
+use crate::open_request::{answer_taken_over, note_open_by, open_fresh};
 use crate::{
     explorer, media, paths, platform, remote_shell, settings, theme, update, update_route,
     workspace,
@@ -28,11 +29,17 @@ pub(crate) fn follow_drive_removals(cx: &mut App, remotes: Arc<arke_remote::Remo
                     cx.update(|cx| workspace::leave_drive_everywhere(&drive, cx));
                 }
                 platform::DriveEvent::Changed => {
+                    // Unix: thumbnails go by mount point, read again.
+                    #[cfg(not(windows))]
+                    cx.update(media::MediaStore::mounts_changed);
                     cx.update(workspace::reload_places_everywhere);
                 }
                 platform::DriveEvent::Phones => {
                     let remotes = Arc::clone(&remotes);
                     cx.update(|cx| remote_shell::refresh_phones(remotes, cx));
+                }
+                platform::DriveEvent::Renamed { from, to } => {
+                    cx.update(|cx| workspace::follow_rename_everywhere(&from, &to, cx));
                 }
             }
         }
@@ -279,6 +286,9 @@ pub(crate) fn follow_win_e_hook(
     let services = services.clone();
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {
+            // Logged here rather than in the hook, which must answer Windows at once. Only this
+            // key is ever logged.
+            note_open_by("Win+E hook", "took Win+E");
             // Like starting Arke: where Settings › "New windows open to" says, last tabs
             // included (#73); in single window mode, a tab there.
             cx.update(|cx| open_fresh(cx, &services, Instant::now()));
@@ -286,7 +296,9 @@ pub(crate) fn follow_win_e_hook(
     })
     .detach();
     let hook: Rc<RefCell<Option<platform::takeover::KeyHook>>> = Rc::default();
-    let direct_launch = Rc::new(Cell::new(false));
+    // `None` until first read, so the first answer is logged as well as each change: a report
+    // then says which way Win+E was meant to go even where the hook never ran (#1384).
+    let direct_launch = Rc::new(Cell::new(None::<bool>));
     let apply = {
         let direct_launch = Rc::clone(&direct_launch);
         move |store: &settings::SettingsStore| {
@@ -295,10 +307,11 @@ pub(crate) fn follow_win_e_hook(
                 return;
             }
             let s = &store.settings;
-            let wanted = s.open_folders_in_arke
-                && s.win_e_opens_arke
-                && s.keep_running
-                && direct_launch.get();
+            let on = s.open_folders_in_arke && s.win_e_opens_arke && s.keep_running;
+            // The platform logs a File Explorer at Home or This PC with no hook running only
+            // while Win+E is to open Arke.
+            platform::takeover::set_key_wanted(on);
+            let wanted = on && direct_launch.get() == Some(true);
             let mut hook = hook.borrow_mut();
             if wanted && hook.is_none() {
                 *hook = platform::takeover::KeyHook::start(tx.clone());
@@ -316,13 +329,21 @@ pub(crate) fn follow_win_e_hook(
     let store = store.downgrade();
     cx.spawn(async move |cx| {
         loop {
-            let active = cx
+            let before = direct_launch.get();
+            let (active, details) = cx
                 .background_executor()
-                .spawn(async move { forced || platform::takeover::key_skips_handler() })
+                .spawn(async move {
+                    let active = forced || platform::takeover::key_skips_handler();
+                    // What the check read, only when its answer changes: a few registry reads.
+                    let details = (before != Some(active))
+                        .then(platform::takeover::key_skips_handler_details);
+                    (active, details)
+                })
                 .await;
-            if direct_launch.replace(active) != active {
+            direct_launch.set(Some(active));
+            if let Some(details) = details {
                 log::info!(
-                    "Win+E: Windows direct launch {}",
+                    "Win+E: Windows direct launch {} ({details})",
                     if active { "on" } else { "off" }
                 );
             }
@@ -416,12 +437,16 @@ pub(crate) fn follow_language_setting(store: &gpui::Entity<settings::SettingsSto
 pub(crate) fn start_type_names(cx: &mut App) {
     let (tx, rx) = flume::bounded::<()>(1);
     let notify = tx.clone();
+    let notify_handlers = tx.clone();
     arke_core::format::set_windows_language(platform::sys::system_display_locale());
     arke_core::format::start_type_names(platform::sys::registered_type_name, move || {
         let _ = tx.try_send(());
     });
     media::start_icon_probe(platform::sys::registered_default_icon, move || {
         let _ = notify.try_send(());
+    });
+    media::start_handler_probe(platform::sys::has_thumbnail_handler, move || {
+        let _ = notify_handlers.try_send(());
     });
     cx.spawn(async move |cx| {
         while rx.recv_async().await.is_ok() {

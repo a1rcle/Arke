@@ -203,11 +203,11 @@ mod tests {
     #[test]
     fn identical_trees_pass_and_count_their_bytes() {
         let t = Temp::new("same");
-        t.write(r"src\a.txt", b"hello");
-        t.write(r"src\sub\b.bin", &[7u8; 3000]);
-        t.write(r"dst\src\a.txt", b"hello");
-        t.write(r"dst\src\sub\b.bin", &[7u8; 3000]);
-        let (found, bytes) = check(&t.0.join("src"), &t.0.join(r"dst\src"));
+        t.write("src/a.txt", b"hello");
+        t.write("src/sub/b.bin", &[7u8; 3000]);
+        t.write("dst/src/a.txt", b"hello");
+        t.write("dst/src/sub/b.bin", &[7u8; 3000]);
+        let (found, bytes) = check(&t.0.join("src"), &t.0.join("dst/src"));
         assert_eq!(found, []);
         assert_eq!(bytes, 3005);
     }
@@ -215,26 +215,27 @@ mod tests {
     #[test]
     fn differences_missing_files_and_sizes_are_reported_by_relative_path() {
         let t = Temp::new("diff");
-        t.write(r"src\same.txt", b"abc");
-        t.write(r"src\changed.txt", b"abc");
-        t.write(r"src\short.txt", b"abcdef");
-        t.write(r"src\deep\gone.txt", b"x");
-        t.write(r"dst\src\same.txt", b"abc");
-        t.write(r"dst\src\changed.txt", b"abx");
-        t.write(r"dst\src\short.txt", b"abc");
-        std::fs::create_dir_all(t.0.join(r"dst\src\deep")).unwrap();
-        let (mut found, _) = check(&t.0.join("src"), &t.0.join(r"dst\src"));
+        t.write("src/same.txt", b"abc");
+        t.write("src/changed.txt", b"abc");
+        t.write("src/short.txt", b"abcdef");
+        t.write("src/deep/gone.txt", b"x");
+        t.write("dst/src/same.txt", b"abc");
+        t.write("dst/src/changed.txt", b"abx");
+        t.write("dst/src/short.txt", b"abc");
+        std::fs::create_dir_all(t.0.join("dst/src/deep")).unwrap();
+        let (mut found, _) = check(&t.0.join("src"), &t.0.join("dst/src"));
         found.sort_by(|a, b| a.path.cmp(&b.path));
         let summary: Vec<_> = found
             .iter()
-            .map(|m| (m.path.to_string_lossy().into_owned(), m.problem.clone()))
+            .map(|m| (m.path.clone(), m.problem.clone()))
             .collect();
+        let rel = |parts: &[&str]| parts.iter().collect::<PathBuf>();
         assert_eq!(
             summary,
             [
-                (r"src\changed.txt".to_owned(), Problem::Content),
-                (r"src\deep\gone.txt".to_owned(), Problem::Missing),
-                (r"src\short.txt".to_owned(), Problem::Size),
+                (rel(&["src", "changed.txt"]), Problem::Content),
+                (rel(&["src", "deep", "gone.txt"]), Problem::Missing),
+                (rel(&["src", "short.txt"]), Problem::Size),
             ]
         );
     }

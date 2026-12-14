@@ -1,0 +1,21 @@
+diff --git a/src/events.rs b/src/events.rs
+index 0bf395f1e1ceac46f60da6aac0aab5722a63d041..5720f2dae4ddb883c26555d86ce752b1e588ae96 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -453,6 +453,16 @@ impl WindowsWindowInner {
+                 .hovered_status_change
+                 .set(Some(callback));
+         }
++        // Tell the window too: Windows sends no move once the pointer is out, so what the pointer
++        // was resting on (a hover, a popup open for it) would stay as it was.
++        if let Some(mut func) = self.state.callbacks.input.take() {
++            let _ = func(PlatformInput::MouseExited(MouseExitEvent {
++                position: self.state.mouse_position.get(),
++                pressed_button: None,
++                modifiers: current_modifiers(),
++            }));
++            self.state.callbacks.input.set(Some(func));
++        }
+ 
+         Some(0)
+     }

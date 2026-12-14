@@ -17,6 +17,12 @@
 //! <!-- zh-CN -->
 //! 标签页可以拖动排序
 //! ```
+//!
+//! A change can be one of its version's highlights, a card at the top of What's new: the front
+//! matter gives its place (`highlight: 1` to `4`) and, optionally, its picture (`media: name`, the
+//! files `.changeset/media/<name>.webp` and `<name>-dark.webp`), and each language block starts
+//! with the card's title as a `# Title` line. The title is the card's only; the changelog keeps the text alone,
+//! plus a `### Highlights` section at the top of the version ([`section`]).
 
 use std::fmt::Write as _;
 
@@ -69,26 +75,49 @@ impl Bump {
     }
 }
 
+/// Front matter key of a highlight's place among its version's cards (`highlight: 1`).
+pub const HIGHLIGHT_KEY: &str = "highlight";
+/// Front matter key of a highlight's picture (`media: top-layout`).
+pub const MEDIA_KEY: &str = "media";
+/// The most highlights a version has.
+pub const MAX_HIGHLIGHTS: u8 = 4;
+
 /// One changeset: its bump and its text in each language it was written in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChangeText {
     /// How big the change is.
     pub bump: Bump,
+    /// Its place among the version's highlights (1 first), or `None` for an ordinary change.
+    pub highlight: Option<u8>,
+    /// The name of its picture (`.changeset/media/<name>.webp`, `<name>-dark.webp`), if any.
+    pub media: Option<String>,
     /// `(language, text)`, English first.
     texts: Vec<(String, String)>,
+    /// `(language, card title)`: the `# Title` lines.
+    titles: Vec<(String, String)>,
 }
 
 impl ChangeText {
     /// Reads `---\ndefault: minor\n---\ntext`; with several packages the largest bump wins.
+    /// `highlight` and `media` in the front matter aren't packages: they never bump a version.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
         let rest = text.strip_prefix("---\n")?;
         let (front, body) = rest.split_once("\n---")?;
-        let bump = front
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .filter_map(|(_, v)| Bump::parse(v))
-            .max()?;
+        let mut bump = None;
+        let mut highlight = None;
+        let mut media = None;
+        for (key, value) in front.lines().filter_map(|l| l.split_once(':')) {
+            // A `#` starts a comment, as in YAML.
+            let value = value.split('#').next().unwrap_or_default().trim();
+            let value = value.trim_matches(['"', '\'']);
+            match key.trim() {
+                HIGHLIGHT_KEY => highlight = value.parse::<u8>().ok(),
+                MEDIA_KEY => media = (!value.is_empty()).then(|| value.to_string()),
+                _ => bump = bump.max(Bump::parse(value)),
+            }
+        }
+        let bump = bump?;
         let mut texts: Vec<(String, String)> = vec![("en".into(), String::new())];
         for line in body.trim_start_matches('-').lines() {
             if let Some(lang) = marker(line) {
@@ -98,11 +127,43 @@ impl ChangeText {
                 text.push('\n');
             }
         }
-        for (_, text) in &mut texts {
-            *text = text.trim().to_string();
+        let mut titles = Vec::new();
+        for (lang, text) in &mut texts {
+            let trimmed = text.trim();
+            *text = match trimmed.strip_prefix("# ") {
+                Some(after_hash) => {
+                    let (title, rest) = after_hash.split_once('\n').unwrap_or((after_hash, ""));
+                    if !title.trim().is_empty() {
+                        titles.push((lang.clone(), title.trim().to_string()));
+                    }
+                    rest.trim().to_string()
+                }
+                None => trimmed.to_string(),
+            };
         }
         texts.retain(|(lang, text)| lang == "en" || !text.is_empty());
-        Some(Self { bump, texts })
+        Some(Self {
+            bump,
+            highlight,
+            media,
+            texts,
+            titles,
+        })
+    }
+
+    /// The card title in `lang`, or the English one when it wasn't translated; `None` without
+    /// any.
+    pub fn title(&self, lang: &str) -> Option<&str> {
+        self.titles
+            .iter()
+            .find(|(l, _)| l == lang)
+            .or_else(|| self.titles.iter().find(|(l, _)| l == "en"))
+            .map(|(_, t)| t.as_str())
+    }
+
+    /// Whether the card title was written in `lang`.
+    pub fn has_title(&self, lang: &str) -> bool {
+        self.titles.iter().any(|(l, _)| l == lang)
     }
 
     /// The text in `lang`, or the English one when it wasn't translated.
@@ -121,7 +182,25 @@ impl ChangeText {
 
     /// The changeset file's contents.
     pub fn to_file(bump: Bump, texts: &[(&str, &str)]) -> String {
-        let mut out = format!("---\ndefault: {}\n---\n", bump.name());
+        Self::to_file_highlighted(bump, None, None, texts)
+    }
+
+    /// The changeset file's contents for a change that may be one of the highlights, at place
+    /// `highlight`, with the picture named `media`.
+    pub fn to_file_highlighted(
+        bump: Bump,
+        highlight: Option<u8>,
+        media: Option<&str>,
+        texts: &[(&str, &str)],
+    ) -> String {
+        let mut out = format!("---\ndefault: {}\n", bump.name());
+        if let Some(place) = highlight {
+            let _ = writeln!(out, "{HIGHLIGHT_KEY}: {place}");
+        }
+        if let Some(media) = media {
+            let _ = writeln!(out, "{MEDIA_KEY}: {media}");
+        }
+        out.push_str("---\n");
         for (lang, text) in texts {
             if *lang != "en" {
                 let _ = write!(out, "\n<!-- {lang} -->");
@@ -166,9 +245,66 @@ pub fn changelog_header(lang: &str) -> &'static str {
     }
 }
 
-/// `changes` grouped by major, minor and patch, in `lang`.
+/// The heading of a version's highlights in `lang`.
+pub fn highlights_heading(lang: &str) -> &'static str {
+    match lang {
+        "zh-TW" => "重點",
+        "zh-CN" => "重点",
+        _ => "Highlights",
+    }
+}
+
+/// Whether `heading` is the highlights' heading, in any language (the GitHub release is English
+/// whatever language Arke shows).
+pub fn is_highlights_heading(heading: &str) -> bool {
+    LANGS
+        .iter()
+        .any(|l| highlights_heading(l) == heading.trim())
+}
+
+/// What goes between a highlight's title and its text in `lang`.
+fn title_separator(lang: &str) -> &'static str {
+    match lang {
+        "zh-TW" | "zh-CN" => "：",
+        _ => ": ",
+    }
+}
+
+/// A highlight's line in the changelog: `- **Title**: text`, wrapped lines indented, and its
+/// picture named at the end in a comment the web page doesn't show (`<!-- media: name -->`).
+fn highlight_line(change: &ChangeText, lang: &str) -> String {
+    let mut lines = change.text(lang).lines();
+    let first = lines.next().unwrap_or_default();
+    let mut out = match change.title(lang) {
+        Some(title) => format!("- **{title}**{}{first}", title_separator(lang)),
+        None => format!("- {first}"),
+    };
+    for line in lines {
+        let _ = write!(out, "\n  {line}");
+    }
+    if let Some(media) = &change.media {
+        let _ = write!(out, " <!-- {MEDIA_KEY}: {media} -->");
+    }
+    out.push('\n');
+    out
+}
+
+/// `changes` grouped by major, minor and patch, in `lang`, after the highlights (in their order)
+/// when there are any. A highlight is listed in its group too: the changelog stays complete
+/// without the cards.
 pub fn section(changes: &[&ChangeText], lang: &str) -> String {
     let mut out = String::new();
+    let mut highlights: Vec<&&ChangeText> =
+        changes.iter().filter(|c| c.highlight.is_some()).collect();
+    // Stable: two at the same place keep the order of their files.
+    highlights.sort_by_key(|c| c.highlight);
+    if !highlights.is_empty() {
+        let _ = write!(out, "### {}\n\n", highlights_heading(lang));
+        for c in highlights {
+            out.push_str(&highlight_line(c, lang));
+        }
+        out.push('\n');
+    }
     for bump in [Bump::Major, Bump::Minor, Bump::Patch] {
         let items: Vec<&&ChangeText> = changes.iter().filter(|c| c.bump == bump).collect();
         if items.is_empty() {
@@ -265,10 +401,139 @@ fn join(text: &mut String, line: &str) {
     text.push_str(line);
 }
 
-/// Markdown inline markup dropped for display: `**bold**`, `` `code` `` and `[text](url)`.
-pub fn plain(text: &str) -> String {
+/// One of a version's highlights, read back from its changelog line (see [`section`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    /// The card's title (empty when the line has none).
+    pub title: String,
+    /// What it says, as the change's own line in the changelog says it.
+    pub text: String,
+    /// The name of its picture, if it has one.
+    pub media: Option<String>,
+}
+
+/// `text` without its HTML comments (trimmed when it had any), and what each comment said.
+fn without_comments(text: &str) -> (String, Vec<&str>) {
+    if !text.contains("<!--") {
+        return (text.to_string(), Vec::new());
+    }
     let mut out = String::with_capacity(text.len());
+    let mut said = Vec::new();
     let mut rest = text;
+    while let Some(open) = rest.find("<!--") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 4..];
+        let Some(close) = after.find("-->") else {
+            // Not closed: not a comment.
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        said.push(after[..close].trim());
+        rest = &after[close + 3..];
+    }
+    out.push_str(rest);
+    (out.trim().to_string(), said)
+}
+
+/// A highlight's changelog item (`**Title**: text <!-- media: name -->`, the `- ` taken off).
+pub fn parse_highlight(item: &str) -> Highlight {
+    let (item, said) = without_comments(item);
+    let media = said
+        .iter()
+        .find_map(|c| c.strip_prefix(MEDIA_KEY)?.strip_prefix(':'))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    let item = item.trim();
+    if let Some(titled) = item.strip_prefix("**")
+        && let Some((title, text)) = titled.split_once("**")
+    {
+        return Highlight {
+            title: title.trim().to_string(),
+            text: text.trim_start_matches([':', '：']).trim().to_string(),
+            media,
+        };
+    }
+    Highlight {
+        title: String::new(),
+        text: item.to_string(),
+        media,
+    }
+}
+
+/// A version's notes taken apart for What's new: its highlights, in order, and the rest without
+/// the highlights' section.
+pub fn split_highlights(blocks: &[Block]) -> (Vec<Highlight>, Vec<Block>) {
+    let mut highlights = Vec::new();
+    let mut rest = Vec::new();
+    let mut inside = false;
+    for block in blocks {
+        match block {
+            Block::Heading(heading) => {
+                inside = is_highlights_heading(heading);
+                if !inside {
+                    rest.push(block.clone());
+                }
+            }
+            Block::Item(item) if inside => highlights.push(parse_highlight(item)),
+            Block::Text(_) if inside => {}
+            _ => rest.push(block.clone()),
+        }
+    }
+    (highlights, rest)
+}
+
+/// `rest` (see [`split_highlights`]) without the items a highlight already says, and without a
+/// heading whose items were all highlights: what What's new lists under the cards.
+pub fn without_highlighted(rest: &[Block], highlights: &[Highlight]) -> Vec<Block> {
+    /// Drops the group's heading when it had items and none is left.
+    fn close(out: &mut Vec<Block>, group: Option<(usize, bool, bool)>) {
+        if let Some((at, had, has)) = group
+            && had
+            && !has
+        {
+            out.remove(at);
+        }
+    }
+    let said = |item: &str| highlights.iter().any(|h| h.text == item.trim());
+    let mut out: Vec<Block> = Vec::new();
+    // Where the current heading is in `out`, and whether its group had items and still has.
+    let mut group: Option<(usize, bool, bool)> = None;
+    for block in rest {
+        match block {
+            Block::Heading(_) => {
+                close(&mut out, group.take());
+                group = Some((out.len(), false, false));
+                out.push(block.clone());
+            }
+            Block::Item(item) => {
+                let kept = !said(item);
+                if let Some((_, had, has)) = &mut group {
+                    *had = true;
+                    *has |= kept;
+                }
+                if kept {
+                    out.push(block.clone());
+                }
+            }
+            Block::Text(_) => {
+                if let Some((_, _, has)) = &mut group {
+                    *has = true;
+                }
+                out.push(block.clone());
+            }
+        }
+    }
+    close(&mut out, group);
+    out
+}
+
+/// Markdown inline markup dropped for display: `**bold**`, `` `code` `` and `[text](url)`, and
+/// HTML comments (a highlight's `<!-- media: name -->`).
+pub fn plain(text: &str) -> String {
+    let (text, _) = without_comments(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
     while let Some(open) = rest.find('[') {
         out.push_str(&rest[..open]);
         let after = &rest[open + 1..];
@@ -415,6 +680,193 @@ mod tests {
         assert_eq!(triple("x.y.z"), None);
     }
 
+    const HIGHLIGHTED: &str = "---\ndefault: minor\nhighlight: 2\nmedia: top-layout # beside it\n---\n\n# Top layouts\nChoose how the top of the window looks (#388)\n\n<!-- zh-TW -->\n# 三種頂部版面\n視窗頂部可以選三種排法 (#388)\n\n<!-- zh-CN -->\n# 三种顶部布局\n窗口顶部可以选三种排法 (#388)\n";
+
+    #[test]
+    fn highlight_keys_never_bump_the_version() {
+        let c = ChangeText::parse(HIGHLIGHTED).unwrap();
+        assert_eq!(c.bump, Bump::Minor);
+        assert_eq!(c.highlight, Some(2));
+        assert_eq!(c.media.as_deref(), Some("top-layout"));
+        let fix =
+            ChangeText::parse("---\ndefault: patch\nhighlight: 1\nmedia: major\n---\nA fix\n")
+                .unwrap();
+        assert_eq!(
+            fix.bump,
+            Bump::Patch,
+            "a picture named like a bump is still a picture"
+        );
+        assert_eq!(fix.media.as_deref(), Some("major"));
+        assert!(
+            ChangeText::parse("---\nhighlight: 1\nmedia: x\n---\nNo bump\n").is_none(),
+            "only a highlight's keys: no package to bump"
+        );
+        let plain = ChangeText::parse("---\ndefault: patch\n---\nA fix\n").unwrap();
+        assert_eq!((plain.highlight, plain.media), (None, None));
+    }
+
+    #[test]
+    fn card_titles_are_the_cards_only() {
+        let c = ChangeText::parse(HIGHLIGHTED).unwrap();
+        assert_eq!(c.title("en"), Some("Top layouts"));
+        assert_eq!(c.title("zh-TW"), Some("三種頂部版面"));
+        assert_eq!(
+            c.text("en"),
+            "Choose how the top of the window looks (#388)"
+        );
+        assert_eq!(c.text("zh-CN"), "窗口顶部可以选三种排法 (#388)");
+        assert!(c.has_title("zh-CN"));
+        let untitled = ChangeText::parse(
+            "---\ndefault: minor\nhighlight: 1\n---\nA thing\n<!-- zh-TW -->\n# 標題\n一件事\n",
+        )
+        .unwrap();
+        assert!(!untitled.has_title("en") && untitled.has_title("zh-TW"));
+        assert_eq!(untitled.text("zh-TW"), "一件事");
+        assert_eq!(
+            untitled.title("zh-CN"),
+            None,
+            "no English title to fall back on"
+        );
+        // A `#123` at the start is no title.
+        let issue = ChangeText::parse("---\ndefault: patch\n---\n#123 is fixed\n").unwrap();
+        assert_eq!(
+            (issue.title("en"), issue.text("en")),
+            (None, "#123 is fixed")
+        );
+        // Written by xtask and read again.
+        let file = ChangeText::to_file_highlighted(
+            Bump::Minor,
+            Some(1),
+            Some("cards"),
+            &[("en", "# Cards\nWhat's new has cards")],
+        );
+        let again = ChangeText::parse(&file).unwrap();
+        assert_eq!(
+            (
+                again.highlight,
+                again.media.as_deref(),
+                again.title("en"),
+                again.text("en")
+            ),
+            (
+                Some(1),
+                Some("cards"),
+                Some("Cards"),
+                "What's new has cards"
+            )
+        );
+    }
+
+    #[test]
+    fn highlights_lead_the_section_and_stay_in_their_group() {
+        let first = ChangeText::parse(
+            "---\ndefault: minor\nhighlight: 1\n---\n# Cards\nWhat's new has cards\nwrapped\n<!-- zh-TW -->\n# 卡片\n新功能頁有卡片\n",
+        )
+        .unwrap();
+        let second = ChangeText::parse(HIGHLIGHTED).unwrap();
+        let fix = ChangeText::parse("---\ndefault: patch\n---\nA fix").unwrap();
+        assert_eq!(
+            section(&[&fix, &second, &first], "en"),
+            "### Highlights\n\n- **Cards**: What's new has cards\n  wrapped\n- **Top layouts**: Choose how the top of the window looks (#388) <!-- media: top-layout -->\n\n### Features\n\n- Choose how the top of the window looks (#388)\n- What's new has cards\n  wrapped\n\n### Fixes\n\n- A fix"
+        );
+        assert!(section(&[&second], "zh-TW").starts_with(
+            "### 重點\n\n- **三種頂部版面**：視窗頂部可以選三種排法 (#388) <!-- media: top-layout -->\n"
+        ));
+        assert!(!section(&[&fix], "en").contains("Highlights"));
+    }
+
+    #[test]
+    fn the_highlights_read_back_from_a_changelog() {
+        let first = ChangeText::parse(
+            "---\ndefault: minor\nhighlight: 1\n---\n# Cards\nWhat's new has cards\nwrapped\n",
+        )
+        .unwrap();
+        let second = ChangeText::parse(HIGHLIGHTED).unwrap();
+        let fix = ChangeText::parse("---\ndefault: patch\n---\nA fix").unwrap();
+        let other = ChangeText::parse("---\ndefault: minor\n---\nAnother feature").unwrap();
+        let md = format!(
+            "# Changelog\n\n## 0.12.0 (2026-12-10)\n\n{}\n",
+            section(&[&fix, &second, &first, &other], "en")
+        );
+        let release = &parse_changelog(&md)[0];
+        let (highlights, rest) = split_highlights(&release.blocks);
+        assert_eq!(
+            highlights,
+            [
+                Highlight {
+                    title: "Cards".into(),
+                    text: "What's new has cards wrapped".into(),
+                    media: None,
+                },
+                Highlight {
+                    title: "Top layouts".into(),
+                    text: "Choose how the top of the window looks (#388)".into(),
+                    media: Some("top-layout".into()),
+                },
+            ]
+        );
+        // The rest is the changelog as before; under the cards, without what they say.
+        assert_eq!(rest[0], Block::Heading("Features".into()));
+        assert_eq!(rest.len(), 6);
+        assert_eq!(
+            without_highlighted(&rest, &highlights),
+            [
+                Block::Heading("Features".into()),
+                Block::Item("Another feature".into()),
+                Block::Heading("Fixes".into()),
+                Block::Item("A fix".into()),
+            ]
+        );
+        // A group that was all highlights goes with them.
+        let only = without_highlighted(
+            &[
+                Block::Heading("Features".into()),
+                Block::Item("What's new has cards wrapped".into()),
+                Block::Heading("Fixes".into()),
+                Block::Item("A fix".into()),
+            ],
+            &highlights,
+        );
+        assert_eq!(
+            only,
+            [Block::Heading("Fixes".into()), Block::Item("A fix".into())]
+        );
+        // Without highlights, nothing is taken.
+        let (none, same) = split_highlights(&rest);
+        assert!(none.is_empty());
+        assert_eq!(same, rest);
+    }
+
+    #[test]
+    fn a_highlight_line_without_a_title_or_picture_reads_as_text() {
+        assert_eq!(
+            parse_highlight("Just text"),
+            Highlight {
+                title: String::new(),
+                text: "Just text".into(),
+                media: None
+            }
+        );
+        assert_eq!(
+            parse_highlight("**標題**：說明 <!-- media: a-b -->"),
+            Highlight {
+                title: "標題".into(),
+                text: "說明".into(),
+                media: Some("a-b".into())
+            }
+        );
+        assert!(is_highlights_heading("重点") && !is_highlights_heading("Features"));
+    }
+
+    #[test]
+    fn comments_are_dropped_for_display() {
+        assert_eq!(
+            plain("**Top layouts**: Pick one (#388) <!-- media: top-layout -->"),
+            "Top layouts: Pick one (#388)"
+        );
+        assert_eq!(plain("a <!-- open"), "a <!-- open");
+    }
+
     /// The changelogs in the repo parse, every version is in all three, and the Chinese ones use
     /// their own headings.
     #[test]
@@ -440,9 +892,10 @@ mod tests {
                 for block in &b.blocks {
                     if let Block::Heading(h) = block {
                         assert!(
-                            [Bump::Major, Bump::Minor, Bump::Patch]
-                                .iter()
-                                .any(|k| k.heading(lang) == h),
+                            highlights_heading(lang) == h
+                                || [Bump::Major, Bump::Minor, Bump::Patch]
+                                    .iter()
+                                    .any(|k| k.heading(lang) == h),
                             "{lang} {}: heading {h}",
                             a.version
                         );

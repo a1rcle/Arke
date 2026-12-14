@@ -156,6 +156,23 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Asks for the password of `archive` as the active pane's extraction would.
+    #[cfg(test)]
+    pub(crate) fn ask_password_for_test(
+        &mut self,
+        archive: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.active_view().clone();
+        let ask = PasswordAsk {
+            archive,
+            here: false,
+            wrong: false,
+        };
+        self.ask_password(&view, &ask, window, cx);
+    }
+
     #[cfg(test)]
     pub(crate) fn archive_password_for_test(&self) -> Option<Entity<ArchivePasswordDialog>> {
         self.dialogs

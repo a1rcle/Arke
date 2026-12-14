@@ -116,6 +116,19 @@ pub fn translate_query(
         parts.push(clause);
     }
 
+    if !query.globs.is_empty() {
+        for glob in &query.globs {
+            let pat = glob.pattern();
+            if pat == "*" {
+                if parts.is_empty() && query.text.trim().is_empty() {
+                    parts.push(String::from("*"));
+                }
+            } else if !pat.is_empty() {
+                parts.push(format!("wfn:{pat}"));
+            }
+        }
+    }
+
     if options.skip_build_dirs {
         for dir in BUILD_DIRS {
             parts.push(format!("!\\{dir}\\"));
@@ -299,5 +312,19 @@ mod tests {
         assert!(translated.text.contains(r"!\.git\"));
         assert!(translated.text.contains(r#"!path:"C:\Temp\""#));
         assert!(translated.text.ends_with("Cargo.toml"));
+    }
+
+    #[test]
+    fn wildcards_translate_to_whole_filename_terms() {
+        let q = Query::parse("report* ??.txt", UTC8);
+        let translated = translate_query(&q, UTC8, &EverythingQueryOptions::default()).unwrap();
+        assert_eq!(translated.text, "wfn:report* wfn:??.txt");
+        assert!(translated.prefer_newest);
+
+        let all = Query::parse("*.*", UTC8);
+        let translated_all =
+            translate_query(&all, UTC8, &EverythingQueryOptions::default()).unwrap();
+        assert_eq!(translated_all.text, "*");
+        assert!(translated_all.prefer_newest);
     }
 }
