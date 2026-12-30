@@ -1,18 +1,19 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for icon sizes (`explorer/icons.rs`) and the Details view tree
 //! (`explorer/tree.rs`).
 
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, point, px};
 use std::sync::Arc;
 
+use super::kit::sep;
 use super::*;
 use crate::explorer::{IconSize, ViewMode};
 use crate::folder_views::FolderViewStore;
 use crate::media::MediaKey;
 use crate::settings::SettingsStore;
-
-fn sep(parts: &[&str]) -> String {
-    parts.join(&arke_core::tree::SEP.to_string())
-}
 
 fn icons_of(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> (ViewMode, IconSize) {
     view.update(cx, |v, _| (v.view_mode, v.icons.size))
@@ -93,12 +94,19 @@ fn icon_sizes_by_keys_and_ctrl_wheel(cx: &mut TestAppContext) {
     );
     ctrl_wheel(cx, &view, 1.);
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::LARGEST));
-    // Wheel down past small icons lands in Details, and up again comes back to small icons.
+    // Wheel down past small icons lands in List, then Details, and up again comes back through
+    // List to small icons (#2128).
     cx.simulate_keystrokes("ctrl-shift-3");
     ctrl_wheel(cx, &view, -2.);
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::SMALL));
     ctrl_wheel(cx, &view, -1.);
+    assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::List);
+    ctrl_wheel(cx, &view, -1.);
     assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::Details);
+    ctrl_wheel(cx, &view, -1.);
+    assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::Details);
+    ctrl_wheel(cx, &view, 1.);
+    assert_eq!(view.update(cx, |v, _| v.view_mode), ViewMode::List);
     ctrl_wheel(cx, &view, 1.);
     assert_eq!(icons_of(&view, cx), (ViewMode::Icons, IconSize::SMALL));
     // Touchpads send small precise amounts; they add up to a step.
@@ -175,7 +183,7 @@ fn touchpad_pinch_sizes_the_icons(cx: &mut TestAppContext) {
     pinch(cx, &view, Ended, 0.);
     let (mode, shrunk) = icons_of(&view, cx);
     assert!(
-        mode == ViewMode::Details || shrunk < grown,
+        mode != ViewMode::Icons || shrunk < grown,
         "pinching in shrinks them"
     );
 }
@@ -290,14 +298,46 @@ fn setup_tree(
 
 /// Clicks the chevron of the folder row `name`, where it is drawn.
 fn click_chevron(cx: &mut VisualTestContext, name: &str) {
+    click_by_chevron(cx, name, gpui::Point::default());
+}
+
+/// Clicks `off` the middle of the chevron of the folder row `name`.
+fn click_by_chevron(cx: &mut VisualTestContext, name: &str, off: gpui::Point<gpui::Pixels>) {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     let id: &'static str = Box::leak(format!("tree-chevron {name}").into_boxed_str());
     let chevron = cx
         .debug_bounds(id)
         .unwrap_or_else(|| panic!("{name}'s chevron should be drawn"));
-    cx.simulate_click(chevron.center(), Modifiers::none());
+    cx.simulate_click(chevron.center() + off, Modifiers::none());
     cx.run_until_parked();
+}
+
+/// A press beside a folder's chevron, anywhere in the row's height, is on the chevron too (#2739);
+/// on the folder's icon it selects the folder.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_chevron_is_pressed_over_its_rows_height(cx: &mut TestAppContext) {
+    use gpui::{point, px};
+    let (view, cx) = setup_tree(cx, tree_fs(), Arc::default());
+    let edge = view.update(cx, |v, _| v.row_height()) / 2. - px(2.);
+    let expanded = |v: &mut Explorer| view_names(v).len() == 5;
+    for off in [point(px(-12.), edge), point(px(10.), -edge)] {
+        click_by_chevron(cx, "alpha", off);
+        wait_until(cx, &view, "alpha listed", |v| view_names(v).len() == 5);
+        assert_eq!(view.update(cx, |v, _| selected_name(v)), None);
+        click_by_chevron(cx, "alpha", off);
+        assert!(!view.update(cx, |v, _| expanded(v)), "{off:?} collapses it");
+    }
+    click_by_chevron(cx, "alpha", point(px(20.), px(0.)));
+    assert!(
+        !view.update(cx, |v, _| expanded(v)),
+        "the icon expands nothing"
+    );
+    assert_eq!(
+        view.update(cx, |v, _| selected_name(v)).as_deref(),
+        Some("alpha")
+    );
 }
 
 /// → expands the cursor folder (listed off the UI thread), → again steps into it, ← goes back to
@@ -553,15 +593,9 @@ fn tree_rows_rename_and_setting_off(cx: &mut TestAppContext) {
     cx.simulate_input("renamed.txt");
     cx.simulate_keystrokes("enter");
     // The rename is handed to the shell asynchronously; slow CI runners need a moment.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while shell.ops().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "rename never reached the shell"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait(cx, "rename never reached the shell", |_| {
+        !shell.ops().is_empty()
+    });
     assert_eq!(
         shell.ops(),
         [FileOp::Rename {
@@ -777,15 +811,16 @@ fn tree_folder_menu_creates_inside_nested_folders(cx: &mut TestAppContext) {
     wait_until(cx, &view, "alpha listed", |v| view_names(v).len() == 5);
 
     // alpha\inner, collapsed: the group sits right under Open, as at the top of VS Code's menu,
-    // with "New file…" and "New folder…" in "New" (#190).
+    // with "New folder…" itself and "New file…" and it in "New" (#190).
     right_click(&view, cx, Some(1));
     let labels = menu_labels(&view, cx).unwrap();
     assert_eq!(
-        labels[..5],
+        labels[..6],
         [
             tr("menu.open"),
             tr("menu.open_in_new_tab"),
             "—".into(),
+            tr("menu.new_folder"),
             format!("{} ›", tr("menu.new")),
             tr("menu.search_in_folder"),
         ]
@@ -1058,6 +1093,33 @@ fn rename_box_shows_the_name_in_every_view(cx: &mut TestAppContext) {
     }
 }
 
+/// On the photo wall too, over a tile that cuts off everything else at its edge (#2773).
+#[gpui::test]
+fn the_rename_box_on_the_photo_wall_shows_a_long_name_whole(cx: &mut TestAppContext) {
+    let long = format!("{}.txt", "quarterly report draft ".repeat(5).trim_end());
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\w", vec![file(&long, 1), file("zz.txt", 1)]);
+    let (view, cx) = setup(cx, fs, Arc::default(), r"C:\w");
+    wait_until(cx, &view, "load", loaded(r"C:\w"));
+    view.update(cx, |v, cx| v.pick_view_mode(ViewMode::Photos, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("home f2");
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    let rows = view.update(cx, |v, cx| {
+        v.renaming
+            .as_ref()
+            .map_or(0, |r| r.input.read(cx).rows_drawn())
+    });
+    assert!(rows > 2, "a 118-character name on {rows} rows");
+    let tile = cx.debug_bounds("photo-0").expect("the tile");
+    let shown = cx.debug_bounds("rename-box").expect("the box");
+    assert!(shown.size.width >= tile.size.width - px(16.), "{shown:?}");
+    assert!(shown.bottom() > tile.bottom(), "{shown:?} in {tile:?}");
+}
+
 /// Under an icon the rename box shows a long name whole, on as many lines as it takes, and grows
 /// down as more is typed, up to its cap (then it scrolls inside), as in File Explorer (#982).
 /// Enter still commits, the whole name; Details keeps the box on one line.
@@ -1147,15 +1209,9 @@ fn the_rename_box_under_an_icon_wraps_and_grows(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input(&long.replace("draft", "final"));
     cx.simulate_keystrokes("enter");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while shell.ops().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "rename never reached the shell"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait(cx, "rename never reached the shell", |_| {
+        !shell.ops().is_empty()
+    });
     assert_eq!(
         shell.ops(),
         [FileOp::Rename {
@@ -1242,10 +1298,26 @@ fn expanding_a_folder_keeps_the_sections(cx: &mut TestAppContext) {
             })
             .collect::<Vec<_>>()
     });
-    // Folders (docs and its two items), A, B: no section for the nested "alpha" or "zeta".
-    assert_eq!(headers, [(0, 1, 3), (3, 1, 1), (4, 1, 1)]);
+    // A, B, D (docs and its two items): no section for the nested "alpha" or "zeta".
+    assert_eq!(headers, [(0, 1, 1), (1, 1, 1), (2, 1, 3)]);
     let rows = view.update(cx, |v, _| v.groups().map(|g| g.rows.len()));
     assert_eq!(rows, Some(8), "5 items plus 3 headers");
+}
+
+/// Groups by the sort's column, the folders in a group of their own before the letters.
+fn group_with_folders_first(cx: &mut gpui::VisualTestContext) {
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.update(
+                |st| {
+                    st.group_rows = true;
+                    st.group_folders_own = true;
+                },
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
 }
 
 /// Collapsing a group (#287): the header stays with its count, the items lose their rows, and the
@@ -1267,10 +1339,7 @@ fn collapsed_groups_hide_their_items(cx: &mut TestAppContext) {
     );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
     wait_until(cx, &view, "load", loaded(r"C:\g"));
-    cx.update(|_, cx| {
-        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.group_rows = true, cx));
-    });
-    cx.run_until_parked();
+    group_with_folders_first(cx);
     let rows =
         |cx: &mut gpui::VisualTestContext| view.update(cx, |v, _| v.groups().map(|g| g.rows.len()));
     let toggle = |cx: &mut gpui::VisualTestContext, label: &str| {
@@ -1386,10 +1455,7 @@ fn the_group_chevron_collapses_without_selecting(cx: &mut TestAppContext) {
     );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\g");
     wait_until(cx, &view, "load", loaded(r"C:\g"));
-    cx.update(|_, cx| {
-        SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.group_rows = true, cx));
-    });
-    cx.run_until_parked();
+    group_with_folders_first(cx);
     let rows =
         |cx: &mut gpui::VisualTestContext| view.update(cx, |v, _| v.groups().map(|g| g.rows.len()));
     assert_eq!(rows(cx), Some(6), "3 items plus 3 headers");

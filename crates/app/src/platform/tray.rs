@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The notification area icon of the resident Arke (Windows: `platform/src/windows/tray.rs`): what
 //! it can ask of Arke ([`TrayCommand`]) and the calls that show it and keep its menu current.
 
@@ -47,7 +51,6 @@ pub(crate) fn install() -> Option<flume::Receiver<TrayCommand>> {
 /// The menu's words in the current language; `update` is the version of an update found.
 #[cfg(windows)]
 fn labels(update: Option<&str>) -> super::windows::tray::Labels {
-    use rust_i18n::t;
     super::windows::tray::Labels {
         open: t!("tray.open").into_owned(),
         takeover: t!("tray.takeover").into_owned(),

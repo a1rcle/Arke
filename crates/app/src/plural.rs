@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Singular and plural forms for counted messages ("1 item", "2 items").
 //!
 //! A counted message has two locale keys, `<key>_one` and `<key>_other`. English needs both;
@@ -18,7 +22,7 @@ pub(crate) fn plural_key(key: &str, count: usize) -> String {
 macro_rules! tn {
     ($key:literal, $count:expr $(, $name:ident = $value:expr)* $(,)?) => {{
         let count: usize = $count;
-        rust_i18n::t!(
+        t!(
             crate::plural::plural_key($key, count),
             count = arke_core::format::format_count(count)
             $(, $name = $value)*

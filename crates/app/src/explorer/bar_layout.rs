@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The pane bar as the user arranged it (`layout.rs`): the navigation group at its start when it
 //! was moved here (#707), the menu each arrangeable button opens with a right click (Shift+F10 or
 //! the Menu key from the keyboard), and Shift+Alt with Left or Right moving the button the
@@ -10,7 +14,6 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, MouseButton, MouseDownEvent, Pixels, Point, Window, div,
     prelude::*,
 };
-use rust_i18n::t;
 
 use super::view::buttons::{ghost_button, ghost_button_signal};
 use super::{Explorer, ExplorerEvent, GoBack, GoForward, Refresh};
@@ -130,7 +133,7 @@ impl Explorer {
                             "back",
                             Icon::ArrowLeft,
                             can_back,
-                            t!("nav.back"),
+                            crate::commands::with_key(t!("nav.back"), "go_back", cx),
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.go_back(&GoBack, window, cx);
                             }),
@@ -143,7 +146,7 @@ impl Explorer {
                             "forward",
                             Icon::ArrowRight,
                             can_forward,
-                            t!("nav.forward"),
+                            crate::commands::with_key(t!("nav.forward"), "go_forward", cx),
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.go_forward(&GoForward, window, cx);
                             }),
@@ -156,7 +159,7 @@ impl Explorer {
                             Icon::Refresh,
                             self.refresh_tinted(),
                             can_refresh,
-                            t!("nav.refresh"),
+                            crate::commands::with_key(t!("nav.refresh"), "refresh", cx),
                             cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.refresh(&Refresh, window, cx);
                             }),

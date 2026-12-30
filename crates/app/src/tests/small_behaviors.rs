@@ -1,22 +1,15 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for three small behaviors: closing the last tab (#253, #255), point to select in
 //! single-click mode (#46) and Home following Windows' "Show recently used files" (#92).
 
 use gpui::{Modifiers, MouseButton, point, px};
 
+use super::kit::single_click;
 use super::*;
 use crate::settings::{LastTabAction, Settings, SettingsStore};
-
-fn single_click(on: bool, cx: &TestAppContext) {
-    cx.update(|cx| {
-        crate::prefs::apply(
-            &Settings {
-                single_click: on,
-                ..Settings::default()
-            },
-            cx,
-        );
-    });
-}
 
 /// Single-click mode with pointing not selecting (#46: Windows 11's File Explorer).
 fn single_click_without_pointing(cx: &TestAppContext) {
@@ -52,7 +45,7 @@ fn closing_the_last_tab_can_open_home(cx: &mut TestAppContext) {
     assert_eq!(tab_names(cx).len(), 1);
     assert_eq!(
         shown_page(cx),
-        Some(rust_i18n::t!("home.title").into_owned()),
+        Some(t!("home.title").into_owned()),
         "the tab shows Home"
     );
     // Closing it again while Home shows leaves it be.
@@ -116,6 +109,48 @@ fn resting_on_an_item_selects_it_in_single_click_mode(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(over(0.), None, Modifiers::none());
     rest(cx);
     assert_eq!(selected(cx), ["c.txt"]);
+    single_click(false, cx);
+}
+
+/// #1949: resting the pointer on one of several selected items keeps all of them, so they can be
+/// dragged together; resting on an unselected item still selects only it.
+#[gpui::test]
+fn resting_on_a_selected_item_keeps_the_selection(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\o",
+        vec![
+            file("a.txt", 1),
+            file("b.txt", 1),
+            file("c.txt", 1),
+            file("d.txt", 1),
+        ],
+    );
+    let (view, cx) = setup(cx, fs, Arc::new(FakeShell::default()), r"C:\o");
+    wait_until(cx, &view, "load", loaded(r"C:\o"));
+    cx.run_until_parked();
+    single_click(true, cx);
+    let (bounds, row) = view.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let over = |n: f32| point(bounds.left() + px(60.), bounds.top() + row * (n + 0.5));
+    let rest = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    let selected = |cx: &mut VisualTestContext| view.update(cx, |v, _| selected_names(v));
+
+    view.update(cx, |v, cx| {
+        v.selection
+            .select_names(["a.txt".into(), "b.txt".into(), "c.txt".into()]);
+        cx.notify();
+    });
+    cx.simulate_mouse_move(over(1.), None, Modifiers::none());
+    rest(cx);
+    assert_eq!(selected(cx), ["a.txt", "b.txt", "c.txt"]);
+
+    // An unselected item still takes the selection.
+    cx.simulate_mouse_move(over(3.), None, Modifiers::none());
+    rest(cx);
+    assert_eq!(selected(cx), ["d.txt"]);
     single_click(false, cx);
 }
 

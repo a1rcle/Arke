@@ -5,6 +5,8 @@
 <p align="center"><b>フリーズしない Windows 用ファイル マネージャー。</b><br>
 GPU レンダリング、Rust 製、小さな exe 1 つ。</p>
 
+<p align="center"><a href="https://arke.page/ja"><b>arke.page</b></a> · <a href="https://arke.page/ja/docs">ヘルプ</a></p>
+
 <p align="center">
   <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=version&color=c2410c" alt="最新リリース"></a>
   <a href="https://github.com/Koimsurai/Arke/stargazers"><img src="https://img.shields.io/github/stars/Koimsurai/Arke?style=flat&label=stars&color=c2410c" alt="GitHub のスター数"></a>
@@ -34,20 +36,20 @@ GPU レンダリング、Rust 製、小さな exe 1 つ。</p>
 | **インストーラー** | [arke-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-setup.exe) | [arke-arm64-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64-setup.exe) |
 | **ポータブル版** | [arke.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke.exe) | [arke-arm64.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64.exe) |
 
-どちらか迷ったら、ほとんどの PC は x64 です。
+どちらか迷ったら、ほとんどの PC は x64 です。Windows 10 バージョン 1809、Windows Server 2019 以降が必要です。
 
 [すべてのリリース](https://github.com/Koimsurai/Arke/releases) · [Scoop](#インストール) · [Linux プレビュー版](#linux-プレビュー版)
 
 </div>
 
 > [!IMPORTANT]
-> Arke を公開しているのは [GitHub Releases](https://github.com/Koimsurai/Arke/releases) と [Scoop bucket](https://github.com/Koimsurai/scoop-bucket)、ミラーの [SourceForge](https://sourceforge.net/projects/arke/) だけです。ほかのダウンロードサイトは私が運営しているものではなく、そこにあるファイルは公式リリースと一致しません。`arke-explorer.com` と `github.com/arke-file-explorer` は[マルウェアを配布しています](https://github.com/Koimsurai/Arke/issues/1034)。各リリースには確認用の SHA-256 チェックサムがあります。また、公式の Arke が初回起動時に管理者権限を求めることはありません。
+> Arke を公開しているのは [GitHub Releases](https://github.com/Koimsurai/Arke/releases) と [Scoop bucket](https://github.com/Koimsurai/scoop-bucket)、ミラーの [SourceForge](https://sourceforge.net/projects/arke/) だけです。[arke.page](https://arke.page/ja) は公式サイトで、ダウンロード ボタンのリンク先も同じ GitHub のリリースです。それ以外のサイトは私が運営しているものではなく、そこにあるファイルは公式リリースと一致しません。`arke-explorer.com` と `github.com/arke-file-explorer` は[マルウェアを配布しています](https://github.com/Koimsurai/Arke/issues/1034)。各リリースには確認用の SHA-256 チェックサムがあります。また、公式の Arke が初回起動時に管理者権限を求めることはありません。
 
 <table align="center">
   <tr>
-    <td align="center" width="25%"><h3>0.2 秒</h3>2 万個のファイルをごみ箱へ<br><sub>エクスプローラー：47 秒</sub></td>
-    <td align="center" width="25%"><h3>0.7 秒</h3>10 万個のファイルがあるフォルダーを開く<br><sub>エクスプローラー：2〜3 秒</sub></td>
-    <td align="center" width="25%"><h3>10 秒</h3>400 万個のファイルがあるディスクのインデックス作成<br><sub>Everything：21 秒</sub></td>
+    <td align="center" width="25%"><h3>22 秒</h3>2 万個の小さなファイルをコピー<br><sub>エクスプローラー：3 分半</sub></td>
+    <td align="center" width="25%"><h3>0.2 秒</h3>2 万個のファイルがあるフォルダーをごみ箱へ<br><sub>エクスプローラー：22 秒</sub></td>
+    <td align="center" width="25%"><h3>3 秒</h3>C: のどこにあるファイルでも見つける<br><sub>エクスプローラー：90 秒たっても見つからず</sub></td>
     <td align="center" width="25%"><h3>0</h3>テレメトリ、アカウント、<br>広告なし<br><sub>無料でオープンソース</sub></td>
   </tr>
 </table>
@@ -55,8 +57,9 @@ GPU レンダリング、Rust 製、小さな exe 1 つ。</p>
 ## Arke を選ぶ理由
 
 - **常に軽快に動きます。** 一覧表示、並べ替え、サムネイル、検索、ファイル操作はすべて UI スレッドの外で実行されます。応答のないネットワーク共有や 100,000 個のファイルがあるフォルダーがあっても、スクロールも入力もタブの切り替えも止まりません。
+- **ファイル操作も速いです。** コピーは複数のファイルを同時に処理し、フォルダーはファイルがいくつあっても丸ごと 1 回でごみ箱へ移動します。
 - **何でも一瞬で見つかります。** Arke はローカル ドライブのファイル名インデックスを保持していて、開いた時点で最新です。
-- **たくさんのフォルダーを同時に扱う作業向けです。** タブは縦型のサイドバーに並び、ワークスペースとして保存できます。2 つのペインは同期して閲覧したり、内容を比較したりできます。
+- **たくさんのフォルダーを同時に扱う作業向けです。** タブは縦型のサイドバーに並び、ワークスペースはワンクリックで切り替えられます。2 つのフォルダーを左右に並べることもできます。
 - **システムに対して安全です。** こちらから求めない限り、Windows の設定は何も変わりません（[変更される内容と元に戻す方法](docs/system-changes.md)、英語）。他のプログラムのシェル拡張は別プロセスで実行されるため、不具合のある拡張で Arke が落ちることはありません。
 
 Arke が役に立ったら、GitHub で ⭐ を付けていただけると、ほかの人が見つけやすくなります。
@@ -69,19 +72,27 @@ Arke が役に立ったら、GitHub で ⭐ を付けていただけると、ほ
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/photos-dark.webp"><img src=".github/assets/photos.webp" alt="写真表示をスクロールしている様子。横に月と年が表示されている"></picture><br><b>写真表示</b><br>写真を元の縦横比のまま、切り抜かずに並べ、横に月と年を表示します。</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="2 つのペインに分割したタブ。左は詳細表示、右はアイコン表示"></picture><br><b>分割表示</b><br>1 つのタブに 2 つのペインを置き、同期して閲覧したり、内容を比較したりできます。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="左右に並べた 2 つのフォルダー。左は詳細表示、右はアイコン表示"></picture><br><b>分割表示</b><br>2 つのフォルダーを左右に並べ、同期して閲覧したり、内容を比較したりできます。タブを上部に置くと、左右それぞれが自分のタブを持ちます。</td>
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/quick-look-dark.webp"><img src=".github/assets/quick-look.webp" alt="Markdown ファイルを表示しているクイックルック"></picture><br><b>クイックルック</b><br>スペース キーで、画像、カメラの RAW ファイル、PDF、Office、Markdown、コード、アーカイブ、動画、音声をプレビューできます。</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Arke のコンテキスト メニュー"></picture><br><b>高速なコンテキスト メニュー</b><br>Arke 独自のメニューで、Windows の完全なメニューもワンクリックで開けます。</td>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="ライトとダークのテーマとアクセント カラーの設定"></picture><br><b>好みの配色</b><br>ライト、ダーク、ダーク グレーのテーマ、アクセント カラー、背景の色合いや画像。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/tags-dark.webp"><img src=".github/assets/tags.webp" alt="タグにポインターを合わせると、そのタグが付いたファイルが目立つ様子"></picture><br><b>タグ</b><br>ファイルやフォルダーに、ドラッグまたはメニューからいくつでも付けられます。タグにポインターを合わせると、そのタグが付いた項目がわかります。タグで検索することもできます。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/search-dark.webp"><img src=".github/assets/search.webp" alt="名前の入力中に PC 全体の結果が表示されている様子"></picture><br><b>検索</b><br>入力に合わせて、フォルダーまたは PC 全体を検索します。種類、サイズ、日付でのフィルターや、ファイルの中身の検索にも対応します（<a href="docs/search.md">検索構文</a>、英語）。</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/shelf-dark.webp"><img src=".github/assets/shelf.webp" alt="シェルフの 2 つのファイルを、開いているフォルダーにコピーしている様子"></picture><br><b>シェルフ</b><br>あちこちのフォルダーからファイルを集めて、移動先でまとめて置けます。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/workspaces-dark.webp"><img src=".github/assets/workspaces.webp" alt="サイドバーの下部でワークスペースを切り替えている様子"></picture><br><b>ワークスペース</b><br>タブの組をアイコン 1 つに保存。クリックで別の組に切り替わります。</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Arke のコンテキスト メニュー"></picture><br><b>高速なコンテキスト メニュー</b><br>項目を好きな順に並べ、自分のプログラムやスクリプトも追加できます。Windows の完全なメニューもワンクリックで開けます。</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="ライトとダークのテーマとアクセント カラーの設定"></picture><br><b>好みの配色</b><br>ライト、ダーク、ダーク グレー、純黒のテーマ、アクセント カラー、背景の色合いや画像。</td>
   </tr>
 </table>
 
-- **検索**：入力に合わせて、フォルダーまたは PC 全体を検索します。種類、サイズ、日付でのフィルターや、ファイルの中身の検索にも対応します（[検索構文](docs/search.md)、英語）。
+- **サイドバー**：グループに分けられるお気に入り。タブはここか、ウィンドウの上部に置けます。
 - **表示**：詳細、一覧、アイコン、カラム、写真。フォルダーごとに表示、並べ替え、グループ化、列を覚えます。
-- **ファイル**：1 つずつ一時停止できるジョブ、元に戻すとやり直し、一括名前変更、ファイルを集めておくシェルフ。
-- **場所**：オフライン時にすぐ失敗し、多数の小さなファイルを同時に転送するネットワーク共有、OneDrive の状態、スマートフォン、SFTP と WebDAV（試験的）、zip、7z、tar、RAR のアーカイブ。
+- **ファイル**：1 つずつ一時停止できるジョブ、元に戻すとやり直し、一括名前変更。
+- **場所**：オフライン時にすぐ失敗し、多数の小さなファイルを同時に転送するネットワーク共有、OneDrive の状態、スマートフォン、SFTP、WebDAV、FTP（試験的）、zip、7z、tar、RAR のアーカイブ。
 - **Windows**：エクスプローラーの代わりにフォルダーを開く設定（オプション）。ランチャーやスクリプトとも連携できます（[連携](docs/integration.md)、英語）。
 - **キーボードとスクリーン リーダー**：すべての操作をキーボードで行え、ショートカットはすべて変更できます（[キーボード ガイド](docs/keyboard.md)、英語）。スクリーン リーダーにも対応しています（NVDA で確認済み）。
 
@@ -89,23 +100,33 @@ Arke が役に立ったら、GitHub で ⭐ を付けていただけると、ほ
 
 ## パフォーマンス
 
-<p align="center"><img src=".github/assets/responsive.gif" alt="Arke が 100,000 個のファイルがあるフォルダーを開き、スクロール、並べ替え、絞り込みを同時に行い、閲覧を続けたままオフラインのサーバーを 1 秒以内に報告する様子（実時間）"></p>
+<p align="center"><img src=".github/assets/responsive.gif" alt="100,000 個のファイルがあるフォルダーでの Arke：一覧を表示している最中にスクロール、並べ替えの反転、検索を開き、その後、閲覧を続けたままオフラインのサーバーを報告する様子（実時間）"></p>
 
-<table>
-  <tr>
-    <td width="50%" valign="top"><img src=".github/assets/search-compare.gif" alt="C: 全体から 1 つのファイルを、エクスプローラー、Files、Arke で検索する様子（3 倍速。タイマーは実時間の秒数）"><br>C: にある 1 つのファイルを、エクスプローラー、Files、Arke で探す</td>
-    <td width="50%" valign="top"><img src=".github/assets/delete-compare.gif" alt="20,000 個のファイル (2.48 GB) が入った同じフォルダーをごみ箱に移動：Arke は 0.2 秒、エクスプローラーは 47.3 秒。その後ごみ箱から復元（5 倍速。タイマーは実時間の秒数）"><br>20,000 個のファイルを Arke とエクスプローラーでごみ箱へ</td>
-  </tr>
-</table>
+同じ PC、同じファイルで並べて比較し、キーを押した時点から計測しています（タイマーは実時間の秒数）。
 
-| | Arke | 比較対象 |
+<p align="center"><img src=".github/assets/copy-compare.gif" alt="20,011 個のファイル (154 MB) があるフォルダーを別のフォルダーにコピー：Arke は 22.2 秒、エクスプローラーは 208.1 秒（8 倍速。タイマーは実時間の秒数）"><br><sub>20,011 個のファイル (154 MB) を別のフォルダーにコピー · 8 倍速</sub></p>
+
+<p align="center"><img src=".github/assets/delete-compare.gif" alt="20,011 個のファイルがあるフォルダーをごみ箱に移動：Arke は 0.2 秒、エクスプローラーは 22.0 秒（2 倍速。タイマーは実時間の秒数）"><br><sub>そのフォルダーをごみ箱に移動 · 2 倍速</sub></p>
+
+<p align="center"><img src=".github/assets/search-compare.gif" alt="Windows Search がインデックス化するフォルダーの外で、C: 全体から mintty.exe を検索：Arke は 3.4 秒で見つけ、エクスプローラーは 90 秒たっても結果なし（6 倍速。タイマーは実時間の秒数）"><br><sub>C: のどこかにある 1 つのファイルを探す · 6 倍速</sub></p>
+
+| | Arke 0.14 | 比較対象 |
 | --- | --- | --- |
-| ディスク全体のインデックスをゼロから作成（約 400 万個のファイル） | 約 10 秒、完了後のメモリは約 130 MB | Everything 1.4.1：21 秒、約 400 MB |
-| C: のどこかにある 1 つのファイルを探す | 入力に合わせて結果が表示される | Files 4.3：約 26 秒 · エクスプローラー：30 秒後も結果なし* |
-| 100,000 個のファイルがあるフォルダーを開く | 約 0.7 秒、128 MB | File Pilot 0.8.5：1.0〜1.4 秒、563 MB · エクスプローラー：2〜3 秒 |
-| 20,000 個のファイル (2.48 GB) をごみ箱に移動 | 0.2 秒 | エクスプローラー：47.3 秒 |
+| 20,011 個のファイル (154 MB) を別のフォルダーにコピー | 22.2 秒 | エクスプローラー：208.1 秒 |
+| 20,011 個のファイルがあるフォルダーをごみ箱に移動 | 0.2 秒 | エクスプローラー：22.0 秒 |
+| 20,011 個のファイルがあるフォルダーを完全に削除（Shift+Delete） | 9.1 秒 | エクスプローラー：35.3 秒 |
+| 20,000 個のファイルを同じドライブ内の別のフォルダーに移動 | 33.6 秒 | エクスプローラー：82.1 秒 |
+| ZIP から 10,019 個のファイルを展開 | 7.7 秒 | エクスプローラー：120.2 秒 |
+| 2,050 個の小さなファイルをネットワーク共有にコピー‡ | 21.8 秒 | エクスプローラー：85.5 秒 |
+| 1 GB のテキスト ログをネットワーク共有にコピー‡ | 15.8 秒 | エクスプローラー：46.0 秒 |
+| C: のどこかにある 1 つのファイルを探す\* | 3.4 秒 | エクスプローラー：90 秒たっても結果なし |
+| 1,000,000 個のファイルがあるフォルダーを開く† | 2.5 秒、319 MB | File Pilot 0.8.5：3.1 秒、667 MB · エクスプローラー：5.7 秒 |
+| ReFS ドライブ（130 万項目）のインデックスをゼロから作成 | 10.2 秒 | Everything 1.4.1：118 秒 |
 
-\* Windows Search がインデックス化するフォルダーの外での結果です。対象のフォルダー内であれば、エクスプローラーははるかに速く見つけます。
+すべて、会社管理のウイルス対策ソフトが入った 1 台の PC で測定しています。このソフトはどのプログラムも遅くします。Microsoft Defender だけの場合は差が小さくなります：[別の PC での結果](docs/benchmarks.md#with-microsoft-defender-alone)（英語）。<br>
+\* Windows Search がインデックス化するフォルダーの外での結果です。対象のフォルダー内であれば、エクスプローラーははるかに速く見つけます。<br>
+† 起動のたびに、ウイルス対策ソフトが確認している間、Arke のウィンドウが表示されるまで 2〜4 秒かかりました。ウィンドウが表示されてから一覧がすべて表示されるまで：Arke 0.3 秒、File Pilot 2.7 秒、エクスプローラー 5.3 秒。<br>
+‡ ノート PC から Wi-Fi（約 20 MB/s）で Windows の共有フォルダーに接続した結果です。Arke は複数のファイルを同時にコピーし、SMB 圧縮を要求するため、テキストで最も効果が出ます。すでに圧縮されているファイルでは効果が小さくなります。<br>
 [測定方法](docs/benchmarks.md)（英語）
 
 ## インストール
@@ -122,7 +143,7 @@ scoop bucket add arke https://github.com/Koimsurai/scoop-bucket
 scoop install arke/arke
 ```
 
-Arke は新しいバージョンを GitHub で約 1 時間ごとに確認し、自身の鍵で署名されたファイルだけをインストールします。exe は Windows 向けにコード署名されていないため、初回は SmartScreen が確認を求めることがあります。
+Arke は新しいバージョンを GitHub で約 1 時間ごとに確認し、自身の鍵で署名されたファイルだけをインストールします。exe は Windows 向けにコード署名されていないため、初回は SmartScreen が確認を求めることがあります（[手順](https://arke.page/ja/docs)）。
 
 ### Linux プレビュー版
 
@@ -182,7 +203,7 @@ Linux は[プレビュー版](#linux-プレビュー版)があります。macOS 
 
 ## フィードバック
 
-**設定 › バージョン情報と更新 › 問題を報告** を使うと、バージョン、主な設定、最新のログ行が入力された issue が作成されます。アカウント名、コンピューター名、サーバー名、ファイル名は取り除かれます。Arke のインストール方法 (フォルダー名は伏せます) とメモリ使用量、Windows セキュリティに表示されるウイルス対策製品とそのオン/オフ、ウイルス対策のファイル システム フィルター、各ドライブの種類、ファイル システム、Dev Drive かどうか、BitLocker のロック状態、空き容量 (ラベルは伏せます) も含まれます。送信前に内容をそのまま確認できます。Arke が起動しない場合、ログは `%LOCALAPPDATA%\Arke\arke.log` にあります。アイデアや表現の修正も [issue](https://github.com/Koimsurai/Arke/issues) で歓迎します。
+**設定 › バージョン情報と更新 › 問題を報告** を使うと、バージョン、主な設定、最新のログ行が入力された issue が作成されます。アカウント名、コンピューター名、サーバー名、ファイル名は取り除かれます。Arke のインストール方法 (フォルダー名は伏せます) とメモリ使用量、Windows セキュリティに表示されるウイルス対策製品とそのオン/オフ、ウイルス対策のファイル システム フィルター、各ドライブの種類、ファイル システム、Dev Drive かどうか、BitLocker のロック状態、空き容量 (ラベルは伏せます) も含まれます。送信前に内容をそのまま確認できます。Arke が起動しない場合、ログは `%LOCALAPPDATA%\Arke\arke.log` (Linux では `~/.local/state/arke/arke.log`) にあります。アイデアや表現の修正も [issue](https://github.com/Koimsurai/Arke/issues) で歓迎します。
 
 ## Arke を支援する
 
@@ -199,10 +220,17 @@ cargo nextest run --workspace  # tests
 
 規約とリリース手順は [CONTRIBUTING.md](CONTRIBUTING.md)、コードの構成は [docs/architecture.md](docs/architecture.md) にあります（どちらも英語）。
 
-## コード署名ポリシー
+## コード署名ポリシー（Code signing policy）
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/)（SignPath.io による無償のコード署名、証明書は SignPath Foundation が発行）。コミット、レビュー、承認：[Koimsurai](https://github.com/Koimsurai)。署名されるのは、このリポジトリの GitHub Actions のリリースワークフローがタグ付きコミットからビルドした exe だけで、各リリースは署名前に手作業で承認されます。
+Arke は SignPath Foundation にコード署名を申請中です。リリースにはまだ署名がありません。
+
+承認後：Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
+[SignPath Foundation](https://signpath.org/)（SignPath.io による無償のコード署名、証明書は SignPath Foundation が発行）。
+
+- コミットとレビュー：[Koimsurai](https://github.com/Koimsurai)
+- 承認：[Koimsurai](https://github.com/Koimsurai)
+
+承認後に署名されるのは、このリポジトリの GitHub Actions のリリースワークフローがタグ付きコミットからビルドした exe だけで、各リリースは署名前に私が手作業で承認します。
 
 ## プライバシー
 
@@ -230,5 +258,7 @@ Arke（アルケー）は、ギリシャ神話の虹の女神で神々の使者�
 ## ライセンス
 
 [AGPL-3.0](LICENSE)。サードパーティの通知は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に、依存関係のライセンス全文は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。
+
+Arke はフォークして変更できます。変更版を公開する場合は、著作権表示を残し、変更版であることを明記し、独自の名前とロゴを付けてください。詳しくは [NOTICE](NOTICE) と [TRADEMARK.md](TRADEMARK.md) をご覧ください。
 
 Copyright © 2026 Koimsurai ([NOTICE](NOTICE))

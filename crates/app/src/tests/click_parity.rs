@@ -1,23 +1,15 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for how a quick run of clicks counts (#425): GPUI keeps counting 3, 4, 5... while
 //! the clicks stay close in time and place, but only the even ones are double-clicks on Windows.
 
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, point, px};
 
+use super::kit::single_click;
 use super::*;
 use crate::press_guard::is_double_click;
-use crate::settings::Settings;
-
-fn single_click(on: bool, cx: &TestAppContext) {
-    cx.update(|cx| {
-        crate::prefs::apply(
-            &Settings {
-                single_click: on,
-                ..Settings::default()
-            },
-            cx,
-        );
-    });
-}
 
 /// One press and release of the left button with this click count.
 fn click(cx: &mut VisualTestContext, at: Point<Pixels>, modifiers: Modifiers, click_count: usize) {

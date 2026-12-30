@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! "Continue as administrator" for a permanent delete on the Recycle Bin page (#1218, as #586 does
 //! for the folders' operations). Some items in the bin are only an administrator's to remove: a
 //! folder deleted from another account's bin, such as `SYSTEM`'s `S-1-5-18`, keeps its owner's
@@ -13,11 +17,9 @@ use std::sync::atomic::Ordering;
 use arke_core::failure::FailReason;
 use arke_core::path::{key, key_within};
 use gpui::{AnyElement, ClickEvent, Context, SharedString, div, prelude::*};
-use rust_i18n::t;
 
 use super::{Job, PURGE_VERB, RecycleBin, RecycleEvent, Running};
 use crate::a11y::A11yExt as _;
-use crate::explorer::spawn_thread;
 use crate::op_center::OpCenter;
 use crate::shell::{FileOp, ItemFailure, OpOutcome, OpProgress, RecycledItem, SettledOp};
 use crate::theme;
@@ -144,8 +146,7 @@ impl RecycleBin {
         let shell = Arc::clone(&self.shell);
         let owner = self.owner;
         let worker: Arc<OpProgress> = Arc::clone(&progress);
-        let (tx, rx) = flume::bounded(1);
-        spawn_thread("recycle-purge-admin", move || {
+        let ran = crate::ask::on_thread("recycle-purge-admin", move || {
             let result = shell.file_op_elevated(&op, owner, &worker);
             if matches!(result, Ok(OpOutcome::Done)) {
                 // The records are the user's own; one left behind lists nothing.
@@ -154,13 +155,12 @@ impl RecycleBin {
                 }
             }
             let refused = worker.refused.load(Ordering::Relaxed);
-            let _ = tx.send((result.map_err(|e| e.to_string()), refused));
+            (result.map_err(|e| e.to_string()), refused)
         });
         cx.spawn(async move |this, cx| {
-            let (result, refused) = rx
-                .recv_async()
+            let (result, refused) = ran
                 .await
-                .unwrap_or_else(|_| (Err(t!("ops.crashed").into_owned()), false));
+                .unwrap_or_else(|| (Err(t!("ops.crashed").into_owned()), false));
             cx.update(|cx| {
                 cx.set_global(Running(None));
                 // A "no" at the prompt ran nothing: not a failure of the job.

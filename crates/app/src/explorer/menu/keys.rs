@@ -1,25 +1,100 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Moving in an open menu: the arrow keys and access keys, hovering and clicking the rows that
 //! open submenus, and closing it.
 
 use std::time::Duration;
 
-use gpui::{Context, KeyDownEvent, Window};
+use gpui::{App, Context, KeyDownEvent, Keystroke, Subscription, Window};
 
 use super::access::{AccessHit, access_hit, shift_hit};
 use super::{
     MenuConfirm, MenuDismiss, MenuDown, MenuEnd, MenuEntry, MenuHome, MenuLeft, MenuRight, MenuUp,
 };
 use crate::explorer::Explorer;
+use crate::keynav::step_around;
 
 /// Hover delay before a submenu opens or switches, so moving diagonally into a submenu doesn't
-/// close it.
-const SUBMENU_DELAY: Duration = Duration::from_millis(180);
+/// close it. The sort flyout's submenus wait as long (`explorer/sortopts.rs`).
+pub(in crate::explorer) const SUBMENU_DELAY: Duration = Duration::from_millis(180);
 
 /// How far (physical pixels) the pointer may drift from where a menu opened and still count as
 /// resting there.
 const SPAWN_SLACK: i32 = 2;
 
+/// Whether a key pressed while a menu has the keyboard is one the menu has a use for; `typing`:
+/// its tag box has it. Everything else is nobody's until the menu closes.
+fn menu_uses(key: &Keystroke, typing: bool) -> bool {
+    let mods = key.modifiers;
+    // The system's own: closing the window, and its window menu.
+    if key.is_modifier_key() || (mods.alt && matches!(key.key.as_str(), "f4" | "space")) {
+        return true;
+    }
+    let function_key = (key.key.strip_prefix('f')).is_some_and(|n| n.parse::<u8>().is_ok());
+    if typing {
+        // What a text box takes: typing (AltGr's too, which is Ctrl+Alt) and its editing keys.
+        let edits = matches!(
+            key.key.as_str(),
+            "a" | "c"
+                | "v"
+                | "x"
+                | "y"
+                | "z"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "backspace"
+                | "delete"
+                | "insert"
+                | "space"
+        );
+        let alt_gr = mods.control && mods.alt && key.key_char.is_some();
+        return !mods.platform
+            && !function_key
+            && !matches!(key.key.as_str(), "back" | "forward")
+            && (alt_gr || (!mods.alt && (!mods.control || edits)));
+    }
+    if mods.control || mods.alt || mods.platform || mods.function {
+        return false;
+    }
+    // An access key, with or without Shift (`menu_key`), or one of the menu's own (`bind_keys`).
+    key.key.chars().count() == 1
+        || (!mods.shift
+            && matches!(
+                key.key.as_str(),
+                "up" | "down" | "home" | "end" | "left" | "right" | "enter" | "escape"
+            ))
+}
+
 impl Explorer {
+    /// Holds the keyboard for the menu being shown, as long as what this returns is kept: like a
+    /// Windows menu, while it has the keyboard no shortcut reaches the list, the pane or the
+    /// window (F2 renamed under an open menu, #2428). Taken before a key is dispatched, so it
+    /// covers every binding, the user's own too.
+    pub(super) fn hold_menu_keys(cx: &mut Context<Self>) -> Subscription {
+        let this = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let held = this.upgrade().is_some_and(|this| {
+                this.read(cx)
+                    .menu_keeps_from_others(&event.keystroke, window, cx)
+            });
+            if held {
+                cx.stop_propagation();
+            }
+        })
+    }
+
+    fn menu_keeps_from_others(&self, key: &Keystroke, window: &Window, cx: &App) -> bool {
+        let Some(menu) = self.context_menu.open.as_ref() else {
+            return false;
+        };
+        let typing = self.menu_tags_typing(window, cx);
+        (typing || menu.focus.is_focused(window)) && !menu_uses(key, typing)
+    }
+
     /// Up and Down: the next row that can be picked, round the ends.
     ///
     /// The icon row (#795) is entered past the end of the rows it is drawn at (#671): at the
@@ -61,8 +136,7 @@ impl Explorer {
             (false, Some(0), false) if on_top => icons
                 .map(|(ix, ax)| (ix, Some(ax)))
                 .or_else(|| rows.last().map(|&ix| (ix, None))),
-            (false, Some(p), true) => Some((rows[(p + 1) % rows.len()], None)),
-            (false, Some(p), false) => Some((rows[(p + rows.len() - 1) % rows.len()], None)),
+            (false, Some(p), _) => Some((rows[step_around(Some(p), rows.len(), forward)], None)),
             (false, None, true) => rows.first().map(|&ix| (ix, None)),
             (false, None, false) => rows.last().map(|&ix| (ix, None)),
         }
@@ -146,6 +220,9 @@ impl Explorer {
         let keystroke = &event.keystroke;
         let mods = keystroke.modifiers;
         if mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
+        if self.menu_tags_typing(window, cx) {
             return;
         }
         let Some(menu) = self.context_menu.open.as_mut() else {
@@ -245,6 +322,9 @@ impl Explorer {
         true
     }
 
+    /// Enter: opens the highlighted submenu or runs the highlighted row. On one that can't be
+    /// picked (greyed while the highlight was on it) nothing happens and the menu stays, as a
+    /// click on it does; with no row highlighted the menu closes.
     pub(super) fn menu_confirm(
         &mut self,
         _: &MenuConfirm,
@@ -261,8 +341,10 @@ impl Explorer {
                 _ => None,
             }
         });
+        let on_row = (self.context_menu.open.as_ref()).is_some_and(|m| m.highlighted.is_some());
         match command {
             Some(command) => self.run_menu_command(command, window, cx),
+            None if on_row => {}
             None => self.close_menu(window, cx),
         }
     }

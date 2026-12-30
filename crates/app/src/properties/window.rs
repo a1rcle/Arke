@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The Properties window itself: opening it, where it goes on the screen, and sizing it to
 //! what it shows.
 
@@ -8,7 +12,6 @@ use gpui::{
     App, Bounds, Context, Point, Size, TitlebarOptions, Window, WindowBounds, WindowHandle,
     WindowOptions, prelude::*, px, size,
 };
-use rust_i18n::t;
 
 use super::{Properties, leaf, sc};
 use crate::explorer::Services;
@@ -32,7 +35,8 @@ pub(crate) fn open(
     targets: Vec<(PathBuf, bool)>,
     cx: &mut App,
 ) -> Option<WindowHandle<Properties>> {
-    if targets.is_empty() {
+    // It would be a window of its own, and a page has room for one.
+    if targets.is_empty() || cfg!(target_family = "wasm") {
         return None;
     }
     let title = window_title(&targets);
@@ -100,7 +104,8 @@ pub(crate) struct Source {
 pub(crate) fn start_bounds(source: Option<&Source>, cx: &mut App) -> Bounds<gpui::Pixels> {
     let saved = SettingsStore::global(cx)
         .read(cx)
-        .settings
+        .state
+        .get()
         .properties_window
         .clone();
     let height = saved
@@ -214,15 +219,11 @@ impl Properties {
             scale: Some(window.scale_factor()),
             other: serde_json::Map::new(),
         };
-        SettingsStore::global(cx).update(cx, |store, cx| {
-            store.update(
-                |s| {
-                    let mut place = place;
-                    place.keep_unknown_keys_of(s.properties_window.as_ref());
-                    s.properties_window = Some(place);
-                },
-                cx,
-            );
+        // In memory as it moves, written with the session (`session_state.rs`).
+        SettingsStore::global(cx).read(cx).state.change(|s| {
+            let mut place = place;
+            place.keep_unknown_keys_of(s.properties_window.as_ref());
+            s.properties_window = Some(place);
         });
     }
 

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Inline folder tree in the Details view (setting "Expand folders in the list", off by default).
 //!
 //! - Folders get a chevron in the Name cell; clicking it, or → on the cursor folder, lists the
@@ -26,19 +30,14 @@ use arke_core::{
     DeltaOutcome, DirModel, DirService, Entry, Gen, IoEvent, ListOptions, Selection, service,
 };
 use gpui::{
-    AnyElement, Context, ElementId, MouseButton, MouseDownEvent, Pixels, ScrollStrategy, Window,
-    div, point, prelude::*, px, svg,
+    AnyElement, Context, ElementId, MouseButton, MouseDownEvent, Pixels, ScrollStrategy,
+    SharedString, Window, div, point, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::{AppEvent, Explorer, ToggleTree, ViewMode};
 use crate::assets::Icon;
 use crate::settings::SettingsStore;
 use crate::theme;
-
-/// Expanded folders (and the column view's parent column) with at most this many items resort
-/// inline when the sort changes; larger ones are relisted in the background in the new order.
-pub(super) const INLINE_RESORT_MAX: usize = 2_000;
 
 /// The flattened entries and their rows.
 type FlatList = (Arc<Vec<Entry>>, Arc<Vec<TreeRow>>);
@@ -104,6 +103,11 @@ impl Tree {
     const fn changed(&mut self) {
         self.revision += 1;
     }
+
+    /// Forgets the flattened list (`fresh.rs`); the next draw flattens it again.
+    pub(super) fn forget_flat(&self) {
+        self.flat.borrow_mut().take();
+    }
 }
 
 impl Explorer {
@@ -118,6 +122,19 @@ impl Explorer {
     /// Changes whenever a folder is expanded, collapsed or relisted.
     pub(super) const fn tree_revision(&self) -> u64 {
         self.tree.revision
+    }
+
+    /// The folders expanded, by row name, with their listings.
+    pub(super) fn expanded_listings(&self) -> impl Iterator<Item = (&Arc<str>, &DirModel)> {
+        self.tree
+            .nodes
+            .iter()
+            .map(|(name, node)| (name, &node.model))
+    }
+
+    /// Whether the row named `name` is expanded.
+    pub(super) fn tree_has(&self, name: &str) -> bool {
+        self.tree.nodes.contains_key(name)
     }
 
     /// The tree is shown with at least one folder expanded.
@@ -194,19 +211,29 @@ impl Explorer {
         let row = self.tree_row(ix);
         let name = Arc::clone(&entry.name);
         let chevron = entry.is_dir_like().then(|| {
-            div()
-                .id(ElementId::NamedInteger(
-                    "tree-chevron".into(),
-                    u64::try_from(ix).unwrap_or_default(),
-                ))
+            let id = ElementId::NamedInteger(
+                "tree-chevron".into(),
+                u64::try_from(ix).unwrap_or_default(),
+            );
+            let group = SharedString::from(format!("tree-chevron-{ix}"));
+            let arrow = div()
                 .debug_selector(|| format!("tree-chevron {name}"))
                 .size(theme::tree_chevron())
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(theme::r_4())
+                .group_hover(group.clone(), |s| s.bg(theme::wash_strong()));
+            // Pressed anywhere from the row's start, or half way to the check box before it, up to
+            // the icon, over the row's whole height (#2739).
+            let before = if self.display.show_checkboxes {
+                super::layout::col_gap() / 2.
+            } else {
+                super::layout::row_pad_l()
+            };
+            super::checks::press_room(div().id(id), before, theme::s_4())
+                .group(group)
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::wash_strong()))
                 // Toggles without selecting the row or starting a drag.
                 .on_mouse_down(
                     MouseButton::Left,
@@ -217,31 +244,36 @@ impl Explorer {
                     }),
                 )
                 .child(
-                    svg()
-                        .path(Icon::ChevronRight.path())
-                        .size(theme::icon_sm())
-                        .text_color(if row.loading {
-                            theme::text_disabled()
-                        } else {
-                            theme::text_subtle()
-                        })
-                        .with_transformation(gpui::Transformation::rotate(gpui::radians(
-                            if row.expanded {
-                                std::f32::consts::FRAC_PI_2
+                    arrow.child(
+                        svg()
+                            .path(Icon::ChevronRight.path())
+                            .size(theme::icon_sm())
+                            .text_color(if row.loading {
+                                theme::text_disabled()
                             } else {
-                                0.
-                            },
-                        ))),
+                                theme::text_subtle()
+                            })
+                            .with_transformation(gpui::Transformation::rotate(gpui::radians(
+                                if row.expanded {
+                                    std::f32::consts::FRAC_PI_2
+                                } else {
+                                    0.
+                                },
+                            ))),
+                    ),
                 )
         });
         div()
+            .h_full()
             .flex()
             .flex_none()
             .items_center()
             .pl(theme::tree_indent() * f32::from(row.depth))
             .child(
                 div()
-                    .size(theme::tree_chevron())
+                    .h_full()
+                    .w(theme::tree_chevron())
+                    .flex()
                     .flex_none()
                     .children(chevron),
             )
@@ -336,8 +368,8 @@ impl Explorer {
         let Some(dir) = self.current_path() else {
             return;
         };
-        // Remote URLs in one spelling, as `navigate` does (`Path::join` adds a backslash).
-        let path = arke_core::remote::canonical(dir.join(&*entry.name));
+        // Off the disk in one spelling, as `navigate` does (`Path::join` adds a backslash).
+        let path = arke_core::site::canonical(dir.join(&*entry.name));
         let id = self.tree.next_id;
         self.tree.next_id += 1;
         let tx = self.events_tx.clone();
@@ -588,8 +620,7 @@ impl Explorer {
             if node.model.sorted_by == spec {
                 continue;
             }
-            if node.model.entries.len() <= INLINE_RESORT_MAX {
-                let sorted = service::resort(&node.model.entries, spec);
+            if let Some(sorted) = service::resort_at_once(&node.model.entries, spec) {
                 node.model.replace_sorted(Arc::new(sorted), spec);
                 changed = true;
             } else {

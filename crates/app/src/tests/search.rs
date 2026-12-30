@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests: searching: the live filter, subfolders, content and the whole computer.
 
 use super::*;
@@ -9,30 +13,39 @@ const HOLE: &str = "\u{1}";
 /// placeholder, which says where it searches: this folder, its subfolders, this PC.
 fn is_search_box_name(name: &str) -> bool {
     let plain = [
-        t!("filter.placeholder"),
-        t!("filter.search_placeholder"),
-        t!("filter.computer_placeholder"),
+        format!("{}{FIND_KEY}", t!("filter.placeholder")),
+        t!("filter.search_placeholder").into_owned(),
+        t!("filter.computer_placeholder").into_owned(),
     ];
     if plain.iter().any(|message| message == name) {
         return true;
     }
     [
-        t!("filter.placeholder_in", folder = HOLE),
-        t!("filter.search_in_placeholder", name = HOLE),
+        (t!("filter.placeholder_in", folder = HOLE), FIND_KEY),
+        (t!("filter.search_in_placeholder", name = HOLE), ""),
     ]
     .iter()
-    .filter_map(|message| message.split_once(HOLE))
+    .filter_map(|(message, key)| {
+        message
+            .split_once(HOLE)
+            .map(|(b, a)| (b, format!("{a}{key}")))
+    })
     .any(|(before, after)| {
-        name.len() > before.len() + after.len() && name.starts_with(before) && name.ends_with(after)
+        name.len() > before.len() + after.len()
+            && name.starts_with(before)
+            && name.ends_with(&after)
     })
 }
+
+/// What the placeholders of a folder's box end with: the key "Find in this folder" has by default.
+const FIND_KEY: &str = " (Ctrl+F)";
 
 /// Whether `node` is the pane's search box: a text box named like it, and not the Recycle Bin's
 /// own box, whose name "Search Recycle Bin (Ctrl+F)" reads like "Search %{folder} (Ctrl+F)".
 fn is_search_box(node: &screen::Node<'_>) -> bool {
     node.role() == "TextInput"
         && is_search_box_name(node.label())
-        && node.label() != t!("recycle.search_placeholder")
+        && node.label() != format!("{}{FIND_KEY}", t!("recycle.search_placeholder"))
 }
 
 /// Whether the keyboard is in the pane's search box, as a screen reader finds it.
@@ -143,6 +156,7 @@ pub(super) fn filter_name(facet: arke_core::index_query::Facet) -> String {
         Facet::Size => t!("filter.size"),
         Facet::Date => t!("filter.date"),
         Facet::Content => t!("filter.contents"),
+        Facet::Tag => t!("tag.word"),
     }
     .into_owned()
 }
@@ -170,11 +184,7 @@ fn live_filter_small_and_large_directories(cx: &mut TestAppContext) {
     assert_eq!(view.update(cx, |v, _| view_names(v)), ["bravo.txt"]);
     // Enter opens the first match.
     cx.simulate_keystrokes("enter");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while shell.opened.lock().is_empty() {
-        assert!(Instant::now() < deadline, "file was not opened");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_shell("file was not opened", || !shell.opened.lock().is_empty());
     assert_eq!(
         shell.opened.lock().as_slice(),
         [PathBuf::from(r"C:\f\bravo.txt")]
@@ -519,6 +529,50 @@ fn content_search_finds_text_inside_documents(cx: &mut TestAppContext) {
     );
 }
 
+/// Files a content search couldn't look into are said beside what it found, in this folder and in
+/// subfolders: a match missing from them would go unnoticed otherwise.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_content_search_says_which_files_it_couldnt_search(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\c",
+        vec![dir("sub"), file("broken.docx", 1), file("memo.txt", 1)],
+    );
+    fs.insert_dir(r"C:\c\sub", vec![file("torn.xlsx", 1)]);
+    fs.set_content(r"C:\c\memo.txt", b"the invoice".to_vec());
+    for broken in [r"C:\c\broken.docx", r"C:\c\sub\torn.xlsx"] {
+        fs.set_content(broken, b"PK\x03\x04 and nothing more".to_vec());
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\c");
+    cx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(900.)));
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\c"));
+    super::screen::connect(cx);
+    let says = |cx: &mut VisualTestContext, files: usize| {
+        let note = tn!("info.unsearched", files).into_owned();
+        let screen = super::screen::Screen::read(cx);
+        screen.nodes().any(|node| node.label().contains(&note))
+    };
+    cx.dispatch_action(FocusFilter);
+    cx.simulate_input("invoice");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.toggle_contents(window, cx)));
+    wait_until_ticking(cx, &view, "searched this folder", |v| {
+        view_names(v) == ["memo.txt"] && !v.content_searching()
+    });
+    assert!(says(cx, 1), "one in this folder");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_scope(crate::explorer::scope::Scope::Subfolders, cx);
+            v.keep_filter_focus(window, cx);
+        });
+    });
+    wait_until_ticking(cx, &view, "searched the subfolders", |v| {
+        final_hits(v).len() == 1
+    });
+    assert!(says(cx, 2), "two with the subfolders");
+}
+
 /// The search panel shows the keys that choose each scope under its segments (#1033).
 #[gpui::test]
 fn the_search_panel_shows_the_scope_keys(cx: &mut TestAppContext) {
@@ -646,22 +700,25 @@ fn content_search_on_an_indexed_share_uses_the_index(cx: &mut TestAppContext) {
                 |st| {
                     st.global_search = true;
                     st.search_network = vec![PathBuf::from(r"\\nas\share")];
+                    // The list's own folder sizes read the share's folders in the background
+                    // whenever they get to it; only what the search reads is counted below.
+                    st.folder_sizes = false;
                 },
                 cx,
             );
         });
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !global.update(cx, |g, _| {
-        g.net
-            .iter()
-            .any(|n| n.status.count == Some(4) && n.status.scanning.is_none())
-    }) {
-        assert!(Instant::now() < deadline, "network index not built");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let listed = fs.read_dir_calls();
+    wait(cx, "network index not built", |cx| {
+        global.update(cx, |g, _| {
+            g.net
+                .iter()
+                .any(|n| n.status.count == Some(4) && n.status.scanning.is_none())
+        })
+    });
+    // A walk of the share lists its subfolder; the list showing the share itself may list the
+    // share again whenever it refreshes, which says nothing about the search.
+    let team = Path::new(r"\\nas\share\team");
+    let listed = fs.listings_of(team);
     cx.dispatch_action(FocusFilter);
     cx.simulate_input("invoice");
     cx.update(|window, cx| {
@@ -674,7 +731,11 @@ fn content_search_on_an_indexed_share_uses_the_index(cx: &mut TestAppContext) {
     wait_until_ticking(cx, &view, "content match from the index", |v| {
         final_hits(v) == [r"team\memo.txt"]
     });
-    assert_eq!(fs.read_dir_calls(), listed, "the share wasn't walked again");
+    assert_eq!(
+        fs.listings_of(team),
+        listed,
+        "the share wasn't walked again"
+    );
 }
 
 #[gpui::test]
@@ -730,7 +791,7 @@ fn whole_computer_search_includes_chosen_network_locations(cx: &mut TestAppConte
         {
             break;
         }
-        let count = global.update(cx, |g, _| g.total_count());
+        let count = global.update(cx, |g, _| g.status.count);
         assert!(Instant::now() < deadline, "not found: {hits:?} {count:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -855,7 +916,10 @@ fn search_panel_keyboard(cx: &mut TestAppContext) {
     use crate::explorer::scope::{PanelItem, Scope};
     use arke_core::index_query::Facet;
     let fs = FakeFs::new();
-    fs.insert_dir(r"C:\k", vec![file("a.jpg", 1), file("memo.txt", 1)]);
+    fs.insert_dir(
+        r"C:\k",
+        vec![dir("old"), file("a.jpg", 1), file("memo.txt", 1)],
+    );
     let (view, cx) = setup(cx, fs, Arc::default(), r"C:\k");
     wait_until(cx, &view, "load", loaded(r"C:\k"));
     cx.dispatch_action(FocusFilter);
@@ -896,6 +960,10 @@ fn search_panel_keyboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(view.update(cx, |v, _| v.query.clone()), r#"content:"""#);
     assert!(!state(cx).0, "focus is back in the box");
+    // Nothing to look for yet: the list stays as it was, folders too (#2353).
+    wait_until(cx, &view, "the whole folder", |v| {
+        view_names(v) == ["old", "a.jpg", "memo.txt"]
+    });
     cx.simulate_input("memo");
     assert_eq!(view.update(cx, |v, _| v.query.clone()), r#"content:"memo""#);
 

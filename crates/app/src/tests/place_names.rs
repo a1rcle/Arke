@@ -1,9 +1,14 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for renaming mapped network drives and network places (`place_names.rs`,
 //! `workspace/place_rename.rs`): the menu entry, the box in the sidebar and on Home, F2, and the
 //! name showing wherever the drive's name does.
 
 use std::sync::Arc;
 
+use super::kit::{change, refresh};
 use super::*;
 use crate::settings::SettingsStore;
 use crate::shell::{Place, PlaceKind};
@@ -14,8 +19,11 @@ const SHARE: &str = r"\\nas\docs";
 const DRIVE_ROW: &str = r"docs (\\nas) (Z:)";
 const SHARE_ROW: &str = "docs (nas)";
 
-fn change(cx: &mut VisualTestContext, f: impl FnOnce(&mut crate::settings::Settings) + 'static) {
-    cx.update(|_, cx| SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx)));
+/// "Remove from the list" on the share, as the sidebar's menu does.
+fn forget(cx: &mut VisualTestContext, share: &str) {
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| s.forget_share(Path::new(share), cx));
+    });
     cx.run_until_parked();
 }
 
@@ -79,17 +87,10 @@ fn window_on(
     wait_until(cx, &view, "load", |v| {
         loaded(r"C:\a")(v) && v.places.len() > 2
     });
-    change(cx, |st| st.net_places = vec![PathBuf::from(SHARE)]);
+    change_shares(cx, |shares| *shares = vec![PathBuf::from(SHARE)]);
     cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
     refresh(cx);
     (ws, cx)
-}
-
-fn refresh(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
 }
 
 /// The sidebar draws a row with this label.
@@ -129,11 +130,9 @@ fn rename_from_menu(cx: &mut VisualTestContext, row: &str) {
 /// Opens This PC's drive `C:` with its chevron, so its folders have rows.
 fn open_drive_c(cx: &mut VisualTestContext) {
     click_drawn(cx, r"chev-0-C:\");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !sidebar_shows(cx, "a") {
-        assert!(Instant::now() < deadline, "C: never listed its folders");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "C: never listed its folders", |cx| {
+        sidebar_shows(cx, "a")
+    });
 }
 
 /// Starts renaming the place at `path` from the menu of its sidebar row (named `row`), types
@@ -278,7 +277,7 @@ fn a_network_place_is_renamed_and_forgotten_with_its_name(cx: &mut TestAppContex
         vec![(r"\\nas\docs".to_owned(), "Team files".to_owned())]
     );
     assert!(sidebar_shows(cx, "Team files"));
-    change(cx, |st| st.forget_share(Path::new(SHARE)));
+    forget(cx, SHARE);
     assert!(names(cx).is_empty());
 }
 
@@ -308,8 +307,13 @@ fn a_share_with_a_network_shortcut_is_listed_once(cx: &mut TestAppContext) {
 fn a_removed_share_stays_removed_when_visited(cx: &mut TestAppContext) {
     let (_ws, cx) = window(cx);
     assert!(sidebar_shows(cx, SHARE_ROW));
-    change(cx, |st| st.forget_share(Path::new(SHARE)));
-    change(cx, |st| st.remember_share(Path::new(r"\\nas\docs\sub")));
+    forget(cx, SHARE);
+    cx.update(|_, cx| {
+        SettingsStore::global(cx).update(cx, |s, cx| {
+            s.remember_share(Path::new(r"\\nas\docs\sub"), cx);
+        });
+    });
+    cx.run_until_parked();
     assert!(!sidebar_shows(cx, SHARE_ROW));
 }
 
@@ -318,7 +322,7 @@ fn a_removed_share_stays_removed_when_visited(cx: &mut TestAppContext) {
 #[cfg_attr(not(windows), ignore = "UNC paths")]
 fn a_removed_share_comes_back_when_typed(cx: &mut TestAppContext) {
     let (ws, cx) = window(cx);
-    change(cx, |st| st.forget_share(Path::new(SHARE)));
+    forget(cx, SHARE);
     refresh(cx);
     assert!(!sidebar_shows(cx, SHARE_ROW));
     cx.simulate_keystrokes("ctrl-l");
@@ -465,6 +469,173 @@ fn the_collapsed_sidebar_uses_the_name(cx: &mut TestAppContext) {
     change(cx, |st| st.sidebar_collapsed = true);
     refresh(cx);
     assert!(cx.debug_bounds("rail Backup (Z:)").is_some());
+}
+
+/// The collapsed sidebar lists every place the full one lists under This PC: a Linux distribution
+/// and a phone too, not only the drives (#2270).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn the_collapsed_sidebar_lists_the_distributions_and_phones(cx: &mut TestAppContext) {
+    let (_ws, cx) = window_with(
+        cx,
+        vec![
+            Place {
+                label: "Ubuntu".into(),
+                path: PathBuf::from(r"\\wsl.localhost\Ubuntu"),
+                kind: PlaceKind::Wsl,
+            },
+            Place {
+                label: "GFY-AL00".into(),
+                path: PathBuf::from("mtp://phone1"),
+                kind: PlaceKind::Phone,
+            },
+        ],
+    );
+    // Both are in the full sidebar's This PC.
+    assert!(sidebar_shows(cx, "Ubuntu"));
+    assert!(sidebar_shows(cx, "GFY-AL00"));
+    change(cx, |st| st.sidebar_collapsed = true);
+    refresh(cx);
+    assert!(cx.debug_bounds("rail Ubuntu").is_some());
+    assert!(cx.debug_bounds("rail GFY-AL00").is_some());
+    // The drives are still there.
+    assert!(cx.debug_bounds("rail Local Disk (C:)").is_some());
+}
+
+/// The collapsed sidebar shows a drive as its letter, and a network place that has none as its
+/// icon, not as its whole path (#2548).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn the_collapsed_sidebar_shows_a_place_without_a_letter_as_its_icon(cx: &mut TestAppContext) {
+    let (_ws, cx) = window_with(
+        cx,
+        vec![Place {
+            label: "Files".into(),
+            path: PathBuf::from(r"\\cloud.example@SSL\DavWWWRoot"),
+            kind: PlaceKind::Drive {
+                remote: true,
+                space: None,
+            },
+        }],
+    );
+    change(cx, |st| st.sidebar_collapsed = true);
+    refresh(cx);
+    assert!(cx.debug_bounds("rail-drive-icon Files None Fi").is_some());
+    assert!(
+        cx.debug_bounds("rail-drive-icon Local Disk (C:) Some('C')")
+            .is_some()
+    );
+}
+
+/// #2884: the collapsed sidebar has everything the full one lists under Network, under the drives
+/// and in its order: the mapped drives as their letters, the shares and the saved locations with
+/// the first two letters of their names. With Network hidden only the mapped drives stay, among This
+/// PC's, as in the full sidebar.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn the_collapsed_sidebar_lists_the_network_places(cx: &mut TestAppContext) {
+    let (ws, cx) = window(cx);
+    change_shares(cx, |shares| {
+        shares.insert(0, PathBuf::from(r"\\nas\照片備份"));
+    });
+    change(cx, |st| {
+        st.remote_places.push(crate::settings::RemotePlace {
+            url: "sftp://me@files/srv".into(),
+            key_file: None,
+            other: serde_json::Map::new(),
+        });
+    });
+    refresh(cx);
+    let site = "srv (files)";
+    let rows = [SHARE_ROW, "照片備份 (nas)", site];
+    for row in rows {
+        assert!(sidebar_shows(cx, row), "{row} in the full sidebar");
+    }
+    change(cx, |st| st.sidebar_collapsed = true);
+    refresh(cx);
+    let top = |cx: &mut VisualTestContext, name: String| {
+        let bounds = cx.debug_bounds(name.clone().leak());
+        bounds.unwrap_or_else(|| panic!("{name} isn't there")).top()
+    };
+    let tops = [
+        "Local Disk (C:) Some('C')".to_owned(),
+        format!("{} Some('Z')", r"docs (\\nas) (Z:)"),
+        format!("{SHARE_ROW} None do"),
+        "照片備份 (nas) None 照片".to_owned(),
+        format!("{site} None sr"),
+    ]
+    .map(|shown| top(cx, format!("rail-drive-icon {shown}")));
+    assert!(tops.is_sorted(), "in the full sidebar's order: {tops:?}");
+    // A click opens it, as a drive's does.
+    let share = cx
+        .debug_bounds(format!("rail {SHARE_ROW}").leak())
+        .expect("drawn");
+    cx.simulate_click(share.center(), gpui::Modifiers::none());
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "the share", loaded(SHARE));
+
+    change(cx, |st| {
+        st.hidden_sections = vec![crate::settings::SidebarSection::Network];
+    });
+    refresh(cx);
+    for row in rows {
+        assert!(cx.debug_bounds(format!("rail {row}").leak()).is_none());
+    }
+    assert!(cx.debug_bounds(r"rail docs (\\nas) (Z:)").is_some());
+}
+
+/// A row that an edge of its list cut off is dimmed, and no longer once a taller window shows all of
+/// it, without waiting for something else to draw the window again.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_taller_window_shows_no_row_as_cut_off(cx: &mut TestAppContext) {
+    use gpui::px;
+    let (_ws, cx) = window(cx);
+    change_shares(cx, |shares| {
+        shares.extend((0..12).map(|n| PathBuf::from(format!(r"\\nas\share {n:02}"))));
+    });
+    for collapsed in [true, false] {
+        change(cx, |st| st.sidebar_collapsed = collapsed);
+        // Heights apart by less than a row, so that one of them cuts a row off.
+        let cut = (0..4).any(|n| {
+            cx.simulate_resize(gpui::size(px(1000.), px(500. + 9. * n as f32)));
+            super::kit::come_to_rest(cx);
+            cx.debug_bounds("cut-row").is_some()
+        });
+        assert!(
+            cut,
+            "a short window cuts a row off (collapsed: {collapsed})"
+        );
+        cx.simulate_resize(gpui::size(px(1000.), px(1400.)));
+        super::kit::come_to_rest(cx);
+        assert!(
+            cx.debug_bounds("cut-row").is_none(),
+            "all in view (collapsed: {collapsed})"
+        );
+    }
+}
+
+/// The letters under a network place's icon stay in its button with the largest interface and text.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn the_network_places_letters_fit_their_buttons(cx: &mut TestAppContext) {
+    let (_ws, cx) = window(cx);
+    change(cx, |st| {
+        st.sidebar_collapsed = true;
+        st.ui_scale = crate::theme::SCALES[crate::theme::SCALES.len() - 1];
+        st.text_size = crate::theme::TEXT_SIZES.last().copied();
+    });
+    refresh(cx);
+    let button = cx
+        .debug_bounds(format!("rail {SHARE_ROW}").leak())
+        .expect("drawn");
+    let shown = cx
+        .debug_bounds(format!("rail-drive-icon {SHARE_ROW} None do").leak())
+        .expect("drawn");
+    assert!(
+        shown.top() >= button.top() && shown.bottom() <= button.bottom(),
+        "{shown:?} in {button:?}"
+    );
 }
 
 /// What the submenu of a place's menu shows once Windows' menu is in, waiting for it.
@@ -769,13 +940,18 @@ fn a_folders_menu_has_the_windows_items_in_it(cx: &mut TestAppContext) {
     refresh(cx);
     assert_eq!(side_menus::labels(cx), None, "closed");
 
-    // And a Windows item runs for the folder.
+    // And a Windows item runs for the folder: it is there from the last time, and runs once it is
+    // read.
     open_menu(cx, "sidebar a");
     whole_rows(cx);
     side_menus::pick(cx, "Compress with 7-Zip");
-    cx.executor().advance_clock(Duration::from_millis(500));
-    refresh(cx);
-    assert_eq!(side_menus::labels(cx), None, "closed");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while side_menus::labels(cx).is_some() {
+        assert!(Instant::now() < deadline, "never closed");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        refresh(cx);
+    }
 }
 
 /// Shift held asks for the items in the menu itself, with the setting off, as in the file list
@@ -949,6 +1125,50 @@ fn network_menus_keep_the_folder_order(cx: &mut TestAppContext) {
         !share.contains(&t!("sidebar.search_network").into_owned()),
         "{share:?}"
     );
+}
+
+/// #3074: one of Windows' network locations has no drive to disconnect. "Remove from this list" takes
+/// it out of the network locations: its folder there goes to the Recycle Bin.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_network_location_is_removed_from_windows_list(cx: &mut TestAppContext) {
+    const TARGET: &str = r"\\nas\config";
+    let folder = PathBuf::from(r"C:\nethood\config (nas)");
+    let shell = Arc::new(FakeShell::default());
+    shell.location_folders.lock().extend([
+        (folder.clone(), PathBuf::from(TARGET)),
+        (
+            PathBuf::from(r"C:\nethood\other"),
+            PathBuf::from(r"\\nas\other"),
+        ),
+    ]);
+    let location = Place {
+        label: "config (nas)".into(),
+        path: PathBuf::from(TARGET),
+        kind: PlaceKind::Drive {
+            remote: true,
+            space: None,
+        },
+    };
+    let (_ws, cx) = window_on(cx, Arc::clone(&shell), vec![location]);
+    let menu = row_menu(cx, "config (nas)");
+    assert!(
+        !menu.contains(&t!("sidebar.disconnect_drive").to_string()),
+        "{menu:?}"
+    );
+    side_menus::pick(cx, &t!("sidebar.forget_share"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let deleted = |shell: &FakeShell| {
+        shell.ops.lock().iter().any(|op| {
+            matches!(op, FileOp::Delete { paths, recycle: true } if *paths == [folder.clone()])
+        })
+    };
+    while !deleted(&shell) {
+        assert!(Instant::now() < deadline, "its folder is recycled");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(shell.net_disconnects.lock().is_empty());
 }
 
 /// With Network hidden, a mapped drive stays in reach: it is listed under This PC, as File Explorer

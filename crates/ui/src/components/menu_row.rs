@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! A row of a popup or context menu: a mark (icon or check), the label, a detail, the shortcut
 //! and a submenu arrow.
 
@@ -36,7 +40,6 @@ pub struct MenuRow {
     marks: bool,
     checked: bool,
     bold: bool,
-    danger: bool,
     disabled: bool,
     highlighted: bool,
     detail: Option<SharedString>,
@@ -61,7 +64,6 @@ impl MenuRow {
             marks: true,
             checked: false,
             bold: false,
-            danger: false,
             disabled: false,
             highlighted: false,
             detail: None,
@@ -110,12 +112,6 @@ impl MenuRow {
     /// The label in bold: the default command, the current folder.
     pub fn bold(mut self, bold: bool) -> Self {
         self.bold = bold;
-        self
-    }
-
-    /// The label in the danger color (Delete permanently).
-    pub fn danger(mut self, danger: bool) -> Self {
-        self.danger = danger;
         self
     }
 
@@ -186,7 +182,6 @@ impl MenuRow {
             marks,
             checked,
             bold,
-            danger,
             disabled,
             highlighted,
             detail,
@@ -218,9 +213,7 @@ impl MenuRow {
             .items_center()
             .gap(theme::s_8())
             .rounded(theme::r_8())
-            // A disabled row is grey even when it would delete: it can't.
             .when(disabled, |d| d.text_color(theme::text_disabled()))
-            .when(danger && enabled, |d| d.text_color(theme::danger()))
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .when(highlighted, |d| d.bg(theme::wash_strong()))
@@ -293,7 +286,7 @@ fn mark_glyph(icon: Icon, enabled: bool) -> gpui::Svg {
 fn detail_text(detail: SharedString, enabled: bool) -> Div {
     div()
         .min_w_0()
-        .max_w(theme::scaled_px(320.))
+        .max_w(theme::width_for_text(320.))
         .truncate()
         .text_size(theme::fs_12())
         .text_color(quieter(theme::text_muted(), enabled))

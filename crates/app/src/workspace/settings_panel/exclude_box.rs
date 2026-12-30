@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Settings › Search › Drives: the box that finds a folder to leave out of the whole-PC search.
 //!
 //! The index knows every folder by name, so part of the name is enough: no file dialog, no path
@@ -8,11 +12,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arke_core::index_service::IndexService;
+use arke_core::index_service::IndexSet;
 use gpui::{
     AnyElement, App, Context, Entity, Focusable as _, Subscription, Task, Window, div, prelude::*,
 };
-use rust_i18n::t;
 
 use super::SettingsPanel;
 use super::rows::{card, command_field, set};
@@ -26,7 +29,7 @@ const MAX_FOUND: usize = 6;
 const ASKED: usize = 60;
 
 pub(super) struct ExcludeBox {
-    input: Entity<TextInput>,
+    pub(super) input: Entity<TextInput>,
     /// The folders found for what is typed, best first; `None` before an answer.
     found: Option<Vec<PathBuf>>,
     /// The lookup under way; typing on replaces it.
@@ -82,7 +85,7 @@ pub(super) fn exclude(st: &mut Settings, folder: &Path) {
 fn find(
     typed: &str,
     fs: &dyn arke_core::Fs,
-    index: Option<&IndexService>,
+    index: Option<&IndexSet>,
     settings: &Settings,
 ) -> Vec<PathBuf> {
     let path = Path::new(typed);
@@ -145,14 +148,12 @@ impl SettingsPanel {
         let shell = Arc::clone(&self.shell);
         let index = crate::global_search::GlobalSearch::local_service(cx);
         let settings = SettingsStore::global(cx).read(cx).settings.clone();
-        let (tx, rx) = flume::bounded(1);
-        crate::explorer::spawn_thread("find-to-exclude", move || {
+        let found = crate::ask::on_thread("find-to-exclude", move || {
             let typed = shell.expand_env(&typed);
-            // Ignored: more was typed, and nobody waits for this answer.
-            let _ = tx.send(find(&typed, fs.as_ref(), index.as_deref(), &settings));
+            find(&typed, fs.as_ref(), index.as_deref(), &settings)
         });
         self.exclude_box.lookup = Some(cx.spawn(async move |this, cx| {
-            let Ok(found) = rx.recv_async().await else {
+            let Some(found) = found.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {

@@ -1,9 +1,15 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the Properties window (`properties.rs`): what it shows for one item, several
 //! items, folders and drives, and that every change applies at once and reports failures.
 
 use arke_core::format::format_size;
 use gpui::Modifiers;
 
+pub(super) use super::click_drawn as click;
+use super::kit::single_click as set_single_click;
 use super::screen::Screen;
 use super::*;
 use crate::properties::{Properties, Tri};
@@ -30,6 +36,15 @@ pub(super) fn props<'a>(
     shell: &Arc<FakeShell>,
     targets: &[(&str, bool)],
 ) -> (Entity<Properties>, &'a mut VisualTestContext) {
+    props_with(cx, services(fs, shell), targets)
+}
+
+/// [`props`] with other services than a disk's.
+pub(super) fn props_with<'a>(
+    cx: &'a mut TestAppContext,
+    services: Services,
+    targets: &[(&str, bool)],
+) -> (Entity<Properties>, &'a mut VisualTestContext) {
     arke_core::fs::mark_ui_thread();
     rust_i18n::set_locale("en");
     cx.executor().allow_parking();
@@ -37,7 +52,6 @@ pub(super) fn props<'a>(
         crate::text_input::bind_keys(cx);
         crate::explorer::bind_keys(cx);
     });
-    let services = services(fs, shell);
     let targets: Vec<(PathBuf, bool)> = targets
         .iter()
         .map(|(p, dir)| (PathBuf::from(p), *dir))
@@ -51,15 +65,7 @@ pub(super) fn wait_for(
     what: &str,
     pred: impl Fn(&Properties) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if view.update(cx, |v, _| pred(v)) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, what, |cx| view.update(cx, |v, _| pred(v)));
 }
 
 pub(super) fn ready(cx: &mut VisualTestContext, view: &Entity<Properties>) {
@@ -69,14 +75,6 @@ pub(super) fn ready(cx: &mut VisualTestContext, view: &Entity<Properties>) {
         "the items to be read",
         Properties::is_loaded_for_test,
     );
-}
-
-pub(super) fn click(cx: &mut VisualTestContext, id: &'static str) {
-    let bounds = cx
-        .debug_bounds(id)
-        .unwrap_or_else(|| panic!("{id} should be drawn"));
-    cx.simulate_click(bounds.center(), Modifiers::none());
-    cx.run_until_parked();
 }
 
 /// The window as a screen reader reads it.
@@ -197,6 +195,27 @@ fn a_file_shows_its_details(cx: &mut TestAppContext) {
         "looking changes nothing"
     );
     assert!(shell.ops().is_empty());
+}
+
+/// #2993: a long file name is cut off in the title bar instead of pushing the buttons out.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_long_name_leaves_the_caption_buttons_in_the_window(cx: &mut TestAppContext) {
+    let name = format!("{}.txt", "long name ".repeat(20));
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\p", vec![file(&name, 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let path = format!(r"C:\p\{name}");
+    let (view, cx) = props(cx, &fs, &shell, &[(path.as_str(), false)]);
+    ready(cx, &view);
+    cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(700.)));
+    cx.run_until_parked();
+
+    let width = cx.update(|window, _| window.viewport_size().width);
+    for button in ["win-min", "win-max", "win-close"] {
+        let at = cx.debug_bounds(button).expect("the button is drawn");
+        assert!(at.right() <= width, "{button}: {at:?}");
+    }
 }
 
 /// The window has the keyboard from the start, and a screen reader is told where: in the item's
@@ -669,6 +688,37 @@ fn windows_own_dialogs_are_one_button_away(cx: &mut TestAppContext) {
     );
 }
 
+/// A folder says whether it is shared on the network, and "Share..." opens Windows' window for
+/// it (#2141); files, several items and places without sharing have no such row.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_folder_is_shared_through_windows(app: &mut TestAppContext) {
+    let fs = file_fs();
+    let shell = Arc::new(FakeShell::default());
+    let none_here = |app: &mut TestAppContext, items: &[(&str, bool)]| {
+        let (view, cx) = props(app, &fs, &shell, items);
+        ready(cx, &view);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("props-share").is_none(), "{items:?}");
+    };
+    none_here(app, &[(r"C:\p\sub", false)]);
+    *shell.network_shares.lock() = Some(Vec::new());
+    none_here(app, &[(r"C:\p\a.txt", false)]);
+    none_here(app, &[(r"C:\p\sub", false), (r"C:\p\a.txt", false)]);
+
+    let (view, cx) = props(app, &fs, &shell, &[(r"C:\p\sub", false)]);
+    ready(cx, &view);
+    assert_eq!(info(cx, "Network sharing").as_deref(), Some("Not shared"));
+    click(cx, "props-share");
+    wait_screen(cx, "shared", |cx| {
+        info(cx, "Network sharing").as_deref() == Some("Shared")
+    });
+    assert_eq!(
+        *shell.network_shares.lock(),
+        Some(vec![PathBuf::from(r"C:\p\sub")])
+    );
+}
+
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn the_program_can_be_changed(cx: &mut TestAppContext) {
@@ -689,6 +739,22 @@ fn the_program_can_be_changed(cx: &mut TestAppContext) {
     assert!(shell.chose_app.lock().is_empty());
     assert!(shell.opened.lock().is_empty());
     assert!(shell.native_properties.lock().is_empty());
+}
+
+/// Where the system has no chooser for the default app (Linux), the program is shown and there is
+/// no "Change..." to fail with an error (#2325).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn no_change_button_where_the_default_app_cannot_be_set(cx: &mut TestAppContext) {
+    let fs = file_fs();
+    let shell = Arc::new(FakeShell::default());
+    shell
+        .no_default_app_change
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (view, cx) = props(cx, &fs, &shell, &[(r"C:\p\a.txt", false)]);
+    ready(cx, &view);
+    assert_eq!(info(cx, "Opens with").as_deref(), Some("Notepad"));
+    assert!(cx.debug_bounds("props-change-app").is_none());
 }
 
 /// A shortcut shows where it points.
@@ -870,8 +936,9 @@ fn alt_enter_opens_the_window(cx: &mut TestAppContext) {
         ("a.txt - Properties".to_owned(), r"C:\p".to_owned())
     );
 
-    // The list still has the focus; a second request opens a second window.
-    cx.simulate_keystrokes("alt-enter");
+    // The list still has the focus; a second request opens a second window. With the right Alt of
+    // a keyboard that has AltGr.
+    cx.simulate_keystrokes("ctrl-alt-enter");
     cx.run_until_parked();
     assert_eq!(windows(cx).len(), 2, "several can be open");
 }
@@ -949,18 +1016,6 @@ fn properties_windows(cx: &mut VisualTestContext) -> Vec<gpui::WindowHandle<Prop
         .into_iter()
         .filter_map(|w| w.downcast::<Properties>())
         .collect()
-}
-
-fn set_single_click(on: bool, cx: &TestAppContext) {
-    cx.update(|cx| {
-        crate::prefs::apply(
-            &crate::settings::Settings {
-                single_click: on,
-                ..crate::settings::Settings::default()
-            },
-            cx,
-        );
-    });
 }
 
 /// #493: with "Open items with a single click", Alt+click opens the Properties window for the

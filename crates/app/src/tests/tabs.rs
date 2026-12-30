@@ -1,12 +1,18 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for tabs and dual pane: tab cycling, pinned tabs, saved workspaces, synchronized
 //! browsing and folder compare (`workspace.rs`, `workspace/saved.rs`, `explorer/compare.rs`).
 
 use arke_core::compare::Mark;
 use std::sync::Arc;
 
+// `settle` here: a few frames, so the workspace has noticed a page that closed.
+use super::kit::{change, folders, open_tabs, p, refresh as settle};
 use super::*;
 use crate::saved_workspaces::WorkspaceStore;
-use crate::workspace::{CompareFolders, OpenWorkspaces, SelectDifferences, ToggleSyncBrowsing};
+use crate::workspace::{CompareFolders, SelectDifferences, ToggleSyncBrowsing};
 
 fn active(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
     ws.update(cx, |ws, _| ws.active)
@@ -17,24 +23,8 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
     names
 }
 
-fn p(path: &str) -> PathBuf {
-    PathBuf::from(path)
-}
-
-/// Opens tabs on `paths` after the first one and waits for each to list.
-fn open_tabs(ws: &Entity<Workspace>, cx: &mut VisualTestContext, paths: &[&str]) {
-    for path in paths {
-        ws.update_in(cx, |ws, window, cx| {
-            let at = ws.tab_views().count();
-            ws.open_tab(p(path), at, true, window, cx);
-        });
-        let view = ws.update(cx, |ws, _| ws.active_view().clone());
-        wait_until(cx, &view, path, loaded(path));
-    }
-}
-
 /// Splits the active tab and sends the right pane to `right`; returns both panes.
-fn split_to(
+pub(super) fn split_to(
     ws: &Entity<Workspace>,
     cx: &mut VisualTestContext,
     right: &str,
@@ -53,6 +43,59 @@ fn split_to(
     wait_until(cx, &right_view, right, loaded(right));
     cx.run_until_parked();
     (left, right_view)
+}
+
+/// The space between two tabs in the sidebar belongs to the tab above it: a click goes to that
+/// tab, a middle click closes it, a right click opens its menu (#2414).
+#[gpui::test]
+fn the_space_between_two_sidebar_tabs_is_the_upper_ones(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    for dir in [r"C:\a", r"C:\b", r"C:\c"] {
+        fs.insert_many(dir, 1);
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b", r"C:\c"]);
+    cx.run_until_parked();
+    let active = |cx: &mut VisualTestContext| ws.update(cx, |ws, _| ws.active);
+    let between = |cx: &mut VisualTestContext| {
+        let upper = cx.debug_bounds("tab-0").expect("the first tab");
+        let lower = cx.debug_bounds("tab-1").expect("the second tab");
+        assert!(upper.bottom() < lower.top(), "{upper:?} {lower:?}");
+        gpui::point(
+            upper.center().x,
+            upper.bottom() + (lower.top() - upper.bottom()) / 2.,
+        )
+    };
+    assert_eq!(active(cx), 2);
+    let at = between(cx);
+    cx.simulate_click(at, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(active(cx), 0, "a click goes to the tab above");
+
+    cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let menu = side_menus::labels(cx).expect("the menu opens");
+    let close = t!("sidebar.close_tab").into_owned();
+    assert!(menu.contains(&close), "the tab's own menu: {menu:?}");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    let at = between(cx);
+    cx.simulate_mouse_down(at, gpui::MouseButton::Middle, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 2, "closed");
+    assert_eq!(
+        ws.update(cx, |ws, cx| ws
+            .active_view()
+            .read(cx)
+            .current_path()
+            .map(Path::to_path_buf)),
+        Some(p(r"C:\b")),
+        "the one above it was closed, the next took its place"
+    );
 }
 
 #[gpui::test]
@@ -385,17 +428,48 @@ fn synced_tabs(ws: &Workspace, cx: &App) -> Vec<bool> {
         .collect()
 }
 
-/// Whether the Workspaces panel is open, as a screen reader finds it.
-pub(super) fn workspaces_panel_shown(cx: &mut VisualTestContext) -> bool {
+/// Whether the card a workspace is made or changed on is open, as a screen reader finds it.
+pub(super) fn workspace_card_shown(cx: &mut VisualTestContext) -> bool {
     screen::connect(cx);
-    let title = t!("workspaces.title");
+    let titles = [
+        t!("workspaces.save_these"),
+        t!("workspaces.rename"),
+        t!("sidebar.change_icon"),
+    ];
     screen::Screen::read(cx)
         .with_role("Dialog")
-        .any(|n| n.label() == title)
+        .any(|n| titles.iter().any(|title| n.label() == title))
 }
 
-/// The problem the Workspaces panel reads out about the name typed, if any.
-fn workspaces_error(cx: &mut VisualTestContext) -> Option<String> {
+/// Opens the card for a new workspace, as the sidebar's "+" does.
+pub(super) fn open_workspace_card(cx: &mut VisualTestContext) {
+    let ws = cx.update(|window, _| window.root::<Workspace>().flatten());
+    ws.expect("a window of Arke's")
+        .update_in(cx, Workspace::toggle_new_workspace);
+    cx.run_until_parked();
+    assert!(workspace_card_shown(cx), "the card opens");
+}
+
+/// Saves the open tabs as the workspace `name`, on its card.
+pub(super) fn save_workspace(cx: &mut VisualTestContext, name: &str) {
+    open_workspace_card(cx);
+    save_workspace_as(cx, name);
+}
+
+/// Picks `label` in the menu of the workspace `name`.
+pub(super) fn pick_for_workspace(cx: &mut VisualTestContext, name: &str, label: &str) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let icon = [format!("foot-workspace {name}"), format!("rail {name}")]
+        .into_iter()
+        .find(|icon| cx.debug_bounds(icon.clone().leak()).is_some());
+    super::side_menus::right_click(cx, &icon.expect("its icon"));
+    super::side_menus::pick(cx, label);
+    cx.run_until_parked();
+}
+
+/// The problem the card reads out about the name typed, if any.
+pub(super) fn workspaces_error(cx: &mut VisualTestContext) -> Option<String> {
     screen::connect(cx);
     screen::Screen::read(cx)
         .with_role("Alert")
@@ -403,8 +477,8 @@ fn workspaces_error(cx: &mut VisualTestContext) -> Option<String> {
         .next()
 }
 
-/// Types `name` over what the focused name box of the Workspaces panel holds (the suggested
-/// name, or a row's name being renamed) and presses Enter.
+/// Types `name` over what the focused name box of the card holds (the suggested name, or the one
+/// being changed) and presses Enter.
 pub(super) fn save_workspace_as(cx: &mut VisualTestContext, name: &str) {
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input(name);
@@ -412,28 +486,13 @@ pub(super) fn save_workspace_as(cx: &mut VisualTestContext, name: &str) {
     cx.run_until_parked();
 }
 
-/// Clicks a saved workspace's Update, Rename or Delete button (`ws-update-0`, `ws-rename-0`,
-/// `ws-delete-1`), which shows only while the pointer is over its row: the pointer goes there
-/// first.
-pub(super) fn click_row_button(cx: &mut VisualTestContext, selector: &'static str) {
-    use gpui::Modifiers;
-    cx.run_until_parked();
-    let row: &'static str = format!("ws-row-{}", selector.rsplit('-').next().unwrap()).leak();
-    let over = cx
-        .debug_bounds(row)
-        .unwrap_or_else(|| panic!("{row} should be laid out"))
-        .center();
-    cx.simulate_mouse_move(over, None, Modifiers::none());
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
-    let at = cx
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("{selector} should be laid out"))
-        .center();
-    cx.simulate_mouse_move(at, None, Modifiers::none());
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
-    cx.simulate_click(at, Modifiers::none());
+/// The saved workspace `name` keeps the tabs it was saved with, whatever is open.
+pub(super) fn keep_as_saved(cx: &mut VisualTestContext, name: &str) {
+    cx.update(|_, cx| {
+        WorkspaceStore::global(cx).update(cx, |s, cx| {
+            s.update(|w| w.change(name, |saved| saved.auto = false), cx);
+        });
+    });
     cx.run_until_parked();
 }
 
@@ -452,6 +511,38 @@ fn shown_workspace(cx: &mut VisualTestContext) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// #2051: the button of a workspace being renamed finishes the rename, and never saves the open
+/// tabs as another workspace.
+#[gpui::test]
+fn the_button_finishes_a_rename_in_progress(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\t", vec![dir("one")]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\t");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\t"));
+    let names = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            WorkspaceStore::global(cx)
+                .read(cx)
+                .workspaces()
+                .list()
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    save_workspace(cx, "Work");
+    assert_eq!(names(cx), ["Work"]);
+
+    pick_for_workspace(cx, "Work", &t!("workspaces.rename"));
+    // Its name is selected.
+    cx.simulate_input("Office");
+    screen::connect(cx);
+    super::network::press(cx, &t!("layout.done"));
+    assert_eq!(names(cx), ["Office"], "renamed, and no second workspace");
+    assert!(!workspace_card_shown(cx), "done with");
+}
+
 #[gpui::test]
 fn saved_workspaces_save_open_and_show_in_ctrl_t(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -466,17 +557,10 @@ fn saved_workspaces_save_open_and_show_in_ctrl_t(cx: &mut TestAppContext) {
     split_to(&ws, cx, r"C:\t\two");
     ws.update(cx, |ws, cx| ws.toggle_pin(0, cx));
 
-    // Save through the panel.
-    cx.dispatch_action(OpenWorkspaces);
-    cx.run_until_parked();
-    assert!(workspaces_panel_shown(cx), "panel open");
-    save_workspace_as(cx, "  ");
-    assert_eq!(
-        workspaces_error(cx),
-        Some(t!("workspaces.name_empty").into_owned())
-    );
+    save_workspace(cx, "  ");
+    assert!(workspace_card_shown(cx), "not without a name");
     save_workspace_as(cx, "Work");
-    assert!(!workspaces_panel_shown(cx), "saving closes the panel");
+    assert!(!workspace_card_shown(cx), "saving closes the card");
     let saved = cx.update(|_, cx| {
         WorkspaceStore::global(cx)
             .read(cx)
@@ -488,6 +572,7 @@ fn saved_workspaces_save_open_and_show_in_ctrl_t(cx: &mut TestAppContext) {
     assert_eq!(saved.tabs.len(), 2);
     assert!(saved.tabs[0].pinned);
     assert_eq!(saved.tabs[1].panes, [p(r"C:\t\one"), p(r"C:\t\two")]);
+    keep_as_saved(cx, "Work");
 
     // Somewhere else entirely, then open it again: the pinned tab isn't doubled.
     ws.update_in(cx, |ws, window, cx| {
@@ -530,24 +615,17 @@ fn the_tabs_show_the_workspace_name(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), None);
     assert!(cx.debug_bounds("tabs-workspace").is_none());
 
-    cx.dispatch_action(OpenWorkspaces);
-    cx.run_until_parked();
-    assert!(workspaces_panel_shown(cx), "panel open");
-    save_workspace_as(cx, "Work");
+    save_workspace(cx, "Work");
     assert_eq!(shown(cx).as_deref(), Some("Work"), "saved as Work");
     assert!(cx.debug_bounds("tabs-workspace").is_some(), "drawn");
 
-    // Renamed in the panel: the name follows.
-    cx.dispatch_action(OpenWorkspaces);
-    cx.run_until_parked();
-    assert!(workspaces_panel_shown(cx), "panel open");
-    click_row_button(cx, "ws-rename-0");
+    // Renamed: the name follows.
+    pick_for_workspace(cx, "Work", &t!("workspaces.rename"));
     save_workspace_as(cx, "Office");
     assert_eq!(shown(cx).as_deref(), Some("Office"));
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
 
-    // Its tab closed: the window no longer shows it.
+    // One that doesn't remember its tabs, its tab closed: the window no longer shows it.
+    keep_as_saved(cx, "Office");
     ws.update_in(cx, |ws, window, cx| {
         ws.open_tab(p(r"C:\x"), 1, true, window, cx);
         ws.close_tab(0, window, cx);
@@ -569,8 +647,8 @@ fn the_tabs_show_the_workspace_name(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("tabs-workspace").is_none());
 }
 
-/// Deleting a saved workspace in the panel can be undone: the panel closes, so the toast that
-/// says so is in reach, and its Undo puts the workspace back in its place.
+/// Deleting a saved workspace can be undone: the toast that says so has Undo, which puts the
+/// workspace back in its place.
 #[gpui::test]
 fn a_deleted_workspace_comes_back_with_undo(cx: &mut TestAppContext) {
     let fs = FakeFs::new();
@@ -579,10 +657,7 @@ fn a_deleted_workspace_comes_back_with_undo(cx: &mut TestAppContext) {
     let first = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &first, "load", loaded(r"C:\w"));
     for name in ["One", "Two", "Three"] {
-        cx.dispatch_action(OpenWorkspaces);
-        cx.run_until_parked();
-        assert!(workspaces_panel_shown(cx), "panel open");
-        save_workspace_as(cx, name);
+        save_workspace(cx, name);
     }
     let names = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
@@ -597,13 +672,8 @@ fn a_deleted_workspace_comes_back_with_undo(cx: &mut TestAppContext) {
     };
     assert_eq!(names(cx), ["One", "Two", "Three"]);
 
-    cx.dispatch_action(OpenWorkspaces);
-    cx.run_until_parked();
-    assert!(workspaces_panel_shown(cx));
-    // Two is the second row.
-    click_row_button(cx, "ws-delete-1");
+    pick_for_workspace(cx, "Two", &t!("workspaces.delete_this"));
     assert_eq!(names(cx), ["One", "Three"]);
-    assert!(!workspaces_panel_shown(cx), "the panel closes");
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     let undo = cx
@@ -634,6 +704,7 @@ fn the_workspace_name_comes_back_with_the_session(cx: &mut TestAppContext) {
         home: false,
         page: None,
         expanded: Vec::new(),
+        searches: Vec::new(),
         other: serde_json::Map::new(),
     };
     cx.update(|cx| {
@@ -641,6 +712,8 @@ fn the_workspace_name_comes_back_with_the_session(cx: &mut TestAppContext) {
             s.update(
                 |w| {
                     let _ = w.save("Work", vec![tab(r"C:\p"), tab(r"C:\r")], 0);
+                    // One that keeps up has every tab of the window.
+                    w.change("Work", |saved| saved.auto = false);
                 },
                 cx,
             );
@@ -654,6 +727,7 @@ fn the_workspace_name_comes_back_with_the_session(cx: &mut TestAppContext) {
             tabs: vec![0, 2],
             other: serde_json::Map::new(),
         }),
+        split: None,
         other: serde_json::Map::new(),
     };
     let services = Services {
@@ -1196,6 +1270,154 @@ fn a_folder_from_another_app_opens_as_a_tab_and_reuses_one_showing_it(cx: &mut T
         })
     });
     assert_eq!(at_cursor.as_deref(), Some("file_000002.txt"));
+}
+
+/// #1891: a folder shortcut handed over again comes to the tab that already shows where it leads,
+/// instead of opening one more tab each time.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_folder_shortcut_from_another_app_reuses_the_tab_on_its_target(cx: &mut TestAppContext) {
+    use arke_core::takeover::Target;
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\a", 1);
+    fs.insert_many(r"C:\target", 2);
+    fs.insert_dir(
+        r"C:\link",
+        vec![file("desktop.ini", 64), file("target.lnk", 128)],
+    );
+    fs.set_content(
+        r"C:\link\desktop.ini",
+        b"[.ShellClassInfo]\r\nCLSID2={0AFACED1-E828-11D1-9187-B532F1E9575D}\r\nFlags=2\r\n"
+            .to_vec(),
+    );
+    let shell = Arc::new(FakeShell::default());
+    shell
+        .shortcuts
+        .lock()
+        .push((p(r"C:\link\target.lnk"), p(r"C:\target"), true));
+    let (ws, cx) = setup_workspace_with(cx, fs, shell, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_external(Target::Folder(p(r"C:\link")), Vec::new(), window, cx);
+    });
+    let opened = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &opened, "the shortcut's target", loaded(r"C:\target"));
+    cx.run_until_parked();
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 2);
+
+    // Again, from the first tab: the tab on the target comes forward, no third tab.
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_external(Target::Folder(p(r"C:\link")), Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 2);
+    assert_eq!(active(&ws, cx), 1);
+}
+
+/// #1891: every way another program (or the API) opens a folder takes the one-tab-per-folder
+/// setting into account: the tab already showing it comes forward with the setting on, a new one
+/// opens with it off.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn opening_from_outside_follows_one_tab_per_folder(cx: &mut TestAppContext) {
+    use arke_core::takeover::Target;
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\a", 1);
+    fs.insert_many(r"C:\b", 1);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b"]);
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+
+    // On: the tab on b comes forward, from another app and from the API.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_external(Target::Folder(p(r"C:\b")), Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 1));
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.api_open(p(r"C:\b"), true, Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 1));
+
+    // Off: each asks for a tab of its own.
+    change(cx, |s| s.one_tab_per_folder = false);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open_external(Target::Folder(p(r"C:\b")), Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(tab_count(&ws, cx), 3);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.api_open(p(r"C:\b"), true, Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(tab_count(&ws, cx), 4);
+}
+
+/// #875: a shortcut to a folder opens the folder it leads to in a new tab from a middle click and
+/// from the menu's "Open in new tab", as a double click opens it in the pane.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_folder_shortcut_opens_its_target_in_a_new_tab(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, point, px};
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\a", vec![file("go.lnk", 1)]);
+    fs.insert_many(r"C:\target", 2);
+    let shell = Arc::new(FakeShell::default());
+    shell
+        .shortcuts
+        .lock()
+        .push((p(r"C:\a\go.lnk"), p(r"C:\target"), true));
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    cx.run_until_parked();
+    let wait_for_tabs = |cx: &mut VisualTestContext, count: usize| {
+        wait(cx, &format!("{count} tabs"), |cx| {
+            tab_count(&ws, cx) == count
+        });
+    };
+
+    // The menu: the row is there, and the target opens behind this tab.
+    first.update(cx, |v, _| {
+        v.selection.select_names(["go.lnk"].map(Arc::<str>::from));
+    });
+    right_click(&first, cx, Some(0));
+    let labels = menu_labels(&first, cx).expect("the menu is open");
+    assert!(
+        labels.contains(&t!("menu.open_in_new_tab").into_owned()),
+        "{labels:?}"
+    );
+    run_command(&first, cx, MenuCommand::OpenInNewTab);
+    wait_for_tabs(cx, 2);
+    ws.update(cx, |ws, cx| {
+        assert_eq!(tab_paths(ws, cx), [Some(p(r"C:\a")), Some(p(r"C:\target"))]);
+    });
+    assert_eq!(active(&ws, cx), 0);
+
+    // Middle click, with one tab per folder off so a second tab on the target shows it.
+    change(cx, |s| s.one_tab_per_folder = false);
+    let (bounds, row) = first.update(cx, |v, _| (v.list_bounds_for_test(), v.row_height()));
+    let at = point(bounds.left() + px(60.), bounds.top() + row * 0.5);
+    cx.simulate_mouse_down(at, MouseButton::Middle, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Middle, Modifiers::none());
+    wait_for_tabs(cx, 3);
+    ws.update(cx, |ws, cx| {
+        assert_eq!(
+            tab_paths(ws, cx),
+            [
+                Some(p(r"C:\a")),
+                Some(p(r"C:\target")),
+                Some(p(r"C:\target"))
+            ]
+        );
+    });
 }
 
 #[gpui::test]
@@ -1768,14 +1990,6 @@ fn toolbar_back_and_forward_step_through_home(cx: &mut TestAppContext) {
     assert_eq!(page(cx), None);
 }
 
-/// A few frames, so the workspace has noticed a page that closed.
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
-
 /// #490: closing Home (its button, Esc, Settings) over the folder it was opened from is a step
 /// back: Forward opens it again, and Back from there is the folder.
 #[gpui::test]
@@ -1845,6 +2059,50 @@ fn back_to_a_page_from_the_other_side_of_a_split_shows_it_there(cx: &mut TestApp
         names.first().and_then(|n| n.split(" | ").next()),
         Some(&*t!("home.title")),
         "{names:?}"
+    );
+}
+
+/// Home opened in one side of a split tab takes only that side: the folder in the other side is
+/// still drawn beside it (#1031). It used to cover the whole tab.
+#[gpui::test]
+fn home_in_a_split_tab_takes_only_its_side(cx: &mut TestAppContext) {
+    let fs = folders(&[r"C:\a", r"C:\b"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    cx.simulate_resize(gpui::size(gpui::px(1700.), gpui::px(900.)));
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "a", loaded(r"C:\a"));
+    let (left, right) = split_to(&ws, cx, r"C:\b");
+    left.update(cx, |_, cx| cx.emit(ExplorerEvent::Activated));
+    cx.run_until_parked();
+
+    open_home(cx, false);
+    cx.run_until_parked();
+    // The split tab is named after both sides ("Home | b"): the left one shows Home.
+    let names = tab_names(cx);
+    assert_eq!(
+        names.first().and_then(|n| n.split(" | ").next()),
+        Some(&*t!("home.title")),
+        "{names:?}"
+    );
+    let list = cx
+        .debug_bounds("file-list")
+        .expect("the right side's folder is drawn");
+    assert!(
+        list.origin.x > gpui::px(850.),
+        "the folder drawn is the right side's: {list:?}"
+    );
+
+    // Home from the other side opens there too: the Home the left side shows is in this tab
+    // already, so going to it did nothing (#1031).
+    right.update(cx, |_, cx| cx.emit(ExplorerEvent::Activated));
+    cx.run_until_parked();
+    open_home(cx, false);
+    cx.run_until_parked();
+    let home = t!("home.title").into_owned();
+    assert_eq!(
+        tab_names(cx).first().cloned(),
+        Some(format!("{home} | {home}")),
+        "both sides show Home"
     );
 }
 
@@ -1951,7 +2209,7 @@ fn folder_keys_work_on_home(cx: &mut TestAppContext) {
     let (ws, cx) = setup_workspace(cx, fs, r"C:\t\sub");
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", loaded(r"C:\t\sub"));
-    let home = Some(rust_i18n::t!("home.title").into_owned());
+    let home = Some(t!("home.title").into_owned());
     let open_home = |cx: &mut VisualTestContext| {
         super::open_home(cx, false);
         assert_eq!(shown_page(cx), home);
@@ -2128,27 +2386,26 @@ fn closing_a_page_tab_returns_to_the_tab_it_came_from(cx: &mut TestAppContext) {
 fn a_new_window_follows_startup_when_settings_are_already_read(cx: &mut TestAppContext) {
     use crate::settings::{SettingsStore, StartLocation};
     let fs = FakeFs::new();
-    for dir in [r"C:\Users\me", r"C:\last"] {
+    for dir in [r"C:\Users\me", r"C:\last", r"C:\mine"] {
         fs.insert_many(dir, 1);
     }
     arke_core::fs::mark_ui_thread();
     rust_i18n::set_locale("en");
     cx.executor().allow_parking();
-    cx.update(|cx| {
-        crate::text_input::bind_keys(cx);
-        crate::explorer::bind_keys(cx);
-        crate::workspace::bind_keys(cx);
-    });
+    cx.update(crate::commands::bind_defaults);
     let home = t!("home.title").into_owned();
     for (start, expect_page, expect_folder) in [
         (StartLocation::HomePage, Some(home.clone()), r"C:\Users\me"),
         (StartLocation::LastFolder, None, r"C:\last"),
+        // A folder of the user's choice (#1841).
+        (StartLocation::Folder, None, r"C:\mine"),
         // Last tabs, with other windows open: Home, not the tabs again or the profile (#178).
         (StartLocation::LastSession, Some(home), r"C:\Users\me"),
     ] {
         cx.update(|cx| {
             SettingsStore::global(cx).update(cx, |s, cx| {
                 s.settings.start_location = start;
+                s.settings.start_folder = Some(p(r"C:\mine"));
                 s.last_session_folder = Some(p(r"C:\last"));
                 s.mark_loaded(cx);
             });
@@ -2250,13 +2507,6 @@ fn ctrl_b_slides_the_sidebar(cx: &mut TestAppContext) {
     crate::motion::force_for_test(false);
 }
 
-fn change(cx: &mut VisualTestContext, f: impl FnOnce(&mut crate::settings::Settings) + 'static) {
-    cx.update(|_, cx| {
-        crate::settings::SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx));
-    });
-    cx.run_until_parked();
-}
-
 /// #122: collapsed, the column also has the pinned folders, the Recycle Bin, the Shelf and the
 /// drives (as their letters).
 #[gpui::test]
@@ -2344,12 +2594,13 @@ fn the_collapsed_sidebar_has_pins_and_drives(cx: &mut TestAppContext) {
     }
 }
 
-/// #122: resting the pointer at the window's left edge, beside the collapsed column's buttons,
-/// opens the full sidebar over the content; it closes once the pointer moves past it, and a pass
-/// straight across opens nothing. Resting on the buttons themselves opens nothing (#1154). Right
-/// click turns it off.
+/// #122: resting the pointer on the collapsed column opens the full sidebar over the content; it
+/// closes once the pointer moves past it, and a pass straight across opens nothing. Kept to the
+/// window's left edge (#1154), resting on the buttons opens nothing; that isn't what turning it on
+/// gives (#1533).
 #[gpui::test]
-fn the_collapsed_sidebar_opens_while_the_pointer_rests_at_the_edge(cx: &mut TestAppContext) {
+fn the_collapsed_sidebar_opens_while_the_pointer_rests_on_it(cx: &mut TestAppContext) {
+    use crate::settings::PeekAt;
     let fs = FakeFs::new();
     fs.insert_many(r"C:\a", 1);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
@@ -2367,7 +2618,19 @@ fn the_collapsed_sidebar_opens_while_the_pointer_rests_at_the_edge(cx: &mut Test
     let content = gpui::point(crate::theme::sidebar_full_width() + gpui::px(200.), rail.y);
     let none = gpui::Modifiers::none();
 
-    // Resting on the buttons, on the way to one, opens nothing (#1154).
+    // On, as a settings file from before says it too: anywhere on the column.
+    assert_eq!(settings(cx).peek_at(), PeekAt::Column);
+    cx.simulate_mouse_move(rail, None, none);
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    assert!(peek(cx), "rested on the buttons");
+    cx.simulate_mouse_move(content, None, none);
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!(!peek(cx));
+
+    // Only at the edge: resting on the buttons, on the way to one, opens nothing (#1154).
+    change(cx, |st| st.set_peek_at(PeekAt::Edge));
     cx.simulate_mouse_move(rail, None, none);
     cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
@@ -2438,8 +2701,11 @@ fn the_collapsed_sidebar_opens_while_the_pointer_rests_at_the_edge(cx: &mut Test
     assert!(!peek(cx));
     assert!(cx.debug_bounds("sidebar-peek").is_none());
 
-    // Off: resting does nothing.
-    change(cx, |st| st.sidebar_peek = false);
+    // Off: resting does nothing. Turned on again from the column's menu, it is where it was.
+    change(cx, |st| st.set_peek_at(PeekAt::Off));
+    let mut again = settings(cx);
+    again.sidebar_peek = true;
+    assert_eq!(again.peek_at(), PeekAt::Edge);
     cx.simulate_mouse_move(edge, None, none);
     cx.executor().advance_clock(Duration::from_millis(400));
     cx.run_until_parked();
@@ -2471,8 +2737,7 @@ fn the_open_collapsed_sidebar_closes_when_the_pointer_leaves_the_window(cx: &mut
         });
     };
 
-    // Rested at the window's edge (#1154).
-    cx.simulate_mouse_move(gpui::point(gpui::px(2.), rail.y), None, none);
+    cx.simulate_mouse_move(rail, None, none);
     cx.executor().advance_clock(Duration::from_millis(600));
     cx.run_until_parked();
     assert!(peek(cx));
@@ -2506,11 +2771,7 @@ fn background_tab_is_current_when_switched_back(cx: &mut TestAppContext) {
     open_tabs(&ws, cx, &[r"C:\b"]);
     assert_eq!(active(&ws, cx), 1);
     let a = Path::new(r"C:\a");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while fs.watcher_count(a) == 0 {
-        assert!(Instant::now() < deadline, "watcher did not start");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_watcher(&fs, a);
     let reads = fs.read_dir_calls();
     fs.add_file(a, "while-away.txt", 1);
     fs.remove(a, "file_000000.txt");
@@ -2616,6 +2877,34 @@ fn few_tabs_and_room_to_spare_scroll_nothing(cx: &mut TestAppContext) {
     for ix in 0..3 {
         assert!(tab_shown(cx, ix), "tab {ix} shows");
     }
+}
+
+/// #1631: while the tabs scroll, the empty strip under them takes no room, so it doesn't cut the
+/// last row; with room to spare it keeps its least height as before.
+#[gpui::test]
+fn the_strip_under_the_tabs_is_there_only_while_they_all_fit(cx: &mut TestAppContext) {
+    let (_ws, cx) = sidebar_with_tabs(cx, 20, 1000.);
+    let list = cx.debug_bounds("sidebar-tabs-frame").unwrap();
+    let end = cx.debug_bounds("tab-list-end").unwrap();
+    assert!(!tab_shown(cx, 19), "the tabs scroll");
+    assert!(end.size.height < gpui::px(0.5), "no strip: {end:?}");
+    // Only the sidebar's own gap between its parts is left between them.
+    let gap = end.top() - list.bottom();
+    assert!(
+        gap >= gpui::px(0.) && gap < crate::theme::s_2() + gpui::px(0.5),
+        "the list reaches the bottom: {list:?} then {end:?}"
+    );
+}
+
+/// #1631: few tabs, room to spare: the strip stays, at least as tall as it always was.
+#[gpui::test]
+fn the_strip_under_few_tabs_keeps_its_least_height(cx: &mut TestAppContext) {
+    let (_ws, cx) = sidebar_with_tabs(cx, 3, 1000.);
+    let end = cx.debug_bounds("tab-list-end").unwrap();
+    assert!(
+        end.size.height >= crate::theme::s_32() - gpui::px(0.5),
+        "{end:?}"
+    );
 }
 
 /// A folder whose name alone is wider than the path bar (a narrow, not maximized window):
@@ -2977,6 +3266,28 @@ fn a_favorites_menu_opens_it_in_a_window_or_a_split(cx: &mut TestAppContext) {
     assert_eq!(tab_count(&ws, cx), 1, "the same tab, split");
 }
 
+/// "Open in new tab" in the sidebar's menu opens the tab behind the one in front, as the row's
+/// Ctrl+click (named on the menu row) and File Explorer's navigation pane do (#2092).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn open_in_new_tab_from_the_sidebar_menu_stays_behind(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\a", 1);
+    fs.insert_many(r"C:\b", 1);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    favorite_tiles(cx, &[r"C:\b"]);
+    side_menus::right_click(cx, "tile b");
+    side_menus::pick(cx, &t!("sidebar.open_in_new_tab"));
+    cx.run_until_parked();
+    assert_eq!(
+        (tab_count(&ws, cx), active(&ws, cx)),
+        (2, 0),
+        "a second tab, the first still in front"
+    );
+}
+
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
 fn opening_a_folder_already_in_a_tab_switches_to_it(cx: &mut TestAppContext) {
@@ -3010,12 +3321,13 @@ fn opening_a_folder_already_in_a_tab_switches_to_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 0));
 
-    // The sidebar's Open in new tab (a favorite tile's menu).
+    // The sidebar's Open in new tab (a favorite tile's menu) opens in the background too (#2092):
+    // the tab on b is left where it is.
     favorite_tiles(cx, &[r"C:\b"]);
     side_menus::right_click(cx, "tile b");
     side_menus::pick(cx, &t!("sidebar.open_in_new_tab"));
     cx.run_until_parked();
-    assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 1));
+    assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 0));
 
     // Home in a tab of its own: a folder already open elsewhere closes it and switches there.
     open_home(cx, true);
@@ -3043,6 +3355,34 @@ fn opening_a_folder_already_in_a_tab_switches_to_it(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(tab_count(&ws, cx), 4);
+}
+
+/// #2246: Home shown in place over a folder's tab (not a tab of its own) opening a folder that
+/// another tab shows switches to that tab and Home gives way, instead of a second tab on it.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn one_tab_per_folder_holds_from_home_and_the_go_to_box(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_many(r"C:\a", 1);
+    fs.insert_many(r"C:\b", 1);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b"]);
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+
+    // Home over the first tab, then b from it: the tab on b comes forward.
+    open_home(cx, false);
+    cx.run_until_parked();
+    assert_eq!(shown_page(cx), Some(t!("home.title").into_owned()));
+    open_from_home(cx, &p(r"C:\b"));
+    cx.run_until_parked();
+    assert_eq!((tab_count(&ws, cx), active(&ws, cx)), (2, 1));
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    assert_eq!(shown_page(cx), None, "Home gave way on the first tab");
+    ws.update(cx, |ws, cx| {
+        assert_eq!(tab_paths(ws, cx), [Some(p(r"C:\a")), Some(p(r"C:\b"))]);
+    });
 }
 
 /// "Reopen closed tab" is always in a tab's menu and in the window menu, so it is found before it
@@ -3235,14 +3575,6 @@ fn go(view: &Entity<Explorer>, cx: &mut VisualTestContext, path: &str) {
     wait_until(cx, view, path, loaded(path));
 }
 
-fn folders(paths: &[&str]) -> Arc<FakeFs> {
-    let fs = FakeFs::new();
-    for path in paths {
-        fs.insert_many(*path, 1);
-    }
-    fs
-}
-
 /// A row chosen after the pane's history moved under the open menu (a slow folder finished
 /// loading) still goes to the folder it named; one whose folder left that side does nothing.
 /// Rows tell two folders of the same name apart by where they are.
@@ -3431,17 +3763,11 @@ fn a_history_jump_on_the_other_side_of_a_split(cx: &mut TestAppContext) {
     assert_eq!(at(&right, cx), Some(p(r"C:\c")));
 
     // The keys go to the pane the jump focused; a busy machine may take a moment to get there.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !cx.update(|window, cx| {
-        gpui::Focusable::focus_handle(left.read(cx), cx).contains_focused(window, cx)
-    }) {
-        assert!(
-            Instant::now() < deadline,
-            "the jump left the focus on the pane"
-        );
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "the jump left the focus on the pane", |cx| {
+        cx.update(|window, cx| {
+            gpui::Focusable::focus_handle(left.read(cx), cx).contains_focused(window, cx)
+        })
+    });
     // The steps stay in line: forward on the left comes back after the right's own step. Back
     // and forward go through the workspace as the keys' handler does (the keys themselves are
     // covered by the tests above): a key reaches it through the window's last drawn frame and
@@ -3642,12 +3968,7 @@ fn a_file_typed_in_a_pinned_tab_opens_without_a_duplicate_tab(cx: &mut TestAppCo
     cx.simulate_input(r"C:\q\y.txt");
     cx.simulate_keystrokes("enter");
     wait_shell_in(cx, "opened", || shell.opened.lock().len() == 2);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while tab_count(&ws, cx) < 2 {
-        assert!(Instant::now() < deadline, "no tab opened");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "no tab opened", |cx| tab_count(&ws, cx) >= 2);
     let q = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &q, "q with y selected", |e| {
         loaded(r"C:\q")(e) && selected_name(e).as_deref() == Some("y.txt")
@@ -3713,13 +4034,13 @@ fn a_folder_already_open_flashes_its_tab(cx: &mut TestAppContext) {
     assert_ne!(ws.update(cx, |ws, _| ws.tab_flash_for_test(1)), flash);
 }
 
-/// A saved workspace's pinned tab in another spelling of an open pinned tab's folder isn't
-/// opened a second time.
+/// A saved workspace opens with its own pinned tabs; the one pinned before is kept with the tabs
+/// it was among (#1530).
 #[gpui::test]
-#[cfg_attr(not(windows), ignore = "Windows folder names ignore case")]
-fn saved_workspaces_match_pinned_tabs_in_any_spelling(cx: &mut TestAppContext) {
+fn a_saved_workspace_has_its_own_pinned_tabs(cx: &mut TestAppContext) {
     use crate::settings::SessionTab;
-    let (ws, cx) = setup_workspace(cx, folders(&[r"C:\Work", r"C:\x"]), r"C:\Work");
+    let fs = folders(&[r"C:\Work", r"C:\p", r"C:\x"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\Work");
     let first = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &first, "work", loaded(r"C:\Work"));
     ws.update(cx, |ws, cx| ws.toggle_pin(0, cx));
@@ -3733,24 +4054,28 @@ fn saved_workspaces_match_pinned_tabs_in_any_spelling(cx: &mut TestAppContext) {
         home: false,
         page: None,
         expanded: Vec::new(),
+        searches: Vec::new(),
         other: serde_json::Map::new(),
     };
-    let tabs = vec![tab(r"c:\work\", true), tab(r"C:\x", false)];
+    let tabs = vec![tab(r"C:\p", true), tab(r"C:\x", false)];
     cx.update(|_, cx| {
         WorkspaceStore::global(cx).update(cx, |s, cx| {
-            s.update(|w| w.save("Spelled", tabs, 1), cx).expect("saved");
+            s.update(|w| w.save("Own", tabs, 1), cx).expect("saved");
         });
     });
     ws.update_in(cx, |ws, window, cx| {
-        ws.open_saved_workspace("Spelled", window, cx);
+        ws.open_saved_workspace("Own", window, cx);
     });
     cx.run_until_parked();
     ws.update(cx, |ws, cx| {
-        assert_eq!(
-            all_pane_paths(ws, cx),
-            [vec![p(r"C:\Work")], vec![p(r"C:\x")]]
-        );
+        assert_eq!(all_pane_paths(ws, cx), [vec![p(r"C:\p")], vec![p(r"C:\x")]]);
         assert_eq!(pinned_tabs(ws, cx), [true, false]);
+    });
+    ws.update_in(cx, Workspace::open_unsaved_tabs);
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        assert_eq!(all_pane_paths(ws, cx), [vec![p(r"C:\Work")]]);
+        assert_eq!(pinned_tabs(ws, cx), [true], "still pinned");
     });
 }
 
@@ -3872,13 +4197,46 @@ fn a_pinned_tab_dragged_into_a_split_stays_pinned(cx: &mut TestAppContext) {
             [vec![p(r"C:\c"), p(r"C:\a")], vec![p(r"C:\b")]]
         );
     });
-    // Close the other side (c, the left one): the pinned folder is the pinned tab.
+    // Close the split: the two tabs come back (#1300), the pinned folder the pinned tab, first.
     let pinned_side = ws.update(cx, |ws, _| ws.pane_views()[1].clone());
     pinned_side.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
     cx.run_until_parked();
     ws.update(cx, |ws, cx| {
-        assert_eq!(pinned_tabs(ws, cx), [true, false]);
+        assert_eq!(pinned_tabs(ws, cx), [true, false, false]);
+        assert_eq!(
+            all_pane_paths(ws, cx),
+            [vec![p(r"C:\a")], vec![p(r"C:\c")], vec![p(r"C:\b")]]
+        );
+    });
+}
+
+/// Two tabs put together into a split by dragging one onto the other come apart into the same two
+/// tabs when the split is closed, the side that was active shown (#1300). A tab split with the
+/// button keeps only the active side, as before (#796).
+#[gpui::test]
+fn closing_a_split_made_by_dragging_gives_both_tabs_back(cx: &mut TestAppContext) {
+    let fs = folders(&[r"C:\a", r"C:\b", r"C:\c"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "a", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b"]);
+    ws.update_in(cx, |ws, window, cx| ws.merge_tabs(1, 0, window, cx));
+    cx.run_until_parked();
+    assert_eq!(tab_count(&ws, cx), 1);
+    let right = ws.update(cx, |ws, _| ws.active_view().clone());
+    right.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
         assert_eq!(all_pane_paths(ws, cx), [vec![p(r"C:\a")], vec![p(r"C:\b")]]);
+        assert_eq!(ws.active, 1, "the side that was active");
+    });
+
+    // Split with the button: only the active side stays.
+    let (_, right) = split_to(&ws, cx, r"C:\c");
+    right.update(cx, |_, cx| cx.emit(ExplorerEvent::ToggleSplit));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        assert_eq!(all_pane_paths(ws, cx), [vec![p(r"C:\a")], vec![p(r"C:\c")]]);
     });
 }
 
@@ -3913,6 +4271,60 @@ fn a_page_over_a_pinned_tab_opens_folders_beside_it(cx: &mut TestAppContext) {
     });
 }
 
+/// Home from a pinned tab opens in a new tab, as any other place does from there; the pinned tab
+/// keeps showing its folder (#1558).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn home_from_a_pinned_tab_opens_in_a_new_tab(cx: &mut TestAppContext) {
+    let fs = folders(&[r"C:\p"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\p");
+    let pinned = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &pinned, "p", loaded(r"C:\p"));
+    ws.update(cx, |ws, cx| ws.toggle_pin(0, cx));
+    cx.run_until_parked();
+
+    open_home(cx, false);
+    cx.run_until_parked();
+    assert_eq!(tab_count(&ws, cx), 2, "Home has a tab of its own");
+    assert_eq!(active(&ws, cx), 1);
+    assert_eq!(shown_page(cx), Some(t!("home.title").into_owned()));
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    cx.run_until_parked();
+    assert_eq!(shown_page(cx), None, "the pinned tab shows its folder");
+    assert_eq!(at(&pinned, cx), Some(p(r"C:\p")));
+}
+
+/// The Recycle Bin from a pinned tab, and from a pinned tab that shows Home, opens in a new tab and
+/// leaves the pinned tab as it was (#1558).
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_bin_from_a_pinned_tab_opens_in_a_new_tab(cx: &mut TestAppContext) {
+    let fs = folders(&[r"C:\p"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\p");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "p", loaded(r"C:\p"));
+    // Home over the folder, then pinned: the tab keeps Home.
+    open_home(cx, false);
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| ws.toggle_pin(0, cx));
+    cx.run_until_parked();
+    assert_eq!(shown_page(cx), Some(t!("home.title").into_owned()));
+
+    super::recycle_bin::read_bin(cx);
+    open_recycle(cx);
+    cx.run_until_parked();
+    assert_eq!(tab_count(&ws, cx), 2, "the bin has a tab of its own");
+    assert_eq!(active(&ws, cx), 1);
+    assert_eq!(shown_page(cx), Some(t!("recycle.title").into_owned()));
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        shown_page(cx),
+        Some(t!("home.title").into_owned()),
+        "the pinned tab still shows Home"
+    );
+}
+
 /// Up from a pinned tab opens the parent in a new tab with the folder it came from selected.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "written with Windows paths")]
@@ -3942,11 +4354,7 @@ fn restored_pinned_tabs_are_locked(cx: &mut TestAppContext) {
     arke_core::fs::mark_ui_thread();
     rust_i18n::set_locale("en");
     cx.executor().allow_parking();
-    cx.update(|cx| {
-        crate::text_input::bind_keys(cx);
-        crate::explorer::bind_keys(cx);
-        crate::workspace::bind_keys(cx);
-    });
+    cx.update(crate::commands::bind_defaults);
     let tab = |path: &str, pinned: bool| SessionTab {
         panes: vec![p(path)],
         active_pane: 0,
@@ -3957,10 +4365,12 @@ fn restored_pinned_tabs_are_locked(cx: &mut TestAppContext) {
         home: false,
         page: None,
         expanded: Vec::new(),
+        searches: Vec::new(),
         other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
+        split: None,
         tabs: vec![tab(r"C:\p", true), tab(r"C:\q", false)],
         active: 0,
         other: serde_json::Map::new(),
@@ -4024,11 +4434,14 @@ fn back_and_forward_tooltips_name_the_destination(cx: &mut TestAppContext) {
             assert_eq!(found.len(), 1, "one button with {key}: {found:?}");
             found[0].clone()
         };
-        (named("(Alt+←)"), named("(Alt+→)"))
+        (named("(Alt+Left)"), named("(Alt+Right)"))
     };
     assert_eq!(
         tips(cx),
-        ("Back (Alt+←)".to_owned(), "Forward (Alt+→)".to_owned()),
+        (
+            "Back (Alt+Left)".to_owned(),
+            "Forward (Alt+Right)".to_owned()
+        ),
         "nothing to go to: the plain tooltips"
     );
     for dir in [r"C:\b", r"C:\c"] {
@@ -4037,7 +4450,10 @@ fn back_and_forward_tooltips_name_the_destination(cx: &mut TestAppContext) {
     }
     assert_eq!(
         tips(cx),
-        ("Back to b (Alt+←)".to_owned(), "Forward (Alt+→)".to_owned())
+        (
+            "Back to b (Alt+Left)".to_owned(),
+            "Forward (Alt+Right)".to_owned()
+        )
     );
     view.update_in(cx, |e, window, cx| {
         e.go_back(&crate::explorer::GoBack, window, cx);
@@ -4046,8 +4462,8 @@ fn back_and_forward_tooltips_name_the_destination(cx: &mut TestAppContext) {
     assert_eq!(
         tips(cx),
         (
-            "Back to a (Alt+←)".to_owned(),
-            "Forward to c (Alt+→)".to_owned()
+            "Back to a (Alt+Left)".to_owned(),
+            "Forward to c (Alt+Right)".to_owned()
         )
     );
 }
@@ -4089,7 +4505,7 @@ fn a_tab_tooltip_is_the_full_path(cx: &mut TestAppContext) {
     cx.run_until_parked();
     ws.update(cx, |ws, cx| {
         let tip = ws.tab_tip(ws.active, cx);
-        assert_eq!(tip, Some(rust_i18n::t!("home.title").into_owned()));
+        assert_eq!(tip, Some(t!("home.title").into_owned()));
     });
 }
 
@@ -4240,10 +4656,12 @@ fn session_restore_brings_back_several_home_tabs(cx: &mut TestAppContext) {
         home,
         page: None,
         expanded: Vec::new(),
+        searches: Vec::new(),
         other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
+        split: None,
         tabs: vec![tab(r"C:\p", true), tab(r"C:\q", true), tab(r"C:\r", false)],
         active: 0,
         other: serde_json::Map::new(),
@@ -4299,10 +4717,12 @@ fn session_restore_brings_back_settings_and_recycle_bin_tabs(cx: &mut TestAppCon
         home: false,
         page,
         expanded: Vec::new(),
+        searches: Vec::new(),
         other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
+        split: None,
         tabs: vec![
             tab(r"C:\p", None),
             tab(r"C:\p", Some(SessionPage::Settings)),
@@ -4487,10 +4907,11 @@ fn ctrl_click_opens_pages_in_background_tabs(cx: &mut TestAppContext) {
     assert_eq!(tab_names(cx).len(), 5);
 }
 
-/// A split pane drops the Type column only when its columns leave Name less than its minimum:
-/// switched on, it shows in panes with room for it, as the setting says, and not in narrow ones.
+/// Where a split pane's columns leave Name less than its minimum, Type goes behind the others, past
+/// the pane's edge (#3010): what is seen without scrolling is what it would be without Type. In
+/// panes with room it is where it was put.
 #[gpui::test]
-fn split_panes_show_the_type_column_when_there_is_room(cx: &mut TestAppContext) {
+fn split_panes_put_the_type_column_last_when_narrow(cx: &mut TestAppContext) {
     use crate::prefs::Col;
     let fs = folders(&[r"C:\a", r"C:\b"]);
     let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
@@ -4499,18 +4920,103 @@ fn split_panes_show_the_type_column_when_there_is_room(cx: &mut TestAppContext) 
     cx.simulate_resize(gpui::size(gpui::px(2400.), gpui::px(900.)));
     split_to(&ws, cx, r"C:\b");
     cx.run_until_parked();
-    // Each pane has its own header; both are as wide, so they show the same columns.
-    let types = |cx: &mut VisualTestContext| {
-        let name = Col::Type.label().into_owned();
-        super::tests_columns::header_read(cx)
-            .iter()
-            .filter(|header| **header == name)
-            .count()
-    };
-    assert_eq!(types(cx), 2, "a wide split pane shows Type");
+    let columns = |cx: &mut VisualTestContext| first.update(cx, |v, _| v.header_columns_for_test());
+    let order =
+        |cx: &mut VisualTestContext| columns(cx).into_iter().map(|c| c.0).collect::<Vec<_>>();
+    let as_put = [Col::Name, Col::Modified, Col::Type, Col::Size];
+    let last = [Col::Name, Col::Modified, Col::Size, Col::Type];
+    assert_eq!(order(cx), as_put, "room for it");
     cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(900.)));
     cx.run_until_parked();
-    assert_eq!(types(cx), 0, "a narrow one leaves it out");
+    assert_eq!(order(cx), last, "behind the others");
+    let with_type = columns(cx);
+    let switch = |cx: &mut VisualTestContext, shown: bool| {
+        cx.update(|_, cx| {
+            crate::settings::SettingsStore::global(cx).update(cx, |store, cx| {
+                store.update(|s| s.show_type = shown, cx);
+            });
+        });
+        cx.run_until_parked();
+    };
+    switch(cx, false);
+    let without = columns(cx);
+    assert_eq!(with_type[..3], without[..], "Type takes no room from them");
+    switch(cx, true);
+    cx.simulate_resize(gpui::size(gpui::px(2400.), gpui::px(900.)));
+    cx.run_until_parked();
+    assert_eq!(order(cx), as_put, "back in its place");
+}
+
+/// With Type behind the others in a narrow split pane (#3010), dragging headers saves what the
+/// user moved and nothing else: Type, not where it was put, neither moves nor is moved beside.
+#[gpui::test]
+fn headers_dragged_with_type_last_save_the_right_order(cx: &mut TestAppContext) {
+    use crate::prefs::Col;
+    use gpui::{Modifiers, MouseButton, point, px, size};
+    let fs = folders(&[r"C:\a", r"C:\b"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    cx.simulate_resize(size(px(900.), px(900.)));
+    split_to(&ws, cx, r"C:\b");
+    cx.run_until_parked();
+    let order = |cx: &mut VisualTestContext| {
+        first.update(cx, |v, _| {
+            let cells = v.header_columns_for_test();
+            cells.into_iter().map(|c| c.0).collect::<Vec<_>>()
+        })
+    };
+    let at = |cx: &mut VisualTestContext, col: Col| {
+        first.update(cx, |v, _| {
+            let y = v.list_bounds_for_test().top() - crate::theme::h_header() / 2.;
+            let cells = v.header_columns_for_test();
+            let (_, left, width) = cells.into_iter().find(|c| c.0 == col).expect("shown");
+            point(left + width / 2., y)
+        })
+    };
+    // Scrolls the two headers to the middle of the pane first: not all of them fit in it.
+    let drag = |cx: &mut VisualTestContext, moved: Col, target: Col| {
+        let list = first.update(cx, |v, _| v.list_bounds_for_test());
+        let middle = (at(cx, moved).x + at(cx, target).x) / 2.;
+        cx.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(point(list.center().x - middle, px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let (from, to) = (at(cx, moved), at(cx, target));
+        for x in [from.x, to.x] {
+            assert!(x > list.left() && x < list.right(), "in view");
+        }
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        let on_the_way = from + (to - from) / 2.;
+        cx.simulate_mouse_move(on_the_way, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let narrow = [Col::Name, Col::Modified, Col::Size, Col::Type];
+    assert_eq!(order(cx), narrow);
+    drag(cx, Col::Type, Col::Size);
+    drag(cx, Col::Size, Col::Type);
+    assert_eq!(order(cx), narrow);
+    let stored = |cx: &mut VisualTestContext| {
+        cx.simulate_resize(size(px(2400.), px(900.)));
+        cx.run_until_parked();
+        let wide = order(cx);
+        cx.simulate_resize(size(px(900.), px(900.)));
+        cx.run_until_parked();
+        wide
+    };
+    let as_put = [Col::Name, Col::Modified, Col::Type, Col::Size];
+    assert_eq!(stored(cx), as_put, "nothing was moved");
+    drag(cx, Col::Size, Col::Modified);
+    assert_eq!(order(cx), [Col::Name, Col::Size, Col::Modified, Col::Type]);
+    assert_eq!(
+        stored(cx),
+        [Col::Name, Col::Size, Col::Modified, Col::Type],
+        "Size went before the date, Type kept its place after it"
+    );
 }
 
 /// Tabs drag with the favorites' reorder (`arke_ui::reorder`): the dragged tab's place stays
@@ -4836,4 +5342,204 @@ fn new_tabs_go_to_the_end_and_tabs_from_content_follow_their_opener(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(ws.update(cx, |ws, _| ws.tab_views().count()), 10);
     assert_eq!(active(&ws, cx), 1);
+}
+
+/// "Double-click closes a tab" (#471) is off at first: a double click on a tab only shows it, as
+/// before. On, it closes the tab, but never a pinned one.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_double_click_closes_a_tab_when_set_to(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
+    let fs = folders(&[r"C:\a", r"C:\b", r"C:\c"]);
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "a", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b", r"C:\c"]);
+    let double_click = |cx: &mut VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        let at = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} should be drawn"))
+            .center();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        cx.run_until_parked();
+    };
+    double_click(cx, "tab-title-1");
+    assert_eq!(tab_count(&ws, cx), 3, "off: the tab is only shown");
+    assert_eq!(active(&ws, cx), 1);
+
+    change(cx, |s| s.double_click_closes_tab = true);
+    double_click(cx, "tab-title-1");
+    ws.update(cx, |ws, cx| {
+        assert_eq!(all_pane_paths(ws, cx), [vec![p(r"C:\a")], vec![p(r"C:\c")]]);
+    });
+
+    ws.update(cx, |ws, cx| ws.toggle_pin(0, cx));
+    double_click(cx, "tab-title-0");
+    assert_eq!(tab_count(&ws, cx), 2, "a pinned tab stays");
+}
+
+/// A tab on a folder with a custom icon (#274) shows it, as the folder's favorite does (#1176):
+/// the tab asks the favorites' cache for it at the size it draws it.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "desktop.ini folder icons")]
+fn a_tab_shows_its_folders_custom_icon(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(
+        r"C:\w",
+        vec![Entry::new("a", EntryKind::Dir, 0, None, 0x11), dir("b")],
+    );
+    fs.insert_dir(r"C:\w\a", Vec::new());
+    fs.insert_dir(r"C:\w\b", Vec::new());
+    // As File Explorer writes it: UTF-16 with a byte order mark.
+    let mut ini = vec![0xFF, 0xFE];
+    ini.extend(
+        "[.ShellClassInfo]\r\nIconResource=cover.ico,0\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    fs.set_content(r"C:\w\a\desktop.ini", ini);
+    let shell = Arc::new(FakeShell::default());
+    // In the folder itself: no list shows it as an item, which would ask for its icon.
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), r"C:\w\a");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\w\a"));
+    let scale = cx.update(|window, _| window.scale_factor());
+    let size = crate::media::icon_source_px(f32::from(crate::theme::icon()), scale);
+    let cover = PathBuf::from(r"C:\w\a\cover.ico");
+    let asked = |shell: &FakeShell| {
+        shell
+            .resource_icons
+            .lock()
+            .iter()
+            .any(|(file, _, px)| *file == cover && *px == size)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !asked(&shell) {
+        assert!(
+            Instant::now() < deadline,
+            "the tab never asked for the icon at its size {size}: {:?}",
+            shell.resource_icons.lock()
+        );
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// #2460: a tab reopened with Ctrl+Shift+T has its Back and Forward history again, on both sides
+/// of a split tab and across tabs, where the history holds a page too.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn a_reopened_tab_has_its_history_again(cx: &mut TestAppContext) {
+    let (ws, cx) = setup_workspace(cx, four_folders(), r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "a", loaded(r"C:\a"));
+    let go = |cx: &mut VisualTestContext, view: &Entity<Explorer>, path: &str| {
+        view.update(cx, |e, cx| e.navigate(p(path), NavKind::New, cx));
+        wait_until(cx, view, path, loaded(path));
+    };
+    let press = |cx: &mut VisualTestContext, keys: &str| {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    };
+    open_tabs(&ws, cx, &[r"C:\b"]);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    go(cx, &view, r"C:\c");
+    // The left side: b, c, Home, and back on c with Home ahead. The right side: c, then a.
+    open_home(cx, false);
+    press(cx, "alt-left");
+    let (left, _) = split_to(&ws, cx, r"C:\a");
+
+    ws.update_in(cx, |ws, window, cx| ws.close_tab(1, window, cx));
+    cx.run_until_parked();
+    press(cx, "ctrl-shift-t");
+    let views = ws.update(cx, |ws, _| ws.pane_views());
+    assert_ne!(views[0].entity_id(), left.entity_id(), "a new pane");
+    for (view, path) in views.iter().zip([r"C:\c", r"C:\a"]) {
+        wait_until(cx, view, path, loaded(path));
+    }
+
+    // The side in use first, then the other, then the tab it was reopened from.
+    press(cx, "alt-left");
+    wait_until(cx, &views[1], "the right side back to c", loaded(r"C:\c"));
+    press(cx, "alt-left");
+    wait_until(cx, &views[0], "the left side back to b", loaded(r"C:\b"));
+    press(cx, "alt-left");
+    assert_eq!(active(&ws, cx), 0);
+
+    // And forward again, up to the page that was ahead.
+    press(cx, "alt-right");
+    assert_eq!(active(&ws, cx), 1);
+    press(cx, "alt-right");
+    wait_until(cx, &views[0], "the left side forward to c", loaded(r"C:\c"));
+    press(cx, "alt-right");
+    wait_until(
+        cx,
+        &views[1],
+        "the right side forward to a",
+        loaded(r"C:\a"),
+    );
+    press(cx, "alt-right");
+    assert_eq!(
+        views[0].update(cx, |e, _| e.page()),
+        Some(arke_core::NavPage::Home)
+    );
+}
+
+/// #2394: a split tab's row is as tall as any other in every density, with its two halves inside
+/// it, so splitting a tab moves none below it.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn splitting_a_tab_moves_no_tab_below_it(cx: &mut TestAppContext) {
+    use crate::settings::{Density, SettingsStore};
+    let fs = FakeFs::new();
+    for dir in [r"C:\a", r"C:\b", r"C:\c"] {
+        fs.insert_many(dir, 1);
+    }
+    let (ws, cx) = setup_workspace(cx, fs, r"C:\a");
+    let first = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &first, "load", loaded(r"C:\a"));
+    open_tabs(&ws, cx, &[r"C:\b"]);
+    ws.update_in(cx, |ws, window, cx| ws.activate(0, window, cx));
+    cx.run_until_parked();
+    let densities = [Density::Compact, Density::Standard, Density::Comfortable];
+    let show = |cx: &mut VisualTestContext, density: Density| {
+        cx.update(|_, cx| {
+            SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.density = density, cx));
+        });
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let row = cx.debug_bounds("tab-0").expect("the first tab");
+        let below = cx.debug_bounds("tab-1").expect("the second tab");
+        (row, below)
+    };
+    let single: Vec<_> = densities.iter().map(|&d| show(cx, d)).collect();
+    split_to(&ws, cx, r"C:\c");
+    for (&density, &(row, below)) in densities.iter().zip(&single) {
+        assert_eq!(show(cx, density), (row, below), "{density:?}");
+        for half in ["tab-half-0-0", "tab-half-0-1"] {
+            let half = cx.debug_bounds(half).expect("a half of the split tab");
+            assert!(
+                half.top() >= row.top() && half.bottom() <= row.bottom(),
+                "{density:?}: {half:?} in {row:?}"
+            );
+        }
+    }
 }

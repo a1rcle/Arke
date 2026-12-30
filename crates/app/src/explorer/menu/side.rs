@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Menus outside the file list, drawn and walked by its code.
 //!
 //! The menu of a folder, a drive or a file that isn't in the list (a row or a tile of the
@@ -6,6 +10,9 @@
 //! ([`ExplorerEvent::SideMenu`]); the rest is the list's: the icons, the rows turned off and the
 //! order of Settings › Context menu, "More options" or the Windows menu's items in its place, and
 //! the commands pinned from them.
+//!
+//! The menu of the items a page over the list shows (the Recycle Bin's; [`PageMenu`]) has only
+//! the page's rows, which the page runs. The list of the page's tab draws it.
 //!
 //! The window's other menus (a heading's, a bar's, a tab's) are its own
 //! (`workspace/sidebar/menu.rs`), a single level each. A submenu of one is a menu here whose first
@@ -19,10 +26,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use arke_core::path::NameError;
-use gpui::{AnyElement, Bounds, Context, FocusHandle, Pixels, Point, SharedString, Window};
+use arke_core::site::{Site, site_of};
+use gpui::{AnyElement, App, Bounds, Context, FocusHandle, Pixels, Point, SharedString, Window};
 
 use super::access::Cues;
-use super::build::{as_set, more_options};
+use super::build::{add_custom_rows, as_set, more_options};
 use super::{ContextMenu, LevelPopup, MenuCommand, MenuEntry, MenuItem, action, lab, text_row};
 use crate::assets::Icon;
 use crate::explorer::ops::{OpFollowUp, commit_problem};
@@ -46,7 +54,42 @@ pub(crate) struct SideMenu {
     pub(crate) back: Rc<Cell<bool>>,
 }
 
-/// A row that the window runs.
+/// What runs Arke's rows of a menu.
+#[derive(Clone)]
+pub(super) enum RunBy {
+    /// The list, on what the menu was opened for.
+    List,
+    /// The window: the menu of a place outside the list ([`PlaceMenu`]).
+    Window,
+    /// A page over the list ([`PageMenu`]).
+    Page(PageRun),
+}
+
+impl RunBy {
+    /// Whether it isn't the list. Such a menu keeps its keys in the window, since this pane may be
+    /// under a page.
+    pub(super) const fn is_outside(&self) -> bool {
+        !matches!(self, Self::List)
+    }
+}
+
+/// Runs the row picked in a page's menu.
+pub(crate) type PageRun = Rc<dyn Fn(MenuCommand, &mut Window, &mut App)>;
+
+/// The menu of a page's items.
+pub(crate) struct PageMenu {
+    pub(crate) rows: Vec<SideRow>,
+    /// Run once the menu has closed, outside this list's update.
+    pub(crate) run: PageRun,
+    /// Opened from the keyboard: the access keys are underlined from the start.
+    pub(crate) by_key: bool,
+    /// Where it opens, in the window.
+    pub(crate) position: Point<Pixels>,
+    /// What gets the keyboard when it closes.
+    pub(crate) back: FocusHandle,
+}
+
+/// A row that the window or a page runs.
 pub(crate) struct SideRow {
     pub(crate) label: SharedString,
     /// The command of the file list's menus that does the same: the row's icon, its switch in
@@ -59,10 +102,57 @@ pub(crate) struct SideRow {
     pub(crate) icon: Option<Icon>,
     /// It shows a check.
     pub(crate) checked: bool,
+    /// It can't be undone: drawn in the danger color.
+    pub(crate) danger: bool,
     /// A line goes above it: it starts another group than the row above.
     pub(crate) line_before: bool,
     /// The key or click shown on its right ("Ctrl+click" for "Open in new tab").
     pub(crate) shortcut: Option<SharedString>,
+    /// It opens a submenu, with these rows, and does nothing else. The entry of a
+    /// [`MenuCommand::Side`] is then the submenu's.
+    pub(crate) children: Vec<Self>,
+}
+
+/// The menu entries of `rows`, with the lines between their groups.
+fn entries_of(rows: Vec<SideRow>) -> Vec<MenuEntry> {
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.line_before {
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(entry_of(row));
+    }
+    entries
+}
+
+/// The menu entry of `row`: an item, or a submenu of its own rows.
+fn entry_of(row: SideRow) -> MenuEntry {
+    if row.children.is_empty() {
+        let shortcut = row.shortcut.as_deref().map(kept);
+        return MenuEntry::Item(MenuItem {
+            access: row.access,
+            glyph: row.icon,
+            checked: row.checked,
+            danger: row.danger,
+            ..text_row(row.label, shortcut, row.command, true)
+        });
+    }
+    let key = match row.command {
+        MenuCommand::Side(_, key) => key,
+        _ => None,
+    };
+    MenuEntry::Submenu {
+        label: row.label,
+        access: row.access,
+        enabled: true,
+        icon: None,
+        glyph: row.icon,
+        children: entries_of(row.children),
+        shell: false,
+        lazy: None,
+        key,
+        pin: None,
+    }
 }
 
 /// The menu of a folder, a drive or a file outside the file list.
@@ -72,6 +162,9 @@ pub(crate) struct PlaceMenu {
     pub(crate) rows: Vec<SideRow>,
     /// Shift was held: the whole menu, as in the list ([`as_set`], `add_windows_menu`).
     pub(crate) extended: bool,
+    /// The entry the menu has even where Settings turned it off: a favorite's is the one that
+    /// removes it, which nothing else does (#2785).
+    pub(crate) keeps: Option<&'static str>,
     /// Opened from the keyboard: the access keys are underlined from the start.
     pub(crate) by_key: bool,
     /// Where it opens, in the window.
@@ -107,11 +200,12 @@ const BUTTONS: [(MenuCommand, &str); 4] = [
 /// Open is a click there. The others change the place itself, and the menu has Arke's own where
 /// that is offered: Windows' would run without Arke's undo and questions, for a drive or a
 /// favorite too.
-const LEFT_OUT: [MenuCommand; 6] = [
+const LEFT_OUT: [MenuCommand; 7] = [
     MenuCommand::Open,
     MenuCommand::Cut,
     MenuCommand::Copy,
     MenuCommand::Paste,
+    MenuCommand::PasteInto,
     MenuCommand::Rename,
     MenuCommand::Delete,
 ];
@@ -132,14 +226,6 @@ impl Explorer {
     ) {
         self.cancel_early_menu();
         self.release_shell_menu();
-        let children = rows.into_iter().map(|row| {
-            let mut entry = text_row(row.label, None, row.command, true);
-            entry.access = row.access;
-            entry.glyph = row.icon;
-            entry.checked = row.checked;
-            entry.shortcut = row.shortcut.as_deref().map(kept);
-            MenuEntry::Item(entry)
-        });
         // The first level isn't drawn here.
         let entries = vec![MenuEntry::Submenu {
             label,
@@ -147,13 +233,13 @@ impl Explorer {
             enabled: true,
             icon: None,
             glyph: None,
-            children: children.collect(),
+            children: entries_of(rows),
             shell: false,
             lazy: None,
             key: None,
             pin: None,
         }];
-        let mut menu = ContextMenu::new(position, entries, cx.focus_handle(), Vec::new());
+        let mut menu = ContextMenu::new(position, entries, cx.focus_handle(), Vec::new(), None);
         menu.open = vec![0];
         menu.popups.push(LevelPopup {
             path: Vec::new(),
@@ -181,11 +267,9 @@ impl Explorer {
         self.cancel_early_menu();
         self.release_shell_menu();
         let mut entries: Vec<MenuEntry> = Vec::with_capacity(place.rows.len() * 2);
-        let mut icons = Vec::with_capacity(place.rows.len());
         let deletes = (place.rows.iter()).any(|row| row.command == MenuCommand::Delete);
         let mut buttons = Vec::new();
         for row in place.rows {
-            icons.push(row.icon);
             let button = BUTTONS.iter().find(|(command, _)| *command == row.command);
             if let Some(&(command, letter)) = button.filter(|_| deletes) {
                 buttons.push(action(lab(letter, row.label), command, true));
@@ -194,19 +278,17 @@ impl Explorer {
             if row.line_before {
                 entries.push(MenuEntry::Separator);
             }
+            // The letters were given out among these rows, each to one (`assign_access`).
+            let letter = row.access;
             let mut entry = if row.command == MenuCommand::MoreOptions {
                 more_options()
             } else {
-                let shortcut = row.shortcut.as_deref().map(kept);
-                let mut item = text_row(row.label, shortcut, row.command, true);
-                item.checked = row.checked;
-                MenuEntry::Item(item)
+                entry_of(row)
             };
-            // The letters were given out among these rows, each to one (`assign_access`).
             if let MenuEntry::Item(MenuItem { access, .. }) | MenuEntry::Submenu { access, .. } =
                 &mut entry
             {
-                *access = row.access;
+                *access = letter;
             }
             entries.push(entry);
         }
@@ -214,20 +296,13 @@ impl Explorer {
             entries.extend([MenuEntry::Separator, MenuEntry::Actions(buttons)]);
         }
         let targets = vec![(place.path, place.folder)];
-        let entries = as_set(entries, place.extended, cx);
+        add_custom_rows(&mut entries, self.custom_rows(&targets, cx), None);
+        let entries = as_set(entries, place.extended, place.keeps, cx);
         let entries = self.without_empty_more_options(entries, &targets);
-        let mut menu = ContextMenu::new(place.position, entries, cx.focus_handle(), targets);
-        // A menu's icons go by command, which a row of the window's own has none of.
-        for entry in &mut menu.entries {
-            if let MenuEntry::Item(item) = entry
-                && let MenuCommand::Side(ix) = item.command
-            {
-                item.glyph = icons.get(ix).copied().flatten();
-            }
-        }
+        let mut menu = ContextMenu::new(place.position, entries, cx.focus_handle(), targets, None);
         menu.extended = place.extended;
         menu.covers = LEFT_OUT.to_vec();
-        menu.by_window = true;
+        menu.run_by = RunBy::Window;
         menu.back = place.back;
         menu.cues = Cues::opened(place.by_key, false);
         self.add_windows_menu(&mut menu, cx);
@@ -235,14 +310,55 @@ impl Explorer {
         self.show_menu(menu, window, cx);
     }
 
+    /// Opens the menu of the items a page over this list shows.
+    pub(crate) fn open_page_menu(
+        &mut self,
+        page: PageMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_early_menu();
+        self.release_shell_menu();
+        let entries = entries_of(page.rows);
+        let focus = cx.focus_handle();
+        let mut menu = ContextMenu::new(page.position, entries, focus, Vec::new(), None);
+        menu.run_by = RunBy::Page(page.run);
+        menu.back = Some(page.back);
+        menu.cues = Cues::opened(page.by_key, false);
+        window.focus(&menu.focus, cx);
+        self.show_menu(menu, window, cx);
+    }
+
+    /// Closes the menu of a page's items, as the page is gone. The keyboard is where the page's
+    /// closing put it.
+    pub(crate) fn drop_page_menu(&mut self, cx: &mut Context<Self>) {
+        if self.page_menu_open() {
+            self.context_menu.open = None;
+            cx.notify();
+        }
+    }
+
+    /// Whether the menu of a page's items is open here.
+    pub(crate) fn page_menu_open(&self) -> bool {
+        let menu = self.context_menu.open.as_ref();
+        menu.is_some_and(|menu| matches!(menu.run_by, RunBy::Page(_)))
+    }
+
     /// Whether there is something to paste into the folder `dest` (a format check only), as
     /// `can_paste_here` says for the folder shown.
     pub(crate) fn can_paste_into(&self, dest: &Path) -> bool {
         let shell = &self.services.shell;
-        if arke_core::remote::is_remote(dest) {
-            shell.clipboard_has_files()
-        } else {
-            shell.clipboard_can_paste()
+        match site_of(dest) {
+            Site::Disk => shell.clipboard_can_paste(),
+            // It can't be filled in with a picture or text; a device only where it takes files.
+            Site::Server(_) => {
+                let remotes = &self.services.remotes;
+                let takes = crate::remote_shell::device_allows(remotes, dest)
+                    .is_none_or(|allows| allows.create);
+                takes && shell.clipboard_has_files()
+            }
+            Site::Archive(_) => self.fixed_archive(dest).is_none() && shell.clipboard_can_paste(),
+            Site::Unknown => false,
         }
     }
 

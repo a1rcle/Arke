@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the cards of the Properties window: where the space goes, the checksum, unblock,
 //! the quick actions, the picture at the top, and the window's size and place.
 
@@ -33,14 +37,6 @@ fn shown(cx: &mut VisualTestContext, name: &str) -> bool {
 fn no_picture(cx: &mut VisualTestContext) -> bool {
     cx.run_until_parked();
     cx.debug_bounds("props-picture").is_none() && cx.debug_bounds("props-icon").is_none()
-}
-
-fn wait_shell(what: &str, cond: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// What the space card draws: bytes per category (biggest first), the three biggest folders inside
@@ -103,6 +99,41 @@ fn the_space_card_shows_where_the_space_goes(cx: &mut TestAppContext) {
             .any(|t| t.contains("10 KB") && t.contains("6 files, 4 folders")),
         "{lines:?}"
     );
+}
+
+/// #1843: Tab reaches the space card (the bar with its legend, read as the whole split) and each
+/// of the biggest folders, which a screen reader reads as "name, size".
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn the_space_card_is_reached_with_the_keyboard(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\w", vec![dir("media"), dir("src")]);
+    fs.insert_dir(r"C:\w\media", vec![file("a.mp4", 9000)]);
+    fs.insert_dir(r"C:\w\src", vec![file("a.rs", 300)]);
+    let shell = Arc::new(FakeShell::default());
+    let (view, cx) = props(cx, &fs, &shell, &[(r"C:\w", true)]);
+    ready(cx, &view);
+    wait_for(cx, &view, "the count", |v| !v.is_counting_for_test());
+    let mut seen = Vec::new();
+    for _ in 0..40 {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let on = read(cx)
+            .focused()
+            .map_or_else(String::new, |n| n.label().to_owned());
+        seen.push(on);
+    }
+    let heading = t!("props.space").into_owned();
+    assert!(
+        seen.iter()
+            .any(|l| l.starts_with(&heading) && l.contains("Video") && l.contains("Code")),
+        "the split: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|l| l.starts_with("media, ")),
+        "the biggest folder: {seen:?}"
+    );
+    assert!(seen.iter().any(|l| l.starts_with("src, ")), "{seen:?}");
 }
 
 /// A single file has no space card; several items have one, listing the folders picked.
@@ -443,12 +474,9 @@ fn quick_actions_show_things_in_arke(cx: &mut TestAppContext) {
         .expect("the window opens");
     cx.run_until_parked();
     wait_for_tab(cx, &ws, r"C:\a");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !window.read_with(cx, |p, _| p.is_loaded_for_test()).unwrap() {
-        cx.run_until_parked();
-        assert!(Instant::now() < deadline, "the window never loaded");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait(cx, "the window never loaded", |cx| {
+        window.read_with(cx, |p, _| p.is_loaded_for_test()).unwrap()
+    });
     window.update(cx, |p, _, cx| p.open_in_new_tab(cx)).unwrap();
     cx.run_until_parked();
     let tabs = ws.update(cx, |ws, cx| tab_paths(ws, cx));
@@ -467,18 +495,10 @@ fn quick_actions_show_things_in_arke(cx: &mut TestAppContext) {
 }
 
 fn wait_for_tab(cx: &mut VisualTestContext, ws: &Entity<Workspace>, path: &str) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if ws
-            .update(cx, |ws, cx| tab_paths(ws, cx))
+    wait(cx, "the tab", |cx| {
+        ws.update(cx, |ws, cx| tab_paths(ws, cx))
             .contains(&Some(PathBuf::from(path)))
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for the tab");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    });
 }
 
 /// A photo is the picture at the top, with its size in the summary; a video shows a frame; a
@@ -637,20 +657,15 @@ fn the_window_fits_its_content_and_remembers_its_place(cx: &mut TestAppContext) 
     assert!(!user);
 
     cx.update(|_, cx| {
-        SettingsStore::global(cx).update(cx, |store, cx| {
-            store.update(
-                |s| {
-                    s.properties_window = Some(PropertiesPlace {
-                        x: 100.,
-                        y: 80.,
-                        width: 800.,
-                        height: None,
-                        scale: None,
-                        other: serde_json::Map::new(),
-                    });
-                },
-                cx,
-            );
+        SettingsStore::global(cx).read(cx).state.change(|s| {
+            s.properties_window = Some(PropertiesPlace {
+                x: 100.,
+                y: 80.,
+                width: 800.,
+                height: None,
+                scale: None,
+                other: serde_json::Map::new(),
+            });
         });
     });
     let bounds = cx.update(|_, cx| crate::properties::start_bounds(None, cx));
@@ -664,20 +679,15 @@ fn the_window_fits_its_content_and_remembers_its_place(cx: &mut TestAppContext) 
     );
     // A width from the old, narrow window would give a single column: the new default is used.
     cx.update(|_, cx| {
-        SettingsStore::global(cx).update(cx, |store, cx| {
-            store.update(
-                |s| {
-                    s.properties_window = Some(PropertiesPlace {
-                        x: 100.,
-                        y: 80.,
-                        width: 500.,
-                        height: None,
-                        scale: None,
-                        other: serde_json::Map::new(),
-                    });
-                },
-                cx,
-            );
+        SettingsStore::global(cx).read(cx).state.change(|s| {
+            s.properties_window = Some(PropertiesPlace {
+                x: 100.,
+                y: 80.,
+                width: 500.,
+                height: None,
+                scale: None,
+                other: serde_json::Map::new(),
+            });
         });
     });
     let bounds = cx.update(|_, cx| crate::properties::start_bounds(None, cx));
@@ -685,20 +695,15 @@ fn the_window_fits_its_content_and_remembers_its_place(cx: &mut TestAppContext) 
     assert_eq!(f32::from(bounds.size.height), 520.);
     // A place that is on no screen any more is not used.
     cx.update(|_, cx| {
-        SettingsStore::global(cx).update(cx, |store, cx| {
-            store.update(
-                |s| {
-                    s.properties_window = Some(PropertiesPlace {
-                        x: 90_000.,
-                        y: 90_000.,
-                        width: 800.,
-                        height: Some(700.),
-                        scale: None,
-                        other: serde_json::Map::new(),
-                    });
-                },
-                cx,
-            );
+        SettingsStore::global(cx).read(cx).state.change(|s| {
+            s.properties_window = Some(PropertiesPlace {
+                x: 90_000.,
+                y: 90_000.,
+                width: 800.,
+                height: Some(700.),
+                scale: None,
+                other: serde_json::Map::new(),
+            });
         });
     });
     let bounds = cx.update(|_, cx| crate::properties::start_bounds(None, cx));

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The resident Arke's named pipe (`instance.rs` has the protocol): the first Arke holds its first
 //! instance and serves it on a thread; later launches connect, send one message and read the reply.
 
@@ -10,8 +14,8 @@ use arke_indexd::sec::{
     OwnedHandle, SecurityDescriptor, current_user_sid, is_plain_sid, token_user_sid,
 };
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::{RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
@@ -30,12 +34,15 @@ use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::{Owned, PCWSTR};
 
 use crate::instance::{
-    Asked, CLIENT_TIMEOUT, QUITS_LATER, Quit, Reply, Request, SendOutcome, decode, encode,
-    same_file,
+    Asked, CLIENT_TIMEOUT, QUITS_LATER, Quit, Reply, Request, STAYS_FOR_UPDATE, SendOutcome,
+    decode, encode, same_file,
 };
 
 /// Max message size: paths up to 32767 UTF-16 units plus the other fields.
 const MAX_MESSAGE_BYTES: usize = 128 * 1024;
+/// How long a client waits for a pipe that is taken: longer means the resident Arke hangs, and
+/// the caller goes on without it.
+const BUSY_WAIT: Duration = Duration::from_millis(1000);
 
 fn pipe_name() -> Vec<u16> {
     let mut session = 0u32;
@@ -220,7 +227,19 @@ fn serve_for<R: Into<Reply>>(
                 if let Err(err) = connected
                     && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
                 {
-                    log::warn!("resident pipe connect failed: {err}");
+                    if err.code() == ERROR_NO_DATA.to_hresult() {
+                        // A client connected and left before this. The instance reports it until it
+                        // is disconnected, and takes nobody else meanwhile.
+                        log::info!("resident pipe: a client left before it was served");
+                        // SAFETY: current.0 is a valid pipe HANDLE.
+                        if let Err(err) = unsafe { DisconnectNamedPipe(*current.0) } {
+                            log::warn!("resident pipe disconnect failed: {err}");
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        log::warn!("resident pipe connect failed: {err}");
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
@@ -301,11 +320,17 @@ pub(crate) fn send(req: &Request, timeout: Duration) -> SendOutcome {
 
 fn send_to(name: Vec<u16>, req: &Request, timeout: Duration) -> SendOutcome {
     let message = encode(req);
+    // A selection comes right behind the folder it is in, which has the pipe until it is open: an
+    // Arke that was only just started takes longer for that than others wait (#3060).
+    let busy = match req {
+        Request::Select { .. } => timeout,
+        _ => BUSY_WAIT,
+    };
     let (tx, rx) = flume::bounded(1);
     let spawned = std::thread::Builder::new()
         .name("arke-instance-client".into())
         .spawn(move || {
-            let _ = tx.send(exchange(&name, &message));
+            let _ = tx.send(exchange(&name, &message, busy));
         });
     if spawned.is_err() {
         return SendOutcome::Failed;
@@ -313,15 +338,17 @@ fn send_to(name: Vec<u16>, req: &Request, timeout: Duration) -> SendOutcome {
     rx.recv_timeout(timeout).unwrap_or(SendOutcome::Failed)
 }
 
-fn exchange(name: &[u16], message: &[u8]) -> SendOutcome {
-    match connect(name) {
+fn exchange(name: &[u16], message: &[u8], busy: Duration) -> SendOutcome {
+    match connect(name, busy) {
         Ok(pipe) => talk(&pipe, message),
         Err(outcome) => outcome,
     }
 }
 
-/// Opens a client end of the resident pipe in message mode.
-fn connect(name: &[u16]) -> Result<Pipe, SendOutcome> {
+/// Opens a client end of the resident pipe in message mode, waiting at most `busy` while every
+/// instance of it is taken.
+fn connect(name: &[u16], busy: Duration) -> Result<Pipe, SendOutcome> {
+    let busy = u32::try_from(busy.as_millis()).unwrap_or(u32::MAX);
     let pipe = loop {
         // SAFETY: name is a NUL-terminated UTF-16 string valid for the call.
         let opened = unsafe {
@@ -345,7 +372,7 @@ fn connect(name: &[u16]) -> Result<Pipe, SendOutcome> {
             }
             Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() => {
                 // SAFETY: same as above.
-                if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1000) }.as_bool() {
+                if unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), busy) }.as_bool() {
                     continue;
                 }
                 return Err(SendOutcome::Failed);
@@ -419,7 +446,7 @@ fn ask_at(name: Vec<u16>, json: &str, timeout: Duration) -> Asked {
     let spawned = std::thread::Builder::new()
         .name("arke-instance-api".into())
         .spawn(move || {
-            let asked = match connect(&name) {
+            let asked = match connect(&name, BUSY_WAIT) {
                 Ok(pipe) => talk_for_reply(&pipe, &message),
                 Err(SendOutcome::NoServer) => Asked::NoServer,
                 Err(_) => Asked::Failed,
@@ -496,6 +523,8 @@ enum Answer {
     Other(PathBuf),
     /// It quits once its file operations are done; its process id.
     Later(u32),
+    /// It stays: the update it started as administrator, which asks, is running (#2165).
+    Stays,
     /// Anything else.
     Plain,
 }
@@ -509,7 +538,7 @@ fn quit_at(name: &[u16], exe: &Path, timeout: Duration) -> Quit {
     let spawned = std::thread::Builder::new()
         .name("arke-instance-quit".into())
         .spawn(move || {
-            let Ok(pipe) = connect(&pipe_name) else {
+            let Ok(pipe) = connect(&pipe_name, BUSY_WAIT) else {
                 let _ = tx.send(Answer::Plain);
                 return;
             };
@@ -522,6 +551,7 @@ fn quit_at(name: &[u16], exe: &Path, timeout: Duration) -> Quit {
                 (Some(other), _) => Answer::Other(other),
                 (None, server) => match (talk_for_status(&pipe, &encode(&Request::Quit)), server) {
                     (Some(QUITS_LATER), Some(pid)) => Answer::Later(pid),
+                    (Some(STAYS_FOR_UPDATE), _) => Answer::Stays,
                     _ => Answer::Plain,
                 },
             };
@@ -533,6 +563,7 @@ fn quit_at(name: &[u16], exe: &Path, timeout: Duration) -> Quit {
     let mut finishing = None;
     match rx.recv_timeout(CLIENT_TIMEOUT) {
         Ok(Answer::Other(other)) => return Quit::OtherCopy(other),
+        Ok(Answer::Stays) => return Quit::StillRunning,
         Ok(Answer::Later(pid)) => finishing = Some(pid),
         Ok(Answer::Plain) | Err(_) => {}
     }
@@ -634,6 +665,57 @@ mod tests {
             );
         }
         assert!(listen_at(name).is_none());
+    }
+
+    /// A client that connects and is gone before the server gets to it doesn't stop the server from
+    /// answering the ones after it.
+    #[test]
+    fn a_client_gone_before_its_turn_is_passed_over() {
+        let name = test_pipe("gone");
+        let listener = listen_at(name.clone()).unwrap();
+        drop(connect(&name, BUSY_WAIT).ok().unwrap());
+        serve(listener, |_| true);
+        assert_eq!(
+            send_to(name, &open_req(1), Duration::from_secs(10)),
+            SendOutcome::Delivered
+        );
+    }
+
+    /// "Show in folder" starts Arke: the folder takes the pipe before anyone serves it, and the
+    /// selection waits behind it for as long as the start takes (#3060).
+    #[test]
+    fn a_selection_waits_for_an_arke_that_is_starting() {
+        let name = test_pipe("starting");
+        let listener = listen_at(name.clone()).unwrap();
+        let opened = {
+            let name = name.clone();
+            std::thread::spawn(move || send_to(name, &open_req(1), Duration::from_secs(20)))
+        };
+        // Until the folder has the pipe.
+        // SAFETY: name is NUL-terminated and outlives the call.
+        while unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) }.as_bool() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (tx, rx) = flume::unbounded();
+        let starts = std::thread::spawn(move || {
+            std::thread::sleep(BUSY_WAIT + Duration::from_millis(500));
+            serve(listener, move |req| {
+                let _ = tx.send(req);
+                true
+            });
+        });
+        let select = Request::Select {
+            folder: PathBuf::from(r"C:\測試"),
+            items: vec![PathBuf::from(r"C:\測試\a.txt")],
+        };
+        assert_eq!(
+            send_to(name, &select, Duration::from_secs(20)),
+            SendOutcome::Delivered
+        );
+        starts.join().unwrap();
+        assert_eq!(opened.join().unwrap(), SendOutcome::Delivered);
+        assert_eq!(rx.recv().unwrap(), open_req(1), "the folder first");
+        assert_eq!(rx.recv().unwrap(), select);
     }
 
     /// `--quit` from one copy of Arke leaves another copy's resident process running.

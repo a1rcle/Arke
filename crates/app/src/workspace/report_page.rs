@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Settings > About > Report a problem: collects version, Windows build, how Arke is installed, its
 //! memory, main settings, the security software, the drives and recent log lines into text that
 //! can be copied, saved, or used to open a prefilled GitHub issue.
@@ -15,14 +19,14 @@
 //! - Log reading, file writes and clipboard access run on background threads.
 
 use gpui::{App, Context, SharedString, div, prelude::*, svg};
-use rust_i18n::t;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::Workspace;
-use super::settings_panel::{SettingsEvent, SettingsPanel, expander};
+use super::settings_panel::{SettingsEvent, SettingsPanel, expander, readable, report_summary};
 use super::update_page::{button, open_url};
+use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
 use crate::build_info;
 use crate::settings::{Settings, SettingsStore};
@@ -89,22 +93,46 @@ fn draft(cx: &App) -> ReportDraft {
 
 /// Who the report must not name: from the environment.
 fn identity() -> arke_core::scrub::Identity {
-    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-    arke_core::scrub::Identity {
-        profile: var("USERPROFILE"),
-        user: var("USERNAME"),
-        computer: var("COMPUTERNAME"),
-    }
+    arke_core::scrub::Identity::from_env()
 }
 
 /// The window the report is about, as it is known on the UI thread when the report is prepared:
-/// the report's own thread can't ask GPUI.
+/// the report's own thread can't ask GPUI. With it, what Arke holds then (for the memory lines).
 #[derive(Clone, Copy, Debug, Default)]
 struct WindowFacts {
     /// How GPUI draws it.
     shown: Option<diagnostics::ShownWindow>,
     /// The system's handle of it, for what the system says about it.
     native: Option<crate::shell::WindowRef>,
+    /// What Arke holds in all its windows.
+    held: diagnostics::Held,
+}
+
+/// What Arke holds now in all its windows: the panes and what they list, their subfolder searches,
+/// the decoded and compressed thumbnails. Counts each keeps as it goes, read here: walks no folder
+/// or list. UI thread.
+fn memory_held(cx: &App) -> diagnostics::Held {
+    let mut held = diagnostics::Held::default();
+    for window in cx.windows() {
+        let Some(workspace) = window.downcast::<super::Workspace>() else {
+            continue;
+        };
+        let Ok(workspace) = workspace.read(cx) else {
+            continue;
+        };
+        for pane in workspace.tabs.iter().flat_map(|tab| &tab.panes) {
+            let (listed, search) = pane.view.read(cx).memory_held();
+            held.panes += 1;
+            held.listed += listed;
+            held.search_items += search.items();
+            held.search_bytes += search.bytes();
+        }
+    }
+    if let Some(media) = crate::media::MediaStore::existing(cx) {
+        (held.decoded_bytes, held.decoded) = media.read(cx).decoded_memory();
+    }
+    held.compressed_bytes = crate::media::thumb_cache().memory_bytes();
+    held
 }
 
 /// The active window's facts, for the display lines of the report. UI thread, outside a window's
@@ -121,6 +149,7 @@ fn window_facts(cx: &mut App) -> WindowFacts {
                             scale: window.scale_factor(),
                         }),
                         native: crate::shell::window_ref(window),
+                        held: diagnostics::Held::default(),
                     }
                 })
                 .ok()
@@ -190,44 +219,17 @@ fn system_version() -> String {
     }
 }
 
-/// Main settings, excluding paths, recent folders and accounts.
+/// The settings that differ from their defaults and a few that always count (`registry.rs`), without
+/// paths, names or command lines, and what no row of Settings has.
 fn settings_summary(s: &Settings) -> String {
-    format!(
-        "- theme {:?}, material {:?}, density {:?}, tabs {:?}\n\
-         - view {:?}, sort {:?}{}, folders {:?}, groups {}, per-folder views {}\n\
-         - hidden {}, protected {}, extensions {}, thumbnails {} (network {}), folder sizes {}\n\
-         - single click {} (point to select {}), check boxes {}, status chip {}, preview {}, \
-         search this PC {}\n\
-         - keep running {}, start {:?}\n",
-        s.theme,
-        s.material,
-        s.density,
-        s.tab_layout,
-        s.default_view,
-        s.sort_by,
-        if s.sort_descending {
-            " (descending)"
-        } else {
-            ""
-        },
-        s.folders,
-        s.group_rows,
-        s.remember_folder_views,
-        s.show_hidden,
-        s.show_protected,
-        s.show_extensions,
-        s.show_thumbnails,
-        s.network_thumbnails,
-        s.folder_sizes,
-        s.single_click,
-        s.point_to_select,
-        s.show_checkboxes,
-        s.status_chip,
-        s.preview_pane,
-        s.global_search,
-        s.keep_running,
-        s.start_location,
-    )
+    use std::fmt::Write as _;
+    let mut out = report_summary(s);
+    // Tags are made and shown from the list, not in Settings.
+    if !s.tags.is_empty() {
+        let (made, names) = (s.tags.len(), s.tag_names);
+        let _ = writeln!(out, "- tags made {made}, their names shown {names}");
+    }
+    out
 }
 
 /// "Open folders in Arke" and Win+E: the settings, and who the registry says handles folders and
@@ -297,6 +299,7 @@ fn compose(
         environment.push_str(&diagnostics::environment_lines(
             window.shown,
             window.native,
+            window.held,
             whole.as_deref(),
         ));
     }
@@ -573,14 +576,16 @@ fn start_prepare(generation: u64, with_log: bool, mask: bool, cx: &mut App) {
     if draft(cx).generation != generation {
         return;
     }
-    let window = window_facts(cx);
+    let window = WindowFacts {
+        held: memory_held(cx),
+        ..window_facts(cx)
+    };
     let settings = SettingsStore::global(cx).read(cx).settings.clone();
-    let (tx, rx) = flume::bounded::<String>(1);
-    crate::explorer::spawn_thread("report-prepare", move || {
-        let _ = tx.send(prepare(&settings, with_log, mask, window));
+    let prepared = crate::ask::on_thread("report-prepare", move || {
+        prepare(&settings, with_log, mask, window)
     });
     cx.spawn(async move |cx| {
-        if let Ok(text) = rx.recv_async().await {
+        if let Some(text) = prepared.await {
             cx.update(|cx| {
                 let mut d = draft(cx);
                 if d.generation == generation {
@@ -630,8 +635,7 @@ impl Workspace {
         let settings = SettingsStore::global(cx).read(cx).settings.clone();
         let shell = Arc::clone(&self.active_view().read(cx).services.shell);
         let (shown, with_log, mask) = text_to_send(cx);
-        let (tx, rx) = flume::bounded::<(Result<String, ReportError>, Option<String>)>(1);
-        crate::explorer::spawn_thread("report-copy", move || {
+        let copied = crate::ask::on_thread("report-copy", move || {
             let text =
                 shown.unwrap_or_else(|| prepare(&settings, with_log, mask, WindowFacts::default()));
             let text = to_paste(&text, MAX_PASTE);
@@ -640,10 +644,10 @@ impl Workspace {
                 .map(|()| t!("report.copied").into_owned())
                 .map_err(ReportError::from);
             let url = repo.map(|repo| issue_url(repo, &text));
-            let _ = tx.send((result, url));
+            (result, url)
         });
         cx.spawn(async move |_, cx| {
-            if let Ok((result, url)) = rx.recv_async().await {
+            if let Some((result, url)) = copied.await {
                 cx.update(|cx| {
                     let ok = result.is_ok();
                     cx.set_global(ReportNote(Some(result.map_err(|e| e.to_string()))));
@@ -659,16 +663,14 @@ impl Workspace {
     /// Copies [`SUPPORT_EMAIL`] to the clipboard.
     fn copy_support_email(&mut self, cx: &mut Context<Self>) {
         let shell = Arc::clone(&self.active_view().read(cx).services.shell);
-        let (tx, rx) = flume::bounded::<Result<String, ReportError>>(1);
-        crate::explorer::spawn_thread("report-email", move || {
-            let result = shell
+        let copied = crate::ask::on_thread("report-email", move || {
+            shell
                 .set_clipboard_text(SUPPORT_EMAIL)
                 .map(|()| t!("report.email_copied").into_owned())
-                .map_err(ReportError::from);
-            let _ = tx.send(result);
+                .map_err(ReportError::from)
         });
         cx.spawn(async move |_, cx| {
-            if let Ok(result) = rx.recv_async().await {
+            if let Some(result) = copied.await {
                 cx.update(|cx| {
                     cx.set_global(ReportNote(Some(result.map_err(|e| e.to_string()))));
                 });
@@ -694,9 +696,8 @@ impl Workspace {
             })
             .map(|p| p.path.clone());
         let (shown, with_log, mask) = text_to_send(cx);
-        let (tx, rx) = flume::bounded::<Result<PathBuf, ReportError>>(1);
-        crate::explorer::spawn_thread("report-save", move || {
-            let result = (|| {
+        let saved =
+            crate::ask::on_thread("report-save", move || -> Result<PathBuf, ReportError> {
                 let folder = folder.ok_or(ReportError::NoFolder)?;
                 let stamp = shell
                     .local_parts(std::time::SystemTime::now())
@@ -708,11 +709,9 @@ impl Workspace {
                     .unwrap_or_else(|| prepare(&settings, with_log, mask, WindowFacts::default()));
                 std::fs::write(&path, text).map_err(ReportError::Write)?;
                 Ok(path)
-            })();
-            let _ = tx.send(result);
-        });
+            });
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.recv_async().await {
+            if let Some(result) = saved.await {
                 cx.update(|cx| {
                     // The saved report is waiting, selected, in the active tab once Settings
                     // closes; the note says where it went meanwhile.
@@ -810,7 +809,9 @@ pub(super) fn report_card(
             div()
                 .text_size(theme::fs_12())
                 .text_color(theme::text_subtle())
-                .child(t!("report.email", address = SUPPORT_EMAIL).into_owned()),
+                .child(readable(
+                    t!("report.email", address = SUPPORT_EMAIL).into_owned(),
+                )),
         )
         .child(button(
             "report-email-copy",
@@ -878,19 +879,22 @@ pub(super) fn report_card(
             div()
                 .text_size(theme::fs_12())
                 .text_color(theme::text_subtle())
-                .child(what.into_owned()),
+                .child(readable(what.into_owned())),
         )
         .children((!repo.is_empty()).then(|| {
             div()
                 .text_size(theme::fs_12())
                 .text_color(theme::text_subtle())
-                .child(t!("report.paste_hint").into_owned())
+                .child(readable(t!("report.paste_hint").into_owned()))
         }))
         .child(options)
         .child(crate::scrollbar::nested(
             div()
                 .id("report-preview")
                 .debug_selector(|| "report-preview".to_owned())
+                // On the box, not on the text in it, which reaches over what is around the box
+                // once it scrolls.
+                .a11y_text_only(|| preview.clone())
                 .max_h(crate::theme::scaled_px(280.))
                 .overflow_y_scroll()
                 .track_scroll(scroll)
@@ -908,11 +912,14 @@ pub(super) fn report_card(
         .child(actions)
         .child(email)
         .children(note.map(|note| {
-            let (icon, color, text) = match note {
-                Ok(text) => (Icon::Check, theme::signal(), text),
-                Err(e) => (Icon::Close, theme::danger(), e),
+            // As the backup's result: a failure interrupts the screen reader.
+            let (icon, color, text, role) = match note {
+                Ok(text) => (Icon::Check, theme::signal(), text, gpui::Role::Status),
+                Err(e) => (Icon::Close, theme::danger(), e, gpui::Role::Alert),
             };
             div()
+                .id("report-note")
+                .a11y_live(role, text.clone())
                 .flex()
                 .items_center()
                 .gap(theme::s_8())
@@ -970,7 +977,6 @@ mod tests {
         MAX_PASTE, MAX_URL, compose, encode, installed_from, issue_url, log_tail, to_paste,
     };
     use crate::update::PackageManager;
-    use rust_i18n::t;
 
     #[test]
     fn a_report_names_where_arke_was_installed_from() {
@@ -991,11 +997,11 @@ mod tests {
             super::WindowFacts::default(),
         );
         assert!(
-            report.contains(", start Home\n"),
+            report.contains(", start Home, "),
             "the start location (#116)"
         );
         assert!(
-            report.contains(", per-folder views true\n"),
+            report.contains(", folder-views true, "),
             "whether folders remember their views (#124)"
         );
         assert!(
@@ -1021,6 +1027,62 @@ mod tests {
             "the report goes in Log"
         );
         assert!(!url.contains(' '));
+    }
+
+    /// No path, name, address or command line of the user's comes out of the settings, even before
+    /// the report is scrubbed: only that they were changed.
+    #[test]
+    fn the_settings_say_nothing_private() {
+        use crate::settings::{Settings, StartLocation};
+        let folder = std::path::PathBuf::from(r"C:\Users\Mallory\Secret plan");
+        let command = r#""C:\Users\Mallory\Secret plan\tool.exe" --as Mallory "%1""#;
+        let s = Settings {
+            pinned: vec![folder.clone()],
+            favorites: Some(vec![folder.clone()]),
+            background_image: Some(folder.join("Mallory.jpg")),
+            font: "Mallory's hand".to_owned(),
+            start_location: StartLocation::Folder,
+            start_folder: Some(folder.clone()),
+            start_workspace: Some("Secret plan".to_owned()),
+            external_preview: command.to_owned(),
+            external_preview_switch: command.to_owned(),
+            external_copy: command.to_owned(),
+            search_network: vec![folder.clone()],
+            search_excluded: vec![folder],
+            column_order: vec!["Mallory".to_owned()],
+            commands: vec![crate::custom_commands::CustomCommand {
+                name: "Secret plan".to_owned(),
+                run: command.to_owned(),
+                ..Default::default()
+            }],
+            tags: vec![arke_core::tags::Tag {
+                id: arke_core::tags::TagId(1),
+                name: "Mallory".to_owned(),
+                color: arke_core::tags::TagColor::default(),
+            }],
+            ..Settings::default()
+        };
+        let said = super::settings_summary(&s);
+        for private in ["Mallory", "Secret", "Users", "tool.exe", "--as", "\\"] {
+            assert!(!said.contains(private), "{private}: {said}");
+        }
+        for key in [
+            "background",
+            "font",
+            "external-preview",
+            "external-preview-switch",
+            "external-copy",
+            "search-drives",
+            "search-net-places",
+            "own-commands",
+        ] {
+            assert!(
+                said.contains(&format!("{key} (value left out)")),
+                "{key}: {said}"
+            );
+        }
+        assert!(said.contains(", new-tab Folder"), "{said}");
+        assert!(said.contains("\n- tags made 1, "), "{said}");
     }
 
     /// A log that just restarted still has its earlier lines in the report: the previous log's
@@ -1138,9 +1200,7 @@ mod tests {
     /// for that, the saved file dragged in. In every language the page has.
     #[test]
     fn the_page_and_the_form_say_how_to_bring_in_the_whole_report() {
-        for locale in [
-            "en", "zh-TW", "zh-CN", "de", "es", "pt-BR", "ja", "ru", "fr", "ko", "th",
-        ] {
+        for locale in arke_lang::codes() {
             let text = t!("report.paste_hint", locale = locale);
             assert!(text != "report.paste_hint", "{locale}: not translated");
             assert!(text.contains("+V"), "{locale}: {text}");

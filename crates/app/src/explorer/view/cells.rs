@@ -1,7 +1,10 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The parts of a row: the name as shown and its rename box, icons and thumbnails, the size,
 //! date and location cells, and the row's wash.
 
-use rust_i18n::t;
 use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -14,16 +17,16 @@ use arke_core::filetype::{FileKind, file_kind};
 use arke_core::format::format_size_column;
 use arke_core::path::NameError;
 use gpui::{
-    AnyElement, App, Entity, MouseButton, ObjectFit, Pixels, RenderImage, SharedString, Window,
-    anchored, deferred, div, img, prelude::*, px, svg,
+    AnyElement, App, Div, Entity, MouseButton, ObjectFit, Pixels, RenderImage, SharedString,
+    Window, anchored, deferred, div, img, prelude::*, px, svg,
 };
 
 use super::super::told_highlight;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
-use crate::shell::KnownFolder;
+use crate::shell::{KnownFolder, SystemIcon};
 use crate::text_input::TextInput;
-use crate::theme;
+use crate::{system_look, theme};
 
 /// Widest the rename problem message gets before wrapping.
 fn rename_balloon_w() -> gpui::Pixels {
@@ -66,7 +69,7 @@ pub(crate) fn shown_file_name(path: &Path, show_ext: bool) -> SharedString {
 /// target. It lies under the row's content and follows the row's hover and the drag over it
 /// through the row's `group`; `drop_ok` is the row's own answer to that drag (`None`: the row
 /// isn't a drop target).
-pub(in crate::explorer) fn row_wash(
+pub(crate) fn row_wash(
     ix: usize,
     group: &SharedString,
     is_selected: bool,
@@ -123,7 +126,7 @@ pub(in crate::explorer) fn copy_flash(serial: u64, tile: bool) -> impl IntoEleme
 
 /// The rename box's height in a Details row `row` high: 24, or the row's height in a shorter
 /// (compact) row, like Explorer's box filling its compact row.
-pub(super) fn rename_box_h(row: Pixels) -> Pixels {
+pub(in crate::explorer) fn rename_box_h(row: Pixels) -> Pixels {
     row.min(theme::s_24())
 }
 
@@ -140,7 +143,7 @@ pub(super) fn names_in(entries: &[Entry], range: Range<usize>) -> Vec<Arc<str>> 
 }
 
 /// Listener for a press on an item's name.
-pub(super) type NamePress = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
+pub(in crate::explorer) type NamePress = Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>;
 
 /// The most rows the rename box under an icon grows to; a longer name scrolls inside it (#982).
 /// Ten rows of a tile's 12 px text show a name of about 120 characters whole at medium icons.
@@ -148,14 +151,13 @@ pub(crate) const RENAME_MAX_LINES: usize = 10;
 
 /// Where a rename box sits, which decides its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RenamePlace {
+pub(in crate::explorer) enum RenamePlace {
     /// A Details or column row: one line, pulled left by its inset, so the text stays exactly
     /// where the name was drawn instead of jumping right when renaming starts.
     Row,
-    /// Over a photo on the photo wall: one line across the tile.
-    Caption,
-    /// Under an icon: as wide as the tile, the name wrapped onto as many centered rows as it
-    /// takes, the box growing down over the items below as File Explorer's does (#982).
+    /// Under an icon, or over a photo on the photo wall: as wide as the tile, the name wrapped onto
+    /// as many centered rows as it takes, the box growing down over the items below as File
+    /// Explorer's does (#982, #2773).
     Tile,
 }
 
@@ -168,19 +170,21 @@ pub(super) enum RenamePlace {
 /// see `Explorer::rename_wrap`).
 ///
 /// `on_press`: a press on the name itself (not the space after it), for click-to-rename (#89).
-pub(super) fn name_cell(
+/// `after`: what stands right after the name, which gives way to it: the item's tags (#312).
+pub(in crate::explorer) fn name_cell(
     entry: &Entry,
     rename: Option<(Entity<TextInput>, Option<NameError>)>,
-    shown: SharedString,
+    shown: impl IntoElement,
     place: RenamePlace,
     on_press: Option<NamePress>,
     box_h: Pixels,
+    after: Option<Div>,
 ) -> AnyElement {
     match rename {
         Some((input, problem)) => {
             let rename_box = div()
                 .debug_selector(|| "rename-box".to_owned())
-                // Tab and Shift+Tab here go to the next and previous item (`explorer/ops.rs`).
+                // Tab and Shift+Tab here go to the next and previous item (`explorer/ops/rename.rs`).
                 .key_context("RenameBox")
                 // Presses stay in the box: the row under it would take focus back to the list,
                 // which commits the rename, and a double-click would open the file (#69).
@@ -189,7 +193,7 @@ pub(super) fn name_cell(
                 .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .map(|d| match place {
                     RenamePlace::Row => d.relative().flex_1().ml(-rename_inset()).h(box_h),
-                    RenamePlace::Caption => d.relative().w_full().flex_none().h(box_h),
+
                     // Over the items below: the pointer reaches none of them through it, and the
                     // text is the tile label's size, so the name breaks where the label did.
                     RenamePlace::Tile => d
@@ -227,7 +231,7 @@ pub(super) fn name_cell(
                 })
                 .children(problem.map(rename_balloon));
             match place {
-                RenamePlace::Row | RenamePlace::Caption => rename_box.into_any_element(),
+                RenamePlace::Row => rename_box.into_any_element(),
                 // The tile's layout keeps the one line's height; the box over it grows down.
                 RenamePlace::Tile => div()
                     .relative()
@@ -255,6 +259,7 @@ pub(super) fn name_cell(
                         d.on_mouse_down(MouseButton::Left, press)
                     }),
             )
+            .children(after.map(|after| after.pl(theme::s_6())))
             .into_any_element(),
     }
 }
@@ -362,31 +367,10 @@ impl gpui::Element for OverItems {
     }
 }
 
-/// The picture of an item that is in no folder listed (the Recycle Bin's; a view of a folder or of
-/// search results draws by [`super::decor::Decoration`]): its thumbnail or own icon if available
-/// (thumbnails fill `image_size`), else the layered kind icon (`icon_size`), with the shortcut
-/// arrow of a symlink or junction.
-pub(crate) fn entry_visual(
-    entry: &Entry,
-    image: Option<Arc<RenderImage>>,
-    image_size: Pixels,
-    icon_size: Pixels,
-    scale: f32,
-) -> AnyElement {
-    let visual = match image {
-        Some(image) => own_visual(image, image_size, icon_size, scale),
-        None => entry_icon(entry, icon_size),
-    };
-    if entry.is_link() {
-        return super::super::details::with_link_badge(visual, icon_size);
-    }
-    visual
-}
-
 /// The current user's known folders (Desktop, Downloads, ...) in or under a folder being listed,
-/// by path key: [`crate::shell::Shell::load_places`] finds them where they are, a moved one
-/// (`D:\Downloads`) too (#915). Made once per frame; in nearly every folder it holds none, and
-/// then asks nothing of a row.
+/// by path key, from the [`crate::known_places::KnownMap`]: the shell finds them where they are, a
+/// moved one (`D:\Downloads`) too (#915, #1820). Made once per frame; in nearly every folder it
+/// holds none, and then asks nothing of a row.
 pub(crate) struct KnownHere {
     dir: PathBuf,
     places: Vec<(String, KnownFolder)>,
@@ -394,21 +378,17 @@ pub(crate) struct KnownHere {
 
 impl KnownHere {
     /// The known folders with an icon of their own ([`known_folder_icon`]) in or under `dir`.
-    pub(crate) fn new(dir: &Path, places: &[crate::shell::Place]) -> Self {
+    pub(crate) fn new(dir: &Path, known: &crate::known_places::KnownMap) -> Self {
         let mut dir_key = None;
         let mut found = Vec::new();
-        for place in places {
-            let crate::shell::PlaceKind::Folder(kind) = place.kind else {
-                continue;
-            };
+        for (key, kind) in known.folders() {
             if known_glyph(kind).is_none() {
                 continue;
             }
             let here: &str = dir_key.get_or_insert_with(|| arke_core::path::key(dir));
-            let key = arke_core::path::key(&place.path);
             // No folder: the hits of a search of the whole PC, named by their whole path.
-            if here.is_empty() || (key != here && arke_core::path::key_within(&key, here)) {
-                found.push((key, kind));
+            if here.is_empty() || (key != here && arke_core::path::key_within(key, here)) {
+                found.push((key.to_owned(), kind));
             }
         }
         Self {
@@ -472,7 +452,7 @@ pub(crate) fn known_folder_icon(kind: KnownFolder, size: Pixels) -> Option<gpui:
     };
     let base = div().relative().size(size).flex_none();
     let (back, front) = theme::folder_colors();
-    let folder = if size <= small_icon() {
+    let folder = if is_small(size) {
         base.child(layer(Icon::FolderBack, back))
             .child(layer(Icon::FolderFront, front))
     } else {
@@ -606,7 +586,19 @@ pub(super) fn is_system_icon_image(width: i32, height: i32, icon_size: Pixels, s
     }
 }
 
-/// An item's own picture: its thumbnail, `image_size` wide, or its icon, `icon_size` wide.
+/// The icon in a file itself, a program's or a shortcut's, `size` wide: as big as a thumbnail, as
+/// in File Explorer (#2315). Also a folder's custom icon in the sidebar and on the tabs.
+pub(crate) fn file_icon(icon: Arc<RenderImage>, size: Pixels) -> AnyElement {
+    img(icon)
+        .debug_selector(|| "file-icon".to_owned())
+        .size(size)
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
+        .into_any_element()
+}
+
+/// An item's own picture: its thumbnail, `image_size` wide, or the icon of its type or the one its
+/// folder was given, `icon_size` wide.
 pub(super) fn own_visual(
     image: Arc<RenderImage>,
     image_size: Pixels,
@@ -636,6 +628,8 @@ pub(super) fn own_visual(
 /// two small prints on a transparent square (`pictures`, made by the media cache), between the
 /// folder's back and its front flap, so they look tucked into it. They replace the sheet of paper
 /// the plain large folder shows.
+///
+/// With the system's icons folders show none (`MediaKey::shows_pictures`).
 pub(crate) fn folder_with_pictures(pictures: Arc<RenderImage>, size: Pixels) -> AnyElement {
     let layer = |icon: Icon, color: gpui::Rgba| {
         svg()
@@ -667,9 +661,22 @@ pub(crate) fn folder_with_pictures(pictures: Arc<RenderImage>, size: Pixels) -> 
         .into_any_element()
 }
 
-/// A kind's icon: folders are two amber layers, files a picture of their kind
-/// (`crate::file_icons`). Where the file is known, [`entry_icon`] or [`typed_icon`] tell more.
+/// A kind's icon: folders are two amber layers, or the system's folder (`crate::system_look`), and
+/// files a picture of their kind (`crate::file_icons`). Where the file is known, [`entry_icon`] or
+/// [`typed_icon`] tell more.
 pub(crate) fn kind_icon(kind: FileKind, size: Pixels) -> AnyElement {
+    if kind == FileKind::Folder {
+        return system_look::icon(
+            || SystemIcon::Folder,
+            size,
+            move || own_kind_icon(kind, size),
+        );
+    }
+    own_kind_icon(kind, size)
+}
+
+/// Arke's own icon of `kind`.
+fn own_kind_icon(kind: FileKind, size: Pixels) -> AnyElement {
     let layer = |icon: Icon, color: gpui::Rgba| {
         svg()
             .absolute()
@@ -682,7 +689,7 @@ pub(crate) fn kind_icon(kind: FileKind, size: Pixels) -> AnyElement {
     if kind == FileKind::Folder {
         let base = div().relative().size(size).flex_none();
         let (back, front) = theme::folder_colors();
-        if size <= small_icon() {
+        if is_small(size) {
             return base
                 .child(layer(Icon::FolderBack, back))
                 .child(layer(Icon::FolderFront, front))
@@ -707,7 +714,31 @@ pub(crate) fn typed_icon(kind: FileKind, ext: &str, size: Pixels) -> AnyElement 
     if kind == FileKind::Folder {
         return kind_icon(kind, size);
     }
-    crate::file_icons::icon(Look::of(kind, ext), size)
+    let look = Look::of(kind, ext);
+    system_look::icon(
+        || SystemIcon::Type(ext.to_owned()),
+        size,
+        move || crate::file_icons::icon(look, size),
+    )
+}
+
+/// Arke's own icon where [`typed_icon`] would draw the one in use, to choose between the two.
+pub(crate) fn arke_icon(kind: FileKind, ext: &str, size: Pixels) -> AnyElement {
+    if kind == FileKind::Folder {
+        own_kind_icon(kind, size)
+    } else {
+        crate::file_icons::icon(Look::of(kind, ext), size)
+    }
+}
+
+/// The system's own icon, likewise.
+pub(crate) fn system_icon(kind: FileKind, ext: &'static str, size: Pixels) -> AnyElement {
+    let of = if kind == FileKind::Folder {
+        SystemIcon::Folder
+    } else {
+        SystemIcon::Type(ext.to_owned())
+    };
+    system_look::sample(of, size, move || arke_icon(kind, ext, size))
 }
 
 /// [`typed_icon`] for an item of a listing.
@@ -728,6 +759,12 @@ fn small_icon() -> gpui::Pixels {
     crate::theme::scaled_px(20.)
 }
 
+/// Whether an icon this large has the small drawing: a hair over it too, as one that springs back
+/// to that size (`motion::Swell`) goes a little past it and would change its drawing on the way.
+fn is_small(size: gpui::Pixels) -> bool {
+    size < small_icon() + crate::theme::scaled_px(1.)
+}
+
 /// Size column: files show their own size; folders use the background result (a dim "…" or the last
 /// value while computing).
 /// The Location column's cell, `width` wide. A path that doesn't fit loses its middle, as in
@@ -739,6 +776,8 @@ pub(crate) fn location_box(width: Pixels) -> gpui::Div {
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis_middle()
+        .text_size(theme::fs_12())
+        .text_color(theme::text_muted())
 }
 
 /// Where a search hit is, as its Location column shows it. `base` is the folder searched when
@@ -748,11 +787,23 @@ pub(in crate::explorer) fn hit_location(base: Option<&Path>, hit: &arke_core::Se
         .parent()
         .filter(|p| !p.as_os_str().is_empty());
     match (base, parent) {
-        (Some(base), Some(parent)) => base.join(parent).display().to_string(),
-        (Some(base), None) => base.display().to_string(),
+        (Some(base), Some(parent)) => arke_core::path::shown_text(&base.join(parent)),
+        (Some(base), None) => arke_core::path::shown_text(base),
         (None, Some(parent)) => parent.display().to_string(),
         (None, None) => t!("list.here").into_owned(),
     }
+}
+
+/// The Size column's cell without its text, `width` wide: at its right edge, in the other detail
+/// columns' size (#2752).
+pub(crate) fn size_box(width: Pixels) -> gpui::Div {
+    div()
+        .w(width)
+        .flex_none()
+        .flex()
+        .justify_end()
+        .text_size(theme::fs_12())
+        .text_color(theme::text_muted())
 }
 
 /// The Size column's cell, `width` wide (the folder's own column, or the app-wide one).
@@ -762,17 +813,9 @@ pub(in crate::explorer) fn size_cell(
     width: gpui::Pixels,
 ) -> impl IntoElement {
     let (text, subtle) = size_text(entry, folder);
-    div()
+    size_box(width)
         .debug_selector(|| format!("size:{}:{text}", entry.name))
-        .w(width)
-        .flex_none()
-        .flex()
-        .justify_end()
-        .text_color(if subtle {
-            theme::text_subtle()
-        } else {
-            theme::text_muted()
-        })
+        .when(subtle, |d| d.text_color(theme::text_subtle()))
         .child(text)
 }
 
@@ -825,7 +868,7 @@ mod whole_pc_hit_tests {
             path: PathBuf::from(r"D:\My files\Downloads"),
             kind: PlaceKind::Folder(KnownFolder::Downloads),
         }];
-        let here = KnownHere::new(Path::new(""), &places);
+        let here = KnownHere::new(Path::new(""), &crate::known_places::KnownMap::of(&places));
         assert_eq!(
             here.of(&hit(r"D:\My files\Downloads")),
             Some(KnownFolder::Downloads)

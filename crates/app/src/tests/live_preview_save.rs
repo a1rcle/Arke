@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Live: a previewed file saved the way editors do it, on the real file system with the real
 //! watcher (#434). Only this test's own `arke-test-presave-*` temp folder is touched.
 //!
@@ -8,6 +12,7 @@ use std::fs;
 use arke_core::fs::RealFs;
 use gpui::px;
 
+use super::kit::shown_text;
 use super::*;
 
 /// A folder under %TEMP%; removed when dropped.
@@ -21,10 +26,6 @@ impl Folder {
         let guard = crate::platform::sys::long_tempdir(&format!("arke-test-presave-{tag}-"));
         Self(guard.path().to_path_buf(), guard)
     }
-}
-
-fn shown_text(v: &Explorer, cx: &App) -> Option<String> {
-    v.preview.read(cx).shown()?.body.text()
 }
 
 /// The Info list's size, as a screen reader reads it.

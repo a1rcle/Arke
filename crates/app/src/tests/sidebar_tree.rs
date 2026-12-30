@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the folder tree in the sidebar (`workspace/sidebar.rs`): double-clicking a row
 //! expands it, as in File Explorer's navigation pane; the tree follows the current folder (#241);
 //! This PC collapses to its heading.
@@ -6,6 +10,8 @@ use std::sync::Arc;
 
 use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent};
 
+// The tree follows the folder after a frame and lists folders in the background: draw until done.
+use super::kit::{change, draw_until as settle, refresh, right_click_at as right_click};
 use super::*;
 use crate::settings::SettingsStore;
 use crate::shell::{Place, PlaceKind};
@@ -39,6 +45,17 @@ fn window_following<'a>(
     start: &str,
     follow: bool,
 ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    window_with_places(cx, fs, start, follow, Vec::new())
+}
+
+/// [`window_following`] with more places next to the drive `C:` (a mapped network drive, say).
+fn window_with_places<'a>(
+    cx: &'a mut TestAppContext,
+    fs: Arc<FakeFs>,
+    start: &str,
+    follow: bool,
+    more: Vec<Place>,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
     cx.update(|cx| {
         SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.sidebar_follow = follow, cx));
     });
@@ -51,6 +68,7 @@ fn window_following<'a>(
             space: None,
         },
     });
+    shell.extra_places.lock().extend(more);
     let (ws, cx) = setup_workspace_with(cx, fs, shell, start);
     let view = ws.update(cx, |ws, _| ws.active_view().clone());
     wait_until(cx, &view, "load", |v| {
@@ -64,28 +82,6 @@ fn window_following<'a>(
 /// A window on `C:\work`.
 fn window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     window_at(cx, fs(), r"C:\work")
-}
-
-fn refresh(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
-
-/// Draws frames until `done`: the tree follows the folder after a frame and lists folders in the
-/// background.
-fn settle(
-    cx: &mut VisualTestContext,
-    what: &str,
-    mut done: impl FnMut(&mut VisualTestContext) -> bool,
-) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !done(cx) {
-        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-        refresh(cx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 /// Where the sidebar draws the row with this label.
@@ -172,30 +168,17 @@ fn this_pc_collapsed(cx: &mut VisualTestContext) -> bool {
 #[gpui::test]
 fn double_clicking_a_tree_row_expands_it(cx: &mut TestAppContext) {
     // On the drive itself, so following the folder (#241) has nothing to open.
-    let (ws, cx) = window_at(cx, fs(), r"C:\music");
-    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    let (ws, cx) = window_at(cx, fs(), r"C:\");
     let drive = PathBuf::from(r"C:\");
-
-    // Following `C:\music` opened the drive; the drive itself needs nothing open.
-    let at = row(cx, "Local Disk (C:)");
-    click(cx, at, 1);
-    wait_until(cx, &view, "the drive opens", loaded(r"C:\"));
-    settle(cx, "the drive closes again", |cx| {
-        !expanded(&ws, cx, r"C:\")
-    });
     refresh(cx);
-    assert!(
-        !expanded(&ws, cx, r"C:\"),
-        "a single click only opens the drive"
-    );
+    assert!(!expanded(&ws, cx, r"C:\"), "the drive itself starts closed");
 
     let at = row(cx, "Local Disk (C:)");
     double_click(cx, at);
     refresh(cx);
     assert!(expanded(&ws, cx, r"C:\"), "a double-click expands it");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while ws
-        .update(cx, |ws, cx| {
+    wait(cx, "subfolders not listed", |cx| {
+        ws.update(cx, |ws, cx| {
             ws.sidebar()
                 .read(cx)
                 .tree()
@@ -203,12 +186,8 @@ fn double_clicking_a_tree_row_expands_it(cx: &mut TestAppContext) {
                 .cloned()
                 .flatten()
         })
-        .is_none()
-    {
-        assert!(Instant::now() < deadline, "subfolders not listed");
-        cx.run_until_parked();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+        .is_some()
+    });
     // Its subfolders are rows now.
     let _ = row(cx, "work");
 
@@ -221,8 +200,8 @@ fn double_clicking_a_tree_row_expands_it(cx: &mut TestAppContext) {
     );
 }
 
-/// #241: the tree opens down to the folder the active pane shows and marks it; what it opened
-/// closes again once the folder is elsewhere, while folders the user opened stay open.
+/// #241 #2192: the tree opens down to the folder the active pane shows and marks it; what it
+/// opened stays open once the folder is elsewhere, as do the folders the user opened.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "Windows drive letters")]
 fn the_tree_follows_the_current_folder(cx: &mut TestAppContext) {
@@ -248,19 +227,70 @@ fn the_tree_follows_the_current_folder(cx: &mut TestAppContext) {
     click_chevron(cx, r"chev-1-C:\music");
     assert!(expanded(&ws, cx, r"C:\music"));
 
-    // Back on a folder right under the drive: what the tree opened for 2026 closes.
+    // Back on a folder right under the drive: what the tree opened for 2026 stays open.
     open(&ws, cx, r"C:\music");
-    settle(cx, "the folders opened for 2026 close", |cx| {
-        !expanded(&ws, cx, r"C:\work")
-    });
-    assert!(!expanded(&ws, cx, r"C:\work\reports"));
+    for _ in 0..5 {
+        refresh(cx);
+    }
+    assert!(expanded(&ws, cx, r"C:\work"), "the followed branch stays");
+    assert!(expanded(&ws, cx, r"C:\work\reports"));
     assert!(expanded(&ws, cx, r"C:\"), "music is under the drive");
     assert!(
         expanded(&ws, cx, r"C:\music"),
         "the user's folder stays open"
     );
-    refresh(cx);
-    assert!(!shows(cx, "2026"));
+    assert!(shows(cx, "2026"));
+}
+
+/// #2192: going to a folder in the tree that is not a sibling of the followed one (a click on its
+/// row) leaves what following opened for the earlier folder open.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn clicking_a_tree_folder_keeps_the_followed_branch_open(cx: &mut TestAppContext) {
+    let (ws, cx) = window_at(cx, fs(), r"C:\work");
+    open(&ws, cx, r"C:\work\reports\2026");
+    settle(cx, "the tree opens down to 2026", |cx| {
+        expanded(&ws, cx, r"C:\work\reports") && shows(cx, "2026")
+    });
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    let at = row(cx, "music");
+    click(cx, at, 1);
+    wait_until(cx, &view, "music opens", loaded(r"C:\music"));
+    for _ in 0..5 {
+        refresh(cx);
+    }
+    assert!(expanded(&ws, cx, r"C:\work"));
+    assert!(expanded(&ws, cx, r"C:\work\reports"));
+    assert!(shows(cx, "2026"));
+}
+
+/// #2193: leaving a mapped network drive for a local folder keeps the branch following opened
+/// under it.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_network_branch_stays_open_after_leaving_it(cx: &mut TestAppContext) {
+    let fs = fs();
+    fs.insert_dir(r"Z:\", vec![dir("share")]);
+    fs.insert_dir(r"Z:\share", vec![dir("docs")]);
+    fs.insert_dir(r"Z:\share\docs", vec![file("a.txt", 1)]);
+    let net = Place {
+        label: "share (Z:)".into(),
+        path: PathBuf::from(r"Z:\"),
+        kind: PlaceKind::Drive {
+            remote: true,
+            space: None,
+        },
+    };
+    let (ws, cx) = window_with_places(cx, fs, r"Z:\share\docs", true, vec![net]);
+    settle(cx, "the network drive opens to docs", |cx| {
+        expanded(&ws, cx, r"Z:\") && expanded(&ws, cx, r"Z:\share")
+    });
+    open(&ws, cx, r"C:\music");
+    for _ in 0..5 {
+        refresh(cx);
+    }
+    assert!(expanded(&ws, cx, r"Z:\"), "the network drive stays open");
+    assert!(expanded(&ws, cx, r"Z:\share"));
 }
 
 /// A branch the tree opened by itself and the user then closed stays closed while the folder
@@ -348,6 +378,180 @@ fn the_current_folder_is_scrolled_into_view(cx: &mut TestAppContext) {
     );
 }
 
+/// `C:\work` with 3,000 folders, `d0000` to `d2999`: every tenth has one in it.
+fn fs_with_very_many() -> Arc<FakeFs> {
+    let fs = fs();
+    let name = |n: usize| format!("d{n:04}");
+    fs.insert_dir(r"C:\work", (0..3_000).map(|n| dir(&name(n))).collect());
+    for n in 0..3_000_usize {
+        let inside = n.is_multiple_of(10).then(|| dir("in"));
+        fs.insert_dir(
+            format!(r"C:\work\{}", name(n)),
+            inside.into_iter().collect(),
+        );
+    }
+    fs
+}
+
+/// The row with this label is drawn, all of it in view.
+fn in_view(cx: &mut VisualTestContext, label: &str) -> bool {
+    let row: &'static str = format!("sidebar {label}").leak();
+    let (Some(frame), Some(row)) = (
+        cx.debug_bounds("sidebar-places-frame"),
+        cx.debug_bounds(row),
+    ) else {
+        return false;
+    };
+    row.top() >= frame.top() - gpui::px(1.) && row.bottom() <= frame.bottom() + gpui::px(1.)
+}
+
+/// How many of the 3,000 folders have a row drawn.
+fn rows_drawn(cx: &mut VisualTestContext) -> usize {
+    (0..3_000)
+        .filter(|n| shows(cx, &format!("d{n:04}")))
+        .count()
+}
+
+/// A folder with any number of subfolders shows them all (once only the first 500), with only the
+/// rows in view drawn: the tree opens to one far down, the keyboard goes through them to the very
+/// last and back out, and each loses its expand arrow once it is known to have nothing in it.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_folder_with_very_many_subfolders_shows_them_all(cx: &mut TestAppContext) {
+    let (ws, cx) = window_at(cx, fs_with_very_many(), r"C:\work");
+    open(&ws, cx, r"C:\work\d2000");
+    settle(cx, "d2000 is in view", |cx| in_view(cx, "d2000"));
+    assert_eq!(marked(cx), ["d2000"]);
+    // It is scrolled just into view, at an edge: a little further, so there are rows on both sides.
+    let frame = cx
+        .debug_bounds("sidebar-places-frame")
+        .expect("the places are drawn");
+    let to_middle = frame.center().y - row(cx, "d2000").y;
+    cx.simulate_event(gpui::ScrollEvent {
+        position: frame.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), to_middle)),
+        ..gpui::ScrollEvent::default()
+    });
+    settle(cx, "its neighbours are drawn", |cx| {
+        shows(cx, "d1998") && shows(cx, "d2002")
+    });
+    let drawn = rows_drawn(cx);
+    assert!((10..100).contains(&drawn), "{drawn} rows");
+
+    // The rows are one right under the other, whichever the tree looks for.
+    let tops: Vec<f32> = ["d1998", "d1999", "d2000", "d2001", "d2002"]
+        .map(|name| f32::from(row(cx, name).y))
+        .to_vec();
+    let steps: Vec<f32> = tops.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        steps.iter().all(|step| (step - steps[0]).abs() < 0.01) && steps[0] > 0.,
+        "{steps:?}"
+    );
+
+    let leaf = |cx: &mut VisualTestContext, name: &str| {
+        let path = Path::new(r"C:\work").join(name);
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).tree().is_leaf(&path))
+    };
+    settle(cx, "what is in view is looked into", |cx| {
+        leaf(cx, "d1999") && leaf(cx, "d2001")
+    });
+    assert!(!leaf(cx, "d2000") && !leaf(cx, "d2010"));
+    assert!(!leaf(cx, "d2998"), "not looked into yet");
+
+    // The keyboard: from the folder shown, one row up and down, and past the ones drawn.
+    let cursor = |cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| {
+            let cursor = ws.sidebar().read(cx).cursor();
+            cursor.and_then(|key| key.rsplit('\\').next().map(str::to_owned))
+        })
+    };
+    for _ in 0..6 {
+        if super::sidebar_keys::keyboard_region(cx) == "sidebar" {
+            break;
+        }
+        super::kit::key(cx, "shift-f6");
+    }
+    assert_eq!(cursor(cx).as_deref(), Some("d2000"));
+    super::kit::key(cx, "down");
+    assert_eq!(cursor(cx).as_deref(), Some("d2001"));
+    super::kit::key(cx, "up");
+    super::kit::key(cx, "up");
+    super::kit::key(cx, "up");
+    assert_eq!(cursor(cx).as_deref(), Some("d1998"));
+    // Two at once, before anything is drawn.
+    cx.simulate_keystrokes("up up up");
+    assert_eq!(cursor(cx).as_deref(), Some("d1995"));
+    for _ in 0..60 {
+        super::kit::key(cx, "down");
+    }
+    assert_eq!(cursor(cx).as_deref(), Some("d2055"));
+    settle(cx, "the row is scrolled to", |cx| in_view(cx, "d2055"));
+
+    // Right opens it and goes in; Left goes out, closes it and goes to the folder they are in.
+    for _ in 0..5 {
+        super::kit::key(cx, "down");
+    }
+    super::kit::key(cx, "right");
+    settle(cx, "d2060 is open", |cx| shows(cx, "in"));
+    super::kit::key(cx, "right");
+    assert_eq!(cursor(cx).as_deref(), Some("in"));
+    super::kit::key(cx, "left");
+    assert_eq!(cursor(cx).as_deref(), Some("d2060"));
+    super::kit::key(cx, "left");
+    assert!(!expanded(&ws, cx, r"C:\work\d2060"));
+    super::kit::key(cx, "left");
+    assert_eq!(cursor(cx).as_deref(), Some("work"));
+    settle(cx, "its row is scrolled to", |cx| in_view(cx, "work"));
+    assert!(rows_drawn(cx) < 100);
+    super::kit::key(cx, "down");
+    assert_eq!(cursor(cx).as_deref(), Some("d0000"));
+
+    // The last of them, and from there on scrolled into view as they are looked into.
+    super::kit::key(cx, "end");
+    super::kit::key(cx, "up");
+    settle(cx, "the end is scrolled to", |cx| shows(cx, "d2999"));
+    settle(cx, "the end is looked into", |cx| leaf(cx, "d2999"));
+}
+
+/// #2477: so is the row of a folder on a mapped drive, which is under Network, once the slower
+/// listing of the folders above it is in.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn the_current_folder_on_a_network_drive_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let fs = fs();
+    let mut many: Vec<Entry> = (1..=40).map(|i| dir(&format!("d{i:02}"))).collect();
+    many.push(dir("zeta"));
+    fs.insert_dir(r"Z:\", many);
+    fs.insert_dir(r"Z:\zeta", vec![dir("deep")]);
+    fs.insert_dir(r"Z:\zeta\deep", Vec::new());
+    let net = Place {
+        label: "share (Z:)".into(),
+        path: PathBuf::from(r"Z:\"),
+        kind: PlaceKind::Drive {
+            remote: true,
+            space: None,
+        },
+    };
+    let (ws, cx) = window_with_places(cx, fs, r"C:\music", true, vec![net]);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(480.)));
+    refresh(cx);
+
+    open(&ws, cx, r"Z:\zeta\deep");
+    settle(cx, "the row of deep is in view", |cx| {
+        let frame = cx.debug_bounds("sidebar-places-frame");
+        let deep = cx.debug_bounds("sidebar deep");
+        matches!(
+            (frame, deep),
+            (Some(f), Some(d))
+                if d.top() >= f.top() - gpui::px(1.) && d.bottom() <= f.bottom() + gpui::px(1.)
+        )
+    });
+    assert!(
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_offset()) < gpui::px(0.),
+        "the sidebar scrolled"
+    );
+}
+
 /// A long `C:\work` with `zeta\deep` at its end, the window short: following `deep` has to scroll.
 fn deep_window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let fs = FakeFs::new();
@@ -361,11 +565,6 @@ fn deep_window(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestCo
     cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(480.)));
     refresh(cx);
     (ws, cx)
-}
-
-fn change(cx: &mut VisualTestContext, f: impl FnOnce(&mut crate::settings::Settings) + 'static) {
-    cx.update(|_, cx| SettingsStore::global(cx).update(cx, |s, cx| s.update(f, cx)));
-    cx.run_until_parked();
 }
 
 /// #424 (it was #307: stay on the favorite): working in a folder inside a favorite, the tree
@@ -452,12 +651,6 @@ fn the_tiles_stay_in_view_while_the_tree_follows(cx: &mut TestAppContext) {
             "{slot} {tile:?} in {frame:?}"
         );
     }
-}
-
-fn right_click(cx: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
-    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
-    cx.run_until_parked();
 }
 
 /// Opens the menu of the sidebar's empty space, as a right click below the tabs does.
@@ -569,59 +762,93 @@ fn following_a_folder_in_a_favorite_leaves_the_favorite_closed(cx: &mut TestAppC
     assert!(!favorite_expanded(&ws, cx, r"C:\work\reports"));
 }
 
-/// #424: the current folder is a favorite: its own row is the selected one and nothing opens
-/// for it, neither under the favorite nor under This PC.
+/// #1486 (it was #424: nothing opened): the current folder is a favorite: the tree under This PC
+/// opens to it all the same, while the favorite's own row stays the one marked (the twin under
+/// This PC is not, so a screen reader hears one selected row) and the favorite stays closed.
 #[gpui::test]
-fn a_favorite_that_is_the_current_folder_is_selected_as_it_is(cx: &mut TestAppContext) {
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_favorite_that_is_the_current_folder_is_marked_and_the_tree_opens_to_it(
+    cx: &mut TestAppContext,
+) {
     // Following is off while the window goes to the favorite, so the tree is still closed.
     let (ws, cx) = window_following(cx, fs(), r"C:\music", false);
     change(cx, |st| st.pinned = vec![PathBuf::from(r"C:\work\reports")]);
     open(&ws, cx, r"C:\work\reports");
     refresh(cx);
     change(cx, |st| st.sidebar_follow = true);
-    for _ in 0..5 {
-        refresh(cx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!expanded(&ws, cx, r"C:\"), "nothing opened under This PC");
-    assert!(!expanded(&ws, cx, r"C:\work"));
+    settle(cx, "the tree opens to reports", |cx| {
+        expanded(&ws, cx, r"C:\") && expanded(&ws, cx, r"C:\work")
+    });
+    assert!(
+        !expanded(&ws, cx, r"C:\work\reports"),
+        "the current folder itself stays closed"
+    );
     assert!(!favorite_expanded(&ws, cx, r"C:\work\reports"));
     assert!(
         ws.update(cx, |ws, cx| ws.sidebar().read(cx).favorite_selected()),
         "the favorite's row is the selected one"
     );
+    assert_eq!(
+        marked(cx),
+        ["reports"],
+        "one row is selected, not the favorite and its twin"
+    );
 }
 
-/// #424: the favorite that was the current folder is unpinned: the tree opens to the folder, as
-/// it does for any folder.
+/// #1486: the favorite that was the current folder is unpinned: the tree is open to the folder
+/// already, and its row under This PC is the marked one now.
 #[gpui::test]
 #[cfg_attr(not(windows), ignore = "Windows drive letters")]
-fn unpinning_the_current_folder_follows_it(cx: &mut TestAppContext) {
+fn unpinning_the_current_folder_marks_its_row_in_the_tree(cx: &mut TestAppContext) {
     let (ws, cx) = window_following(cx, fs(), r"C:\music", false);
     change(cx, |st| st.pinned = vec![PathBuf::from(r"C:\work\reports")]);
     open(&ws, cx, r"C:\work\reports");
     refresh(cx);
     change(cx, |st| st.sidebar_follow = true);
-    for _ in 0..5 {
-        refresh(cx);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!expanded(&ws, cx, r"C:\work"), "a favorite: nothing opens");
-    // Frames at a favorite schedule nothing: there is nothing to follow.
-    let scheduled = ws.update(cx, |ws, cx| ws.sidebar().read(cx).follows_scheduled());
-    for _ in 0..5 {
-        refresh(cx);
-    }
-    assert_eq!(
-        ws.update(cx, |ws, cx| ws.sidebar().read(cx).follows_scheduled()),
-        scheduled
-    );
-
-    change(cx, |st| st.pinned = Vec::new());
     settle(cx, "the tree opens to reports", |cx| {
         expanded(&ws, cx, r"C:\work")
     });
     assert!(expanded(&ws, cx, r"C:\"));
+
+    change(cx, |st| st.pinned = Vec::new());
+    settle(cx, "the row under This PC is marked", |cx| {
+        !ws.update(cx, |ws, cx| ws.sidebar().read(cx).favorite_selected())
+            && marked(cx) == ["reports"]
+    });
+    assert!(expanded(&ws, cx, r"C:\work"), "still open");
+}
+
+/// #1486: a favorite shown as a tile that is the current folder: the tree opens to it, and the
+/// sidebar doesn't scroll the tile out of view to show the row under This PC.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "Windows drive letters")]
+fn a_favorite_tile_that_is_the_current_folder_stays_in_view_while_the_tree_opens(
+    cx: &mut TestAppContext,
+) {
+    let (ws, cx) = deep_window(cx);
+    change(cx, |st| {
+        st.favorites = Some(vec![PathBuf::from(r"C:\work\zeta\deep")]);
+    });
+    open(&ws, cx, r"C:\work\zeta\deep");
+    settle(cx, "the tree opens to deep", |cx| {
+        expanded(&ws, cx, r"C:\work\zeta")
+    });
+    for _ in 0..5 {
+        refresh(cx);
+    }
+    assert!(
+        ws.update(cx, |ws, cx| ws.sidebar().read(cx).places_overflow()) > gpui::px(0.),
+        "the places overflow"
+    );
+    let frame = cx
+        .debug_bounds("sidebar-places-frame")
+        .expect("the places are drawn");
+    let tile = cx.debug_bounds("tile-slot-0").expect("the tile is drawn");
+    assert!(
+        tile.top() >= frame.top() - gpui::px(1.) && tile.bottom() <= frame.bottom() + gpui::px(1.),
+        "the tile {tile:?} stays in {frame:?}"
+    );
+    assert_eq!(marked(cx), ["deep"], "the tile, not its twin as well");
 }
 
 /// #424: a favorite's row and the row of the same folder under This PC open and close on their

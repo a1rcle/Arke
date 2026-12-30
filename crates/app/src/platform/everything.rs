@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Everything search backend facade (Windows: `arke_platform::windows::everything`).
 
 pub(crate) use arke_platform::everything::{

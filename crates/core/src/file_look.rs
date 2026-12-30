@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Which icon a file gets, by extension: the picture ([`Art`]) and, for pictures that formats
 //! share and people still tell apart (source code, archives), the few letters on it or its color
 //! (#205, #500, #908, #1310). The pictures themselves are drawn by the UI (`arke_ui::file_art`).
@@ -7,7 +11,7 @@
 //! that have no kind get a picture too (e-books, subtitles, databases). Arke's icon never depends
 //! on what is installed; the program that opens a file is the badge's to say (#280).
 
-use crate::filetype::FileKind;
+use crate::filetype::{FileKind, is_program_code};
 
 /// A picture of the set, named after its SVG files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -162,6 +166,12 @@ impl Look {
         if let Some(look) = Self::of_extension(ext) {
             return look;
         }
+        // Code that keeps the look it had as a type of no known kind.
+        let kind = if kind == FileKind::Code && is_program_code(ext) {
+            FileKind::Other
+        } else {
+            kind
+        };
         Self::plain(match kind {
             FileKind::Image => Art::Photo,
             FileKind::Video => Art::Video,

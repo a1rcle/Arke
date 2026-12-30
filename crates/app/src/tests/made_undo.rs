@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for Ctrl+Z after making shortcuts, "Move to new folder" and restoring from the
 //! Recycle Bin. The folders are real ones under %TEMP%: undoing looks at what is there.
 
@@ -109,7 +113,7 @@ fn restored_items_are_undone_only_where_they_were_new(cx: &mut TestAppContext) {
         let seq = shell.clipboard_seq();
         cx.update(|_, cx| {
             let items = Arc::new(vec![item]);
-            cx.set_global(crate::recycle_bin::BinCut { seq, items });
+            cx.set_global(crate::recycle_bin::BinCut::new(seq, items));
         });
         press(cx, &view, "ctrl-v");
         shell.undone.lock().clear();

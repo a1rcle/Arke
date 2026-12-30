@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for "Compress" (#409): the archive of several items is named after their folder,
 //! and a finished archive is selected and renamed unless the user went elsewhere.
 //!
@@ -5,6 +9,8 @@
 //! The archive is made on disk by the app; the test adds it to the FakeFs listing and sends the
 //! watcher event, as the file system would.
 
+// A few frames, so anything that waits for the listing has had its turn.
+use super::kit::refresh as frames;
 use super::*;
 
 /// `%TEMP%\arke-compress-<tag>-<random>\Report` with `a.txt`, `b.txt` and `c.txt`. The guard
@@ -72,18 +78,6 @@ fn list(fs: &FakeFs, view: &Entity<Explorer>, cx: &mut VisualTestContext, dir: &
         view_names(v).iter().any(|n| n == name)
     });
     frames(cx);
-}
-
-/// A few frames, so anything that waits for the listing has had its turn.
-fn frames(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
-}
-
-fn renaming(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Option<String> {
-    view.update(cx, |v, _| v.renaming.as_ref().map(|r| r.name.to_string()))
 }
 
 fn selected(view: &Entity<Explorer>, cx: &mut VisualTestContext) -> Vec<String> {

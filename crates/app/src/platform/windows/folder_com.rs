@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Arke's folder-open COM class (#340): the folder verbs' `DelegateExecute` once it was checked to
 //! work (`arke_core::folder_handler::ARKE_CLSID`).
 //!
@@ -27,25 +31,28 @@
     reason = "The code `windows::core::implement` generates trips these pedantic lints"
 )]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_FAIL, POINT};
+use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     CoRegisterClassObject, CoTaskMemFree, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
 };
+use windows::Win32::System::Ole::{IObjectWithSite, IObjectWithSite_Impl};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
-    IExecuteCommand, IExecuteCommand_Impl, IObjectWithSelection, IObjectWithSelection_Impl,
-    IShellItemArray, SIGDN_DESKTOPABSOLUTEPARSING,
+    IExecuteCommand, IExecuteCommand_Impl, IInitializeCommand, IInitializeCommand_Impl,
+    IObjectWithSelection, IObjectWithSelection_Impl, IShellItemArray, SIGDN_DESKTOPABSOLUTEPARSING,
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, implement};
 
 use arke_core::takeover::{Repeat, Route, Target};
 
 use crate::instance::{self, OpenRequest, Page, Request, SendOutcome};
-use crate::platform::windows::to_explorer::ItemId;
+use crate::platform::windows::to_explorer::{ItemId, Window};
 
 /// `arke.exe --com-check`: asks COM for Arke's class and exits 0 when it got it ([`works`]).
 pub(crate) const CHECK_ARG: &str = "--com-check";
@@ -78,20 +85,75 @@ struct Asked {
     /// Recycle Bin and other virtual folders; what the shell passes as `%1`. Some virtual folders
     /// have none, or one the shell itself can't read back.
     name: String,
-    /// The folder itself, to hand to File Explorer.
+    /// The folder itself, as the caller has it: to hand to File Explorer, and what "Show in
+    /// folder" looks its window up by.
     id: Option<ItemId>,
+    /// By File Explorer's "Open in new window": it gets a window of its own (#1528).
+    new_window: bool,
+    /// The File Explorer window it was opened in, for a folder that goes back there.
+    from: Option<Window>,
 }
 
 /// The worker that routes queued folders; started with the first [`serve`].
 static QUEUE: std::sync::OnceLock<flume::Sender<Vec<Asked>>> = std::sync::OnceLock::new();
 
-#[implement(IExecuteCommand, IObjectWithSelection)]
+#[implement(
+    IExecuteCommand,
+    IObjectWithSelection,
+    IInitializeCommand,
+    IObjectWithSite
+)]
+#[derive(Default)]
 struct FolderOpen {
     selection: Mutex<Option<IShellItemArray>>,
+    /// It was opened in a view of folders (or something else that says where it was).
+    in_view: AtomicBool,
+    /// The verb is `NEW_WINDOW_VERB`; every folder verb has this one class.
+    new_window: AtomicBool,
+    /// What the shell told the object before `Execute`, for the log line: the verb it was made
+    /// for, the modifier keys held (`MK_*`) and the show command. Which verb a plain double click
+    /// on the desktop runs differs between Windows builds, so single window mode overrides what
+    /// the verb asks for (`open_request::handle_open`, #2300).
+    called_as: Mutex<CalledAs>,
+}
+
+/// See [`FolderOpen::called_as`].
+#[derive(Default)]
+struct CalledAs {
+    verb: String,
+    keys: Option<u32>,
+    show: Option<i32>,
+}
+
+impl CalledAs {
+    fn describe(&self) -> String {
+        format!(
+            "verb {:?}, keys {}, show {}",
+            self.verb,
+            self.keys
+                .map_or_else(|| "-".to_owned(), |k| format!("{k:#x}")),
+            self.show.map_or_else(|| "-".to_owned(), |s| s.to_string()),
+        )
+    }
+}
+
+impl IInitializeCommand_Impl for FolderOpen_Impl {
+    /// Which verb the object is for; called before `Execute`.
+    fn Initialize(&self, verb: &PCWSTR, _: Ref<IPropertyBag>) -> windows::core::Result<()> {
+        if !verb.is_null() {
+            // SAFETY: a NUL-terminated string that lives for the call.
+            let verb = unsafe { verb.to_string() }.unwrap_or_default();
+            let new_window = verb.eq_ignore_ascii_case(arke_core::folder_handler::NEW_WINDOW_VERB);
+            self.new_window.store(new_window, Ordering::Relaxed);
+            self.called_as.lock().verb = verb;
+        }
+        Ok(())
+    }
 }
 
 impl IExecuteCommand_Impl for FolderOpen_Impl {
-    fn SetKeyState(&self, _: u32) -> windows::core::Result<()> {
+    fn SetKeyState(&self, keys: u32) -> windows::core::Result<()> {
+        self.called_as.lock().keys = Some(keys);
         Ok(())
     }
     fn SetParameters(&self, _: &PCWSTR) -> windows::core::Result<()> {
@@ -100,7 +162,8 @@ impl IExecuteCommand_Impl for FolderOpen_Impl {
     fn SetPosition(&self, _: &POINT) -> windows::core::Result<()> {
         Ok(())
     }
-    fn SetShowWindow(&self, _: i32) -> windows::core::Result<()> {
+    fn SetShowWindow(&self, show: i32) -> windows::core::Result<()> {
+        self.called_as.lock().show = Some(show);
         Ok(())
     }
     fn SetNoShowUI(&self, _: BOOL) -> windows::core::Result<()> {
@@ -111,11 +174,30 @@ impl IExecuteCommand_Impl for FolderOpen_Impl {
     }
     fn Execute(&self) -> windows::core::Result<()> {
         touch();
+        // For the log line of a hidden shell window shown right after (#2324).
+        crate::platform::windows::takeover::note_folder_request();
         let Some(items) = self.selection.lock().clone() else {
             return Err(E_FAIL.into());
         };
-        let folders = asked(&items);
-        log::info!("folder COM: execute for {} items", folders.len());
+        let new_window = self.new_window.load(Ordering::Relaxed);
+        let mut folders = asked(&items, new_window);
+        // Several at once get a window each, as does one with Ctrl or Shift held.
+        let keys = MODIFIERKEYS_FLAGS(self.called_as.lock().keys.unwrap_or_default());
+        if let [folder] = folders.as_mut_slice()
+            && !new_window
+            && self.in_view.load(Ordering::Relaxed)
+            && !keys.contains(MK_CONTROL)
+            && !keys.contains(MK_SHIFT)
+            && !std::path::Path::new(&folder.name).is_absolute()
+        {
+            folder.from = Window::in_front();
+        }
+        log::info!(
+            "folder COM: execute for {} items{} ({})",
+            folders.len(),
+            if new_window { ", in new windows" } else { "" },
+            self.called_as.lock().describe()
+        );
         if folders.is_empty() {
             return Err(E_FAIL.into());
         }
@@ -145,8 +227,19 @@ impl IObjectWithSelection_Impl for FolderOpen_Impl {
     }
 }
 
-/// The folders in the selection.
-fn asked(items: &IShellItemArray) -> Vec<Asked> {
+impl IObjectWithSite_Impl for FolderOpen_Impl {
+    fn SetSite(&self, site: Ref<IUnknown>) -> windows::core::Result<()> {
+        self.in_view.store(site.is_some(), Ordering::Relaxed);
+        Ok(())
+    }
+    /// Not kept: the caller can't be asked through it (`Window::in_front`).
+    fn GetSite(&self, _: *const GUID, _: *mut *mut core::ffi::c_void) -> windows::core::Result<()> {
+        Err(E_FAIL.into())
+    }
+}
+
+/// The folders in the selection, each for a window of its own when `new_window`.
+fn asked(items: &IShellItemArray, new_window: bool) -> Vec<Asked> {
     let mut out = Vec::new();
     // SAFETY: a plain call on a live item array.
     let count = unsafe { items.GetCount() }.unwrap_or(0);
@@ -162,18 +255,19 @@ fn asked(items: &IShellItemArray) -> Vec<Asked> {
             out.extend(id.map(|id| Asked {
                 name: String::new(),
                 id: Some(id),
+                new_window,
+                from: None,
             }));
             continue;
         };
         // SAFETY: a NUL-terminated string the call allocated.
         if let Ok(name) = unsafe { name.to_string() } {
-            // Only what may go to File Explorer needs it; an ordinary folder doesn't wait for it.
-            let id = matches!(
-                arke_core::takeover::route_argument(&name),
-                Route::Explorer(_) | Route::Arke(Target::Home)
-            ) || name.is_empty();
-            let id = id.then(|| ItemId::of(&item)).flatten();
-            out.push(Asked { name, id });
+            out.push(Asked {
+                name,
+                id: ItemId::of(&item),
+                new_window,
+                from: None,
+            });
         }
         // SAFETY: the name was allocated with CoTaskMemAlloc for this caller and is not used
         // after this.
@@ -196,10 +290,7 @@ impl IClassFactory_Impl for Factory_Impl {
         if outer.is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let unknown: IUnknown = FolderOpen {
-            selection: Mutex::new(None),
-        }
-        .into();
+        let unknown: IUnknown = FolderOpen::default().into();
         // SAFETY: riid and object come from COM as QueryInterface takes them.
         unsafe { unknown.query(riid, object) }.ok()
     }
@@ -276,10 +367,19 @@ pub(crate) fn forward_until_idle() {
 
 /// Hands the folder `id` to File Explorer (by its name `target` if that can't be), unless it keeps
 /// coming back to Arke through the folder verb (`open_request::hand_back`, #913): then it is left
-/// alone, and that is logged once.
-fn hand_to_explorer(target: &str, id: Option<ItemId>) {
+/// alone, and that is logged once. Opened in the window `from`, it is shown there.
+fn hand_to_explorer(target: &str, id: Option<ItemId>, from: Option<Window>) {
     match crate::open_request::hand_back(target) {
         Repeat::Go => {
+            if let (Some(window), Some(id)) = (from, &id) {
+                match window.browse(id) {
+                    Ok(()) => {
+                        log::info!("folder COM: {target} left to the window it was opened in");
+                        return;
+                    }
+                    Err(e) => log::info!("folder COM: {target} gets a window of its own: {e}"),
+                }
+            }
             if !id.is_some_and(ItemId::open) {
                 log::info!("folder COM: handing {target} to File Explorer by name");
                 crate::platform::windows::open_in_explorer(target);
@@ -295,20 +395,27 @@ fn hand_to_explorer(target: &str, id: Option<ItemId>) {
 
 /// Routes one folder from `Execute` like a folder argument (`lib.rs`) and hands it to the
 /// resident Arke.
-fn open(Asked { name, id }: Asked) {
+fn open(
+    Asked {
+        name,
+        id,
+        new_window,
+        from,
+    }: Asked,
+) {
     let name = name.as_str();
     let (path, page) = match arke_core::takeover::route_argument(name) {
         // A virtual folder without a name.
         _ if name.is_empty() => {
-            hand_to_explorer(name, id);
+            hand_to_explorer(name, id, from);
             return;
         }
         Route::Explorer(target) => {
-            hand_to_explorer(&target, id);
+            hand_to_explorer(&target, id, from);
             return;
         }
         Route::Arke(Target::Home) if !crate::settings::home_opens_arke() => {
-            hand_to_explorer(name, id);
+            hand_to_explorer(name, id, from);
             return;
         }
         Route::Arke(Target::Home) => (None, None),
@@ -323,14 +430,37 @@ fn open(Asked { name, id }: Asked) {
             crate::platform::windows::open_in_explorer(name);
             return;
         }
+        // Clicked in File Explorer, on a drive its program shows only to that.
+        Route::Arke(Target::Folder(path))
+            if crate::platform::windows::takeover::only_explorer_reads(&path) =>
+        {
+            log::info!("folder COM: Arke is refused at {name}, opening it in File Explorer");
+            hand_to_explorer(name, None, None);
+            return;
+        }
         Route::Arke(Target::Folder(path)) => (Some(path), None),
     };
+    // A print server goes to File Explorer too (#2142). Asked beside the hand over below, so that
+    // Arke's window doesn't wait for the server's answer.
+    if let Some(server) = path
+        .clone()
+        .filter(|p| arke_core::net::share_server(p).is_some())
+    {
+        let name = name.to_owned();
+        crate::platform::spawn_thread("print-server", move || {
+            let probe = crate::platform::sys::SystemNetProbe;
+            crate::open_request::hand_over_print_server(&probe, &server, |_| {
+                hand_to_explorer(&name, None, None);
+            });
+        });
+    }
     // "Show in folder" looks the folder's window up next: the stand-in collects what it selects.
+    // Also for "Open in new window": some machines run that verb for "Show in folder" (#3060), and
+    // when File Explorer's command ran it, nobody asks the stand-in anything.
     if let Some(folder) = path.clone().filter(|p| p.is_absolute()) {
-        let _ = crate::platform::windows::openinfolder::start(folder, |folder, items| {
+        let _ = crate::platform::windows::openinfolder::start_for(folder, id, |folder, items| {
             let count = items.len();
-            let outcome =
-                instance::send(&Request::Select { folder, items }, instance::OPEN_TIMEOUT);
+            let outcome = hand_over(&Request::Select { folder, items });
             log::info!("shell window: {count} selected items forwarded: {outcome:?}");
         });
     }
@@ -340,20 +470,23 @@ fn open(Asked { name, id }: Asked) {
         bench_out: None,
         launched_unix_ms: crate::open_request::unix_ms_now(),
         page,
-        new_window: false,
+        new_window,
         from_handler: true,
     });
+    let outcome = hand_over(&request);
+    log::info!("folder COM: open handed over: {outcome:?}");
+}
+
+/// Hands `request` to the resident Arke, which may still be starting ([`PIPE_WAIT`]).
+fn hand_over(request: &Request) -> SendOutcome {
     let deadline = Instant::now() + PIPE_WAIT;
     loop {
         touch();
-        match instance::send(&request, instance::OPEN_TIMEOUT) {
+        match instance::send(request, instance::OPEN_TIMEOUT) {
             SendOutcome::NoServer if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            outcome => {
-                log::info!("folder COM: open handed over: {outcome:?}");
-                return;
-            }
+            outcome => return outcome,
         }
     }
 }
@@ -363,7 +496,7 @@ fn open(Asked { name, id }: Asked) {
 pub(crate) fn works() -> bool {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = crate::paths::own_exe() else {
         return false;
     };
     let started = Instant::now();
@@ -442,6 +575,27 @@ mod tests {
             clsid_text(),
             arke_core::folder_handler::ARKE_CLSID
         );
+    }
+
+    /// The shell names the verb before `Execute`: only "Open in new window" asks for a window of
+    /// its own (#1528).
+    #[test]
+    fn the_verb_says_whether_a_new_window_is_wanted() {
+        use windows::core::{ComObject, w};
+        let command = ComObject::new(FolderOpen::default());
+        let shell: IInitializeCommand = command.to_interface();
+        for (verb, want) in [
+            (w!("opennewwindow"), true),
+            (w!("open"), false),
+            (w!("OpenNewWindow"), true),
+            (w!("explore"), false),
+        ] {
+            // SAFETY: a NUL-terminated literal, and an object of this test's own.
+            unsafe { shell.Initialize(verb, None) }.unwrap();
+            assert_eq!(command.new_window.load(Ordering::Relaxed), want);
+        }
+        // The log line says what the shell asked, to tell a desktop double click from the menu.
+        assert!(command.called_as.lock().describe().contains("explore"));
     }
 
     #[test]

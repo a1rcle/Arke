@@ -5,6 +5,8 @@
 <p align="center"><b>Un explorateur de fichiers pour Windows qui ne se fige jamais.</b><br>
 Rendu par GPU, écrit en Rust, un seul petit exe.</p>
 
+<p align="center"><a href="https://arke.page/fr"><b>arke.page</b></a> · <a href="https://arke.page/fr/docs">Aide</a></p>
+
 <p align="center">
   <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=version&color=c2410c" alt="Dernière version"></a>
   <a href="https://github.com/Koimsurai/Arke/stargazers"><img src="https://img.shields.io/github/stars/Koimsurai/Arke?style=flat&label=stars&color=c2410c" alt="Étoiles GitHub"></a>
@@ -34,20 +36,20 @@ Rendu par GPU, écrit en Rust, un seul petit exe.</p>
 | **Installateur** | [arke-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-setup.exe) | [arke-arm64-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64-setup.exe) |
 | **Portable** | [arke.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke.exe) | [arke-arm64.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64.exe) |
 
-Vous hésitez ? La plupart des PC sont en x64.
+Vous hésitez ? La plupart des PC sont en x64. Il faut Windows 10 version 1809, Windows Server 2019 ou une version ultérieure.
 
 [Toutes les versions](https://github.com/Koimsurai/Arke/releases) · [Scoop](#installation) · [Préversion pour Linux](#préversion-pour-linux)
 
 </div>
 
 > [!IMPORTANT]
-> Arke n'est publié qu'ici, sur [GitHub Releases](https://github.com/Koimsurai/Arke/releases), et dans le [bucket Scoop](https://github.com/Koimsurai/scoop-bucket), avec un miroir sur [SourceForge](https://sourceforge.net/projects/arke/). Les autres sites de téléchargement ne sont pas gérés par moi et leurs fichiers ne correspondent pas aux versions officielles ; `arke-explorer.com` et `github.com/arke-file-explorer` [diffusent des logiciels malveillants](https://github.com/Koimsurai/Arke/issues/1034). Chaque version est accompagnée de sommes de contrôle SHA-256 pour vérifier, et Arke ne demande jamais les droits d'administrateur au premier lancement.
+> Arke n'est publié qu'ici, sur [GitHub Releases](https://github.com/Koimsurai/Arke/releases), et dans le [bucket Scoop](https://github.com/Koimsurai/scoop-bucket), avec un miroir sur [SourceForge](https://sourceforge.net/projects/arke/). [arke.page](https://arke.page/fr) est le site officiel, et ses boutons de téléchargement mènent à ces mêmes versions sur GitHub. Les autres sites ne sont pas gérés par moi et leurs fichiers ne correspondent pas aux versions officielles ; `arke-explorer.com` et `github.com/arke-file-explorer` [diffusent des logiciels malveillants](https://github.com/Koimsurai/Arke/issues/1034). Chaque version est accompagnée de sommes de contrôle SHA-256 pour vérifier, et Arke ne demande jamais les droits d'administrateur au premier lancement.
 
 <table align="center">
   <tr>
-    <td align="center" width="25%"><h3>0,2 s</h3>20 000 fichiers vers la Corbeille<br><sub>Explorateur de fichiers : 47 s</sub></td>
-    <td align="center" width="25%"><h3>0,7 s</h3>pour ouvrir un dossier de 100 000 fichiers<br><sub>Explorateur de fichiers : 2–3 s</sub></td>
-    <td align="center" width="25%"><h3>10 s</h3>pour indexer un disque de 4 millions de fichiers<br><sub>Everything : 21 s</sub></td>
+    <td align="center" width="25%"><h3>22 s</h3>pour copier 20 000 petits fichiers<br><sub>Explorateur de fichiers : 3½ min</sub></td>
+    <td align="center" width="25%"><h3>0,2 s</h3>un dossier de 20 000 fichiers vers la Corbeille<br><sub>Explorateur de fichiers : 22 s</sub></td>
+    <td align="center" width="25%"><h3>3 s</h3>pour trouver un fichier n'importe où sur C:<br><sub>Explorateur de fichiers : rien après 90 s</sub></td>
     <td align="center" width="25%"><h3>0</h3>télémétrie, compte<br>ou publicité<br><sub>gratuit et open source</sub></td>
   </tr>
 </table>
@@ -58,11 +60,12 @@ Vous hésitez ? La plupart des PC sont en x64.
   sur les fichiers s'exécutent tous hors du thread de l'interface. Un partage réseau hors ligne ou un
   dossier de 100 000 fichiers ne vous empêche ni de faire défiler, ni de saisir du texte, ni de changer
   d'onglet.
+- **Il est rapide avec les fichiers aussi.** Les copies traitent plusieurs fichiers à la fois, et un
+  dossier entier part dans la Corbeille en une seule étape, quel que soit le nombre de fichiers.
 - **Il trouve tout, instantanément.** Arke tient à jour un index des noms de fichiers de vos lecteurs
   locaux, à jour dès que vous l'ouvrez.
 - **Il est conçu pour travailler dans de nombreux dossiers à la fois.** Des onglets dans une barre
-  latérale verticale, des espaces de travail, et deux volets qui naviguent de façon synchronisée ou
-  comparent leur contenu.
+  latérale verticale, des espaces de travail à un clic, et deux dossiers côte à côte.
 - **Il respecte votre système.** Rien ne change dans Windows tant que vous ne le demandez pas
   ([ce qui peut changer et comment l'annuler](docs/system-changes.md), en anglais). Les extensions de
   shell d'autres programmes s'exécutent dans un processus séparé : une extension défectueuse ne peut
@@ -78,25 +81,31 @@ Si Arke vous est utile, une ⭐ sur GitHub aide d'autres personnes à le trouver
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/photos-dark.webp"><img src=".github/assets/photos.webp" alt="Défilement dans l'affichage Photos, avec les mois et les années à côté"></picture><br><b>Affichage Photos</b><br>Les images gardent leur propre format, aucune n'est recadrée, avec les mois et les années à côté.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="Un onglet divisé en deux volets, détails à gauche et icônes à droite"></picture><br><b>Affichage divisé</b><br>Deux volets dans un onglet qui naviguent de façon synchronisée ou comparent leur contenu.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="Deux dossiers côte à côte, détails à gauche et icônes à droite"></picture><br><b>Affichage divisé</b><br>Deux dossiers côte à côte, à parcourir de façon synchronisée ou à comparer. Avec les onglets en haut, chaque côté a les siens.</td>
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/quick-look-dark.webp"><img src=".github/assets/quick-look.webp" alt="L'aperçu rapide affichant un fichier Markdown"></picture><br><b>Aperçu rapide</b><br>La barre d'espace affiche un aperçu des images, des fichiers raw d'appareils photo, des PDF, des fichiers Office, du Markdown, du code, des archives, des vidéos et de l'audio.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Le menu contextuel d'Arke"></picture><br><b>Un menu contextuel rapide</b><br>Celui d'Arke, avec le menu Windows complet à un clic.</td>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="Paramètres du thème et de la couleur d'accentuation, clair et sombre"></picture><br><b>Vos couleurs</b><br>Thèmes clair, sombre et gris foncé, couleurs d'accentuation, et une teinte ou une image d'arrière-plan.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/tags-dark.webp"><img src=".github/assets/tags.webp" alt="Le pointeur sur une étiquette fait ressortir les fichiers qui la portent"></picture><br><b>Étiquettes</b><br>Autant que vous voulez sur un fichier ou un dossier, par glisser-déposer ou depuis le menu. Pointez une étiquette pour voir ce qui la porte, ou faites une recherche avec elle.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/search-dark.webp"><img src=".github/assets/search.webp" alt="Résultats de tout l'ordinateur pendant la saisie d'un nom"></picture><br><b>Recherche</b><br>Pendant la saisie, dans un dossier ou sur tout l'ordinateur, avec des filtres de type, de taille et de date, et aussi dans les fichiers (<a href="docs/search.md">syntaxe de recherche</a>, en anglais).</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/shelf-dark.webp"><img src=".github/assets/shelf.webp" alt="Copie de deux fichiers de l'étagère dans le dossier ouvert"></picture><br><b>Étagère</b><br>Réunissez des fichiers de plusieurs dossiers, puis déposez-les tous d'un coup à destination.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/workspaces-dark.webp"><img src=".github/assets/workspaces.webp" alt="Passage d'un espace de travail à l'autre en bas de la barre latérale"></picture><br><b>Espaces de travail</b><br>Un groupe d'onglets sous une seule icône. Un clic passe à un autre groupe.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Le menu contextuel d'Arke"></picture><br><b>Un menu contextuel rapide</b><br>Dans l'ordre de votre choix, avec vos propres programmes et scripts. Le menu Windows complet est à un clic.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="Paramètres du thème et de la couleur d'accentuation, clair et sombre"></picture><br><b>Vos couleurs</b><br>Thèmes clair, sombre, gris foncé et noir, couleurs d'accentuation, et une teinte ou une image d'arrière-plan.</td>
   </tr>
 </table>
 
-- **Recherche** : pendant la saisie, dans un dossier ou sur tout l'ordinateur, avec des filtres de
-  type, de taille et de date, et aussi dans les fichiers ([syntaxe de recherche](docs/search.md), en
-  anglais).
+- **Barre latérale** : des favoris en groupes, et vos onglets, là ou en haut de la fenêtre.
 - **Affichages** : Détails, Liste, icônes, colonnes et Photos. Chaque dossier retient son affichage, son
   tri, ses groupes et ses colonnes.
-- **Fichiers** : des opérations que vous pouvez suspendre une par une, annuler et rétablir, le renommage
-  par lots, et une étagère pour rassembler des fichiers.
+- **Fichiers** : des opérations que vous pouvez suspendre une par une, annuler et rétablir, et le
+  renommage par lots.
 - **Emplacements** : des partages réseau qui échouent vite quand ils sont hors ligne et reçoivent
   beaucoup de petits fichiers à la fois, l'état de
-  OneDrive, les téléphones, SFTP et WebDAV (expérimental), et les archives zip, 7z, tar et RAR.
+  OneDrive, les téléphones, SFTP, WebDAV et FTP (expérimental), et les archives zip, 7z, tar et RAR.
 - **Windows** : ouvre si vous le voulez les dossiers à la place de l'Explorateur de fichiers, et les
   scripts et lanceurs peuvent dialoguer avec Arke ([intégration](docs/integration.md), en anglais).
 - **Clavier et lecteurs d'écran** : tout est accessible au clavier, chaque raccourci peut être modifié
@@ -107,24 +116,40 @@ Si Arke vous est utile, une ⭐ sur GitHub aide d'autres personnes à le trouver
 
 ## Performances
 
-<p align="center"><img src=".github/assets/responsive.gif" alt="Arke ouvrant un dossier de 100 000 fichiers, le faisant défiler, le retriant et le filtrant en même temps, puis signalant un serveur hors ligne en moins d'une seconde pendant que la navigation continue (temps réel)"></p>
+<p align="center"><img src=".github/assets/responsive.gif" alt="Arke sur un dossier de 100 000 fichiers : défilement, inversion du tri et ouverture de la recherche pendant que la liste se charge, puis signalement d'un serveur hors ligne pendant que la navigation continue (temps réel)"></p>
 
-<table>
-  <tr>
-    <td width="50%" valign="top"><img src=".github/assets/search-compare.gif" alt="Recherche d'un fichier sur tout C: dans l'Explorateur de fichiers, Files et Arke (vitesse 3× ; le chronomètre affiche des secondes réelles)"><br>Trouver un fichier sur C: dans l'Explorateur de fichiers, Files et Arke</td>
-    <td width="50%" valign="top"><img src=".github/assets/delete-compare.gif" alt="Envoi du même dossier de 20 000 fichiers (2,48 Go) dans la Corbeille : Arke en 0,2 s, l'Explorateur de fichiers en 47,3 s, puis restauration depuis la Corbeille (vitesse 5× ; les chronomètres affichent des secondes réelles)"><br>20 000 fichiers vers la Corbeille dans Arke et dans l'Explorateur de fichiers</td>
-  </tr>
-</table>
+Côte à côte sur le même PC et avec les mêmes fichiers, chaque mesure démarrant à l'appui sur la touche
+(les chronomètres affichent des secondes réelles) :
 
-| | Arke | Pour comparaison |
+<p align="center"><img src=".github/assets/copy-compare.gif" alt="Copie d'un dossier de 20 011 fichiers (154 Mo) vers un autre dossier : Arke en 22,2 s, l'Explorateur de fichiers en 208,1 s (vitesse 8× ; les chronomètres affichent des secondes réelles)"><br><sub>Copie de 20 011 fichiers (154 Mo) vers un autre dossier · vitesse 8×</sub></p>
+
+<p align="center"><img src=".github/assets/delete-compare.gif" alt="Envoi d'un dossier de 20 011 fichiers dans la Corbeille : Arke en 0,2 s, l'Explorateur de fichiers en 22,0 s (vitesse 2× ; les chronomètres affichent des secondes réelles)"><br><sub>Envoi de ce dossier dans la Corbeille · vitesse 2×</sub></p>
+
+<p align="center"><img src=".github/assets/search-compare.gif" alt="Recherche de mintty.exe sur tout C:, en dehors des dossiers indexés par la Recherche Windows : Arke le trouve en 3,4 s, l'Explorateur de fichiers n'a aucun résultat après 90 s (vitesse 6× ; les chronomètres affichent des secondes réelles)"><br><sub>Trouver un fichier n'importe où sur C: · vitesse 6×</sub></p>
+
+| | Arke 0.14 | Pour comparaison |
 | --- | --- | --- |
-| Construire l'index de tout le disque à partir de zéro (environ 4 millions de fichiers) | environ 10 s, environ 130 Mo de mémoire ensuite | Everything 1.4.1 : 21 s, environ 400 Mo |
-| Trouver un fichier n'importe où sur C: | les résultats apparaissent pendant la saisie | Files 4.3 : environ 26 s · Explorateur de fichiers : aucun résultat après 30 s* |
-| Ouvrir un dossier de 100 000 fichiers | environ 0,7 s, 128 Mo | File Pilot 0.8.5 : 1,0–1,4 s, 563 Mo · Explorateur de fichiers : 2–3 s |
-| Envoyer 20 000 fichiers (2,48 Go) dans la Corbeille | 0,2 s | Explorateur de fichiers : 47,3 s |
+| Copier 20 011 fichiers (154 Mo) vers un autre dossier | 22,2 s | Explorateur de fichiers : 208,1 s |
+| Envoyer un dossier de 20 011 fichiers dans la Corbeille | 0,2 s | Explorateur de fichiers : 22,0 s |
+| Supprimer définitivement un dossier de 20 011 fichiers (Shift+Delete) | 9,1 s | Explorateur de fichiers : 35,3 s |
+| Déplacer 20 000 fichiers vers un autre dossier du même lecteur | 33,6 s | Explorateur de fichiers : 82,1 s |
+| Extraire 10 019 fichiers d'un ZIP | 7,7 s | Explorateur de fichiers : 120,2 s |
+| Copier 2 050 petits fichiers vers un partage réseau‡ | 21,8 s | Explorateur de fichiers : 85,5 s |
+| Copier un journal texte de 1 Go vers un partage réseau‡ | 15,8 s | Explorateur de fichiers : 46,0 s |
+| Trouver un fichier n'importe où sur C:\* | 3,4 s | Explorateur de fichiers : aucun résultat après 90 s |
+| Ouvrir un dossier de 1 000 000 fichiers† | 2,5 s, 319 Mo | File Pilot 0.8.5 : 3,1 s, 667 Mo · Explorateur de fichiers : 5,7 s |
+| Indexer un lecteur ReFS (1,3 million d'éléments) à partir de zéro | 10,2 s | Everything 1.4.1 : 118 s |
 
+Le tout sur un seul PC doté d'un antivirus géré par l'entreprise, qui ralentit tous les programmes. Avec
+Microsoft Defender seul, les écarts sont plus faibles : [chiffres d'un autre PC](docs/benchmarks.md#with-microsoft-defender-alone) (en anglais).<br>
 \* En dehors des dossiers indexés par la Recherche Windows ; dans ceux-ci, l'Explorateur de fichiers
-est bien plus rapide.
+est bien plus rapide.<br>
+† La fenêtre d'Arke mettait de 2 à 4 s à apparaître à chaque démarrage, le temps que l'antivirus la
+vérifie. De l'apparition de la fenêtre à la liste complète : Arke 0,3 s, File Pilot 2,7 s,
+Explorateur de fichiers 5,3 s.<br>
+‡ Un partage Windows sur un ordinateur portable en Wi-Fi (environ 20 Mo/s). Arke copie plusieurs
+fichiers à la fois et demande la compression SMB, qui aide surtout pour le texte ; les fichiers déjà
+compressés y gagnent moins.<br>
 [Comment cela a été mesuré](docs/benchmarks.md) (en anglais)
 
 ## Installation
@@ -145,7 +170,8 @@ scoop install arke/arke
 
 Arke consulte GitHub environ une fois par heure pour savoir s'il existe une nouvelle version et
 n'installe que des fichiers signés avec sa propre clé. Les exe n'ont pas de signature de code pour
-Windows : SmartScreen peut donc demander une confirmation la première fois.
+Windows : SmartScreen peut donc demander une confirmation la première fois
+([pas à pas](https://arke.page/fr/docs)).
 
 ### Préversion pour Linux
 
@@ -231,7 +257,7 @@ dossiers masqués) et sa mémoire, les antivirus que liste Sécurité Windows et
 filtres antivirus du système de fichiers, et pour chaque lecteur son type, son système de fichiers,
 Dev Drive, le verrouillage BitLocker et l'espace libre (noms de volume masqués). Vous voyez le texte
 exact avant tout envoi. Si Arke ne démarre pas, le journal se trouve dans
-`%LOCALAPPDATA%\Arke\arke.log`. Les idées et les corrections de formulation sont aussi les bienvenues
+`%LOCALAPPDATA%\Arke\arke.log` (sous Linux, `~/.local/state/arke/arke.log`). Les idées et les corrections de formulation sont aussi les bienvenues
 sous forme de [tickets](https://github.com/Koimsurai/Arke/issues).
 
 ## Soutenir Arke
@@ -253,14 +279,21 @@ cargo nextest run --workspace  # tests
 [CONTRIBUTING.md](CONTRIBUTING.md) décrit les conventions et le processus de publication,
 [docs/architecture.md](docs/architecture.md) l'organisation du code (tous deux en anglais).
 
-## Politique de signature du code
+## Politique de signature du code (Code signing policy)
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
+Une demande de signature de code pour Arke est en cours auprès de la SignPath Foundation. Les versions
+publiées ne sont pas encore signées.
+
+Une fois la demande acceptée : Free code signing provided by
+[SignPath.io](https://about.signpath.io/), certificate by
 [SignPath Foundation](https://signpath.org/) (signature de code gratuite fournie par SignPath.io,
-certificat délivré par la SignPath Foundation). Commits, relecture et approbation :
-[Koimsurai](https://github.com/Koimsurai). Seuls les exe compilés par le workflow de publication de ce
-dépôt sur GitHub Actions à partir d'un commit étiqueté sont signés, et chaque version est approuvée à
-la main avant d'être signée.
+certificat délivré par la SignPath Foundation).
+
+- Commits et relecture : [Koimsurai](https://github.com/Koimsurai)
+- Approbation : [Koimsurai](https://github.com/Koimsurai)
+
+Seuls les exe compilés par le workflow de publication de ce dépôt sur GitHub Actions à partir d'un
+commit étiqueté seront signés, et j'approuve chaque version à la main avant sa signature.
 
 ## Confidentialité
 
@@ -312,5 +345,9 @@ que vous en verrez un double. Le nom est aussi un clin d'œil au navigateur Arc.
 [AGPL-3.0](LICENSE). Les mentions relatives aux tiers sont dans
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), les textes des licences des dépendances dans
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+Vous pouvez forker et modifier Arke. Si vous publiez une version modifiée, conservez la mention de
+copyright, indiquez qu'elle est modifiée et donnez-lui un nom et un logo qui lui sont propres : voir
+[NOTICE](NOTICE) et [TRADEMARK.md](TRADEMARK.md).
 
 Copyright © 2026 Koimsurai ([NOTICE](NOTICE))

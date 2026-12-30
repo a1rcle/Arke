@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Operation center in the top bar: a progress ring button that shows while file operations run or
 //! just finished, opening a list. State lives in `op_center.rs` (global, shared by all tabs); this
 //! only draws.
@@ -9,14 +13,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, MouseButton, MouseDownEvent, SharedString, Transformation,
-    Window, anchored, deferred, div, point, prelude::*, px, radians, svg,
+    AnyElement, ClickEvent, Context, MouseDownEvent, SharedString, Transformation, Window,
+    anchored, deferred, div, prelude::*, px, radians, svg,
 };
-use rust_i18n::t;
 
 use super::Explorer;
 use crate::a11y::A11yExt as _;
 use crate::assets::Icon;
+use crate::components::click_away;
 use crate::op_center::{JobState, OpCenter, TitleParts};
 use crate::shell::OpProgress;
 use crate::theme;
@@ -24,7 +28,7 @@ use crate::workspace::TooltipBelowExt as _;
 
 /// As wide as the toasts, so a running job's status line fits beside its Cancel button.
 fn panel_w() -> gpui::Pixels {
-    crate::theme::scaled_px(360.)
+    crate::theme::width_for_text(360.)
 }
 fn panel_max_h() -> gpui::Pixels {
     crate::theme::scaled_px(440.)
@@ -114,8 +118,8 @@ struct Row {
     admin: Option<crate::op_center::AdminAsk>,
     /// A job that failed on several items: the list of every one, and whether it is open.
     failures: Option<crate::shell::FailureList>,
-    /// Waiting in the queue.
-    queued: bool,
+    /// Waiting in the queue, or for the user's answer: nothing is done yet.
+    waits: bool,
     /// Its card offers Pause, or Resume while `true` ([`crate::op_center::Job::can_pause`]).
     pause: Option<bool>,
 }
@@ -237,12 +241,9 @@ impl Explorer {
                     .filter(|id| crate::explorer::RedoStack::has(cx, *id)),
                 retry: job.retry.is_some(),
                 // Approved, it runs like any job.
-                admin: job
-                    .admin
-                    .clone()
-                    .filter(|a| a.asks() || !job.progress.approved.load(Ordering::Relaxed)),
+                admin: job.admin_shown().cloned(),
                 failures: job.failures.clone(),
-                queued: job.queued(),
+                waits: job.queued() || job.asks(),
                 pause: job.can_pause().then(|| job.paused()),
             })
             .collect();
@@ -293,23 +294,10 @@ impl Explorer {
             );
             return Some(Self::op_center_with(button, None, panel));
         }
-        let scrim = deferred(
-            anchored().position(point(px(0.), px(0.))).child(
-                div()
-                    .id("op-center-scrim")
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.close_ops(cx);
-                        }),
-                    ),
-            ),
-        )
-        .with_priority(1);
+        let close = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            this.close_ops(cx);
+        });
+        let scrim = click_away("op-center-scrim", viewport, close).with_priority(1);
         let panel = crate::motion::appear(
             panel(rows, max_h, cx),
             "op-center-appear",
@@ -612,10 +600,11 @@ fn job_row(ix: usize, mut row: Row, cx: &mut Context<Explorer>) -> AnyElement {
                             .rounded(theme::R_FULL)
                             .bg(theme::line())
                             .overflow_hidden()
-                            // Queued: an empty track, nothing is happening yet.
-                            .when(!row.queued, |d| {
+                            // Queued or asking: an empty track, nothing is happening yet.
+                            .when(!row.waits, |d| {
                                 d.child(
                                     div()
+                                        .debug_selector(move || format!("op-{job}-bar"))
                                         .h_full()
                                         .rounded(theme::R_FULL)
                                         // Paused: grey, standing still where it got to.
@@ -828,7 +817,7 @@ fn admin_row(
     ask: &crate::op_center::AdminAsk,
     cx: &mut Context<Explorer>,
 ) -> AnyElement {
-    let sentence = super::elevate::sentence(&ask.op);
+    let sentence = super::elevate::card_sentence(ask);
     let status = super::elevate::status(ask);
     let label = crate::a11y::item_label(&sentence, &[&status]);
     let names_item = ask.phase == crate::op_center::AdminPhase::Asking && ask.of <= 1;

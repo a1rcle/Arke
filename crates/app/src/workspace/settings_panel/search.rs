@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! Settings search (#400): the box in the Settings title bar finds settings on every page.
 //!
 //! The index is not a list of its own: while a query is typed, every settings row the pages build
@@ -20,7 +24,6 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Context, Entity, Focusable as _, SharedString,
     Subscription, Window, canvas, div, point, prelude::*, px, svg,
 };
-use rust_i18n::t;
 
 use super::SettingsPanel;
 use crate::a11y::A11yExt as _;
@@ -89,7 +92,7 @@ impl Search {
 
     /// The typed query, trimmed; empty shows the pages.
     pub(super) fn query(&self, cx: &App) -> String {
-        self.input.read(cx).committed_text().trim().to_owned()
+        self.input.read(cx).query_text().trim().to_owned()
     }
 
     /// Starts noting rows for this frame: all of them while `query` is typed, and the row to
@@ -315,9 +318,9 @@ fn matches(rows: &[Row], query: &str, english: &dyn Fn(&str) -> Vec<String>) -> 
             all.push('\n');
             // A locale key: its words in the UI language, and in English (#1118).
             if word.starts_with("settings.") {
-                all.push_str(&rust_i18n::t!(*word).to_lowercase());
+                all.push_str(&t!(*word).to_lowercase());
                 all.push('\n');
-                all.push_str(&rust_i18n::t!(*word, locale = "en").to_lowercase());
+                all.push_str(&t!(*word, locale = "en").to_lowercase());
             } else {
                 all.push_str(word);
             }

@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The platform layer: what the rest of Arke asks of the operating system, under names that don't
 //! say which one.
 //!
@@ -24,7 +28,8 @@
 //! are declared on Windows alone and call `crate::platform::windows` directly. On other systems
 //! the facades take stand-ins by the same names from `unported.rs`, which find nothing, do
 //! nothing or fail as unsupported, so the app builds there. Linux's port (`linux.rs`) replaces
-//! them one by one and passes on the rest.
+//! them one by one and passes on the rest, and so does the browser's (`web.rs`), for the Arke on
+//! its website.
 
 // Read in the menu host (`shell_host.rs`), which only Windows has.
 #[cfg(windows)]
@@ -37,7 +42,9 @@ pub(crate) mod sys;
 pub(crate) mod takeover;
 pub(crate) mod tray;
 // The neutral parts, from the arke-platform crate.
-pub(crate) use arke_platform::{disc, error, menu_handler, paths, shell_new, types};
+pub(crate) use arke_platform::{
+    disc, drive_look, error, menu_handler, paths, shell_new, tag_mark, types,
+};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(windows))]
@@ -50,14 +57,19 @@ mod linux;
     )
 )]
 mod unported;
+#[cfg(target_family = "wasm")]
+mod web;
 #[cfg(windows)]
 pub(crate) mod windows;
-/// Where the facades take their names from on systems other than Windows: Linux's port, which
-/// passes on the stand-ins for what it hasn't ported yet, and the stand-ins themselves elsewhere.
+/// Where the facades take their names from on systems other than Windows: Linux's port and the
+/// browser's, which pass on the stand-ins for what they don't have, and the stand-ins themselves
+/// elsewhere.
 #[cfg(target_os = "linux")]
 use linux as port;
-#[cfg(all(not(windows), not(target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_family = "wasm")))]
 use unported as port;
+#[cfg(target_family = "wasm")]
+use web as port;
 
 /// The operating system's [`crate::shell::Shell`].
 #[cfg(not(windows))]
@@ -72,6 +84,10 @@ pub(crate) use windows::WinShell as SystemShell;
 pub(crate) use port::VirtualDrop;
 #[cfg(windows)]
 pub(crate) use windows::virtual_drop::VirtualDrop;
+
+/// The helper processes that ask other programs for their marks on files (#743).
+#[cfg(windows)]
+pub(crate) use windows::overlay_host;
 
 #[cfg(windows)]
 pub(crate) use gpui::SharedTexture;

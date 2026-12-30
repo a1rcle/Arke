@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The search box as one interface every page plugs into (#559).
 //!
 //! A page says what the box does there and what it says ([`FilterPage`]): whether typing filters
@@ -15,13 +19,14 @@
 use std::sync::Arc;
 
 use arke_core::filter::{FieldMatch, filter_fields};
+use arke_core::name_words::NameWords;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, EventEmitter, Focusable as _, KeyBinding,
     SharedString, Subscription, Task, WeakEntity, Window, actions, div, prelude::*, svg,
 };
-use rust_i18n::t;
 
 use crate::assets::Icon;
+use crate::explorer::FILTER_PACE;
 use crate::explorer::scope::Scope;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -60,7 +65,7 @@ pub(crate) trait FilterPage {
     /// The scope the box names, with its icon (the Recycle Bin, a folder, This PC).
     fn search_scope(&self) -> (Icon, SharedString);
     /// The box's text while empty.
-    fn search_placeholder(&self) -> SharedString;
+    fn search_placeholder(&self, cx: &App) -> SharedString;
     /// The page's box, for the title row to draw and Ctrl+F to focus. `None`: the page draws its
     /// own (the folder list).
     fn search_box(&self) -> Option<Entity<SearchBox>>;
@@ -139,7 +144,7 @@ impl SearchBox {
                 target: page.filter_target()?,
                 icon,
                 scope,
-                placeholder: page.search_placeholder(),
+                placeholder: page.search_placeholder(cx),
             })
         });
         Self {
@@ -184,9 +189,10 @@ impl SearchBox {
         window.start_window_move();
     }
 
-    /// The text typed (without an IME composition in progress).
+    /// The text typed (without an IME composition in progress, except a Korean syllable, see
+    /// `TextInput::query_text`).
     pub(crate) fn query(&self, cx: &App) -> String {
-        self.input.read(cx).committed_text()
+        self.input.read(cx).query_text()
     }
 
     /// Whether the keyboard is in the box.
@@ -435,6 +441,12 @@ impl ItemFilter {
         !self.query.trim().is_empty()
     }
 
+    /// The words typed, to mark in the names they are found in. All of it is words: a page's box
+    /// has none of a folder's filters.
+    pub(crate) fn words(&self) -> Option<NameWords> {
+        NameWords::of(&self.query)
+    }
+
     /// The page's subscription to its box: what the box's events do on every such page.
     pub(crate) fn on_box_event<P: FilterItems>(
         page: &mut P,
@@ -486,8 +498,10 @@ impl ItemFilter {
             rows
         };
         let how = P::FIELDS;
-        if rows.len() <= crate::explorer::INLINE_FILTER_MAX {
-            let shown = filter_fields(&rows[..], how, &query).map(Arc::<[usize]>::from);
+        if FILTER_PACE.fits(rows.len()) {
+            let shown = FILTER_PACE
+                .time(rows.len(), || filter_fields(&rows[..], how, &query))
+                .map(Arc::<[usize]>::from);
             let filter = page.item_filter();
             filter.task = None;
             filter.shown_for = query;
@@ -498,7 +512,9 @@ impl ItemFilter {
             let matched = query.clone();
             let shown = cx
                 .background_executor()
-                .spawn(async move { filter_fields(&rows[..], how, &matched) })
+                .spawn(async move {
+                    FILTER_PACE.time(rows.len(), || filter_fields(&rows[..], how, &matched))
+                })
                 .await;
             let _ = this.update(cx, |page, cx| {
                 // Typed on meanwhile, or the items changed: match again.

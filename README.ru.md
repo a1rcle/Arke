@@ -5,6 +5,8 @@
 <p align="center"><b>Проводник для Windows, который никогда не зависает.</b><br>
 Отрисовка на GPU, написан на Rust, один небольшой exe.</p>
 
+<p align="center"><a href="https://arke.page/ru"><b>arke.page</b></a> · <a href="https://arke.page/ru/docs">Справка</a></p>
+
 <p align="center">
   <a href="https://github.com/Koimsurai/Arke/releases"><img src="https://img.shields.io/github/v/release/Koimsurai/Arke?label=version&color=c2410c" alt="Последний выпуск"></a>
   <a href="https://github.com/Koimsurai/Arke/stargazers"><img src="https://img.shields.io/github/stars/Koimsurai/Arke?style=flat&label=stars&color=c2410c" alt="Звезды на GitHub"></a>
@@ -34,20 +36,20 @@
 | **Установщик** | [arke-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-setup.exe) | [arke-arm64-setup.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64-setup.exe) |
 | **Портативная версия** | [arke.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke.exe) | [arke-arm64.exe](https://github.com/Koimsurai/Arke/releases/latest/download/arke-arm64.exe) |
 
-Не знаете, что выбрать? Большинство ПК — x64.
+Не знаете, что выбрать? Большинство ПК — x64. Требуется Windows 10 версии 1809, Windows Server 2019 или новее.
 
 [Все релизы](https://github.com/Koimsurai/Arke/releases) · [Scoop](#установка) · [Предварительная версия для Linux](#предварительная-версия-для-linux)
 
 </div>
 
 > [!IMPORTANT]
-> Arke публикуется только здесь, в [GitHub Releases](https://github.com/Koimsurai/Arke/releases), и в [Scoop bucket](https://github.com/Koimsurai/scoop-bucket), а зеркало находится на [SourceForge](https://sourceforge.net/projects/arke/). Другие сайты для загрузки не мои, и их файлы не совпадают с официальными релизами; `arke-explorer.com` и `github.com/arke-file-explorer` [распространяют вредоносное ПО](https://github.com/Koimsurai/Arke/issues/1034). К каждому релизу приложены контрольные суммы SHA-256 для проверки, а при первом запуске Arke никогда не запрашивает права администратора.
+> Arke публикуется только здесь, в [GitHub Releases](https://github.com/Koimsurai/Arke/releases), и в [Scoop bucket](https://github.com/Koimsurai/scoop-bucket), а зеркало находится на [SourceForge](https://sourceforge.net/projects/arke/). [arke.page](https://arke.page/ru) — официальный сайт, и его кнопки загрузки ведут на те же релизы на GitHub. Другие сайты не мои, и их файлы не совпадают с официальными релизами; `arke-explorer.com` и `github.com/arke-file-explorer` [распространяют вредоносное ПО](https://github.com/Koimsurai/Arke/issues/1034). К каждому релизу приложены контрольные суммы SHA-256 для проверки, а при первом запуске Arke никогда не запрашивает права администратора.
 
 <table align="center">
   <tr>
-    <td align="center" width="25%"><h3>0,2 с</h3>20 000 файлов в Корзину<br><sub>Проводник: 47 с</sub></td>
-    <td align="center" width="25%"><h3>0,7 с</h3>чтобы открыть папку со 100 000 файлов<br><sub>Проводник: 2–3 с</sub></td>
-    <td align="center" width="25%"><h3>10 с</h3>чтобы проиндексировать диск с 4 миллионами файлов<br><sub>Everything: 21 с</sub></td>
+    <td align="center" width="25%"><h3>22 с</h3>чтобы скопировать 20 000 мелких файлов<br><sub>Проводник: 3½ мин</sub></td>
+    <td align="center" width="25%"><h3>0,2 с</h3>папка с 20 000 файлов в Корзину<br><sub>Проводник: 22 с</sub></td>
+    <td align="center" width="25%"><h3>3 с</h3>чтобы найти файл где угодно на C:<br><sub>Проводник: ничего через 90 с</sub></td>
     <td align="center" width="25%"><h3>0</h3>телеметрии, учетных записей<br>и рекламы<br><sub>бесплатно, с открытым кодом</sub></td>
   </tr>
 </table>
@@ -57,10 +59,12 @@
 - **Он остается отзывчивым.** Построение списка, сортировка, эскизы, поиск и файловые операции
   выполняются вне потока интерфейса. Недоступная сетевая папка или папка со 100 000 файлов не
   мешает прокручивать, печатать и переключать вкладки.
+- **С файлами он тоже быстр.** Копирование идет сразу по нескольким файлам, а целая папка уходит в
+  Корзину за один шаг, сколько бы файлов в ней ни было.
 - **Он мгновенно находит что угодно.** Arke ведет индекс имен файлов на ваших локальных дисках,
   актуальный уже в момент открытия.
 - **Он создан для работы со многими папками одновременно.** Вкладки на вертикальной боковой панели,
-  рабочие области и две панели, которые синхронно перемещаются или сравнивают содержимое.
+  рабочие области, которые открываются одним щелчком, и две папки рядом.
 - **Он бережно относится к вашей системе.** В Windows ничего не меняется, пока вы сами не попросите
   ([что может измениться и как это отменить](docs/system-changes.md), на английском). Расширения
   оболочки других программ работают в отдельном процессе, поэтому ошибка в одном из них не обрушит
@@ -76,23 +80,30 @@
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/photos-dark.webp"><img src=".github/assets/photos.webp" alt="Прокрутка вида «Фото», рядом месяцы и годы"></picture><br><b>Вид «Фото»</b><br>Изображения в их собственных пропорциях, без обрезки, рядом месяцы и годы.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="Вкладка, разделенная на две панели: слева таблица, справа значки"></picture><br><b>Две панели</b><br>Две панели во вкладке, которые синхронно перемещаются или сравнивают содержимое.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/split-view-dark.webp"><img src=".github/assets/split-view.webp" alt="Две папки рядом: слева таблица, справа значки"></picture><br><b>Две панели</b><br>Две папки рядом: их можно просматривать синхронно или сравнивать. Когда вкладки сверху, у каждой стороны они свои.</td>
     <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/quick-look-dark.webp"><img src=".github/assets/quick-look.webp" alt="Быстрый просмотр показывает файл Markdown"></picture><br><b>Быстрый просмотр</b><br>Пробел показывает изображения, файлы RAW с камер, PDF, Office, Markdown, код, архивы, видео и аудио.</td>
   </tr>
   <tr>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Контекстное меню Arke"></picture><br><b>Быстрое контекстное меню</b><br>Собственное меню Arke; полное меню Windows — в один щелчок.</td>
-    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="Параметры темы и цвета выделения, светлая и темная"></picture><br><b>Ваши цвета</b><br>Светлая, темная и темно-серая темы, цвета выделения, а также оттенок или изображение фона.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/tags-dark.webp"><img src=".github/assets/tags.webp" alt="Указатель наведен на тег, и отмеченные им файлы выделяются"></picture><br><b>Теги</b><br>Сколько угодно на файле или папке, перетаскиванием или из меню. Наведите указатель на тег, чтобы увидеть, что им отмечено, или ищите по нему.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/search-dark.webp"><img src=".github/assets/search.webp" alt="Результаты со всего компьютера во время ввода имени"></picture><br><b>Поиск</b><br>Прямо по мере ввода, в папке или на всем компьютере, с фильтрами по типу, размеру и дате и поиском внутри файлов (<a href="docs/search.md">синтаксис поиска</a>, на английском).</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/shelf-dark.webp"><img src=".github/assets/shelf.webp" alt="Два файла с полки копируются в открытую папку"></picture><br><b>Полка</b><br>Соберите файлы из разных папок и положите их все сразу в нужное место.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/workspaces-dark.webp"><img src=".github/assets/workspaces.webp" alt="Переключение рабочих областей внизу боковой панели"></picture><br><b>Рабочие области</b><br>Набор вкладок под одним значком. Щелчок переключает на другой набор.</td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/context-menu-dark.webp"><img src=".github/assets/context-menu.webp" alt="Контекстное меню Arke"></picture><br><b>Быстрое контекстное меню</b><br>Порядок пунктов задаете вы, и туда можно добавить свои программы и скрипты. Полное меню Windows — в один щелчок.</td>
+    <td width="50%" valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/themes-dark.webp"><img src=".github/assets/themes.webp" alt="Параметры темы и цвета выделения, светлая и темная"></picture><br><b>Ваши цвета</b><br>Светлая, темная, темно-серая и черная темы, цвета выделения, а также оттенок или изображение фона.</td>
   </tr>
 </table>
 
-- **Поиск**: прямо по мере ввода, в папке или на всем компьютере, с фильтрами по типу, размеру и
-  дате и поиском внутри файлов ([синтаксис поиска](docs/search.md), на английском).
+- **Боковая панель**: избранное по группам и ваши вкладки, здесь или сверху окна.
 - **Представления**: таблица, список, значки, столбцы и фотографии. Каждая папка помнит свое
   представление, сортировку, группировку и столбцы.
-- **Файлы**: операции, которые можно приостанавливать по одной, отмена и повтор действий, пакетное
-  переименование и полка для сбора файлов.
+- **Файлы**: операции, которые можно приостанавливать по одной, отмена и повтор действий и
+  пакетное переименование.
 - **Расположения**: сетевые папки, которые быстро выдают ошибку, если сервер не в сети, и принимают
-  много мелких файлов одновременно, состояние OneDrive, телефоны, SFTP и WebDAV (экспериментально), а также архивы zip, 7z, tar и RAR.
+  много мелких файлов одновременно, состояние OneDrive, телефоны, SFTP, WebDAV и FTP (экспериментально), а также архивы zip, 7z, tar и RAR.
 - **Windows**: по желанию открывает папки вместо Проводника, а сценарии и лаунчеры могут
   взаимодействовать с ним ([интеграция](docs/integration.md), на английском).
 - **Клавиатура и средства чтения с экрана**: все доступно с клавиатуры, любое сочетание клавиш можно
@@ -103,23 +114,37 @@
 
 ## Производительность
 
-<p align="center"><img src=".github/assets/responsive.gif" alt="Arke открывает папку со 100 000 файлов, одновременно прокручивает, пересортировывает и фильтрует ее, а затем меньше чем за секунду сообщает, что сервер не в сети, пока просмотр продолжается (в реальном времени)"></p>
+<p align="center"><img src=".github/assets/responsive.gif" alt="Arke в папке со 100 000 файлов: прокручивает, меняет порядок сортировки на обратный и открывает поиск, пока папка еще строит список, а затем сообщает, что сервер не в сети, пока просмотр продолжается (в реальном времени)"></p>
 
-<table>
-  <tr>
-    <td width="50%" valign="top"><img src=".github/assets/search-compare.gif" alt="Поиск одного файла по всему диску C: в Проводнике, Files и Arke (скорость 3×; таймер показывает реальные секунды)"><br>Поиск одного файла на C: в Проводнике, Files и Arke</td>
-    <td width="50%" valign="top"><img src=".github/assets/delete-compare.gif" alt="Отправка одной и той же папки с 20 000 файлов (2,48 ГБ) в корзину: Arke за 0,2 с, Проводник за 47,3 с, затем восстановление из корзины (скорость 5×; таймеры показывают реальные секунды)"><br>20 000 файлов в корзину в Arke и в Проводнике</td>
-  </tr>
-</table>
+Рядом друг с другом, на одном и том же ПК и с одними и теми же файлами, время отсчитывается от
+нажатия клавиши (таймеры показывают реальные секунды):
 
-| | Arke | Для сравнения |
+<p align="center"><img src=".github/assets/copy-compare.gif" alt="Копирование папки с 20 011 файлов (154 МБ) в другую папку: Arke за 22,2 с, Проводник за 208,1 с (скорость 8×; таймеры показывают реальные секунды)"><br><sub>Копирование 20 011 файлов (154 МБ) в другую папку · скорость 8×</sub></p>
+
+<p align="center"><img src=".github/assets/delete-compare.gif" alt="Отправка папки с 20 011 файлов в Корзину: Arke за 0,2 с, Проводник за 22,0 с (скорость 2×; таймеры показывают реальные секунды)"><br><sub>Отправка этой папки в Корзину · скорость 2×</sub></p>
+
+<p align="center"><img src=".github/assets/search-compare.gif" alt="Поиск mintty.exe по всему диску C: вне папок, которые индексирует поиск Windows: Arke находит его за 3,4 с, у Проводника нет результата через 90 с (скорость 6×; таймеры показывают реальные секунды)"><br><sub>Поиск одного файла где угодно на C: · скорость 6×</sub></p>
+
+| | Arke 0.14 | Для сравнения |
 | --- | --- | --- |
-| Построить индекс всего диска с нуля (около 4 миллионов файлов) | около 10 с, затем около 130 МБ памяти | Everything 1.4.1: 21 с, около 400 МБ |
-| Найти один файл где угодно на C: | результаты появляются по мере ввода | Files 4.3: около 26 с · Проводник: нет результата за 30 с* |
-| Открыть папку со 100 000 файлов | около 0,7 с, 128 МБ | File Pilot 0.8.5: 1,0–1,4 с, 563 МБ · Проводник: 2–3 с |
-| Отправить 20 000 файлов (2,48 ГБ) в корзину | 0,2 с | Проводник: 47,3 с |
+| Скопировать 20 011 файлов (154 МБ) в другую папку | 22,2 с | Проводник: 208,1 с |
+| Отправить папку с 20 011 файлов в Корзину | 0,2 с | Проводник: 22,0 с |
+| Удалить папку с 20 011 файлов навсегда (Shift+Delete) | 9,1 с | Проводник: 35,3 с |
+| Переместить 20 000 файлов в другую папку на том же диске | 33,6 с | Проводник: 82,1 с |
+| Распаковать 10 019 файлов из ZIP | 7,7 с | Проводник: 120,2 с |
+| Скопировать 2050 мелких файлов в сетевую папку‡ | 21,8 с | Проводник: 85,5 с |
+| Скопировать текстовый лог в 1 ГБ в сетевую папку‡ | 15,8 с | Проводник: 46,0 с |
+| Найти один файл где угодно на C:\* | 3,4 с | Проводник: нет результата через 90 с |
+| Открыть папку с 1 000 000 файлов† | 2,5 с, 319 МБ | File Pilot 0.8.5: 3,1 с, 667 МБ · Проводник: 5,7 с |
+| Проиндексировать диск ReFS (1,3 миллиона элементов) с нуля | 10,2 с | Everything 1.4.1: 118 с |
 
-\* Вне папок, которые индексирует поиск Windows; внутри них Проводник находит файлы намного быстрее.
+Всё на одном ПК с корпоративным антивирусом, который замедляет любые программы. Только с Microsoft
+Defender разница меньше: [результаты с другого ПК](docs/benchmarks.md#with-microsoft-defender-alone) (на английском).<br>
+\* Вне папок, которые индексирует поиск Windows; внутри них Проводник находит файлы намного быстрее.<br>
+† Окно Arke появлялось от 2 до 4 с при каждом запуске, пока его проверял антивирус. От появления
+окна до полного списка: Arke 0,3 с, File Pilot 2,7 с, Проводник 5,3 с.<br>
+‡ Общая папка Windows, ноутбук по Wi-Fi (около 20 МБ/с). Arke копирует несколько файлов одновременно
+и запрашивает сжатие SMB, которое лучше всего помогает с текстом; уже сжатые файлы выигрывают меньше.<br>
 [Как это измерялось](docs/benchmarks.md) (на английском)
 
 ## Установка
@@ -140,7 +165,7 @@ scoop install arke/arke
 
 Arke проверяет GitHub на наличие новой версии примерно раз в час и устанавливает только файлы,
 подписанные его собственным ключом. Для exe нет подписи кода Windows, поэтому при первом запуске
-SmartScreen может запросить подтверждение.
+SmartScreen может запросить подтверждение ([пошаговая инструкция](https://arke.page/ru/docs)).
 
 ### Предварительная версия для Linux
 
@@ -226,7 +251,7 @@ curl -fsSL https://github.com/Koimsurai/Arke/releases/latest/download/install.sh
 антивирусные фильтры файловой системы, а для каждого диска — тип, файловая система, Dev Drive,
 блокировка BitLocker и свободное место (метки скрыты). Перед отправкой вы видите точный текст.
 Если Arke не запускается, журнал находится в
-`%LOCALAPPDATA%\Arke\arke.log`. Идеи и правки формулировок тоже приветствуются в виде
+`%LOCALAPPDATA%\Arke\arke.log` (в Linux — `~/.local/state/arke/arke.log`). Идеи и правки формулировок тоже приветствуются в виде
 [задач](https://github.com/Koimsurai/Arke/issues).
 
 ## Поддержать Arke
@@ -249,13 +274,19 @@ cargo nextest run --workspace  # tests
 В [CONTRIBUTING.md](CONTRIBUTING.md) (на английском) описаны соглашения и процесс выпуска, в
 [docs/architecture.md](docs/architecture.md) (на английском) — устройство кода.
 
-## Политика подписи кода
+## Политика подписи кода (Code signing policy)
 
-Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
+Arke подает заявку на подпись кода в SignPath Foundation. Выпуски пока не подписаны.
+
+После одобрения: Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by
 [SignPath Foundation](https://signpath.org/) (бесплатная подпись кода от SignPath.io, сертификат
-выдан SignPath Foundation). Коммиты, ревью и утверждение: [Koimsurai](https://github.com/Koimsurai).
-Подписываются только exe, собранные процессом выпуска этого репозитория на GitHub Actions из коммита
-с тегом, и каждый выпуск перед подписью утверждается вручную.
+выдан SignPath Foundation).
+
+- Коммиты и ревью: [Koimsurai](https://github.com/Koimsurai)
+- Утверждение: [Koimsurai](https://github.com/Koimsurai)
+
+Подписываться будут только exe, собранные процессом выпуска этого репозитория на GitHub Actions из
+коммита с тегом, и каждый выпуск перед подписью я утверждаю вручную.
 
 ## Конфиденциальность
 
@@ -305,5 +336,9 @@ Arke стал приложением недели в [Windows Weekly 1013](https
 [AGPL-3.0](LICENSE). Уведомления о сторонних компонентах находятся в
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), а тексты лицензий зависимостей — в
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+
+Вы можете сделать форк Arke и изменить его. Если вы публикуете измененную версию, сохраните
+уведомление об авторских правах, укажите, что она изменена, и дайте ей собственные название и логотип:
+см. [NOTICE](NOTICE) и [TRADEMARK.md](TRADEMARK.md).
 
 Copyright © 2026 Koimsurai ([NOTICE](NOTICE))

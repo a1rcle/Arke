@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! The update download route (#249): Settings › About › "Download route", for where GitHub is
 //! slow or blocked. One field; what is typed decides what it is:
 //!
@@ -33,13 +37,13 @@ pub(crate) enum Route {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RouteError {
     /// `http://` and other schemes: a prefix must be HTTPS.
-    #[error("{}", rust_i18n::t!("update.route_not_https"))]
+    #[error("{}", t!("update.route_not_https"))]
     NotHttps,
     /// A SOCKS proxy, which WinHTTP can't use.
-    #[error("{}", rust_i18n::t!("update.route_socks"))]
+    #[error("{}", t!("update.route_socks"))]
     Socks,
     /// Neither an https address nor a host and port.
-    #[error("{}", rust_i18n::t!("update.route_bad"))]
+    #[error("{}", t!("update.route_bad"))]
     Unrecognized,
 }
 

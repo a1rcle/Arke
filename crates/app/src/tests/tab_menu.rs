@@ -1,23 +1,16 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the tab menu's closing rows (#457, #440), naming a pinned tab, and the tabs
 //! keeping their widths while several are closed with the mouse (#488): `workspace/tabs.rs`,
 //! `workspace/tab_rename.rs`, `workspace/tabstrip.rs`.
 
 use gpui::{Modifiers, MouseButton, point, px, size};
 
+use super::kit::{folders, p, refresh as settle};
 use super::*;
 use crate::settings::{Session, SessionTab, SettingsStore, TabLayout};
-
-fn p(path: &str) -> PathBuf {
-    PathBuf::from(path)
-}
-
-fn folders(paths: &[&str]) -> Arc<FakeFs> {
-    let fs = FakeFs::new();
-    for path in paths {
-        fs.insert_many(*path, 1);
-    }
-    fs
-}
 
 /// A window on `dirs[0]` with a tab on each of the other folders after it, the last one shown.
 /// Folders may be spelled differently from each other (`C:\Work`, `c:\work`): each is its own
@@ -270,10 +263,12 @@ fn the_name_is_saved_and_loaded(cx: &mut TestAppContext) {
         home: false,
         page: None,
         expanded: Vec::new(),
+        searches: Vec::new(),
         other: serde_json::Map::new(),
     };
     let session = Session {
         workspace: None,
+        split: None,
         tabs: vec![tab(r"C:\p", true, Some("Docs")), tab(r"C:\q", false, None)],
         active: 0,
         other: serde_json::Map::new(),
@@ -295,11 +290,7 @@ fn the_name_is_saved_and_loaded(cx: &mut TestAppContext) {
     arke_core::fs::mark_ui_thread();
     rust_i18n::set_locale("en");
     cx.executor().allow_parking();
-    cx.update(|cx| {
-        crate::text_input::bind_keys(cx);
-        crate::explorer::bind_keys(cx);
-        crate::workspace::bind_keys(cx);
-    });
+    cx.update(crate::commands::bind_defaults);
     let (ws, cx) = cx.add_window_view(move |window, cx| {
         Workspace::new(
             services,
@@ -323,13 +314,6 @@ fn tab_width(cx: &mut VisualTestContext, ix: usize) -> gpui::Pixels {
         .unwrap_or_else(|| panic!("tab {ix} should be drawn"))
         .size
         .width
-}
-
-fn settle(cx: &mut VisualTestContext) {
-    for _ in 0..3 {
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-    }
 }
 
 /// Closing tabs in a row with the mouse on the horizontal strip: the tabs left keep their widths

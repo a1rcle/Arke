@@ -1,3 +1,7 @@
+// Copyright (C) 2026 Koimsurai
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under section 7 of the license: see NOTICE.
+
 //! GPUI tests for the photo wall (#289, `explorer/photos.rs`): a folder is laid out at its
 //! pictures' own shapes, and the keyboard, clicks, Ctrl+wheel and the timeline work on it.
 
@@ -5,6 +9,7 @@ use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point, px};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use super::kit::draw as redraw;
 use super::*;
 use crate::explorer::ViewMode;
 
@@ -95,11 +100,6 @@ fn open_wall(cx: &mut TestAppContext) -> (Entity<Explorer>, &mut VisualTestConte
     });
     redraw(cx);
     (view, cx)
-}
-
-fn redraw(cx: &mut VisualTestContext) {
-    cx.update(|window, _| window.refresh());
-    cx.run_until_parked();
 }
 
 fn cells(
